@@ -4283,38 +4283,53 @@ impl VibexWorkbench {
         self.bot_shell.runtime_mirrors.insert(active_id, snapshot);
     }
 
-    /// Returns the unread count displayed on the `Bots` sidebar mode tab,
-    /// aggregating across visible runtimes when an aggregated scope is active.
+    /// Returns the unread Bot & Group Room count for a specific runtime
+    /// instance, using live focal state for the active runtime (once loaded)
+    /// and the lightweight background mirror for non-focal online runtimes.
+    pub(super) fn bots_unread_count_for_runtime(&self, runtime_id: &str) -> usize {
+        let active_id = self.runtime_registry.active_runtime_id();
+        if runtime_id == active_id {
+            if self.bot_shell.snapshot_stale_after_switch {
+                self.bot_shell
+                    .runtime_mirrors
+                    .get(active_id)
+                    .map(|m| {
+                        m.statuses.iter().map(|s| s.unread_count).sum::<usize>()
+                            + m.room_unread_counts.values().sum::<usize>()
+                    })
+                    .unwrap_or(0)
+            } else {
+                self.bot_shell.total_unread_count()
+            }
+        } else if self.is_runtime_online(runtime_id)
+            && let Some(mirror) = self.bot_shell.runtime_mirrors.get(runtime_id)
+        {
+            let bot_sum: usize = mirror.statuses.iter().map(|s| s.unread_count).sum();
+            let room_sum: usize = mirror.room_unread_counts.values().sum();
+            bot_sum.saturating_add(room_sum)
+        } else {
+            0
+        }
+    }
+
+    /// Returns the unread count displayed on the `Bots` sidebar mode tab:
+    /// - Single scope: active runtime's Bot unread count.
+    /// - Multi-instance `Tabs` view: only the currently selected instance tab's
+    ///   Bot unread count (unselected tabs carry their own unread pill).
+    /// - Multi-instance `Grouped` view: aggregated across all visible runtimes.
     pub(super) fn bots_mode_tab_unread_count(&self) -> usize {
         let active_id = self.runtime_registry.active_runtime_id();
-        let focal_unread = if self.bot_shell.snapshot_stale_after_switch {
-            self.bot_shell
-                .runtime_mirrors
-                .get(active_id)
-                .map(|m| {
-                    m.statuses.iter().map(|s| s.unread_count).sum::<usize>()
-                        + m.room_unread_counts.values().sum::<usize>()
-                })
-                .unwrap_or(0)
-        } else {
-            self.bot_shell.total_unread_count()
-        };
         if !self.ui_state.sidebar.runtime_scope.is_aggregated()
             || self.runtime_registry.runtimes.is_empty()
         {
-            return focal_unread;
+            return self.bots_unread_count_for_runtime(active_id);
+        }
+        if let Some(selected_rt) = self.selected_sidebar_instance_tab_runtime_id() {
+            return self.bots_unread_count_for_runtime(&selected_rt);
         }
         let mut total = 0usize;
         for rt_id in self.visible_aggregated_runtime_ids() {
-            if rt_id == active_id {
-                total = total.saturating_add(focal_unread);
-            } else if self.is_runtime_online(&rt_id)
-                && let Some(mirror) = self.bot_shell.runtime_mirrors.get(&rt_id)
-            {
-                let bot_sum: usize = mirror.statuses.iter().map(|s| s.unread_count).sum();
-                let room_sum: usize = mirror.room_unread_counts.values().sum();
-                total = total.saturating_add(bot_sum).saturating_add(room_sum);
-            }
+            total = total.saturating_add(self.bots_unread_count_for_runtime(&rt_id));
         }
         total
     }

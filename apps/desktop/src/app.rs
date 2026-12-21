@@ -35547,9 +35547,30 @@ impl VibexWorkbench {
         ));
     }
 
+    /// Resolves the currently selected instance tab's `runtime_id` when the
+    /// sidebar is in multi-instance `Tabs` view (`All` / `Online` + `Tabs`).
+    pub(super) fn selected_sidebar_instance_tab_runtime_id(&self) -> Option<String> {
+        if self.runtime_registry.runtimes.is_empty() || !self.is_sidebar_instance_tabs_view_active()
+        {
+            return None;
+        }
+        let visible = self.visible_aggregated_runtime_ids();
+        let active_id = self.runtime_registry.active_runtime_id();
+        self.sidebar_multi_instance_selected_tab_id
+            .as_ref()
+            .filter(|id| visible.iter().any(|v| v == *id))
+            .cloned()
+            .or_else(|| visible.iter().find(|v| v.as_str() == active_id).cloned())
+            .or_else(|| visible.into_iter().next())
+    }
+
     /// Selects an instance tab in `SidebarMultiInstanceLayout::Tabs`, saving
     /// the outgoing tab's scroll offset and optionally restoring the incoming
     /// tab's remembered vertical scroll offset.
+    ///
+    /// When the sidebar is currently in `Bots` mode and the clicked instance is
+    /// already online, also swaps focal authority to that instance so the
+    /// right-hand Bot conversation switches in lockstep with the left sidebar.
     fn select_sidebar_instance_tab(
         &mut self,
         runtime_id: &str,
@@ -35560,6 +35581,12 @@ impl VibexWorkbench {
         if target.is_empty() {
             return;
         }
+        let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let should_sync_bot_canvas = in_bot_mode
+            && self.is_sidebar_instance_tabs_view_active()
+            && target != self.runtime_registry.active_runtime_id()
+            && self.runtime_switch_pending.is_none()
+            && (target == LOCAL_RUNTIME_ID || self.runtime_pool.has_online_client(target));
         let current_tab = self
             .sidebar_multi_instance_selected_tab_id
             .as_deref()
@@ -35567,10 +35594,17 @@ impl VibexWorkbench {
         if current_tab == Some(target) {
             self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
             self.pending_sidebar_tab_scroll = true;
+            if should_sync_bot_canvas {
+                self.select_scoped_bot_target(
+                    target.to_string(),
+                    bot_wiring::PendingScopedBotTarget::Default,
+                    cx,
+                );
+                return;
+            }
             cx.notify();
             return;
         }
-        let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
         if self.is_sidebar_instance_tabs_view_active() && !in_bot_mode {
             self.save_current_sidebar_instance_tab_scroll_offset();
         }
@@ -35590,6 +35624,14 @@ impl VibexWorkbench {
             }
         }
         self.pending_sidebar_tab_scroll = true;
+        if should_sync_bot_canvas {
+            self.select_scoped_bot_target(
+                target.to_string(),
+                bot_wiring::PendingScopedBotTarget::Default,
+                cx,
+            );
+            return;
+        }
         cx.notify();
     }
 
@@ -37690,6 +37732,20 @@ impl VibexWorkbench {
             let ctx_rt_id = rt_id.clone();
             let ctx_avail = available_ids.to_vec();
 
+            let unselected_unread_count = if is_selected {
+                0
+            } else {
+                let projects_unread = self.projects_unread_count_for_runtime(&rt_id);
+                let bots_unread = if self.ui_state.bot_sidebar.enabled
+                    && self.ui_state.bot_sidebar.show_unread_badge
+                {
+                    self.bots_unread_count_for_runtime(&rt_id)
+                } else {
+                    0
+                };
+                projects_unread.saturating_add(bots_unread)
+            };
+
             let chip = h_flex()
                 .id(scoped_element_id("agg-tab", &rt_id, "chip"))
                 .anchor_scroll(
@@ -37834,6 +37890,33 @@ impl VibexWorkbench {
                             .font_features(tabular_numerals())
                             .text_color(cx.theme().warning)
                             .child(section.attention_count.to_string()),
+                    )
+                })
+                .when(unselected_unread_count > 0, |this| {
+                    let count_label = if unselected_unread_count > 99 {
+                        "99+".to_string()
+                    } else {
+                        unselected_unread_count.to_string()
+                    };
+                    this.child(
+                        div()
+                            .flex_none()
+                            .min_w(px(16.0))
+                            .h(px(16.0))
+                            .px(px(4.5))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(cx
+                                .theme()
+                                .success
+                                .opacity(if is_dark { 0.18 } else { 0.15 }))
+                            .text_size(px(10.0))
+                            .font_semibold()
+                            .font_features(tabular_numerals())
+                            .text_color(cx.theme().success)
+                            .child(count_label),
                     )
                 });
 
@@ -88780,10 +88863,53 @@ impl VibexWorkbench {
 
     /// Total unseen final replies across non-Bot project sessions, backing the
     /// `Projects` sidebar mode tab unread pill.
+    ///
+    /// - Single scope: active runtime's project unread count.
+    /// - Multi-instance `Tabs` view: only the currently selected instance tab's
+    ///   project unread count (unselected tabs carry their own unread pill).
+    /// - Multi-instance `Grouped` view: aggregated across all visible runtimes.
     pub(super) fn projects_unread_count(&self) -> usize {
         let active_id = self.runtime_registry.active_runtime_id();
-        let count_mirror_unread = |rt_id: &str, exclude_session_id: Option<&str>| -> usize {
-            let Some(mirror) = self.sidebar_mirrors.get(rt_id) else {
+        let scope = &self.ui_state.sidebar.runtime_scope;
+        if self.runtime_registry.runtimes.is_empty() || !scope.is_aggregated() {
+            return self.projects_unread_count_for_runtime(active_id);
+        }
+        if let Some(selected_rt) = self.selected_sidebar_instance_tab_runtime_id() {
+            return self.projects_unread_count_for_runtime(&selected_rt);
+        }
+
+        let online_only = matches!(scope, SidebarRuntimeScope::Online);
+        let mut total = self.projects_unread_count_for_runtime(active_id);
+
+        if active_id != LOCAL_RUNTIME_ID {
+            total += self.projects_unread_count_for_runtime(LOCAL_RUNTIME_ID);
+        }
+        for rt in &self.runtime_registry.runtimes {
+            if rt.id == active_id {
+                continue;
+            }
+            if online_only
+                && !self.runtime_pool.has_online_client(&rt.id)
+                && !self
+                    .remote_client
+                    .as_ref()
+                    .is_some_and(|client| client.runtime_id == rt.id)
+            {
+                continue;
+            }
+            total += self.projects_unread_count_for_runtime(&rt.id);
+        }
+
+        total
+    }
+
+    /// Unseen final replies across non-Bot project sessions for a single
+    /// runtime instance, excluding sessions actively running, waiting, or
+    /// failed.
+    fn projects_unread_count_for_runtime(&self, rt_id: &str) -> usize {
+        let active_id = self.runtime_registry.active_runtime_id();
+        let count_mirror_unread = |target_id: &str, exclude_session_id: Option<&str>| -> usize {
+            let Some(mirror) = self.sidebar_mirrors.get(target_id) else {
                 return 0;
             };
             let Some(org) = mirror.organization.as_ref() else {
@@ -88810,70 +88936,44 @@ impl VibexWorkbench {
                 .count()
         };
 
-        let focal_unread: usize =
-            if !self.sessions_loaded && self.unread_agent_completion_session_ids.is_empty() {
-                let pending_focus = self
-                    .pending_scoped_session_focus
-                    .as_ref()
-                    .filter(|(rt_id, _)| rt_id == active_id)
-                    .map(|(_, session_id)| session_id.as_str());
-                count_mirror_unread(active_id, pending_focus)
-            } else {
-                self.unread_agent_completion_session_ids
-                    .iter()
-                    .filter(|session_id| {
-                        let Ok(id) = VibexSessionId::parse(session_id.as_str()) else {
-                            return true;
-                        };
-                        if self.is_bot_session(&id) {
-                            return false;
-                        }
-                        if let Some(session) = self.registered_session(id.as_str()) {
-                            return session_belongs_on_sidebar(session)
-                                && !session_display_state_suppresses_unread(
-                                    self.sidebar_session_row_state(session),
-                                );
-                        }
-                        true
-                    })
-                    .map(|session_id| {
-                        self.unread_agent_message_counts
-                            .get(session_id)
-                            .copied()
-                            .unwrap_or(1)
-                            .max(1)
-                    })
-                    .sum()
-            };
-
-        let scope = &self.ui_state.sidebar.runtime_scope;
-        if self.runtime_registry.runtimes.is_empty() || !scope.is_aggregated() {
-            return focal_unread;
+        if rt_id != active_id {
+            return count_mirror_unread(rt_id, None);
         }
 
-        let online_only = matches!(scope, SidebarRuntimeScope::Online);
-        let mut mirrored_unread = 0usize;
-
-        if active_id != LOCAL_RUNTIME_ID {
-            mirrored_unread += count_mirror_unread(LOCAL_RUNTIME_ID, None);
+        if !self.sessions_loaded && self.unread_agent_completion_session_ids.is_empty() {
+            let pending_focus = self
+                .pending_scoped_session_focus
+                .as_ref()
+                .filter(|(pending_rt, _)| pending_rt == active_id)
+                .map(|(_, session_id)| session_id.as_str());
+            count_mirror_unread(active_id, pending_focus)
+        } else {
+            self.unread_agent_completion_session_ids
+                .iter()
+                .filter(|session_id| {
+                    let Ok(id) = VibexSessionId::parse(session_id.as_str()) else {
+                        return true;
+                    };
+                    if self.is_bot_session(&id) {
+                        return false;
+                    }
+                    if let Some(session) = self.registered_session(id.as_str()) {
+                        return session_belongs_on_sidebar(session)
+                            && !session_display_state_suppresses_unread(
+                                self.sidebar_session_row_state(session),
+                            );
+                    }
+                    true
+                })
+                .map(|session_id| {
+                    self.unread_agent_message_counts
+                        .get(session_id)
+                        .copied()
+                        .unwrap_or(1)
+                        .max(1)
+                })
+                .sum()
         }
-        for rt in &self.runtime_registry.runtimes {
-            if rt.id == active_id {
-                continue;
-            }
-            if online_only
-                && !self.runtime_pool.has_online_client(&rt.id)
-                && !self
-                    .remote_client
-                    .as_ref()
-                    .is_some_and(|client| client.runtime_id == rt.id)
-            {
-                continue;
-            }
-            mirrored_unread += count_mirror_unread(&rt.id, None);
-        }
-
-        focal_unread + mirrored_unread
     }
 
     /// Raises the unread mark for terminal turns that ended unseen.
@@ -185579,5 +185679,50 @@ mod route_picker_tests {
             .expect("ensure_local_background_sidebar_pump should remain inspectable");
         assert!(local_pump.contains("fetch_runtime_bot_mirror(&facade)"));
         assert!(local_pump.contains(".runtime_mirrors"));
+
+        // 4. In Tabs + Bots mode, clicking another online instance tab syncs
+        //    the right-hand Bot conversation pane. Unread badges on Projects &
+        //    Bots tabs scope to the selected instance while unselected instance
+        //    tabs surface their own unread pill.
+        let select_tab_fn = source
+            .split_once("    fn select_sidebar_instance_tab(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Keeps the selected instance tab"))
+            .map(|(body, _)| body)
+            .expect("select_sidebar_instance_tab should remain inspectable");
+        assert!(
+            select_tab_fn.contains("bot_wiring::PendingScopedBotTarget::Default"),
+            "clicking another online instance tab in Bots mode must switch the right-hand Bot conversation"
+        );
+
+        let tabs_fn = source
+            .split_once("    fn render_aggregated_instance_tabs(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Renders the body of one instance"))
+            .map(|(body, _)| body)
+            .expect("render_aggregated_instance_tabs should remain inspectable");
+        assert!(
+            tabs_fn.contains("unselected_unread_count"),
+            "unselected instance tabs must render their unread session pill"
+        );
+
+        let projects_unread_fn = source
+            .split_once("    pub(super) fn projects_unread_count(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Raises the unread mark"))
+            .map(|(body, _)| body)
+            .expect("projects_unread_count should remain inspectable");
+        assert!(
+            projects_unread_fn.contains("self.selected_sidebar_instance_tab_runtime_id()"),
+            "projects_unread_count must scope to the selected instance tab in Tabs view"
+        );
+
+        let bot_wiring = include_str!("bot_wiring.rs");
+        let bots_unread_fn = bot_wiring
+            .split_once("    pub(super) fn bots_mode_tab_unread_count(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Selects a Bot, direct Topic"))
+            .map(|(body, _)| body)
+            .expect("bots_mode_tab_unread_count should remain inspectable");
+        assert!(
+            bots_unread_fn.contains("self.selected_sidebar_instance_tab_runtime_id()"),
+            "bots_mode_tab_unread_count must scope to the selected instance tab in Tabs view"
+        );
     }
 }
