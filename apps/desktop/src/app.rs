@@ -134752,6 +134752,18 @@ impl FoundationSettings {
             SettingsCommand::SetPhoneDeviceAllowed { device_id, allowed } => {
                 self.set_phone_device_allowed(device_id, allowed, cx);
             }
+            SettingsCommand::RenamePhoneDevice { device_id, name } => {
+                self.rename_phone_device(device_id, name, cx);
+            }
+            SettingsCommand::RevokePhoneDevice(device_id) => {
+                self.revoke_phone_device(device_id, cx);
+            }
+            SettingsCommand::RestorePhoneDevice(device_id) => {
+                self.restore_phone_device(device_id, cx);
+            }
+            SettingsCommand::DeletePhoneDevice(device_id) => {
+                self.delete_phone_device(device_id, cx);
+            }
             SettingsCommand::OpenPhonePairing => {
                 self.close_settings_and_dialogs(window, cx);
                 let workbench = self.workbench.clone();

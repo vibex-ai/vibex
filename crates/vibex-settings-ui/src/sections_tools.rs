@@ -17,8 +17,9 @@ use crate::{
     },
     controls::{
         DropdownOption, SegmentItem, callout_banner, card_block, danger_btn, ghost_btn,
-        primary_btn, secondary_btn, segmented_control, select_dropdown, setting_row, settings_card,
-        status_badge, text_field, toggle_switch, toggle_switch_keyed,
+        icon_btn_with_tooltip, primary_btn, quiet_danger_btn, quiet_danger_icon_btn, secondary_btn,
+        segmented_control, select_dropdown, setting_row, settings_card, status_badge, text_field,
+        toggle_switch, toggle_switch_keyed,
     },
     icons,
     state::{ActiveSettingsModal, SettingsUiSignals},
@@ -1248,9 +1249,9 @@ pub fn render_phone_page(
         .flex_col()
         .w_full()
         .gap(px(20.0))
-        .child(devices_card)
         .child(live_card)
         .child(bw_card)
+        .child(devices_card)
         .into_element()
 }
 
@@ -1372,6 +1373,7 @@ fn render_paired_phones_card(
                         stacked,
                         row_highlighted,
                         locale,
+                        signals,
                         theme,
                         bridge.clone(),
                     ));
@@ -1398,10 +1400,11 @@ fn render_paired_phone_row(
     stacked: bool,
     highlighted: bool,
     locale: SettingsLocale,
+    signals: SettingsUiSignals,
     theme: SettingsTheme,
     bridge: Arc<SettingsBridge>,
 ) -> AnyElement {
-    let icon_color = if dev.online {
+    let icon_color = if dev.online && !dev.revoked {
         theme.primary
     } else {
         theme.fg_muted
@@ -1417,11 +1420,15 @@ fn render_paired_phone_row(
                 .min_w(px(0.0))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg)
+                .text_color(if dev.revoked {
+                    theme.fg_muted
+                } else {
+                    theme.fg
+                })
                 .truncate(),
         );
 
-    if dev.online {
+    if dev.online && !dev.revoked {
         title_line = title_line.child(
             view()
                 .flex_row()
@@ -1441,6 +1448,14 @@ fn render_paired_phone_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.success),
                 ),
+        );
+    } else if dev.revoked {
+        title_line = title_line.child(
+            text(locale.tr("Revoked", "已撤销", "已撤銷"))
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.danger),
         );
     }
 
@@ -1472,7 +1487,9 @@ fn render_paired_phone_row(
         );
     }
 
-    if let Some((pill_label, pill_tone)) = dev.vscreen_pill.as_ref() {
+    if !dev.revoked
+        && let Some((pill_label, pill_tone)) = dev.vscreen_pill.as_ref()
+    {
         meta_line = meta_line.child(status_badge(
             pill_label.clone(),
             phone_device_tone_color(*pill_tone, theme),
@@ -1488,6 +1505,7 @@ fn render_paired_phone_row(
             svg(icons::smartphone())
                 .size(px(16.0))
                 .flex_shrink_0()
+                .opacity(if dev.revoked { 0.55 } else { 1.0 })
                 .text_color(icon_color),
         )
         .child(
@@ -1504,30 +1522,126 @@ fn render_paired_phone_row(
         identity = identity.flex_1();
     }
 
-    let did = dev.device_id.clone();
-    let allowed = dev.phone_control_allowed;
-    let control = view()
+    let mut controls = view()
         .flex_row()
         .items_center()
-        .flex_shrink_0()
-        .gap(px(8.0))
-        .child(
-            text(locale.tr("Phone control", "手机控制", "手機控制"))
-                .text_size(px(11.5))
-                .text_color(theme.fg_muted),
-        )
-        .child(toggle_switch_keyed(
-            &dev.device_id,
-            allowed,
+        .gap(px(4.0))
+        .flex_shrink_0();
+    if stacked {
+        controls = controls.flex_wrap().justify_end();
+    }
+
+    if dev.phone_control_present && !dev.revoked {
+        let did = dev.device_id.clone();
+        let allowed = dev.phone_control_allowed;
+        let b_toggle = bridge;
+        controls = controls.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .pr(px(8.0))
+                .child(
+                    text(locale.tr("Phone control", "手机控制", "手機控制"))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted),
+                )
+                .child(toggle_switch_keyed(
+                    &dev.device_id,
+                    allowed,
+                    busy,
+                    theme,
+                    move || {
+                        b_toggle.send(SettingsCommand::SetPhoneDeviceAllowed {
+                            device_id: did.clone(),
+                            allowed: !allowed,
+                        });
+                    },
+                )),
+        );
+    }
+
+    let did_ren = dev.device_id.clone();
+    let name_ren = dev.name.clone();
+    let did_rev = dev.device_id.clone();
+    let name_rev = dev.name.clone();
+    let did_del = dev.device_id.clone();
+    let name_del = dev.name.clone();
+    let is_revoked = dev.revoked;
+
+    let rename_tip = locale.tr("Rename", "重命名", "重新命名");
+    let delete_tip = locale.tr("Delete record", "删除记录", "刪除記錄");
+
+    controls = controls.child(icon_btn_with_tooltip(
+        icons::pencil(),
+        26.0,
+        13.5,
+        theme.fg_muted,
+        busy,
+        Some(rename_tip),
+        theme,
+        move || {
+            signals.phone_rename_draft.set(name_ren.clone());
+            signals
+                .active_modal
+                .set(Some(ActiveSettingsModal::PhoneRenameDevice {
+                    device_id: did_ren.clone(),
+                }));
+        },
+    ));
+
+    if dev.revoked {
+        controls = controls.child(ghost_btn(
+            locale.tr("Restore", "恢复", "恢復"),
+            Some(icons::rotate_ccw()),
+            false,
             busy,
+            26.0,
             theme,
             move || {
-                bridge.send(SettingsCommand::SetPhoneDeviceAllowed {
-                    device_id: did.clone(),
-                    allowed: !allowed,
-                });
+                signals
+                    .active_modal
+                    .set(Some(ActiveSettingsModal::PhoneConfirmRestoreDevice {
+                        device_id: did_rev.clone(),
+                        name: name_rev.clone(),
+                    }));
             },
         ));
+    } else {
+        controls = controls.child(quiet_danger_btn(
+            locale.tr("Revoke", "撤销", "撤銷"),
+            None,
+            busy,
+            26.0,
+            theme,
+            move || {
+                signals
+                    .active_modal
+                    .set(Some(ActiveSettingsModal::PhoneConfirmRevokeDevice {
+                        device_id: did_rev.clone(),
+                        name: name_rev.clone(),
+                    }));
+            },
+        ));
+    }
+
+    controls = controls.child(quiet_danger_icon_btn(
+        icons::trash(),
+        26.0,
+        13.5,
+        busy,
+        Some(delete_tip),
+        theme,
+        move || {
+            signals
+                .active_modal
+                .set(Some(ActiveSettingsModal::PhoneConfirmDeleteDevice {
+                    device_id: did_del.clone(),
+                    name: name_del.clone(),
+                    revoked: is_revoked,
+                }));
+        },
+    ));
 
     let inner = if stacked {
         view()
@@ -1536,16 +1650,16 @@ fn render_paired_phone_row(
             .items_stretch()
             .gap(px(10.0))
             .child(identity)
-            .child(control)
+            .child(controls)
     } else {
         view()
             .w_full()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(16.0))
+            .gap(px(12.0))
             .child(identity)
-            .child(control)
+            .child(controls)
     };
 
     card_block(inner.into_element(), highlighted, theme)

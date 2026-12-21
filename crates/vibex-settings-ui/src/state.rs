@@ -66,6 +66,22 @@ pub enum ActiveSettingsModal {
         channel_id: String,
         name: String,
     },
+    PhoneRenameDevice {
+        device_id: String,
+    },
+    PhoneConfirmRevokeDevice {
+        device_id: String,
+        name: String,
+    },
+    PhoneConfirmRestoreDevice {
+        device_id: String,
+        name: String,
+    },
+    PhoneConfirmDeleteDevice {
+        device_id: String,
+        name: String,
+        revoked: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +228,9 @@ pub struct SettingsUiSignals {
     pub custom_shell_draft: Signal<String>,
     pub custom_shell_error: Signal<Option<String>>,
 
+    // Phone device rename
+    pub phone_rename_draft: Signal<String>,
+
     // Shortcuts editor
     pub shortcut_draft: Signal<String>,
 
@@ -277,6 +296,7 @@ impl SettingsUiSignals {
             browser_import_choice: signal(None),
             custom_shell_draft: signal(String::new()),
             custom_shell_error: signal(None),
+            phone_rename_draft: signal(String::new()),
             shortcut_draft: signal(String::new()),
             conn_manual_host: signal(String::new()),
             conn_selected_host: signal(None),

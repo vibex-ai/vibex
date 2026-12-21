@@ -243,7 +243,7 @@ pub enum PhoneDeviceTone {
     Danger,
 }
 
-/// One active paired phone shown on the Phone control settings page.
+/// One paired phone shown on the Phone control settings page.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PairedPhoneDeviceRow {
     pub device_id: String,
@@ -251,6 +251,8 @@ pub struct PairedPhoneDeviceRow {
     pub permission_label: String,
     pub activity_label: String,
     pub online: bool,
+    pub revoked: bool,
+    pub phone_control_present: bool,
     pub phone_control_allowed: bool,
     pub vscreen_pill: Option<(String, PhoneDeviceTone)>,
 }
@@ -260,7 +262,7 @@ pub struct PairedPhoneDeviceRow {
 pub struct PhoneDevicesSnapshot {
     pub status: PhoneDevicesStatus,
     pub devices: Vec<PairedPhoneDeviceRow>,
-    /// Device ids with an allowlist update in flight.
+    /// Device ids with a toggle or management mutation in flight.
     pub busy_ids: Vec<String>,
     pub error: Option<String>,
 }
@@ -1367,6 +1369,13 @@ pub enum SettingsCommand {
         device_id: String,
         allowed: bool,
     },
+    RenamePhoneDevice {
+        device_id: String,
+        name: String,
+    },
+    RevokePhoneDevice(String),
+    RestorePhoneDevice(String),
+    DeletePhoneDevice(String),
     OpenPhonePairing,
     SetPhoneLivePreviewEnabled(bool),
     SetPhoneLivePreviewRoute(PhoneLivePreviewRoute),
