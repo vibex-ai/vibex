@@ -71,6 +71,7 @@ mod private_fs;
 mod process_environment;
 mod process_registry;
 mod protocol;
+mod quota;
 mod registry;
 mod runtime;
 mod runtime_probe;

@@ -904,6 +904,29 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
             .collect())
     }
 
+    /// Returns handles to live `Ready` processes serving `agent_id` without
+    /// spawning or modifying process leases.
+    pub fn ready_processes_for_agent(
+        &self,
+        agent_id: &vibex_core::AgentId,
+    ) -> VibexResult<Vec<Arc<P>>> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| lock_poisoned("state"))?;
+        Ok(state
+            .instances
+            .values()
+            .filter(|registered| {
+                registered.key.route_key.agent_id == *agent_id
+                    && registered.status == AcpProcessStatus::Ready
+                    && !registered.process.is_closed()
+            })
+            .map(|registered| Arc::clone(&registered.process))
+            .collect())
+    }
+
     /// Atomically claims an idle process for shutdown. The claim removes the
     /// reusable lookup before any await, so a concurrent acquire cannot reuse
     /// a process that is already closing.

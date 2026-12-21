@@ -20,8 +20,12 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use agent_client_protocol_schema::MaybeUndefined;
 use agent_client_protocol_schema::v1::{
-    CreateElicitationRequest as AcpCreateElicitationRequest,
+    CompactionStatus as AcpCompactionStatus, CompactionSummaryChunk as AcpCompactionSummaryChunk,
+    CompactionUpdate as AcpCompactionUpdate,
+    CompleteElicitationNotification as AcpCompleteElicitationNotification,
+    ContentBlock as AcpContentBlock, CreateElicitationRequest as AcpCreateElicitationRequest,
     CreateElicitationResponse as AcpCreateElicitationResponse, ElicitationAcceptAction,
     ElicitationAction as AcpElicitationAction,
     ElicitationContentValue as AcpElicitationContentValue, ElicitationMode as AcpElicitationMode,
@@ -30,6 +34,9 @@ use agent_client_protocol_schema::v1::{
     EnvVariable as AcpEnvVariable, HttpHeader as AcpHttpHeader, McpServer as AcpMcpServer,
     McpServerHttp as AcpMcpServerHttp, McpServerSse as AcpMcpServerSse,
     McpServerStdio as AcpMcpServerStdio, MultiSelectItems as AcpMultiSelectItems,
+    Notice as AcpNotice, NoticeSeverity as AcpNoticeSeverity,
+    QuotaStatusResponse as AcpQuotaStatusResponse,
+    QuotaStatusUpdateNotification as AcpQuotaStatusUpdateNotification,
     StringFormat as AcpStringFormat,
 };
 use async_trait::async_trait;
@@ -75,22 +82,23 @@ use vibex_core::{
     AgentProviderProjectionRegistry, AgentReasoningEffort, AgentRuntimeProbeStatus,
     AgentRuntimeRouteKey, AgentSessionConfigProbe, AgentSessionRestoreCompatibility,
     AgentSessionRestoreCompatibilityKey, AgentSessionRestoreMethod, AgentSessionRestoreOutcome,
-    AgentSessionState, AgentTokenUsage, AgentUsageCounterOrigin, AgentUsageCounterScope,
-    AgentUsageExecution, AgentUsageExecutionContext, AgentUsageExecutionStatus,
-    AgentUsageExecutionStatusUpdate, AgentUsageObservation, AgentUsageObservationSource,
-    AgentUsageTokenValues, BindingState, ElicitationAnswerValue, ElicitationField,
-    ElicitationFieldKind, ElicitationOption, ElicitationRequest, ElicitationRequestStatus,
-    ElicitationResolutionAction, ElicitationStringFormat, MAX_AGENT_USAGE_TOKEN_VALUE,
-    NativeStateHomeId, PermissionActionDetail, PermissionRequest, PermissionRequestStatus,
-    PermissionResponseKind, PermissionResponseOption, PermissionRiskCategory, PlanStepPayload,
-    PlanStepStatus, ProjectionDescriptorMatch, ProviderBinding, ProviderBindingMetadata,
-    ProviderKind, ProviderModelWireApi, ProviderNativeBinding, ProviderProfile, ProviderProfileId,
-    ProviderProfileStatus, ProviderSecretBackend, ProviderSessionConfigOption,
-    ProviderSessionConfigOptionKind, ProviderSessionConfigState, ProviderSessionConfigValue,
-    RequestId, RetryKind, RetryPhase, RuntimeAttachmentSnapshot, RuntimeAttachmentStatus,
-    RuntimeAuthSource, RuntimeBinding, RuntimeBindingId, RuntimeLeaseRole, RuntimeLeaseRoleCounts,
-    RuntimeLiveMessageSnapshot, RuntimeLiveToolCallSnapshot, RuntimeMaterializationStatus,
-    RuntimeModelSelection, RuntimeProcessConfigStatus, RuntimeProcessId, RuntimeProcessSnapshot,
+    AgentSessionState, AgentSubscriptionQuota, AgentTokenUsage, AgentUsageCounterOrigin,
+    AgentUsageCounterScope, AgentUsageExecution, AgentUsageExecutionContext,
+    AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate, AgentUsageObservation,
+    AgentUsageObservationSource, AgentUsageTokenValues, BindingState, ElicitationAnswerValue,
+    ElicitationField, ElicitationFieldKind, ElicitationOption, ElicitationRequest,
+    ElicitationRequestStatus, ElicitationResolutionAction, ElicitationStringFormat,
+    MAX_AGENT_USAGE_TOKEN_VALUE, NativeStateHomeId, PermissionActionDetail, PermissionRequest,
+    PermissionRequestStatus, PermissionResponseKind, PermissionResponseOption,
+    PermissionRiskCategory, PlanStepPayload, PlanStepStatus, ProjectionDescriptorMatch,
+    ProviderBinding, ProviderBindingMetadata, ProviderKind, ProviderModelWireApi,
+    ProviderNativeBinding, ProviderProfile, ProviderProfileId, ProviderProfileStatus,
+    ProviderSecretBackend, ProviderSessionConfigOption, ProviderSessionConfigOptionKind,
+    ProviderSessionConfigState, ProviderSessionConfigValue, RequestId, RetryKind, RetryPhase,
+    RuntimeAttachmentSnapshot, RuntimeAttachmentStatus, RuntimeAuthSource, RuntimeBinding,
+    RuntimeBindingId, RuntimeLeaseRole, RuntimeLeaseRoleCounts, RuntimeLiveMessageSnapshot,
+    RuntimeLiveToolCallSnapshot, RuntimeMaterializationStatus, RuntimeModelSelection,
+    RuntimeProcessConfigStatus, RuntimeProcessId, RuntimeProcessSnapshot,
     RuntimeSwitchActiveWorkPolicy, RuntimeSwitchId, RuntimeSwitchPolicy, SessionConfigValue,
     SessionRuntimeConfigApplyStatus, SessionRuntimeConfigFieldOutcome,
     SessionRuntimeConfigMutationRequest, SessionRuntimeConfigMutationResult,
@@ -494,6 +502,11 @@ pub(crate) const PROBE_ENV: &[(&str, &str)] = &[
 const IGNORED_SESSION_UPDATE_KINDS: &[&str] = &["user_message_chunk", "current_model_update"];
 const ACP_SESSION_REPLAY_EVENT_LIMIT: usize = 512;
 const ACP_SESSION_REPLAY_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+const ACP_QUOTA_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+const ACP_COMPACTION_RECORD_LIMIT: usize = 32;
+const ACP_COMPACTION_SUMMARY_LIMIT: usize = 2048;
+const ACP_ELICITATION_URL_LIMIT: usize = 4096;
+const ACP_ACCEPTED_URL_ELICITATION_LIMIT: usize = 16;
 
 /// Session-update kinds that only mutate attachment state, never emit turn
 /// events, and stay safe to apply to a `Prepared` attachment.
@@ -970,13 +983,14 @@ fn build_agent_initialize_params(
 ) -> Value {
     let advertise_client_fs =
         crate::dialect::agent_advertises_client_fs_capabilities(agent_id.as_str());
-    build_initialize_params(
+    protocol::build_initialize_params_with_policy(
         read_text_file && advertise_client_fs,
         write_text_file && advertise_client_fs,
         terminal_tools,
         terminal_auth,
         mcp_servers,
         crate::dialect::agent_supports_parameterized_model_picker(agent_id.as_str()),
+        crate::dialect::agent_v1_capabilities_policy(agent_id.as_str()),
     )
 }
 
@@ -3710,6 +3724,9 @@ struct PendingElicitation {
     /// standard `elicitation/create`. The response encoding differs per
     /// dialect, so it must be remembered until the user resolves the card.
     dialect: Option<AgentHostRequestDialect>,
+    /// Present for ACP v1 URL-mode elicitations (`elicitation.url`), matching
+    /// the provider's `elicitationId` used by `elicitation/complete`.
+    url_elicitation_id: Option<String>,
 }
 
 impl PendingElicitation {
@@ -3741,9 +3758,17 @@ impl PendingElicitation {
             Some(AgentHostRequestDialect::CursorCreatePlan) => {
                 Ok(build_cursor_create_plan_response(resolution))
             }
+            None if self.url_elicitation_id.is_some() => elicitation_url_response_value(resolution),
             None => elicitation_response_value(resolution),
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CompactionRecord {
+    last_status: Option<AcpCompactionStatus>,
+    summary: String,
+    error: Option<String>,
 }
 
 struct PendingTerminalCreate {
@@ -3798,6 +3823,7 @@ struct AcpAttachmentShared {
     generated_image_sequence: u64,
     pending_permissions: HashMap<String, PendingPermission>,
     pending_elicitations: HashMap<String, PendingElicitation>,
+    accepted_url_elicitation_ids: VecDeque<String>,
     pending_terminal_creates: HashMap<String, PendingTerminalCreate>,
     terminal_creates_in_flight: usize,
     active_terminal_ids: BTreeSet<TerminalId>,
@@ -3833,6 +3859,7 @@ struct AcpAttachmentShared {
     /// `session_config_not_converged`.
     last_config_replay_failure: Option<SessionRuntimeConfigFieldOutcome>,
     tool_calls: HashMap<String, ToolCallSnapshot>,
+    compactions: HashMap<String, CompactionRecord>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
     /// Tool calls whose command the Agent sent to the background, oldest
@@ -4096,6 +4123,9 @@ struct ProcessShared {
     inclusive_fork_version: Option<u32>,
     supports_resume_session: bool,
     supports_list_sessions: bool,
+    /// `agentCapabilities.quota`: true when the agent supports `quota/status`
+    /// and may emit `quota/status_update`.
+    supports_quota: bool,
     /// `agentCapabilities.mcpCapabilities.http` / `.sse`. Stdio is mandatory
     /// for every agent and therefore not tracked.
     supports_mcp_http: bool,
@@ -4413,6 +4443,7 @@ pub(crate) struct AcpProcess {
     model_id_projection: AcpModelIdProjection,
     opencode_error_bridge_enabled: bool,
     attachment_router: Weak<AcpAttachmentRouter>,
+    quota_updates: broadcast::Sender<AgentSubscriptionQuota>,
     observability: Arc<RuntimeObservability>,
     log_context: RuntimeLogContext,
     #[cfg(test)]
@@ -5223,11 +5254,14 @@ impl AcpSessionAttachment {
                 let counter_scope = decoded.declared_scope.unwrap_or(contract.counter_scope);
                 // An adapter whose `usage_update` carries per-request totals
                 // turns each notification into the only record of a request
-                // that the turn-level reading leaves out entirely.
+                // that the turn-level reading leaves out entirely. When ACP
+                // `1.26.0` `cumulativeUsage` is explicitly present, preserve
+                // its session-cumulative counters instead of overwriting them.
                 let request_sample = decoded.source
                     == AgentUsageObservationSource::SessionUsageUpdate
                     && contract.usage_update_is_request_total
-                    && decoded.context_window_used_tokens.is_some();
+                    && decoded.context_window_used_tokens.is_some()
+                    && !decoded.cumulative.any_reported();
                 let (source, cumulative) = if request_sample {
                     (
                         AgentUsageObservationSource::RequestSample,
@@ -6292,12 +6326,68 @@ impl AcpSessionAttachment {
         // from the agent identity: a Grok session still receives standard
         // `elicitation/create` requests alongside its private ones.
         let response = pending.encode(resolution)?;
+        let accepted_url_id = (resolution.action == ElicitationResolutionAction::Accept)
+            .then(|| pending.url_elicitation_id.clone())
+            .flatten();
         process.respond_ok_checked(pending.rpc_id.clone(), response)?;
         state.pending_elicitations.remove(request_id);
+        if let Some(url_id) = accepted_url_id {
+            if state.accepted_url_elicitation_ids.len() >= ACP_ACCEPTED_URL_ELICITATION_LIMIT {
+                state.accepted_url_elicitation_ids.pop_front();
+            }
+            state.accepted_url_elicitation_ids.push_back(url_id);
+        }
         if let Some(turn) = state.active_turn.as_mut() {
             turn.last_activity_at = Instant::now();
         }
         Ok(true)
+    }
+
+    fn complete_pending_url_elicitation(
+        &self,
+        provider_elicitation_id: &str,
+        process: &AcpProcess,
+    ) -> bool {
+        let mut matched_rpc_id = None;
+        let mut matched_accepted = false;
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(request_id) =
+                state
+                    .pending_elicitations
+                    .iter()
+                    .find_map(|(request_id, pending)| {
+                        (pending.url_elicitation_id.as_deref() == Some(provider_elicitation_id))
+                            .then(|| request_id.clone())
+                    })
+                && let Some(pending) = state.pending_elicitations.remove(&request_id)
+            {
+                matched_rpc_id = Some(pending.rpc_id);
+            } else if let Some(index) = state
+                .accepted_url_elicitation_ids
+                .iter()
+                .position(|id| id == provider_elicitation_id)
+            {
+                state.accepted_url_elicitation_ids.remove(index);
+                matched_accepted = true;
+            }
+            if (matched_rpc_id.is_some() || matched_accepted)
+                && let Some(turn) = state.active_turn.as_mut()
+            {
+                turn.last_activity_at = Instant::now();
+            }
+        }
+        let matched_pending = matched_rpc_id.is_some();
+        if let Some(rpc_id) = matched_rpc_id {
+            process.respond_ok(rpc_id, elicitation_url_accepted_response());
+        }
+        if matched_pending || matched_accepted {
+            self.emit_session_state_event(AcpEvent::SystemNotice {
+                level: SystemNoticeLevel::Info,
+                message: "External authorization completed".to_string(),
+            });
+            return true;
+        }
+        false
     }
 
     fn insert_pending_terminal_create(
@@ -6490,6 +6580,179 @@ impl AcpSessionAttachment {
         decoded
             .usage
             .is_some_and(|usage| self.merge_and_publish_usage(usage, true))
+    }
+
+    fn merge_token_usage_update(&self, update: &Value) -> bool {
+        let decoded = decode_token_usage_update(update);
+        emit_usage_decode_diagnostics(&decoded.diagnostics);
+        decoded
+            .usage
+            .is_some_and(|usage| self.merge_and_publish_usage(usage, true))
+    }
+
+    fn touch_active_turn_activity(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(turn) = state.active_turn.as_mut()
+        {
+            turn.last_activity_at = Instant::now();
+        }
+    }
+
+    fn handle_notice_update(&self, update: &Value) {
+        let Ok(notice) = serde_json::from_value::<AcpNotice>(update.clone()) else {
+            return;
+        };
+        let title = bounded_session_content(&notice.title);
+        if title.is_empty() {
+            return;
+        }
+        let description = notice
+            .description
+            .as_deref()
+            .map(bounded_session_content)
+            .filter(|value| !value.is_empty());
+        let message = match description {
+            Some(description) => bounded_session_content(&format!("{title}: {description}")),
+            None => title,
+        };
+        let level = match notice.severity {
+            AcpNoticeSeverity::Info => SystemNoticeLevel::Info,
+            AcpNoticeSeverity::Warning => SystemNoticeLevel::Warning,
+            AcpNoticeSeverity::Error => SystemNoticeLevel::Error,
+            _ => SystemNoticeLevel::Info,
+        };
+        self.touch_active_turn_activity();
+        self.emit_session_state_event(AcpEvent::SystemNotice { level, message });
+    }
+
+    fn handle_compaction_summary_chunk(&self, update: &Value) {
+        let Ok(chunk) = serde_json::from_value::<AcpCompactionSummaryChunk>(update.clone()) else {
+            return;
+        };
+        let compaction_id = bounded_text(chunk.compaction_id.0.as_ref());
+        if compaction_id.is_empty() {
+            return;
+        }
+        let chunk_text = extract_content_block_text(&chunk.content);
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(turn) = state.active_turn.as_mut() {
+                turn.last_activity_at = Instant::now();
+            }
+            if !state.compactions.contains_key(&compaction_id)
+                && state.compactions.len() >= ACP_COMPACTION_RECORD_LIMIT
+                && let Some(evict_key) = state.compactions.keys().next().cloned()
+            {
+                state.compactions.remove(&evict_key);
+            }
+            let record = state.compactions.entry(compaction_id).or_default();
+            if let Some(text) = chunk_text
+                && !text.is_empty()
+            {
+                append_bounded_compaction_summary(&mut record.summary, &text);
+            }
+        }
+    }
+
+    fn handle_compaction_update(&self, update: &Value) {
+        let Ok(compaction) = serde_json::from_value::<AcpCompactionUpdate>(update.clone()) else {
+            return;
+        };
+        let compaction_id = bounded_text(compaction.compaction_id.0.as_ref());
+        if compaction_id.is_empty() {
+            return;
+        }
+        let notice = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if let Some(turn) = state.active_turn.as_mut() {
+                turn.last_activity_at = Instant::now();
+            }
+            if !state.compactions.contains_key(&compaction_id)
+                && state.compactions.len() >= ACP_COMPACTION_RECORD_LIMIT
+                && let Some(evict_key) = state.compactions.keys().next().cloned()
+            {
+                state.compactions.remove(&evict_key);
+            }
+            let record = state.compactions.entry(compaction_id.clone()).or_default();
+            match compaction.summary {
+                MaybeUndefined::Value(blocks) => {
+                    record.summary.clear();
+                    for block in &blocks {
+                        if let Some(text) = extract_content_block_text(block)
+                            && !text.is_empty()
+                        {
+                            if !record.summary.is_empty() {
+                                append_bounded_compaction_summary(&mut record.summary, "\n");
+                            }
+                            append_bounded_compaction_summary(&mut record.summary, &text);
+                        }
+                    }
+                }
+                MaybeUndefined::Null => {
+                    record.summary.clear();
+                }
+                MaybeUndefined::Undefined => {}
+            }
+            match compaction.error {
+                MaybeUndefined::Value(error) => {
+                    let bounded = bounded_session_content(&error);
+                    record.error = (!bounded.is_empty()).then_some(bounded);
+                }
+                MaybeUndefined::Null => {
+                    record.error = None;
+                }
+                MaybeUndefined::Undefined => {}
+            }
+            let unchanged = record.last_status.as_ref() == Some(&compaction.status);
+            record.last_status = Some(compaction.status.clone());
+            let summary_snapshot = record.summary.clone();
+            let error_snapshot = record.error.clone();
+            if matches!(
+                compaction.status,
+                AcpCompactionStatus::Completed
+                    | AcpCompactionStatus::Failed
+                    | AcpCompactionStatus::Cancelled
+            ) {
+                state.compactions.remove(&compaction_id);
+            }
+            if unchanged {
+                None
+            } else {
+                match compaction.status {
+                    AcpCompactionStatus::InProgress => Some((
+                        SystemNoticeLevel::Info,
+                        "Compacting conversation context...".to_string(),
+                    )),
+                    AcpCompactionStatus::Completed => {
+                        let summary = bounded_session_content(&summary_snapshot);
+                        let message = if summary.is_empty() {
+                            "Context compacted".to_string()
+                        } else {
+                            bounded_session_content(&format!("Context compacted: {summary}"))
+                        };
+                        Some((SystemNoticeLevel::Info, message))
+                    }
+                    AcpCompactionStatus::Failed => {
+                        let message = match error_snapshot {
+                            Some(error) => bounded_session_content(&format!(
+                                "Context compaction failed: {error}"
+                            )),
+                            None => "Context compaction failed".to_string(),
+                        };
+                        Some((SystemNoticeLevel::Warning, message))
+                    }
+                    AcpCompactionStatus::Cancelled => Some((
+                        SystemNoticeLevel::Info,
+                        "Context compaction cancelled".to_string(),
+                    )),
+                    _ => None,
+                }
+            }
+        };
+        if let Some((level, message)) = notice {
+            self.emit_session_state_event(AcpEvent::SystemNotice { level, message });
+        }
     }
 
     fn merge_prompt_response_usage_with_presence(&self, response: &Value) -> (bool, bool) {
@@ -7335,8 +7598,20 @@ impl AcpSessionAttachment {
             "config_option_update" | "config_options_update" => {
                 self.replace_config_options(update);
             }
-            "usage_update" | "token_usage" => {
+            "notice" => {
+                self.handle_notice_update(update);
+            }
+            "compaction_update" => {
+                self.handle_compaction_update(update);
+            }
+            "compaction_summary_chunk" => {
+                self.handle_compaction_summary_chunk(update);
+            }
+            "usage_update" => {
                 self.merge_context_window_usage(update);
+            }
+            "token_usage" => {
+                self.merge_token_usage_update(update);
             }
             kind if IGNORED_SESSION_UPDATE_KINDS.contains(&kind) => {}
             other => {
@@ -9391,6 +9666,7 @@ impl AcpProcess {
                 PendingElicitation {
                     rpc_id: rpc_id.clone(),
                     dialect: Some(dialect),
+                    url_elicitation_id: None,
                 },
             ) {
                 return false;
@@ -9522,14 +9798,22 @@ impl AcpProcess {
             self.respond_ok(rpc_id, elicitation_cancelled_response());
             return;
         };
-        if !matches!(
-            &request.mode,
+        let url_elicitation_id = match &request.mode {
             AcpElicitationMode::Form(form)
-                if matches!(&form.scope, AcpElicitationScope::Session(_))
-        ) {
-            self.respond_ok(rpc_id, elicitation_cancelled_response());
-            return;
-        }
+                if matches!(&form.scope, AcpElicitationScope::Session(_)) =>
+            {
+                None
+            }
+            AcpElicitationMode::Url(url_mode)
+                if matches!(&url_mode.scope, AcpElicitationScope::Session(_)) =>
+            {
+                Some(url_mode.elicitation_id.0.to_string())
+            }
+            _ => {
+                self.respond_ok(rpc_id, elicitation_cancelled_response());
+                return;
+            }
+        };
 
         let admission = self.with_routed_params(
             params,
@@ -9548,6 +9832,7 @@ impl AcpProcess {
                     PendingElicitation {
                         rpc_id: rpc_id.clone(),
                         dialect: None,
+                        url_elicitation_id: url_elicitation_id.clone(),
                     },
                 ) {
                     return false;
@@ -9563,6 +9848,50 @@ impl AcpProcess {
         );
         if admission != Some(true) {
             self.respond_ok(rpc_id, elicitation_cancelled_response());
+        }
+    }
+
+    fn handle_elicitation_complete(&self, provider_elicitation_id: &str) {
+        let Some(router) = self.attachment_router.upgrade() else {
+            return;
+        };
+        let Ok(handles) = router.registry.attachments() else {
+            return;
+        };
+        for handle in handles {
+            if handle.fence().process_instance_id != self.process_instance_id {
+                continue;
+            }
+            if handle
+                .payload()
+                .complete_pending_url_elicitation(provider_elicitation_id, self)
+            {
+                return;
+            }
+        }
+    }
+
+    fn supports_quota(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|shared| shared.supports_quota && !shared.closed && !shared.closing)
+            .unwrap_or(false)
+    }
+
+    fn downgrade_quota(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.supports_quota = false;
+            shared.operation_evidence.insert(
+                AcpOperation::QuotaStatus,
+                SessionConfigOperationEvidence {
+                    support: CapabilitySupport::Unsupported,
+                    source: CapabilitySource::ObservedRuntime,
+                    encoding: AcpWireEncoding::Typed,
+                    stability: AcpOperationStability::CapabilityGated,
+                    compatibility_identity: self.compatibility_identity.clone(),
+                    activation_generation: 0,
+                },
+            );
         }
     }
 
@@ -9845,6 +10174,45 @@ impl AcpProcess {
                     return;
                 };
                 self.handle_session_update(params);
+            }
+            AcpOperation::QuotaStatusUpdate => {
+                let Some(params) = value.get("params") else {
+                    return;
+                };
+                let Ok(notification) =
+                    serde_json::from_value::<AcpQuotaStatusUpdateNotification>(params.clone())
+                else {
+                    tracing::debug!(
+                        target: "vibex_agent_acp",
+                        agent_id = %self.agent_id,
+                        "Ignored malformed ACP quota/status_update notification"
+                    );
+                    return;
+                };
+                let snapshot = crate::quota::convert_acp_quota_pools(
+                    &self.agent_id,
+                    &notification.pools,
+                    "acp_quota_status_update",
+                );
+                let _ = self.quota_updates.send(snapshot);
+            }
+            AcpOperation::ElicitationComplete => {
+                let Some(params) = value.get("params") else {
+                    return;
+                };
+                if let Ok(notification) =
+                    serde_json::from_value::<AcpCompleteElicitationNotification>(params.clone())
+                {
+                    self.handle_elicitation_complete(notification.elicitation_id.0.as_ref());
+                }
+            }
+            AcpOperation::AuthStatusUpdate => {
+                tracing::debug!(
+                    target: "vibex_agent_acp",
+                    agent_id = %self.agent_id,
+                    process_instance = %self.process_instance_id.as_str(),
+                    "Received ACP auth/status_update notification"
+                );
             }
             // Raw preservation gate (§7.3): unknown or unhosted notifications
             // must not disturb the session, but their bounded, redacted
@@ -10411,6 +10779,7 @@ pub struct AcpRuntimeClient {
     prompt_gate_sessions: Mutex<BTreeSet<VibexSessionId>>,
     session_event_senders:
         Mutex<HashMap<VibexSessionId, mpsc::UnboundedSender<ProviderSessionEvent>>>,
+    quota_updates: broadcast::Sender<AgentSubscriptionQuota>,
     process_registry: AcpProcessRegistry<AcpProcess>,
     observability: Arc<RuntimeObservability>,
     pub(crate) compatibility_registry: AcpCompatibilityRegistry,
@@ -14272,6 +14641,7 @@ impl AcpRuntimeClient {
             agent_authentication_operations: Arc::new(Mutex::new(HashMap::new())),
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
             session_event_senders: Mutex::new(HashMap::new()),
+            quota_updates: broadcast::channel(64).0,
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -14315,6 +14685,7 @@ impl AcpRuntimeClient {
             agent_authentication_operations: Arc::new(Mutex::new(HashMap::new())),
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
             session_event_senders: Mutex::new(HashMap::new()),
+            quota_updates: broadcast::channel(64).0,
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -14330,6 +14701,59 @@ impl AcpRuntimeClient {
 
     pub fn observability(&self) -> Arc<RuntimeObservability> {
         self.observability.clone()
+    }
+
+    /// Subscribes to live ACP `quota/status_update` / `quota/status` snapshots
+    /// published by running ACP processes across all agents.
+    pub fn subscribe_quota_updates(&self) -> broadcast::Receiver<AgentSubscriptionQuota> {
+        self.quota_updates.subscribe()
+    }
+
+    /// Queries an already-running, initialized ACP process for `agent_id` via
+    /// `quota/status` when that process advertised `agentCapabilities.quota`.
+    ///
+    /// Never spawns a new process so background quota polling preserves the
+    /// anti-wake guarantee. Downgrades gracefully on `-32601`.
+    pub async fn query_agent_quota(&self, agent_id: &AgentId) -> Option<AgentSubscriptionQuota> {
+        let processes = self
+            .process_registry
+            .ready_processes_for_agent(agent_id)
+            .ok()?;
+        let process = processes
+            .into_iter()
+            .find(|process| process.supports_quota())?;
+        match process
+            .request(
+                AcpOperation::QuotaStatus.method(),
+                protocol::build_quota_status_params(),
+                ACP_QUOTA_STATUS_TIMEOUT,
+            )
+            .await
+        {
+            Ok(result) => {
+                let response = serde_json::from_value::<AcpQuotaStatusResponse>(result).ok()?;
+                let snapshot = crate::quota::convert_acp_quota_pools(
+                    agent_id,
+                    &response.pools,
+                    "acp_quota_status",
+                );
+                let _ = self.quota_updates.send(snapshot.clone());
+                Some(snapshot)
+            }
+            Err(error) => {
+                if is_capability_negative(&error) {
+                    process.downgrade_quota();
+                } else {
+                    tracing::debug!(
+                        target: "vibex_agent_acp",
+                        agent_id = %agent_id,
+                        error_code = %error.code,
+                        "ACP quota/status query failed"
+                    );
+                }
+                None
+            }
+        }
     }
 
     fn begin_agent_authentication(&self, request: &AgentAuthenticateRequest) -> VibexResult<()> {
@@ -17271,6 +17695,7 @@ impl AcpRuntimeClient {
             model_id_projection,
             opencode_error_bridge_enabled,
             attachment_router: Arc::downgrade(&self.attachment_router),
+            quota_updates: self.quota_updates.clone(),
             observability: self.observability.clone(),
             log_context,
             #[cfg(test)]
@@ -17405,6 +17830,10 @@ impl AcpRuntimeClient {
                     .and_then(|session| session.get("list"))
                     .is_some()
         });
+        let supports_quota = result
+            .get("agentCapabilities")
+            .and_then(|capabilities| capabilities.get("quota"))
+            .is_some_and(|quota| !quota.is_null());
         let mcp_capability = |transport: &str| {
             result
                 .get("agentCapabilities")
@@ -17443,6 +17872,19 @@ impl AcpRuntimeClient {
         if supports_resume_session {
             operation_evidence.insert(
                 AcpOperation::SessionResume,
+                SessionConfigOperationEvidence {
+                    support: CapabilitySupport::Supported,
+                    source: CapabilitySource::NegotiatedRuntime,
+                    encoding: AcpWireEncoding::Typed,
+                    stability: AcpOperationStability::CapabilityGated,
+                    compatibility_identity: process.compatibility_identity.clone(),
+                    activation_generation: 0,
+                },
+            );
+        }
+        if supports_quota {
+            operation_evidence.insert(
+                AcpOperation::QuotaStatus,
                 SessionConfigOperationEvidence {
                     support: CapabilitySupport::Supported,
                     source: CapabilitySource::NegotiatedRuntime,
@@ -17580,6 +18022,7 @@ impl AcpRuntimeClient {
             shared.supports_fork_session = supports_fork_session;
             shared.inclusive_fork_version = inclusive_fork_version;
             shared.supports_list_sessions = supports_list_sessions;
+            shared.supports_quota = supports_quota;
             shared.supports_mcp_http = supports_mcp_http;
             shared.supports_mcp_sse = supports_mcp_sse;
             shared.agent_name = agent_name;
@@ -25956,53 +26399,121 @@ fn normalize_elicitation_request(
     request_id: RequestId,
     session_id: VibexSessionId,
 ) -> Option<ElicitationRequest> {
-    let AcpElicitationMode::Form(form) = &request.mode else {
-        return None;
-    };
-    let AcpElicitationScope::Session(scope) = &form.scope else {
-        return None;
-    };
-    let schema = &form.requested_schema;
-    if schema.properties.len() > ACP_ELICITATION_FIELD_LIMIT {
-        return None;
-    }
-    let required = schema
-        .required
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let mut fields = Vec::with_capacity(schema.properties.len());
-    for (id, property) in &schema.properties {
-        if id.trim().is_empty() || id.chars().count() > ACP_ELICITATION_ID_LIMIT {
-            return None;
-        }
-        fields.push(normalize_elicitation_field(
-            id,
-            required.contains(id.as_str()),
-            property,
-        )?);
-    }
+    match &request.mode {
+        AcpElicitationMode::Form(form) => {
+            let AcpElicitationScope::Session(scope) = &form.scope else {
+                return None;
+            };
+            let schema = &form.requested_schema;
+            if schema.properties.len() > ACP_ELICITATION_FIELD_LIMIT {
+                return None;
+            }
+            let required = schema
+                .required
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            let mut fields = Vec::with_capacity(schema.properties.len());
+            for (id, property) in &schema.properties {
+                if id.trim().is_empty() || id.chars().count() > ACP_ELICITATION_ID_LIMIT {
+                    return None;
+                }
+                fields.push(normalize_elicitation_field(
+                    id,
+                    required.contains(id.as_str()),
+                    property,
+                )?);
+            }
 
-    Some(ElicitationRequest {
-        id: request_id.clone(),
-        session_id,
-        provider_request_id: Some(request_id.as_str().to_string()),
-        tool_call_id: scope.tool_call_id.as_ref().map(ToString::to_string),
-        message: bounded_elicitation_text(&request.message, ACP_ELICITATION_TEXT_LIMIT),
-        title: schema
-            .title
-            .as_deref()
-            .map(|value| bounded_elicitation_text(value, ACP_ELICITATION_LABEL_LIMIT)),
-        description: schema
-            .description
-            .as_deref()
-            .map(|value| bounded_elicitation_text(value, ACP_ELICITATION_TEXT_LIMIT)),
-        fields,
-        status: ElicitationRequestStatus::Pending,
-        requested_at_ms: unix_timestamp_ms(),
-    })
+            Some(ElicitationRequest {
+                id: request_id.clone(),
+                session_id,
+                provider_request_id: Some(request_id.as_str().to_string()),
+                tool_call_id: scope.tool_call_id.as_ref().map(ToString::to_string),
+                message: bounded_elicitation_text(&request.message, ACP_ELICITATION_TEXT_LIMIT),
+                title: schema
+                    .title
+                    .as_deref()
+                    .map(|value| bounded_elicitation_text(value, ACP_ELICITATION_LABEL_LIMIT)),
+                description: schema
+                    .description
+                    .as_deref()
+                    .map(|value| bounded_elicitation_text(value, ACP_ELICITATION_TEXT_LIMIT)),
+                fields,
+                status: ElicitationRequestStatus::Pending,
+                requested_at_ms: unix_timestamp_ms(),
+            })
+        }
+        AcpElicitationMode::Url(url_mode) => {
+            let AcpElicitationScope::Session(scope) = &url_mode.scope else {
+                return None;
+            };
+            let elicitation_id = bounded_text(url_mode.elicitation_id.0.as_ref());
+            if elicitation_id.is_empty() {
+                return None;
+            }
+            let validated_url = validate_elicitation_url(&url_mode.url)?;
+            let host_title = url::Url::parse(&validated_url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(|host| format!("Open {host}")))
+                .unwrap_or_else(|| "External Action Required".to_string());
+            Some(ElicitationRequest {
+                id: request_id,
+                session_id,
+                provider_request_id: Some(elicitation_id),
+                tool_call_id: scope.tool_call_id.as_ref().map(ToString::to_string),
+                message: bounded_elicitation_text(&request.message, ACP_ELICITATION_TEXT_LIMIT),
+                title: Some(bounded_elicitation_text(
+                    &host_title,
+                    ACP_ELICITATION_LABEL_LIMIT,
+                )),
+                description: Some(validated_url),
+                fields: Vec::new(),
+                status: ElicitationRequestStatus::Pending,
+                requested_at_ms: unix_timestamp_ms(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn validate_elicitation_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > ACP_ELICITATION_URL_LIMIT
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    parsed.host_str()?;
+    Some(parsed.to_string())
+}
+
+fn extract_content_block_text(block: &AcpContentBlock) -> Option<String> {
+    match block {
+        AcpContentBlock::Text(text) => Some(text.text.clone()),
+        AcpContentBlock::ResourceLink(link) => Some(link.name.clone()),
+        _ => None,
+    }
+}
+
+fn append_bounded_compaction_summary(target: &mut String, addition: &str) {
+    let remaining = ACP_COMPACTION_SUMMARY_LIMIT.saturating_sub(target.chars().count());
+    if remaining == 0 {
+        return;
+    }
+    for ch in addition.chars().take(remaining) {
+        target.push(ch);
+    }
 }
 
 fn normalize_elicitation_field(
@@ -26236,6 +26747,32 @@ fn elicitation_response_value(
         )
         .with_diagnostic("error", error.to_string())
     })
+}
+
+fn elicitation_url_response_value(
+    resolution: &vibex_core::ElicitationResolution,
+) -> VibexResult<Value> {
+    let action = match resolution.action {
+        ElicitationResolutionAction::Accept => {
+            AcpElicitationAction::Accept(ElicitationAcceptAction::new())
+        }
+        ElicitationResolutionAction::Decline => AcpElicitationAction::Decline,
+        ElicitationResolutionAction::Cancel => AcpElicitationAction::Cancel,
+    };
+    serde_json::to_value(AcpCreateElicitationResponse::new(action)).map_err(|error| {
+        VibexError::provider(
+            "acp_elicitation_response_encode_failed",
+            "failed to encode ACP URL elicitation response",
+        )
+        .with_diagnostic("error", error.to_string())
+    })
+}
+
+fn elicitation_url_accepted_response() -> Value {
+    serde_json::to_value(AcpCreateElicitationResponse::new(
+        AcpElicitationAction::Accept(ElicitationAcceptAction::new()),
+    ))
+    .unwrap_or_else(|_| json!({ "action": "accept" }))
 }
 
 fn elicitation_cancelled_response() -> Value {
@@ -26886,17 +27423,84 @@ fn tool_call_content_summary(content: Option<&Value>) -> Option<String> {
     }
 }
 
+fn decode_usage_token_fields(
+    usage: &Value,
+    diagnostics: &mut Vec<AcpUsageDecodeDiagnostic>,
+) -> AgentUsageTokenValues {
+    AgentUsageTokenValues {
+        input_tokens: bounded_usage_token(usage, "inputTokens", false, false, diagnostics),
+        output_tokens: bounded_usage_token(usage, "outputTokens", false, false, diagnostics),
+        thought_tokens: bounded_usage_token(usage, "thoughtTokens", false, false, diagnostics),
+        cached_read_tokens: bounded_usage_token(
+            usage,
+            "cachedReadTokens",
+            false,
+            false,
+            diagnostics,
+        ),
+        cached_write_tokens: bounded_usage_token(
+            usage,
+            "cachedWriteTokens",
+            false,
+            false,
+            diagnostics,
+        ),
+        total_tokens: bounded_usage_token(usage, "totalTokens", false, false, diagnostics),
+    }
+}
+
 fn decode_context_window_usage(update: &Value) -> AcpUsageDecode {
-    let mut diagnostics = Vec::with_capacity(2);
+    let mut diagnostics = Vec::with_capacity(8);
     let used = bounded_usage_token(update, "used", false, true, &mut diagnostics);
     let size = bounded_usage_token(update, "size", true, true, &mut diagnostics);
+    let cumulative = match update.get("cumulativeUsage") {
+        Some(value) if value.is_object() => decode_usage_token_fields(value, &mut diagnostics),
+        Some(Value::Null) | None => AgentUsageTokenValues::default(),
+        Some(_) => {
+            diagnostics.push(AcpUsageDecodeDiagnostic {
+                code: "acp_usage_object_malformed",
+                field: "cumulativeUsage",
+            });
+            AgentUsageTokenValues::default()
+        }
+    };
+    let window = used.zip(size);
+    let has_cumulative = cumulative.any_reported();
     AcpUsageDecode {
-        usage: used.zip(size).map(|(used, size)| DecodedAcpUsage {
-            cumulative: AgentUsageTokenValues::default(),
-            context_window_used_tokens: Some(used),
-            context_window_size_tokens: Some(size),
-            declared_scope: None,
+        usage: (window.is_some() || has_cumulative).then_some(DecodedAcpUsage {
+            cumulative,
+            context_window_used_tokens: window.map(|(used, _)| used),
+            context_window_size_tokens: window.map(|(_, size)| size),
+            declared_scope: has_cumulative.then_some(AgentUsageCounterScope::Session),
             source: AgentUsageObservationSource::SessionUsageUpdate,
+        }),
+        diagnostics,
+    }
+}
+
+fn decode_token_usage_update(update: &Value) -> AcpUsageDecode {
+    let Some(usage) = update.get("usage") else {
+        // Legacy adapters sent `{ used, size }` under `sessionUpdate: "token_usage"`.
+        return decode_context_window_usage(update);
+    };
+    if !usage.is_object() {
+        return AcpUsageDecode {
+            usage: None,
+            diagnostics: vec![AcpUsageDecodeDiagnostic {
+                code: "acp_usage_object_malformed",
+                field: "usage",
+            }],
+        };
+    }
+    let mut diagnostics = Vec::with_capacity(6);
+    let cumulative = decode_usage_token_fields(usage, &mut diagnostics);
+    AcpUsageDecode {
+        usage: cumulative.any_reported().then_some(DecodedAcpUsage {
+            cumulative,
+            context_window_used_tokens: None,
+            context_window_size_tokens: None,
+            declared_scope: Some(AgentUsageCounterScope::Request),
+            source: AgentUsageObservationSource::RequestSample,
         }),
         diagnostics,
     }
@@ -26916,26 +27520,7 @@ fn decode_prompt_response_usage(response: &Value) -> AcpUsageDecode {
         };
     }
     let mut diagnostics = Vec::with_capacity(6);
-    let cumulative = AgentUsageTokenValues {
-        input_tokens: bounded_usage_token(usage, "inputTokens", false, false, &mut diagnostics),
-        output_tokens: bounded_usage_token(usage, "outputTokens", false, false, &mut diagnostics),
-        thought_tokens: bounded_usage_token(usage, "thoughtTokens", false, false, &mut diagnostics),
-        cached_read_tokens: bounded_usage_token(
-            usage,
-            "cachedReadTokens",
-            false,
-            false,
-            &mut diagnostics,
-        ),
-        cached_write_tokens: bounded_usage_token(
-            usage,
-            "cachedWriteTokens",
-            false,
-            false,
-            &mut diagnostics,
-        ),
-        total_tokens: bounded_usage_token(usage, "totalTokens", false, false, &mut diagnostics),
-    };
+    let cumulative = decode_usage_token_fields(usage, &mut diagnostics);
     AcpUsageDecode {
         usage: cumulative.any_reported().then_some(DecodedAcpUsage {
             cumulative,
@@ -29895,8 +30480,13 @@ mod tests {
                         "writeTextFile": true
                     },
                     "terminal": false,
-                    "session": { "configOptions": { "boolean": {} } },
-                    "elicitation": { "form": {} },
+                    "session": {
+                        "compaction": {},
+                        "configOptions": { "boolean": {} },
+                        "notices": {},
+                        "tokenUsage": {}
+                    },
+                    "elicitation": { "form": {}, "url": {} },
                     "auth": {
                         "terminal": false
                     },
@@ -30203,6 +30793,7 @@ mod tests {
             model_id_projection,
             opencode_error_bridge_enabled: false,
             attachment_router: Weak::new(),
+            quota_updates: broadcast::channel(16).0,
             observability: Arc::new(RuntimeObservability::new()),
             log_context: RuntimeLogContext::new("test_process"),
             lifecycle_events: Mutex::new(Vec::new()),
@@ -33576,6 +34167,7 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
             PendingElicitation {
                 rpc_id: json!(77),
                 dialect: None,
+                url_elicitation_id: None,
             },
         ));
         let binding = test_restore_binding(
@@ -53917,5 +54509,380 @@ for line in sys.stdin:
         .expect("cached updated digest");
         assert_eq!(updated_cached, updated);
         assert_eq!(hash_calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn v1_notice_and_compaction_updates_emit_bounded_system_notices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let client = AcpRuntimeClient::new(ProviderConfigService::new(&db_path));
+        let snapshot = lifecycle_spawn_snapshot(ProviderProfileId::new());
+        let process_key = lifecycle_process_key(workspace.path(), &snapshot);
+        let session_id = VibexSessionId::new();
+        let handle = register_lifecycle_attachment(
+            &client,
+            &session_id,
+            acquire_lifecycle_process(&client, &process_key, &snapshot).await,
+            0,
+        )
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle.payload().set_session_event_sender(tx);
+
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "notice",
+                "severity": "warning",
+                "title": "Rate limit approaching",
+                "description": "90% of 5-hour window used"
+            }
+        }));
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "cmp-1",
+                "status": "in_progress"
+            }
+        }));
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "compaction_summary_chunk",
+                "compactionId": "cmp-1",
+                "content": { "type": "text", "text": "Summarized 18 earlier messages" }
+            }
+        }));
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "cmp-1",
+                "status": "completed"
+            }
+        }));
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "cmp-2",
+                "status": "failed",
+                "error": "upstream timeout"
+            }
+        }));
+
+        let mut notices = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ProviderSessionEvent::Event(provider_event) = event
+                && let vibex_core::TimelinePayload::SystemNotice(payload) = provider_event.payload
+            {
+                notices.push((payload.level, payload.message));
+            }
+        }
+        assert_eq!(
+            notices,
+            vec![
+                (
+                    SystemNoticeLevel::Warning,
+                    "Rate limit approaching: 90% of 5-hour window used".to_string(),
+                ),
+                (
+                    SystemNoticeLevel::Info,
+                    "Compacting conversation context...".to_string(),
+                ),
+                (
+                    SystemNoticeLevel::Info,
+                    "Context compacted: Summarized 18 earlier messages".to_string(),
+                ),
+                (
+                    SystemNoticeLevel::Warning,
+                    "Context compaction failed: upstream timeout".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn v1_usage_update_cumulative_and_token_usage_decode_with_legacy_fallback() {
+        let cumulative_update = decode_context_window_usage(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 12_000,
+            "size": 200_000,
+            "cumulativeUsage": {
+                "totalTokens": 45_000,
+                "inputTokens": 30_000,
+                "outputTokens": 15_000,
+                "cachedReadTokens": 8_000
+            }
+        }));
+        let usage = cumulative_update
+            .usage
+            .expect("cumulative usage_update should decode");
+        assert_eq!(usage.context_window_used_tokens, Some(12_000));
+        assert_eq!(usage.context_window_size_tokens, Some(200_000));
+        assert_eq!(usage.cumulative.total_tokens, Some(45_000));
+        assert_eq!(usage.cumulative.input_tokens, Some(30_000));
+        assert_eq!(usage.cumulative.output_tokens, Some(15_000));
+        assert_eq!(usage.cumulative.cached_read_tokens, Some(8_000));
+        assert_eq!(usage.declared_scope, Some(AgentUsageCounterScope::Session));
+        assert_eq!(
+            usage.source,
+            AgentUsageObservationSource::SessionUsageUpdate
+        );
+
+        let token_usage = decode_token_usage_update(&json!({
+            "sessionUpdate": "token_usage",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "totalTokens": 3_500,
+                "inputTokens": 2_500,
+                "outputTokens": 1_000,
+                "thoughtTokens": 400
+            }
+        }))
+        .usage
+        .expect("ACP 1.26 token_usage should decode as a request sample");
+        assert_eq!(token_usage.cumulative.total_tokens, Some(3_500));
+        assert_eq!(token_usage.cumulative.thought_tokens, Some(400));
+        assert_eq!(
+            token_usage.declared_scope,
+            Some(AgentUsageCounterScope::Request)
+        );
+        assert_eq!(
+            token_usage.source,
+            AgentUsageObservationSource::RequestSample
+        );
+
+        let legacy = decode_token_usage_update(&json!({
+            "sessionUpdate": "token_usage",
+            "used": 9_000,
+            "size": 128_000
+        }))
+        .usage
+        .expect("legacy token_usage with used/size should still decode");
+        assert_eq!(legacy.context_window_used_tokens, Some(9_000));
+        assert_eq!(legacy.context_window_size_tokens, Some(128_000));
+        assert_eq!(
+            legacy.source,
+            AgentUsageObservationSource::SessionUsageUpdate
+        );
+    }
+
+    #[test]
+    fn v1_url_elicitation_validates_urls_and_encodes_contentless_accept() {
+        let valid_request: AcpCreateElicitationRequest = serde_json::from_value(json!({
+            "sessionId": "native-1",
+            "mode": "url",
+            "elicitationId": "elicit-oauth-1",
+            "url": "https://example.com/oauth/authorize?state=abc",
+            "message": "Complete GitHub authorization in your browser"
+        }))
+        .expect("valid URL elicitation request");
+        let normalized =
+            normalize_elicitation_request(&valid_request, RequestId::new(), VibexSessionId::new())
+                .expect("valid HTTPS URL elicitation should normalize");
+        assert_eq!(
+            normalized.provider_request_id.as_deref(),
+            Some("elicit-oauth-1")
+        );
+        assert_eq!(
+            normalized.description.as_deref(),
+            Some("https://example.com/oauth/authorize?state=abc")
+        );
+        assert!(normalized.fields.is_empty());
+
+        for unsafe_url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/auth",
+        ] {
+            let bad_request: AcpCreateElicitationRequest = serde_json::from_value(json!({
+                "sessionId": "native-1",
+                "mode": "url",
+                "elicitationId": "elicit-bad",
+                "url": unsafe_url,
+                "message": "Unsafe link"
+            }))
+            .expect("schema parses unsafe URL string");
+            assert!(
+                normalize_elicitation_request(
+                    &bad_request,
+                    RequestId::new(),
+                    VibexSessionId::new(),
+                )
+                .is_none(),
+                "unsafe URL {unsafe_url} must be rejected"
+            );
+        }
+
+        let pending = PendingElicitation {
+            rpc_id: json!(9),
+            dialect: None,
+            url_elicitation_id: Some("elicit-oauth-1".to_string()),
+        };
+        let encoded = pending
+            .encode(&vibex_core::ElicitationResolution {
+                request_id: normalized.id,
+                session_id: normalized.session_id,
+                action: ElicitationResolutionAction::Accept,
+                answers: BTreeMap::new(),
+                responder_device_id: None,
+                resolved_at_ms: unix_timestamp_ms(),
+            })
+            .expect("URL accept encodes cleanly");
+        assert_eq!(encoded, json!({ "action": "accept" }));
+    }
+
+    #[tokio::test]
+    async fn v1_quota_status_update_notification_broadcasts_snapshot_and_url_complete_resolves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let client = AcpRuntimeClient::new(ProviderConfigService::new(&db_path));
+        let mut quota_rx = client.subscribe_quota_updates();
+
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+        let process = test_process_with_agent_and_projection(
+            AgentId::parse("claude").unwrap(),
+            AcpModelIdProjection::default(),
+            AcpProcessInstanceId::new(),
+            None,
+            Some(outbound_tx),
+            None,
+            Arc::new(DisabledAcpTerminalHost),
+            false,
+            false,
+        );
+        // Wire the test process to the client's attachment router and quota bus.
+        let process_with_bus = Arc::new(AcpProcess {
+            process_instance_id: AcpProcessInstanceId::new(),
+            exit_reporter: None,
+            agent_id: process.agent_id.clone(),
+            auth_source: process.auth_source.clone(),
+            auth_source_revision: 0,
+            adapter_version: "0.118.1".to_string(),
+            compatibility_identity: "claude-agent-acp@0.118.1".to_string(),
+            event_enricher: AgentEventEnricherKind::Claude,
+            workspace_root: workspace.path().to_path_buf(),
+            fs_write_roots: Mutex::new(vec![workspace.path().to_path_buf()]),
+            transcript_strategy: None,
+            transcript_home: None,
+            antigravity_home: None,
+            auth_browser_capture: None,
+            session_request_meta: None,
+            fs_operation_permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            command_display: "mock".to_string(),
+            args_display: String::new(),
+            startup_model: None,
+            startup_mode: None,
+            antigravity_unified_cli_acp: false,
+            provider_auth_method: None,
+            outbound: Mutex::new(Some(process.outbound.lock().unwrap().take().unwrap())),
+            next_request_id: AtomicU64::new(1),
+            pending_requests: Mutex::new(HashMap::new()),
+            pending_prompt_requests: Mutex::new(HashMap::new()),
+            opencode_stream_errors: Mutex::new(HashMap::new()),
+            unbarriered_session_registrations: AtomicU64::new(0),
+            probe_config_update_waiters: Mutex::new(HashMap::new()),
+            probe_initial_config_update: Mutex::new(None),
+            pending_available_commands: Mutex::new(PendingAvailableCommandCatalogs::default()),
+            pending_session_replays: Mutex::new(HashMap::new()),
+            active_terminal_owners: Mutex::new(HashMap::new()),
+            request_admission: Mutex::new(()),
+            shared: Mutex::new(ProcessShared::default()),
+            debug_log: Arc::new(Mutex::new(AcpDebugLog::default())),
+            child: tokio::sync::Mutex::new(None),
+            shutdown_lock: tokio::sync::Mutex::new(()),
+            terminal_host: Arc::new(DisabledAcpTerminalHost),
+            runtime_config_states: Arc::clone(&client.runtime_config_states),
+            profile_config_evidence: Arc::clone(&client.profile_config_evidence),
+            terminal_tools_enabled: false,
+            terminal_auth_enabled: false,
+            mcp_servers: Vec::new(),
+            process_strategy_requested: AcpProcessStrategy::PerSession,
+            process_strategy_effective: AcpProcessStrategy::PerSession,
+            pool_fallback_reason: None,
+            model_id_projection: AcpModelIdProjection::default(),
+            opencode_error_bridge_enabled: false,
+            attachment_router: Arc::downgrade(&client.attachment_router),
+            quota_updates: client.quota_updates.clone(),
+            observability: client.observability.clone(),
+            log_context: RuntimeLogContext::new("test_v1_bus"),
+            lifecycle_events: Mutex::new(Vec::new()),
+        });
+
+        process_with_bus.handle_notification(
+            AcpOperation::QuotaStatusUpdate.method(),
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "quota/status_update",
+                "params": {
+                    "pools": [{
+                        "poolId": "plan",
+                        "label": "Claude Plan",
+                        "state": "available",
+                        "meters": [{
+                            "meterId": "five_hour",
+                            "label": "5-hour window",
+                            "usedPercent": 80.0,
+                            "window": "PT5H"
+                        }]
+                    }]
+                }
+            }),
+        );
+
+        let quota = quota_rx
+            .try_recv()
+            .expect("quota/status_update must broadcast converted snapshot");
+        assert_eq!(quota.agent_id.as_str(), "claude");
+        assert_eq!(quota.status, vibex_core::AgentQuotaStatus::Available);
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.windows[0].used_percent, Some(80.0));
+        assert!(outbound_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn three_tier_agent_initialize_params_preserve_dialects_and_v1_capabilities() {
+        for (agent, expect_fs, expect_picker) in [
+            ("claude", true, false),
+            ("codex", true, false),
+            ("zcode", true, false),
+            ("antigravity", false, false),
+            ("cursor", true, true),
+            ("deepseek-harness", true, false),
+            ("custom-acp-agent", true, false),
+        ] {
+            let agent_id = AgentId::parse(agent).unwrap();
+            let params = build_agent_initialize_params(&agent_id, true, true, false, true, true);
+            let caps = &params["clientCapabilities"];
+            assert_eq!(
+                caps["fs"]["readTextFile"],
+                json!(expect_fs),
+                "agent={agent}"
+            );
+            assert_eq!(
+                caps["_meta"].get("parameterizedModelPicker"),
+                expect_picker.then_some(&json!(true)),
+                "agent={agent}"
+            );
+            assert_eq!(
+                caps["session"],
+                json!({
+                    "compaction": {},
+                    "configOptions": { "boolean": {} },
+                    "notices": {},
+                    "tokenUsage": {}
+                }),
+                "agent={agent}"
+            );
+            assert_eq!(
+                caps["elicitation"],
+                json!({ "form": {}, "url": {} }),
+                "agent={agent}"
+            );
+        }
     }
 }

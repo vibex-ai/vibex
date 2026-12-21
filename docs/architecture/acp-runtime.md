@@ -107,13 +107,19 @@ configuration, not hardcoded per Agent
 
 | Host capability | Wire surface | Default | Owner |
 | --- | --- | --- | --- |
-| Text file read/write | `fs.readTextFile` / `fs.writeTextFile` | on | Workspace file service with path canonicalization |
+| Text file read/write | `fs.readTextFile` / `fs.writeTextFile` | on (dialect-gated) | Workspace file service with path canonicalization |
 | Terminal tools | `terminal` | **off** (`terminal_tools`) | Terminal host behind the permission system |
 | Terminal auth | `auth.terminal` | **off** (`terminal_auth`) | Login terminal action, never a timeline token |
-| Session config options | `session/new` + config update | on when the Agent reports options | Provider-neutral session config state |
+| Session config options | `session.configOptions.boolean` + `session/new` / config updates | on | Provider-neutral session config state |
+| Session notices & compaction | `session.notices`, `session.compaction` (`notice`, `compaction_update`, `compaction_summary_chunk`) | on (policy-gated) | Runtime system notices & turn-liveness tracking |
+| Token usage telemetry | `session.tokenUsage` (`token_usage`, `usage_update.cumulativeUsage`) | on (policy-gated) | Provider-neutral usage telemetry pipeline |
+| Structured & URL elicitation | `elicitation.form`, `elicitation.url`, `elicitation/create`, `elicitation/complete` | on (strict `http`/`https` validation) | Elicitation card & host callback bridge |
+| Account quota telemetry | `quota/status`, `quota/status_update` (`agentCapabilities.quota`) | capability-gated (anti-wake) | `AgentSubscriptionQuotaService` cache & limit notices |
 | Session list / import | `session/list`, `session/load` | capability-gated | Local history scan and import picker |
 | MCP forwarding | `session/new.mcpServers` | per profile matrix | Enabled MCP descriptors only |
 | Redacted debug log | n/a (local) | redacted | Bounded ring buffer of incoming/outgoing/stderr |
+
+The pinned schema crate is `agent-client-protocol-schema = "=1.26.0"` on **ACP v1** (`ProtocolVersion::V1`). ACP v2 (`unstable_protocol_v2`) is intentionally deferred until after `0.2.0`.
 
 Rules:
 

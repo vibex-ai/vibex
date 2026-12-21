@@ -49,11 +49,12 @@ use agent_client_protocol_schema::{
     ProtocolVersion,
     v1::{
         AuthCapabilities, AuthenticateRequest, BooleanConfigOptionCapabilities, CancelNotification,
-        ClientCapabilities, ClientSessionCapabilities, ContentBlock, ElicitationCapabilities,
-        ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
-        LoadSessionRequest, LogoutRequest, NewSessionRequest, PromptRequest, ResumeSessionRequest,
-        SessionConfigOptionsCapabilities, SessionId, SetSessionConfigOptionRequest,
-        SetSessionModeRequest,
+        ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, ContentBlock,
+        ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities,
+        FileSystemCapabilities, Implementation, InitializeRequest, LoadSessionRequest,
+        LogoutRequest, NewSessionRequest, NoticeCapabilities, PromptRequest, QuotaStatusRequest,
+        ResumeSessionRequest, SessionConfigOptionsCapabilities, SessionId,
+        SetSessionConfigOptionRequest, SetSessionModeRequest, TokenUsageCapabilities,
     },
 };
 use serde_json::{Value, json};
@@ -76,6 +77,9 @@ pub enum AcpOperation {
     Initialize,
     Authenticate,
     Logout,
+    AuthStatusUpdate,
+    QuotaStatus,
+    QuotaStatusUpdate,
     SessionNew,
     SessionPrompt,
     SessionCancel,
@@ -98,6 +102,7 @@ pub enum AcpOperation {
     SessionUpdate,
     PermissionRequest,
     ElicitationCreate,
+    ElicitationComplete,
     FsReadTextFile,
     FsWriteTextFile,
     TerminalCreate,
@@ -118,6 +123,9 @@ impl AcpOperation {
             Self::Initialize => "initialize",
             Self::Authenticate => "authenticate",
             Self::Logout => "logout",
+            Self::AuthStatusUpdate => "auth/status_update",
+            Self::QuotaStatus => "quota/status",
+            Self::QuotaStatusUpdate => "quota/status_update",
             Self::SessionNew => "session/new",
             Self::SessionPrompt => "session/prompt",
             Self::SessionCancel => "session/cancel",
@@ -134,6 +142,7 @@ impl AcpOperation {
             Self::SessionUpdate => "session/update",
             Self::PermissionRequest => "session/request_permission",
             Self::ElicitationCreate => "elicitation/create",
+            Self::ElicitationComplete => "elicitation/complete",
             Self::FsReadTextFile => "fs/read_text_file",
             Self::FsWriteTextFile => "fs/write_text_file",
             Self::TerminalCreate => "terminal/create",
@@ -152,6 +161,9 @@ impl AcpOperation {
             "initialize" => Self::Initialize,
             "authenticate" => Self::Authenticate,
             "logout" => Self::Logout,
+            "auth/status_update" => Self::AuthStatusUpdate,
+            "quota/status" => Self::QuotaStatus,
+            "quota/status_update" => Self::QuotaStatusUpdate,
             "session/new" => Self::SessionNew,
             "session/prompt" => Self::SessionPrompt,
             "session/cancel" => Self::SessionCancel,
@@ -168,6 +180,7 @@ impl AcpOperation {
             "session/update" => Self::SessionUpdate,
             "session/request_permission" => Self::PermissionRequest,
             "elicitation/create" => Self::ElicitationCreate,
+            "elicitation/complete" => Self::ElicitationComplete,
             "fs/read_text_file" => Self::FsReadTextFile,
             "fs/write_text_file" => Self::FsWriteTextFile,
             "terminal/create" => Self::TerminalCreate,
@@ -287,14 +300,18 @@ pub fn baseline_operation_matrix() -> Vec<AcpOperationSupport> {
         // method-not-found downgrades only this capability.
         support(Op::Authenticate, St::CapabilityGated, Enc::Typed),
         support(Op::Logout, St::CapabilityGated, Enc::Typed),
+        support(Op::AuthStatusUpdate, St::CapabilityGated, Enc::Typed),
+        support(Op::QuotaStatus, St::CapabilityGated, Enc::Typed),
+        support(Op::QuotaStatusUpdate, St::CapabilityGated, Enc::Typed),
         support(Op::SessionLoad, St::CapabilityGated, Enc::Typed),
         support(Op::SessionResume, St::CapabilityGated, Enc::Typed),
         support(Op::SessionSetMode, St::CapabilityGated, Enc::Typed),
         support(Op::SessionList, St::CapabilityGated, Enc::Typed),
+        support(Op::ElicitationCreate, St::CapabilityGated, Enc::Typed),
+        support(Op::ElicitationComplete, St::CapabilityGated, Enc::Typed),
         // Versioned / unstable: typed preferred, versioned raw fallback; the
         // actual encoding choice is negotiated (P3-02/P3-03).
         support(Op::SessionFork, St::VersionedUnstable, Enc::VersionedRaw),
-        support(Op::ElicitationCreate, St::VersionedUnstable, Enc::Typed),
         // Adapter-private extension: exact-identity, capability-gated at the
         // initialize boundary and encoded by a dedicated codec.
         support(
@@ -734,8 +751,48 @@ pub(crate) fn decode_incoming(message: &Value) -> DecodedAcpMessage {
 // Stable-core typed builders (§7.1)
 // ---------------------------------------------------------------------------
 
-/// Build `initialize` params through the typed schema, then re-apply the
-/// adapter-extension capability keys the current wire requires (quirk 1).
+/// Per-agent policy controlling which ACP v1 `1.26.0` client capabilities
+/// Vibex advertises during `initialize`.
+///
+/// Defaults to [`Self::full_v1`] for all Tier 1/2/3 agents while letting any
+/// agent dialect selectively opt out without diverging wire builders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientV1CapabilitiesPolicy {
+    pub session_notices: bool,
+    pub session_compaction: bool,
+    pub session_token_usage: bool,
+    pub url_elicitation: bool,
+}
+
+impl ClientV1CapabilitiesPolicy {
+    pub const fn full_v1() -> Self {
+        Self {
+            session_notices: true,
+            session_compaction: true,
+            session_token_usage: true,
+            url_elicitation: true,
+        }
+    }
+
+    pub const fn baseline() -> Self {
+        Self {
+            session_notices: false,
+            session_compaction: false,
+            session_token_usage: false,
+            url_elicitation: false,
+        }
+    }
+}
+
+impl Default for ClientV1CapabilitiesPolicy {
+    fn default() -> Self {
+        Self::full_v1()
+    }
+}
+
+/// Build `initialize` params through the typed schema using Vibex's default
+/// ACP v1 `1.26.0` capability policy, then re-apply the adapter-extension
+/// capability keys the current wire requires (quirk 1).
 pub(crate) fn build_initialize_params(
     read_text_file: bool,
     write_text_file: bool,
@@ -743,6 +800,28 @@ pub(crate) fn build_initialize_params(
     terminal_auth: bool,
     mcp_servers: bool,
     parameterized_model_picker: bool,
+) -> Value {
+    build_initialize_params_with_policy(
+        read_text_file,
+        write_text_file,
+        terminal_tools,
+        terminal_auth,
+        mcp_servers,
+        parameterized_model_picker,
+        ClientV1CapabilitiesPolicy::full_v1(),
+    )
+}
+
+/// Build `initialize` params through the typed schema with an explicit
+/// [`ClientV1CapabilitiesPolicy`] for per-agent dialect gating.
+pub(crate) fn build_initialize_params_with_policy(
+    read_text_file: bool,
+    write_text_file: bool,
+    terminal_tools: bool,
+    terminal_auth: bool,
+    mcp_servers: bool,
+    parameterized_model_picker: bool,
+    v1_policy: ClientV1CapabilitiesPolicy,
 ) -> Value {
     let mut fs = FileSystemCapabilities::new();
     fs.read_text_file = read_text_file;
@@ -760,13 +839,25 @@ pub(crate) fn build_initialize_params(
     session.config_options = Some(
         SessionConfigOptionsCapabilities::new().boolean(BooleanConfigOptionCapabilities::default()),
     );
+    if v1_policy.session_notices {
+        session.notices = Some(NoticeCapabilities::new());
+    }
+    if v1_policy.session_compaction {
+        session.compaction = Some(CompactionCapabilities::new());
+    }
+    if v1_policy.session_token_usage {
+        session.token_usage = Some(TokenUsageCapabilities::new());
+    }
+    let mut elicitation = ElicitationCapabilities::new().form(ElicitationFormCapabilities::new());
+    if v1_policy.url_elicitation {
+        elicitation = elicitation.url(ElicitationUrlCapabilities::new());
+    }
     let mut capabilities = ClientCapabilities::new();
     capabilities.fs = fs;
     capabilities.terminal = terminal_tools;
     capabilities.auth = AuthCapabilities::new().terminal(terminal_auth);
     capabilities.session = Some(session);
-    capabilities.elicitation =
-        Some(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
+    capabilities.elicitation = Some(elicitation);
     let mut request = InitializeRequest::new(ProtocolVersion::V1);
     request.client_capabilities = capabilities;
     request.client_info = Some(Implementation::new("vibex", env!("CARGO_PKG_VERSION")));
@@ -843,6 +934,12 @@ pub(crate) fn build_authenticate_params(method_id: &str) -> Value {
 /// capability-gated by `agentCapabilities.auth.logout`.
 pub(crate) fn build_logout_params() -> Value {
     serde_json::to_value(LogoutRequest::new()).unwrap_or_else(|_| json!({}))
+}
+
+/// Build `quota/status` params through the pinned ACP schema. The operation
+/// remains capability-gated by `agentCapabilities.quota`.
+pub(crate) fn build_quota_status_params() -> Value {
+    serde_json::to_value(QuotaStatusRequest::new()).unwrap_or_else(|_| json!({}))
 }
 
 /// Build `session/new` params: typed base (`cwd`) plus the local
@@ -1118,8 +1215,13 @@ mod tests {
                 "clientCapabilities": {
                     "fs": { "readTextFile": true, "writeTextFile": true },
                     "terminal": false,
-                    "session": { "configOptions": { "boolean": {} } },
-                    "elicitation": { "form": {} },
+                    "session": {
+                        "compaction": {},
+                        "configOptions": { "boolean": {} },
+                        "notices": {},
+                        "tokenUsage": {}
+                    },
+                    "elicitation": { "form": {}, "url": {} },
                     "auth": { "terminal": true },
                     "mcpServers": true,
                     "meta": {
@@ -1141,6 +1243,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v1_capability_policy_selectively_gates_session_and_elicitation_extensions() {
+        let baseline = build_initialize_params_with_policy(
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            ClientV1CapabilitiesPolicy::baseline(),
+        );
+        assert_eq!(
+            baseline["clientCapabilities"]["session"],
+            json!({ "configOptions": { "boolean": {} } })
+        );
+        assert_eq!(
+            baseline["clientCapabilities"]["elicitation"],
+            json!({ "form": {} })
+        );
+        assert_eq!(build_quota_status_params(), json!({}));
+    }
+
     /// ACP 1.6 requires this key before an Agent may send a `type: "boolean"`
     /// config option, and both current `claude-agent-acp` and `codex-acp` read
     /// exactly `session.configOptions.boolean` to decide whether their Fast mode
@@ -1157,8 +1281,8 @@ mod tests {
                 parameterized,
             )["clientCapabilities"];
             assert_eq!(
-                capabilities["session"],
-                json!({ "configOptions": { "boolean": {} } }),
+                capabilities["session"]["configOptions"],
+                json!({ "boolean": {} }),
                 "the capability is not gated on the Agent's dialect"
             );
         }

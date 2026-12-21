@@ -23,11 +23,13 @@
 //! | `restore_policy` | `AcpRuntimeClient::restore_policy_for_agent` |
 //! | `parameterized_model_picker` | `initialize` client capabilities |
 //! | `advertise_client_fs_capabilities` | `initialize` client capabilities |
+//! | `v1_capabilities` | `initialize` ACP v1 `1.26.0` client capabilities |
 //!
 //! A descriptor always wins over a profile: managed adapters are exact-version
 //! contracts, profiles are best-effort family knowledge.
 
 use crate::goal::GoalDialect;
+use crate::protocol::ClientV1CapabilitiesPolicy;
 use crate::registry::{AgentEventEnricherKind, RestorePolicy};
 
 /// How much is actually known about an agent's ACP behavior. Product surfaces
@@ -175,6 +177,12 @@ pub struct AgentDialectProfile {
     /// whose lifecycle updates are broken and work reliably only with their
     /// own built-in file tools.
     pub advertise_client_fs_capabilities: bool,
+    /// Per-agent policy for ACP v1 `1.26.0` client capabilities
+    /// (`session.notices`, `session.compaction`, `session.tokenUsage`,
+    /// `elicitation.url`). Defaults to [`ClientV1CapabilitiesPolicy::full_v1`]
+    /// so every Tier 1/2/3 agent benefits automatically while keeping surgical
+    /// per-dialect opt-out available.
+    pub v1_capabilities: ClientV1CapabilitiesPolicy,
     /// The agent implements the bare `session/steer` method, which is not ACP
     /// core and carries no capability flag: it arrives over the extension
     /// channel, so `initialize` never announces it and the only way to learn
@@ -203,6 +211,7 @@ impl AgentDialectProfile {
             restore_policy: RestorePolicy::ResumeThenLoadThenNew,
             parameterized_model_picker: false,
             advertise_client_fs_capabilities: true,
+            v1_capabilities: ClientV1CapabilitiesPolicy::full_v1(),
             standard_steering: false,
             rationale: "generic ACP behavior only; capability comes from runtime probing",
             goal: GoalDialect::unsupported(),
@@ -255,6 +264,12 @@ impl AgentDialectProfile {
 
     const fn without_client_fs_capabilities(mut self) -> Self {
         self.advertise_client_fs_capabilities = false;
+        self
+    }
+
+    #[allow(dead_code)]
+    const fn with_v1_capabilities(mut self, policy: ClientV1CapabilitiesPolicy) -> Self {
+        self.v1_capabilities = policy;
         self
     }
 
@@ -554,6 +569,12 @@ pub fn agent_supports_parameterized_model_picker(agent_id: &str) -> bool {
 /// Whether `initialize` should advertise `clientCapabilities.fs` for this agent.
 pub fn agent_advertises_client_fs_capabilities(agent_id: &str) -> bool {
     agent_dialect_profile(agent_id).advertise_client_fs_capabilities
+}
+
+/// ACP v1 `1.26.0` client capability policy advertised in `initialize` for
+/// this agent (covers Tier 1, Tier 2 profiled, and Tier 3 generic/custom agents).
+pub fn agent_v1_capabilities_policy(agent_id: &str) -> ClientV1CapabilitiesPolicy {
+    agent_dialect_profile(agent_id).v1_capabilities
 }
 
 /// Whether this agent implements the bare `session/steer` method.
