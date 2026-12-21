@@ -56,6 +56,23 @@ pub const CIRCLE_FEEDBACK_DURATION_MS: u64 = 1_500;
 /// Default confirm countdown total window (ms) when calculating bar ratio.
 const CONFIRM_DEFAULT_DURATION_MS: i64 = 15_000;
 
+/// Returns `true` when running inside a Linux Wayland session.
+pub fn is_wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("WAYLAND_DISPLAY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || std::env::var("XDG_SESSION_TYPE")
+                .map(|v| v.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Builds platform-appropriate [`WindowOptions`] for the transparent,
 /// non-focus-stealing live overlay window.
 pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowOptions {
@@ -66,16 +83,12 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
 
     #[cfg(target_os = "linux")]
     let kind = {
-        let is_wayland = std::env::var("WAYLAND_DISPLAY")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-            || std::env::var("XDG_SESSION_TYPE")
-                .map(|v| v.eq_ignore_ascii_case("wayland"))
-                .unwrap_or(false);
-        if is_wayland {
+        if is_wayland_session() {
+            // Place the full-screen overlay on `Layer::Top` so the interactive
+            // Companion Bot Mascot on `Layer::Overlay` always stays strictly above it.
             WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
                 namespace: "vibex-bot-live-overlay".to_string(),
-                layer: gpui::layer_shell::Layer::Overlay,
+                layer: gpui::layer_shell::Layer::Top,
                 anchor: gpui::layer_shell::Anchor::TOP
                     | gpui::layer_shell::Anchor::BOTTOM
                     | gpui::layer_shell::Anchor::LEFT
@@ -311,14 +324,13 @@ pub fn configure_frameless_transparent_window(window: &Window) {
 }
 
 /// Shapes the interactive hit-test & clip region of a fixed-size floating
-/// companion window on Windows without ever calling `SetWindowPos` / `WM_SIZE`
-/// / `IDXGISwapChain1::ResizeBuffers`, eliminating the 1-frame DirectComposition
-/// flash when toggling between Idle, Hover, and Expanded drawer stages.
+/// companion window on Windows (`SetWindowRgn`) and Linux Wayland
+/// (`wl_surface::set_input_region`) without ever resizing the surface,
+/// eliminating resize flashes while making surrounding transparent wings
+/// cross-process click-through to desktop apps underneath.
 ///
 /// Pass `Some((x, y, width, height))` in logical pixels to restrict clicks to
-/// the active floating silhouette (making the surrounding transparent wings
-/// cross-process click-through to desktop apps underneath), or `None` to expose
-/// the full window bounds.
+/// the active floating silhouette, or `None` to expose the full window bounds.
 pub fn set_floating_window_active_region(
     window: &Window,
     logical_rect: Option<(f32, f32, f32, f32)>,
@@ -356,7 +368,22 @@ pub fn set_floating_window_active_region(
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        if is_wayland_session() {
+            match logical_rect {
+                Some((x, y, w, h)) => {
+                    let rect = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+                    window.set_input_region(Some(&[rect]));
+                }
+                None => {
+                    window.set_input_region(None);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (window, logical_rect);
     }
@@ -413,7 +440,15 @@ pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
 
     #[cfg(target_os = "linux")]
     {
-        linux_x11_shape::apply_x11_input_click_through(window, click_through);
+        if is_wayland_session() {
+            if click_through {
+                window.set_input_region(Some(&[]));
+            } else {
+                window.set_input_region(None);
+            }
+        } else {
+            linux_x11_shape::apply_x11_input_click_through(window, click_through);
+        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]

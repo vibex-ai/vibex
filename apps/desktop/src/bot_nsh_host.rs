@@ -6067,16 +6067,34 @@ impl VibexWorkbench {
         initial_error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        // On Windows, allocate the companion HWND once at expanded size and
-        // shape its interactive region via `SetWindowRgn` so toggling Hover /
-        // More never triggers `WM_SIZE` / DirectComposition `ResizeBuffers` flash.
-        #[cfg(target_os = "windows")]
-        let initial_size = gpui::size(
-            gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
-            gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
+        self.open_bot_live_pill_window_with_mode(
+            backend,
+            bot,
+            initial_live,
+            initial_error,
+            true,
+            cx,
         );
-        #[cfg(not(target_os = "windows"))]
-        let initial_size = if initial_error.is_some() {
+    }
+
+    fn open_bot_live_pill_window_with_mode(
+        &mut self,
+        backend: BackendFacade,
+        bot: BotRecord,
+        initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
+        initial_error: Option<String>,
+        prefer_wayland_layer_shell: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let use_wayland_layer_shell =
+            prefer_wayland_layer_shell && crate::bot_live_overlay::is_wayland_session();
+        let fixed_region_mode = cfg!(target_os = "windows") || use_wayland_layer_shell;
+
+        // On Windows and Linux Wayland LayerShell, allocate the companion surface
+        // once at expanded size and shape its active input region (`SetWindowRgn`
+        // / `wl_surface::set_input_region`) so toggling Hover / More never
+        // triggers surface resize flashes or compositor blur/border rectangles.
+        let initial_size = if fixed_region_mode || initial_error.is_some() {
             gpui::size(
                 gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
                 gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
@@ -6099,7 +6117,21 @@ impl VibexWorkbench {
 
         #[cfg(target_os = "windows")]
         let kind = gpui::WindowKind::PopUp;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        let kind = if use_wayland_layer_shell {
+            gpui::WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
+                namespace: "vibex-bot-live-pill".to_string(),
+                layer: gpui::layer_shell::Layer::Overlay,
+                anchor: gpui::layer_shell::Anchor::TOP,
+                exclusive_zone: None,
+                exclusive_edge: None,
+                margin: Some((gpui::px(12.0), gpui::px(0.0), gpui::px(0.0), gpui::px(0.0))),
+                keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::OnDemand,
+            })
+        } else {
+            gpui::WindowKind::Floating
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let kind = gpui::WindowKind::Floating;
 
         let options = gpui::WindowOptions {
@@ -6109,7 +6141,7 @@ impl VibexWorkbench {
             window_decorations: Some(gpui::WindowDecorations::Client),
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             focus: false,
-            is_movable: true,
+            is_movable: !use_wayland_layer_shell,
             is_resizable: false,
             is_minimizable: false,
             window_min_size: Some(gpui::size(
@@ -6127,6 +6159,10 @@ impl VibexWorkbench {
         let bot_appearance = self.build_bot_space_appearance(cx);
         let tokio = gpui_tokio::Tokio::handle(cx);
         let workbench = cx.weak_entity();
+        let fallback_backend = backend.clone();
+        let fallback_bot = bot.clone();
+        let fallback_live = initial_live.clone();
+        let fallback_error = initial_error.clone();
 
         let open_window = cx.open_window(options, move |window, cx| {
             crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
@@ -6143,6 +6179,7 @@ impl VibexWorkbench {
                     initial_error,
                     theme_palette,
                     bot_appearance,
+                    fixed_region_mode,
                     window,
                     cx,
                 )
@@ -6199,9 +6236,29 @@ impl VibexWorkbench {
             let opened = open_window.await;
             let _ = this.update(cx, |this, cx| {
                 this.bot_live_pill_open_task = None;
-                if let Ok(handle) = opened {
-                    this.bot_live_pill_window = Some(handle.into());
-                    cx.notify();
+                match opened {
+                    Ok(handle) => {
+                        this.bot_live_pill_window = Some(handle.into());
+                        cx.notify();
+                    }
+                    Err(err) if use_wayland_layer_shell => {
+                        // Stock Wayland compositors lacking `zwlr_layer_shell_v1`
+                        // (such as GNOME Mutter) fall back cleanly to Floating.
+                        tracing::info!(
+                            "live co-pilot layer-shell pill unavailable on this compositor, falling back to floating window: {err}"
+                        );
+                        this.open_bot_live_pill_window_with_mode(
+                            fallback_backend,
+                            fallback_bot,
+                            fallback_live,
+                            fallback_error,
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to open live co-pilot companion pill window: {err}");
+                    }
                 }
             });
         }));

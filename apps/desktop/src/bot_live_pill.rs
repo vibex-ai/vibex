@@ -9,21 +9,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
-#[cfg(not(target_os = "windows"))]
-use gpui::size;
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, WindowControlArea, div, px,
+    Window, WindowControlArea, div, px, size,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
-#[cfg(not(target_os = "windows"))]
-use vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX;
 use vibex_bot_ui::{
     BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
     BotSpaceAppearance, BotSpaceLocale, BotSpaceThemePalette, PILL_COLLAPSED_HEIGHT_PX,
-    PILL_COLLAPSED_WIDTH_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
+    PILL_COLLAPSED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
     PILL_MASCOT_DRAG_HEIGHT_PX, PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX,
 };
 use vibex_core::{
@@ -58,7 +54,7 @@ pub struct BotLivePillSurface {
     last_escape_at: Option<Instant>,
     mascot_hovered: bool,
     content_hovered: bool,
-    #[cfg(target_os = "windows")]
+    fixed_region_mode: bool,
     applied_region_key: Option<(u8, u32)>,
     hover_leave_task: Option<Task<()>>,
     _command_task: Task<()>,
@@ -86,6 +82,7 @@ impl BotLivePillSurface {
         initial_error: Option<String>,
         theme_palette: BotSpaceThemePalette,
         appearance: BotSpaceAppearance,
+        fixed_region_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -162,7 +159,7 @@ impl BotLivePillSurface {
             last_escape_at: None,
             mascot_hovered: false,
             content_hovered: false,
-            #[cfg(target_os = "windows")]
+            fixed_region_mode,
             applied_region_key: None,
             hover_leave_task: None,
             _command_task: command_task,
@@ -206,13 +203,12 @@ impl BotLivePillSurface {
     }
 
     fn sync_window_size(&mut self, window: &mut Window) {
-        #[cfg(target_os = "windows")]
-        {
-            // Keep the HWND fixed at `PILL_EXPANDED_WIDTH_PX × PILL_EXPANDED_HEIGHT_PX`
-            // on Windows and update only its hit-test/clip region via `SetWindowRgn`.
-            // This avoids `WM_SIZE` / `IDXGISwapChain1::ResizeBuffers`, eliminating
-            // the 1-frame flash when toggling Hover or More while keeping the
-            // surrounding transparent wings click-through to desktop apps.
+        if self.fixed_region_mode {
+            // Keep the surface fixed at `PILL_EXPANDED_WIDTH_PX × PILL_EXPANDED_HEIGHT_PX`
+            // on Windows (`SetWindowRgn`) and Linux Wayland LayerShell
+            // (`wl_surface::set_input_region`) so toggling Hover / More never
+            // triggers surface resize / swapchain recreation flashes while the
+            // surrounding transparent wings stay click-through to apps underneath.
             let stage: u8 = if self.snapshot.expanded {
                 2
             } else if self.snapshot.hovered {
@@ -240,19 +236,17 @@ impl BotLivePillSurface {
                 _ => None,
             };
             crate::bot_live_overlay::set_floating_window_active_region(window, region);
+            return;
         }
 
-        #[cfg(not(target_os = "windows"))]
-        {
-            let (target_w, target_h) = if self.snapshot.expanded {
-                (PILL_EXPANDED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX)
-            } else if self.snapshot.hovered {
-                (PILL_COLLAPSED_WIDTH_PX, PILL_HOVER_HEIGHT_PX)
-            } else {
-                (PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX)
-            };
-            window.resize(size(px(target_w), px(target_h)));
-        }
+        let (target_w, target_h) = if self.snapshot.expanded {
+            (PILL_EXPANDED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX)
+        } else if self.snapshot.hovered {
+            (PILL_COLLAPSED_WIDTH_PX, PILL_HOVER_HEIGHT_PX)
+        } else {
+            (PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX)
+        };
+        window.resize(size(px(target_w), px(target_h)));
     }
 
     fn set_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -665,8 +659,9 @@ impl BotLivePillSurface {
 
 impl Render for BotLivePillSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(target_os = "windows")]
-        self.sync_window_size(window);
+        if self.fixed_region_mode {
+            self.sync_window_size(window);
+        }
 
         let reduced_motion = crate::motion::reduced_motion(cx);
         if self.nsh_env.sync(&self.nsh_view, reduced_motion, cx) {
@@ -675,10 +670,7 @@ impl Render for BotLivePillSurface {
         }
 
         let viewport_w: f32 = window.viewport_size().width.into();
-        #[cfg(target_os = "windows")]
-        let fallback_w = PILL_EXPANDED_WIDTH_PX;
-        #[cfg(not(target_os = "windows"))]
-        let fallback_w = if self.snapshot.expanded {
+        let fallback_w = if self.fixed_region_mode || self.snapshot.expanded {
             PILL_EXPANDED_WIDTH_PX
         } else {
             PILL_COLLAPSED_WIDTH_PX
