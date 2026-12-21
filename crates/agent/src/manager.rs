@@ -4357,6 +4357,11 @@ impl AgentManager {
         request: SendAgentMessageRequest,
     ) -> VibexResult<Vec<TimelineItem>> {
         let required_runtime = Some(request.desired_runtime.clone());
+        if let Some(command_name) = self.typed_provider_command(&request).await {
+            return self
+                .dispatch_typed_provider_command(submission_id, request, command_name)
+                .await;
+        }
         let mut turn_request: AgentTurnRequest = request.into();
         turn_request.required_runtime = required_runtime;
         self.run_agent_turn(
@@ -4366,6 +4371,102 @@ impl AgentManager {
             submission_id,
             |provider, handle, turn_request| async move {
                 provider.send_turn(handle, turn_request).await
+            },
+        )
+        .await
+    }
+
+    /// Names the provider slash command a typed message invokes, if any.
+    ///
+    /// A person who types `/compact` or `/review 123` means the command, the
+    /// same as picking it from the menu. The provider recognises a command only
+    /// when the prompt starts with it, so the turn has to skip the authority
+    /// instructions that would otherwise open the text. Only a name the
+    /// session's live catalog advertises counts: any other leading slash (a
+    /// path, a typo, a smiley) stays ordinary chat. A steer joins a turn that is
+    /// already running and is never a command.
+    async fn typed_provider_command(&self, request: &SendAgentMessageRequest) -> Option<String> {
+        if request.provenance != vibex_core::MessageProvenance::HumanInput
+            || request.delivery == UserMessageDelivery::Steer
+        {
+            return None;
+        }
+        let command_name = typed_slash_command_name(&request.text)?;
+        let (route_key, discover_request) = {
+            let conn = self.open_migrated().ok()?;
+            let session = SessionRepository::get(&conn, &request.session_id).ok()??;
+            let (selection, _binding, _identity, route_key) =
+                self.durable_session_execution(&conn, &session).ok()?;
+            let discover_request = AgentCommandDiscoverRequest {
+                agent_id: Some(selection.agent_id.clone()),
+                provider_profile_id: selection.provider_profile_id().cloned(),
+                session_id: Some(session.id.clone()),
+                workspace_id: Some(session.workspace_id.clone()),
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            };
+            (route_key, discover_request)
+        };
+        let provider = self.runtime(&route_key).ok()?;
+        let available = provider.discover_commands(discover_request).await.ok()?;
+        provider_catalog_advertises(&available.entries, command_name)
+            .then(|| command_name.to_string())
+    }
+
+    /// Runs a typed slash command as a provider command turn.
+    ///
+    /// This is the menu's path ([`Self::execute_provider_command`]) reached from
+    /// the message queue, so the message keeps its place in the queue and its
+    /// submission id while the provider receives exactly what was typed.
+    async fn dispatch_typed_provider_command(
+        &self,
+        submission_id: Option<MessageSubmissionId>,
+        request: SendAgentMessageRequest,
+        command_name: String,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let command_request = AgentCommandExecuteRequest {
+            session_id: request.session_id.clone(),
+            command_id: None,
+            trigger: AgentCommandTrigger::Slash,
+            source_kind: AgentCommandSourceKind::Provider,
+            command_text: request.text.clone(),
+            command_name: Some(command_name),
+            arguments: None,
+            prompt_id: None,
+            attachments: request.attachments.clone(),
+            reasoning_effort: request.reasoning_effort.clone(),
+            correlation_id: request.correlation_id.clone(),
+        };
+        let turn_request = AgentTurnRequest {
+            session_id: request.session_id,
+            required_runtime: Some(request.desired_runtime),
+            text: request.text,
+            attachments: request.attachments,
+            // Mentions are recorded on the user item; they never open the text.
+            mentions: request.mentions,
+            reasoning_effort: request.reasoning_effort,
+            correlation_id: request.correlation_id,
+            delivery: request.delivery,
+            // Authority context would open the prompt and hide the command.
+            prompt_context: None,
+            provenance: request.provenance,
+            provider_command: true,
+        };
+        self.run_agent_turn(
+            turn_request,
+            AgentTurnDisplayPolicy::USER_AUTHORED,
+            // A pending bridge would open the prompt too; it waits for the
+            // next ordinary message, as it does for a command from the menu.
+            ContextBridgeTurnBehavior::PreservePending,
+            submission_id,
+            move |provider, handle, turn_request| {
+                let command_request = command_request.clone();
+                async move {
+                    provider
+                        .execute_command(handle, command_request, turn_request)
+                        .await
+                }
             },
         )
         .await
@@ -5163,14 +5264,7 @@ impl AgentManager {
         drop(conn);
 
         let available = provider.discover_commands(discover_request).await?;
-        if !available.entries.iter().any(|entry| {
-            entry.source_kind == AgentCommandSourceKind::Provider
-                && entry.trigger == AgentCommandTrigger::Slash
-                && entry
-                    .command_name
-                    .as_deref()
-                    .is_some_and(|available| available.eq_ignore_ascii_case(command_name))
-        }) {
+        if !provider_catalog_advertises(&available.entries, command_name) {
             return Err(VibexError::capability(
                 "acp_slash_command_not_available",
                 "the current ACP session did not advertise this slash command",
@@ -5759,14 +5853,21 @@ impl AgentManager {
         let intelligent_ui_context = is_human_turn
             .then(|| intelligent_ui_prompt_for_mode(self.intelligent_ui_mode()))
             .flatten();
-        let prompt_context = compose_prompt_context(
-            reaction_context,
-            session_title_context,
-            predicted_input_context,
-            intelligent_ui_context,
-            team_context.as_deref(),
-            request.prompt_context.as_deref(),
-        );
+        // A provider command is read from the start of the prompt, so nothing
+        // may open it: not the guidelines above, not team awareness, not the
+        // caller's context. Team awareness is recomputed for the next turn.
+        let prompt_context = (!request.provider_command)
+            .then(|| {
+                compose_prompt_context(
+                    reaction_context,
+                    session_title_context,
+                    predicted_input_context,
+                    intelligent_ui_context,
+                    team_context.as_deref(),
+                    request.prompt_context.as_deref(),
+                )
+            })
+            .flatten();
         let provider_turn_text = match prompt_context.as_deref() {
             Some(context) if !context.trim().is_empty() => {
                 format!("{context}\n\n{provider_turn_text}")
@@ -10309,6 +10410,29 @@ fn command_trigger_matches(
     requested.is_none_or(|trigger| trigger == candidate)
 }
 
+/// The command name a typed message opens with, when it is shaped like one.
+///
+/// The provider reads a command only from the very start of the prompt, so a
+/// message that begins with whitespace or a newline is prose, not a command.
+fn typed_slash_command_name(text: &str) -> Option<&str> {
+    if !text.starts_with('/') {
+        return None;
+    }
+    slash_command_name(text)
+}
+
+/// Whether a discovered catalog advertises `name` as a provider slash command.
+fn provider_catalog_advertises(entries: &[AgentCommandEntry], name: &str) -> bool {
+    entries.iter().any(|entry| {
+        entry.source_kind == AgentCommandSourceKind::Provider
+            && entry.trigger == AgentCommandTrigger::Slash
+            && entry
+                .command_name
+                .as_deref()
+                .is_some_and(|available| available.eq_ignore_ascii_case(name))
+    })
+}
+
 fn slash_command_name(text: &str) -> Option<&str> {
     let command = text.trim().strip_prefix('/')?;
     let name_end = command.find(char::is_whitespace).unwrap_or(command.len());
@@ -11291,7 +11415,10 @@ mod tests {
     struct CommandProvider {
         identity: ProviderTurnExecutionIdentity,
         discoveries: Mutex<Vec<AgentCommandDiscoverRequest>>,
+        /// Provider text of every turn that ran as a slash command.
         executed_turns: Mutex<Vec<String>>,
+        /// Provider text of every ordinary chat turn.
+        sent_turns: Mutex<Vec<String>>,
     }
 
     /// A provider whose turn stays in flight until the test releases it, so a
@@ -11595,9 +11722,15 @@ mod tests {
         async fn send_turn(
             &self,
             _handle: ProviderSessionHandle,
-            _request: ProviderTurnRequest,
+            request: ProviderTurnRequest,
         ) -> VibexResult<ProviderTurnResult> {
-            unreachable!("provider slash commands use execute_command")
+            self.sent_turns.lock().unwrap().push(request.text);
+            Ok(ProviderTurnResult {
+                stop_reason: None,
+                events: Vec::new(),
+                binding_update: None,
+                completed: true,
+            })
         }
 
         async fn discover_commands(
@@ -11815,6 +11948,7 @@ mod tests {
             },
             discoveries: Mutex::new(Vec::new()),
             executed_turns: Mutex::new(Vec::new()),
+            sent_turns: Mutex::new(Vec::new()),
         });
         manager
             .register_runtime(
@@ -11910,6 +12044,224 @@ mod tests {
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A seeded Idle session whose live catalog advertises `/review`.
+    fn typed_command_fixture(
+        name: &str,
+    ) -> (
+        AgentManager,
+        Arc<CommandProvider>,
+        AgentSession,
+        SessionRuntimeSelection,
+        PathBuf,
+        PathBuf,
+    ) {
+        let db_path = temp_db_path(name);
+        let workspace_root = temp_workspace_path(name);
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("command-test-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("command-test-acp").unwrap();
+        let session = insert_session(
+            &conn,
+            "typed commands",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let auth_context = AgentAuthContextRepository::ensure_default(&conn, &agent_id).unwrap();
+        let selection =
+            SessionRuntimeSelection::agent_default(agent_id.clone(), auth_context.id.clone());
+        let mut runtime_config = SessionRuntimeConfigState::default();
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "command-test-acp@1".to_string(),
+            native_session_id: Some("native-typed-command-test".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "command-test".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        drop(conn);
+        let provider = Arc::new(CommandProvider {
+            identity: ProviderTurnExecutionIdentity {
+                binding_id: binding.binding_id,
+                activation_generation: binding.activation_generation,
+                model_id: None,
+            },
+            discoveries: Mutex::new(Vec::new()),
+            executed_turns: Mutex::new(Vec::new()),
+            sent_turns: Mutex::new(Vec::new()),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+        (
+            manager,
+            provider,
+            session,
+            selection,
+            db_path,
+            workspace_root,
+        )
+    }
+
+    fn typed_message(
+        session: &AgentSession,
+        selection: &SessionRuntimeSelection,
+        text: &str,
+    ) -> SendAgentMessageRequest {
+        SendAgentMessageRequest {
+            session_id: session.id.clone(),
+            message_idempotency_key: format!("typed-{text}"),
+            desired_runtime: selection.clone(),
+            text: text.to_string(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            reasoning_effort: None,
+            correlation_id: None,
+            delivery: UserMessageDelivery::Prompt,
+            prompt_context: Some("caller context".to_string()),
+            provenance: vibex_core::MessageProvenance::HumanInput,
+        }
+    }
+
+    /// A typed `/name` that the session advertises runs as that command: the
+    /// provider gets exactly what was typed, arguments included, with none of
+    /// the authority instructions that open an ordinary human prompt. The
+    /// transcript keeps the message as typed.
+    #[tokio::test]
+    async fn a_typed_advertised_slash_command_runs_as_the_command_without_a_prefix() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-advertised-command");
+
+        let items = manager
+            .dispatch_message_direct(
+                None,
+                typed_message(&session, &selection, "/review focus on correctness"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().as_slice(),
+            &["/review focus on correctness"]
+        );
+        assert!(provider.sent_turns.lock().unwrap().is_empty());
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::UserMessage(message)
+                if message.text == "/review focus on correctness"
+        )));
+
+        // Matching follows the catalog, not the case the person typed.
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "/REVIEW"))
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().last().unwrap(),
+            "/REVIEW"
+        );
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// Anything else that starts with a slash is still a message: a name the
+    /// session does not advertise, a path, or a command preceded by
+    /// whitespace. Those keep the ordinary prompt, instructions included.
+    #[tokio::test]
+    async fn an_unadvertised_or_indented_slash_stays_an_ordinary_prompt() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-unadvertised-command");
+
+        for text in [
+            "/unknown please",
+            "/usr/bin/env is missing",
+            "  /review",
+            "please /review",
+        ] {
+            manager
+                .dispatch_message_direct(None, typed_message(&session, &selection, text))
+                .await
+                .unwrap();
+        }
+
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        let sent = provider.sent_turns.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        for (provider_text, typed) in sent.iter().zip([
+            "/unknown please",
+            "/usr/bin/env is missing",
+            "  /review",
+            "please /review",
+        ]) {
+            assert!(
+                provider_text.ends_with(typed),
+                "the typed text closes the prompt: {provider_text:?}"
+            );
+            assert!(
+                provider_text.starts_with(VIBEX_USE_REACTION_PROMPT),
+                "an ordinary human prompt keeps its instructions: {provider_text:?}"
+            );
+            assert!(provider_text.contains("caller context"));
+        }
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn typed_slash_command_name_needs_the_slash_first() {
+        assert_eq!(typed_slash_command_name("/compact"), Some("compact"));
+        assert_eq!(
+            typed_slash_command_name("/compact keep the API notes"),
+            Some("compact")
+        );
+        assert_eq!(typed_slash_command_name("/review\n123"), Some("review"));
+        assert_eq!(typed_slash_command_name(" /compact"), None);
+        assert_eq!(typed_slash_command_name("\n/compact"), None);
+        assert_eq!(typed_slash_command_name("/usr/bin"), None);
+        assert_eq!(typed_slash_command_name("/"), None);
+        assert_eq!(typed_slash_command_name("compact"), None);
     }
 
     #[tokio::test]

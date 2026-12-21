@@ -2174,6 +2174,55 @@ pub struct AcpElicitationResolution {
 pub struct AcpAgentProvider {
     client: Arc<dyn AcpClient>,
     config_service: Option<ProviderConfigService>,
+    /// The last catalog a live session advertised, per Agent, Profile and
+    /// Workspace. See [`CommandCatalogCache`].
+    command_catalogs: CommandCatalogCache,
+}
+
+/// Who a cached command catalog belongs to: Agent, Profile and Workspace.
+///
+/// The Workspace is part of the key because Claude Code reads project
+/// commands from the project's own `.claude/commands`; another project's list
+/// would offer commands this one does not have.
+type CommandCatalogKey = (Option<String>, Option<String>, Option<String>);
+
+/// Last live command catalog per [`CommandCatalogKey`].
+///
+/// An Agent announces its commands only after a session is live, so a new
+/// session, or one restored after a restart, has no catalog until then. The
+/// list the same Agent advertised for the same Workspace a moment ago is the
+/// best answer meanwhile: it fills the composer menu and lets a typed `/name`
+/// run on the first prompt. A live list always wins over it.
+#[derive(Clone, Default)]
+struct CommandCatalogCache(Arc<Mutex<BTreeMap<CommandCatalogKey, Vec<AcpRuntimeCommand>>>>);
+
+impl CommandCatalogCache {
+    fn key(request: &AgentCommandDiscoverRequest) -> CommandCatalogKey {
+        (
+            request.agent_id.as_ref().map(|id| id.as_str().to_string()),
+            request
+                .provider_profile_id
+                .as_ref()
+                .map(|id| id.as_str().to_string()),
+            request
+                .workspace_id
+                .as_ref()
+                .map(|id| id.as_str().to_string()),
+        )
+    }
+
+    fn remember(&self, request: &AgentCommandDiscoverRequest, commands: &[AcpRuntimeCommand]) {
+        if commands.is_empty() {
+            return;
+        }
+        if let Ok(mut catalogs) = self.0.lock() {
+            catalogs.insert(Self::key(request), commands.to_vec());
+        }
+    }
+
+    fn recall(&self, request: &AgentCommandDiscoverRequest) -> Option<Vec<AcpRuntimeCommand>> {
+        self.0.lock().ok()?.get(&Self::key(request)).cloned()
+    }
 }
 
 impl AcpAgentProvider {
@@ -2181,6 +2230,7 @@ impl AcpAgentProvider {
         Self {
             client,
             config_service: None,
+            command_catalogs: CommandCatalogCache::default(),
         }
     }
 
@@ -2191,6 +2241,7 @@ impl AcpAgentProvider {
         Self {
             client,
             config_service: Some(config_service),
+            command_catalogs: CommandCatalogCache::default(),
         }
     }
 
@@ -2693,6 +2744,7 @@ impl AgentProvider for AcpAgentProvider {
         if let Some(session_id) = request.session_id.as_ref()
             && let Some(commands) = self.client.list_session_commands(session_id).await?
         {
+            self.command_catalogs.remember(&request, &commands);
             return Ok(AgentCommandDiscoverResponse {
                 entries: commands
                     .iter()
@@ -2701,6 +2753,22 @@ impl AgentProvider for AcpAgentProvider {
                 diagnostics: vec![ProviderBindingMetadata {
                     key: "catalogSource".to_string(),
                     value: "acp-session-runtime".to_string(),
+                }],
+            });
+        }
+
+        // No live list yet: the session has not attached, or was restored and
+        // has not reported its commands. The list this Agent advertised for
+        // the same Workspace earlier is the closest truth until it does.
+        if let Some(commands) = self.command_catalogs.recall(&request) {
+            return Ok(AgentCommandDiscoverResponse {
+                entries: commands
+                    .iter()
+                    .map(|command| acp_runtime_command_entry(command, ProviderKind::Acp))
+                    .collect(),
+                diagnostics: vec![ProviderBindingMetadata {
+                    key: "catalogSource".to_string(),
+                    value: "acp-session-runtime-cached".to_string(),
                 }],
             });
         }
@@ -3877,6 +3945,8 @@ mod tests {
         session: AcpSession,
         turn: Mutex<Option<VibexResult<AcpTurn>>>,
         commands: Option<Vec<AcpRuntimeCommand>>,
+        /// Cleared to model a session that has not (re)announced its catalog.
+        commands_live: std::sync::atomic::AtomicBool,
     }
 
     impl FixtureAcpClient {
@@ -3885,6 +3955,7 @@ mod tests {
                 session,
                 turn: Mutex::new(Some(turn)),
                 commands: None,
+                commands_live: std::sync::atomic::AtomicBool::new(true),
             }
         }
 
@@ -3919,8 +3990,88 @@ mod tests {
             &self,
             _session_id: &VibexSessionId,
         ) -> VibexResult<Option<Vec<AcpRuntimeCommand>>> {
+            if !self.commands_live.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(None);
+            }
             Ok(self.commands.clone())
         }
+    }
+
+    fn claude_discover_request(
+        workspace_id: Option<vibex_core::WorkspaceId>,
+    ) -> AgentCommandDiscoverRequest {
+        AgentCommandDiscoverRequest {
+            agent_id: Some(vibex_core::AgentId::parse("claude").unwrap()),
+            provider_profile_id: None,
+            session_id: Some(VibexSessionId::new()),
+            workspace_id,
+            trigger: Some(AgentCommandTrigger::Slash),
+            query: None,
+            limit: None,
+        }
+    }
+
+    /// A session that has not announced its commands yet (a new one, or one
+    /// restored after a restart) gets the list the same Agent advertised for
+    /// the same Workspace, so the menu is not empty and a typed `/name` runs
+    /// on the first prompt. Another Workspace never sees it: project commands
+    /// live in the project.
+    #[tokio::test]
+    async fn a_session_without_a_live_catalog_reuses_the_last_one_for_its_workspace() {
+        let client = Arc::new(
+            FixtureAcpClient::new(
+                AcpSession::default(),
+                Ok(AcpTurn {
+                    stop_reason: None,
+                    events: Vec::new(),
+                    binding_update: None,
+                    completed: true,
+                }),
+            )
+            .with_commands(vec![AcpRuntimeCommand {
+                name: "release-notes".to_string(),
+                description: Some("A project command from .claude/commands".to_string()),
+            }]),
+        );
+        let provider = AcpAgentProvider::new(client.clone());
+        let workspace = vibex_core::WorkspaceId::new();
+        let other_workspace = vibex_core::WorkspaceId::new();
+
+        let live = provider
+            .discover_commands(claude_discover_request(Some(workspace.clone())))
+            .await
+            .unwrap();
+        assert_eq!(live.entries.len(), 1);
+
+        client
+            .commands_live
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let cached = provider
+            .discover_commands(claude_discover_request(Some(workspace)))
+            .await
+            .unwrap();
+        assert_eq!(cached.entries.len(), 1);
+        assert_eq!(
+            cached.entries[0].command_name.as_deref(),
+            Some("release-notes")
+        );
+        assert!(cached.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource" && diagnostic.value == "acp-session-runtime-cached"
+        }));
+
+        let elsewhere = provider
+            .discover_commands(claude_discover_request(Some(other_workspace)))
+            .await
+            .unwrap();
+        assert!(!elsewhere.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource" && diagnostic.value == "acp-session-runtime-cached"
+        }));
+        assert!(
+            !elsewhere
+                .entries
+                .iter()
+                .any(|entry| entry.command_name.as_deref() == Some("release-notes"))
+        );
     }
 
     /// The static floor describes the ACP protocol, not the emptiest set.
