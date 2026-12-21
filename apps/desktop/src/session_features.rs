@@ -147,12 +147,18 @@ impl VibexWorkbench {
                     .then(|| VibexSessionId::parse(parent_id.clone()).ok())
                     .flatten()
             })
+            .or_else(|| {
+                self.discovered_side_chat_parents
+                    .get(session_id.as_str())
+                    .and_then(|(parent_id, _)| VibexSessionId::parse(parent_id.clone()).ok())
+            })
     }
 
     /// Whether `session_id` belongs to a side chat (hidden from the main
     /// project sidebar list).
     pub(super) fn is_side_chat_session_id(&self, session_id: &str) -> bool {
         self.side_chat_sessions_by_id.contains_key(session_id)
+            || self.discovered_side_chat_parents.contains_key(session_id)
             || self
                 .ui_state
                 .session
@@ -168,8 +174,89 @@ impl VibexWorkbench {
             .side_chat_sessions
             .values()
             .chain(self.side_chat_sessions_by_id.keys())
+            .chain(self.discovered_side_chat_parents.keys())
             .cloned()
             .collect()
+    }
+
+    /// Returns a `side_chat_session_id -> parent_session_id` map across local UI
+    /// state and runtime-discovered side chats for sidebar snapshots and compact
+    /// clients.
+    pub(super) fn known_side_chat_parents(&self) -> BTreeMap<String, String> {
+        let mut parents = BTreeMap::new();
+        for (side_id, (parent_id, _)) in &self.discovered_side_chat_parents {
+            if side_id != parent_id {
+                parents.insert(side_id.clone(), parent_id.clone());
+            }
+        }
+        for (parent_id, side_id) in &self.ui_state.session.side_chat_sessions {
+            if side_id != parent_id {
+                parents.insert(side_id.clone(), parent_id.clone());
+            }
+        }
+        parents
+    }
+
+    /// Resolves the parent main session's title for `side_chat_id`, when known.
+    pub(super) fn side_chat_parent_title(&self, side_chat_id: &str) -> Option<String> {
+        if let Ok(parsed) = VibexSessionId::parse(side_chat_id)
+            && let Some(parent_id) = self.side_chat_parent_session_id(&parsed)
+            && let Some(parent) = self.registered_session(parent_id.as_str())
+        {
+            let title = parent.title.trim();
+            if !title.is_empty() {
+                return Some(title.to_string());
+            }
+        }
+        self.discovered_side_chat_parents
+            .get(side_chat_id)
+            .and_then(|(_, title)| title.clone())
+            .filter(|title| !title.trim().is_empty())
+    }
+
+    /// Builds a `side_chat_session_id -> Option<parent_title>` lookup map for
+    /// inline mention rendering so both newly inserted and historical side-chat
+    /// chips display their parent main chat title clearly.
+    pub(super) fn side_chat_parent_titles_map(&self) -> Arc<BTreeMap<String, Option<String>>> {
+        let mut titles = BTreeMap::new();
+        for side_id in self.known_side_chat_session_ids() {
+            let parent_title = self.side_chat_parent_title(&side_id);
+            titles.insert(side_id, parent_title);
+        }
+        Arc::new(titles)
+    }
+
+    /// Records side-chat parent metadata carried on a composer `@` session
+    /// suggestion entry so clicking the resulting mention chip immediately
+    /// resolves its parent main session and opens the right-panel side chat.
+    pub(super) fn remember_side_chat_parent_from_entry(&mut self, entry: &AgentCommandEntry) {
+        let Some(side_id) = super::composer_suggestion_session_id(entry) else {
+            return;
+        };
+        let Some(parent_id) = entry
+            .metadata
+            .iter()
+            .find(|m| m.key == vibex_desktop_runtime::COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY)
+            .map(|m| m.value.trim().to_string())
+            .filter(|id| !id.is_empty() && id != side_id.as_str())
+        else {
+            return;
+        };
+        let parent_title = entry
+            .metadata
+            .iter()
+            .find(|m| m.key == vibex_desktop_runtime::COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY)
+            .map(|m| m.value.trim().to_string())
+            .filter(|title| !title.is_empty());
+        self.discovered_side_chat_parents.insert(
+            side_id.as_str().to_string(),
+            (parent_id.clone(), parent_title),
+        );
+        self.ui_state
+            .session
+            .side_chat_sessions
+            .entry(parent_id)
+            .or_insert_with(|| side_id.as_str().to_string());
     }
 
     /// Whether `side_chat_session_id` is currently visible to the user in an

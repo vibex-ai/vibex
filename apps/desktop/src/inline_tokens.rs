@@ -36,8 +36,9 @@ use vibex_desktop_model::{FileIconKind, file_icon_descriptor};
 use vibex_ui::{
     bot_avatar::{AvatarRenderPalette, AvatarRgba, render_bot_avatar_svg},
     inline_token::{
-        InlineToken, InlineTokenKind, KnownInlineEntity, classify_composer_token,
-        classify_markdown_link, decode_inline_token_url,
+        InlineToken, InlineTokenKind, KnownInlineEntity, SIDE_CHAT_PARENT_TITLE_MAX_COLS,
+        classify_composer_token, classify_markdown_link, decode_inline_token_url,
+        split_side_chat_mention_label, truncate_side_chat_parent_title,
     },
 };
 
@@ -558,6 +559,19 @@ pub(super) fn inline_token_tooltip(
     format!("{verb}: {label}")
 }
 
+fn session_id_from_target(target: &str) -> Option<&str> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("vibex://session/") {
+        let id = rest.split(['?', '#']).next().unwrap_or(rest).trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    if let Some(rest) = trimmed.strip_prefix("reference:session:") {
+        let id = rest.trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    None
+}
+
 fn resolve_composer_bot_avatar<'a>(
     token_id: &str,
     token_label: &str,
@@ -629,6 +643,35 @@ pub(super) fn render_styled_composer_token(
         px(14.0)
     };
 
+    let side_chat_parts = (kind == InlineTokenKind::Session)
+        .then(|| split_side_chat_mention_label(token.label()))
+        .flatten()
+        .map(|(tag, parent)| (tag.to_string(), parent.map(str::to_string)));
+    let label_element = if let Some((side_tag, parent_title)) = side_chat_parts {
+        h_flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(4.0))
+            .child(div().flex_none().child(side_tag))
+            .when_some(parent_title, |this, parent| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight(400.0))
+                        .text_color(text_color.opacity(0.72))
+                        .child(format!("· {parent}")),
+                )
+            })
+            .into_any_element()
+    } else {
+        div()
+            .min_w_0()
+            .truncate()
+            .child(token.label().clone())
+            .into_any_element()
+    };
+
     div()
         .id("input-token")
         .flex()
@@ -660,7 +703,7 @@ pub(super) fn render_styled_composer_token(
                     cx,
                 )),
         )
-        .child(div().min_w_0().truncate().child(token.label().clone()))
+        .child(label_element)
         .into_any_element()
 }
 
@@ -680,6 +723,7 @@ enum ParsedInlineToken {
 pub(super) struct InlineTokenMarkdownPlugin {
     attachment_kinds: Arc<BTreeMap<String, InlineTokenKind>>,
     bot_avatars: Arc<BTreeMap<String, BotAvatar>>,
+    side_chat_parent_titles: Arc<BTreeMap<String, Option<String>>>,
     known: Arc<Vec<KnownInlineEntity>>,
     locale: ResolvedLocale,
     on_activate: InlineTokenActivate,
@@ -691,6 +735,7 @@ impl InlineTokenMarkdownPlugin {
     pub(super) fn new(
         known: Arc<Vec<KnownInlineEntity>>,
         bot_avatars: Arc<BTreeMap<String, BotAvatar>>,
+        side_chat_parent_titles: Arc<BTreeMap<String, Option<String>>>,
         attachment_kinds: Arc<BTreeMap<String, InlineTokenKind>>,
         locale: ResolvedLocale,
         on_activate: InlineTokenActivate,
@@ -713,9 +758,15 @@ impl InlineTokenMarkdownPlugin {
             bot_id.hash(&mut hasher);
             hash_bot_avatar(avatar, false, &mut hasher);
         }
+        side_chat_parent_titles.len().hash(&mut hasher);
+        for (side_id, parent_title) in side_chat_parent_titles.iter() {
+            side_id.hash(&mut hasher);
+            parent_title.hash(&mut hasher);
+        }
         Self {
             attachment_kinds,
             bot_avatars,
+            side_chat_parent_titles,
             known,
             locale,
             on_activate,
@@ -847,10 +898,57 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             "inline-token:{range_key}:{}:{label}",
             kind.as_str()
         ));
-        let tooltip_label = inline_token_tooltip(kind, &label, self.locale);
+        let side_chat_display = (kind == InlineTokenKind::Session)
+            .then(|| {
+                let known_entry = target
+                    .and_then(session_id_from_target)
+                    .and_then(|sid| self.side_chat_parent_titles.get(sid));
+                let parsed_label = split_side_chat_mention_label(&label);
+                if known_entry.is_none() && parsed_label.is_none() {
+                    return None;
+                }
+                let (side_tag, label_parent) = match parsed_label {
+                    Some((tag, parent)) => (tag.to_string(), parent.map(str::to_string)),
+                    None => (label.trim().to_string(), None),
+                };
+                let full_parent = known_entry
+                    .and_then(|title| title.as_deref())
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_string);
+                let display_parent = label_parent.or_else(|| {
+                    full_parent.as_deref().and_then(|title| {
+                        let short =
+                            truncate_side_chat_parent_title(title, SIDE_CHAT_PARENT_TITLE_MAX_COLS);
+                        (!short.is_empty()).then_some(short)
+                    })
+                });
+                let tooltip_parent = full_parent.or_else(|| display_parent.clone());
+                Some((side_tag, display_parent, tooltip_parent))
+            })
+            .flatten();
+
+        let tooltip_label = if let Some((_, _, ref tooltip_parent)) = side_chat_display {
+            let verb = text_for(self.locale, "Open side chat", "打开侧聊", "開啟側聊");
+            match tooltip_parent {
+                Some(parent) => format!("{verb}: {parent}"),
+                None => verb.to_string(),
+            }
+        } else {
+            inline_token_tooltip(kind, &label, self.locale)
+        };
         let aria_label = tooltip_label.clone();
-        let hover_bg = color.opacity(0.13);
-        let active_bg = color.opacity(0.22);
+        let is_side_chat_pill = side_chat_display.is_some();
+        let hover_bg = if is_side_chat_pill {
+            color.opacity(0.18)
+        } else {
+            color.opacity(0.13)
+        };
+        let active_bg = if is_side_chat_pill {
+            color.opacity(0.26)
+        } else {
+            color.opacity(0.22)
+        };
 
         let locale = self.locale;
         let on_activate = self.on_activate.clone();
@@ -877,9 +975,14 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             .flex_none()
             .items_center()
             .gap(px(3.5))
-            .px(px(3.0))
+            .px(if is_side_chat_pill { px(5.0) } else { px(3.0) })
             .h(px(pill_height))
-            .rounded(px(4.0))
+            .rounded(if is_side_chat_pill { px(5.0) } else { px(4.0) })
+            .when(is_side_chat_pill, |this| {
+                this.bg(color.opacity(0.10))
+                    .border_1()
+                    .border_color(color.opacity(0.26))
+            })
             .text_size(px(font_size))
             .line_height(px(pill_height))
             .font_weight(FontWeight(500.0))
@@ -922,7 +1025,27 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
                         cx,
                     )),
             )
-            .child(div().flex_none().child(label));
+            .child(
+                if let Some((side_tag, display_parent, _)) = side_chat_display {
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().flex_none().child(side_tag))
+                        .when_some(display_parent, |this, parent| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight(400.0))
+                                    .text_color(color.opacity(0.72))
+                                    .child(format!("· {parent}")),
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    div().flex_none().child(label).into_any_element()
+                },
+            );
 
         let element = if menu_copy.is_some() || menu_can_open {
             element

@@ -10274,6 +10274,7 @@ fn the_session_list_draws_the_arrangement_the_desktop_published() {
         vibex_bot_enabled: false,
         repo_hub_enabled: false,
         side_chat_session_ids: Vec::new(),
+        side_chat_parents: std::collections::BTreeMap::new(),
     };
 
     let mut app = app(110, 24);
@@ -11293,6 +11294,7 @@ fn a_delegated_row_under_a_folder_nested_session_hangs_from_its_elbow() {
         vibex_bot_enabled: false,
         repo_hub_enabled: false,
         side_chat_session_ids: Vec::new(),
+        side_chat_parents: std::collections::BTreeMap::new(),
     };
 
     let mut app = app(120, 40);
@@ -11763,6 +11765,7 @@ fn a_folder_rows_action_button_offers_what_a_folder_can_do() {
         vibex_bot_enabled: false,
         repo_hub_enabled: false,
         side_chat_session_ids: Vec::new(),
+        side_chat_parents: std::collections::BTreeMap::new(),
     };
     assert!(app.apply_sidebar_organization(&snapshot));
     let folder = app

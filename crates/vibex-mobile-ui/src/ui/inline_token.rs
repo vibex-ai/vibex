@@ -841,20 +841,59 @@ pub fn render_custom_inline_token(
             .into_element()
     };
 
-    let pill = button()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .px(px(3.0))
-        .rounded(px(4.0))
-        .accessibility_label(label.clone())
-        .active(move |style| style.bg(resolved_token_color(kind, bot_primary_rgb).opacity(0.16)))
-        .child(leading_icon)
-        .child(
-            text(label)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || resolved_token_color(kind, bot_primary_rgb)),
-        );
+    let side_chat_parts = (kind == InlineTokenKind::Session)
+        .then(|| vibex_ui::inline_token::split_side_chat_mention_label(&label))
+        .flatten()
+        .map(|(tag, parent)| (tag.to_string(), parent.map(str::to_string)));
+
+    let pill = if let Some((side_tag, parent_title)) = side_chat_parts {
+        let pill = button()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(5.0))
+            .bg(move || resolved_token_color(kind, bot_primary_rgb).opacity(0.11))
+            .border_1()
+            .border_color(move || resolved_token_color(kind, bot_primary_rgb).opacity(0.28))
+            .accessibility_label(label.clone())
+            .active(move |style| {
+                style.bg(resolved_token_color(kind, bot_primary_rgb).opacity(0.20))
+            })
+            .child(leading_icon)
+            .child(
+                text(side_tag)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || resolved_token_color(kind, bot_primary_rgb)),
+            );
+        if let Some(parent_title) = parent_title {
+            pill.child(
+                text(format!("· {parent_title}"))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(move || resolved_token_color(kind, bot_primary_rgb).opacity(0.72)),
+            )
+        } else {
+            pill
+        }
+    } else {
+        button()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(3.0))
+            .rounded(px(4.0))
+            .accessibility_label(label.clone())
+            .active(move |style| {
+                style.bg(resolved_token_color(kind, bot_primary_rgb).opacity(0.16))
+            })
+            .child(leading_icon)
+            .child(
+                text(label)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || resolved_token_color(kind, bot_primary_rgb)),
+            )
+    };
 
     if let Some(on_activate) = on_activate {
         pill.on_press(move || on_activate(activate_token.clone()))

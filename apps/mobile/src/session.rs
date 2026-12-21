@@ -526,6 +526,9 @@ pub struct SessionService {
     sidebar_session_filters: Signal<SidebarSessionFilters>,
     sidebar_session_sort: Signal<SidebarSessionSortMode>,
     sidebar_view: Signal<SidebarOrganizationView>,
+    /// Side-chat `side_chat_id -> parent_session_id` links discovered from `@`
+    /// mention queries before or alongside sidebar organization snapshots.
+    discovered_side_chat_parents: Rc<RefCell<BTreeMap<String, String>>>,
     sidebar_detailed: Signal<bool>,
     sidebar_mode_pending: Rc<Cell<Option<bool>>>,
     sidebar_mode_request: Rc<Cell<u64>>,
@@ -1081,6 +1084,7 @@ impl SessionService {
             mentions_in_flight: Rc::new(RefCell::new(None)),
             mentions_generation: Rc::new(Cell::new(0)),
             mentions_catalog: Rc::new(RefCell::new(Vec::new())),
+            discovered_side_chat_parents: Rc::new(RefCell::new(BTreeMap::new())),
             skills: signal(Vec::new()),
             skills_status: signal(PaletteStatus::Idle),
             skills_scope: Rc::new(RefCell::new(None)),
@@ -3614,8 +3618,25 @@ impl SessionService {
     }
 
     fn is_side_chat_session(&self, session_id: &str) -> bool {
+        self.sidebar_view.with_untracked(|view| {
+            view.side_chat_session_ids.contains(session_id)
+                || view.side_chat_parents.contains_key(session_id)
+        }) || self
+            .discovered_side_chat_parents
+            .borrow()
+            .contains_key(session_id)
+    }
+
+    fn side_chat_parent_session_id(&self, session_id: &str) -> Option<String> {
         self.sidebar_view
-            .with_untracked(|view| view.side_chat_session_ids.contains(session_id))
+            .with_untracked(|view| view.side_chat_parents.get(session_id).cloned())
+            .or_else(|| {
+                self.discovered_side_chat_parents
+                    .borrow()
+                    .get(session_id)
+                    .cloned()
+            })
+            .filter(|parent| parent != session_id && !self.is_side_chat_session(parent))
     }
 
     /// Presents a notification and keeps its session for a later tap.
@@ -4325,6 +4346,18 @@ impl SessionService {
             ));
             return;
         };
+        // Side-chat sessions belong to their parent main chat and must never
+        // open as a standalone conversation on mobile (where there is no side-
+        // chat drawer). Route to the parent main session when known; otherwise
+        // stay on the current conversation.
+        if self.is_side_chat_session(session_id.as_str()) {
+            if let Some(parent_id) = self.side_chat_parent_session_id(session_id.as_str())
+                && self.active.get_untracked().as_deref() != Some(parent_id.as_str())
+            {
+                self.open_session_marking(&parent_id, fetch_from_backend, mark_read);
+            }
+            return;
+        }
         if mark_read {
             self.mark_read(id);
         }
@@ -9721,6 +9754,29 @@ impl SessionService {
                     discovery
                         .session_entries
                         .retain(|entry| !is_bot_session_entry(entry));
+                    {
+                        let mut parents = service.discovered_side_chat_parents.borrow_mut();
+                        for entry in &discovery.session_entries {
+                            let side_id = entry
+                                .metadata
+                                .iter()
+                                .find(|m| m.key == COMPOSER_SESSION_REFERENCE_KEY)
+                                .and_then(|m| VibexUseRef::parse(&m.value))
+                                .and_then(|r| r.session_id())
+                                .map(|id| id.as_str().to_string());
+                            let parent_id = entry
+                                .metadata
+                                .iter()
+                                .find(|m| m.key == COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY)
+                                .map(|m| m.value.trim().to_string())
+                                .filter(|id| !id.is_empty());
+                            if let (Some(side_id), Some(parent_id)) = (side_id, parent_id)
+                                && side_id != parent_id
+                            {
+                                parents.insert(side_id, parent_id);
+                            }
+                        }
+                    }
                     service.remember_entries(&discovery);
                     let entries = command_entries(discovery);
                     *service.mentions_scope.borrow_mut() = Some((scope, trimmed));
@@ -10334,14 +10390,38 @@ impl SessionService {
             .collect::<BTreeMap<_, _>>();
         let filing_choices = filing_choices_from_organization(&view.organization);
         let side_chat_ids = view.side_chat_session_ids.clone();
+        let side_chat_parents = view.side_chat_parents.clone();
         self.sidebar_view.set(view);
-        if !side_chat_ids.is_empty() {
+        if !side_chat_ids.is_empty() || !side_chat_parents.is_empty() {
             self.sessions.update(|sessions| {
-                sessions.retain(|session| !side_chat_ids.contains(&session.id));
+                sessions.retain(|session| {
+                    !side_chat_ids.contains(&session.id)
+                        && !side_chat_parents.contains_key(&session.id)
+                });
             });
             self.session_records.update(|sessions| {
-                sessions.retain(|session| !side_chat_ids.contains(session.id.as_str()));
+                sessions.retain(|session| {
+                    !side_chat_ids.contains(session.id.as_str())
+                        && !side_chat_parents.contains_key(session.id.as_str())
+                });
             });
+            if let Some(active) = self.active.get_untracked()
+                && (side_chat_ids.contains(&active) || side_chat_parents.contains_key(&active))
+            {
+                if let Some(parent_id) = side_chat_parents
+                    .get(&active)
+                    .filter(|parent| {
+                        parent.as_str() != active.as_str()
+                            && !side_chat_ids.contains(parent.as_str())
+                            && !side_chat_parents.contains_key(parent.as_str())
+                    })
+                    .cloned()
+                {
+                    self.open_session_marking(&parent_id, true, false);
+                } else {
+                    self.active.set(None);
+                }
+            }
         }
         self.new_filing_choices.set(filing_choices);
         self.pinned.set(snapshot.pinned_session_ids.clone());
@@ -17051,6 +17131,8 @@ fn change_letter(kind: GitChangeKind) -> &'static str {
 const COMPOSER_AGENT_REFERENCE_KEY: &str = "vibexUseAgentReference";
 const COMPOSER_SELECTION_REFERENCE_KEY: &str = "vibexUseSelectionReference";
 const COMPOSER_SESSION_REFERENCE_KEY: &str = "vibexUseSessionReference";
+const COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY: &str = "vibexUseSideChatParentSessionId";
+const COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY: &str = "vibexUseSideChatParentTitle";
 const COMPOSER_DELEGATE_NOW_KEY: &str = "vibexUseDelegateNow";
 
 fn mention_for_entry(entry: &AgentCommandEntry) -> Option<VibexUseMention> {
@@ -17145,13 +17227,27 @@ fn command_entries(discovery: vibex_core::AgentCommandDiscovery) -> Vec<CommandE
             continue;
         }
         if seen.insert(entry.id.clone()) {
+            let side_chat_parent_title = entry
+                .metadata
+                .iter()
+                .find(|metadata| metadata.key == COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY)
+                .map(|metadata| metadata.value.trim())
+                .filter(|value| !value.is_empty());
+            let base_description = entry
+                .description
+                .or(entry.reference_path)
+                .unwrap_or_default();
+            let description = match side_chat_parent_title {
+                Some(parent_title) if !base_description.trim().is_empty() => {
+                    format!("{parent_title} · {}", base_description.trim())
+                }
+                Some(parent_title) => parent_title.to_string(),
+                None => base_description,
+            };
             entries.push(CommandEntry {
                 id: entry.id,
                 label: entry.label,
-                description: entry
-                    .description
-                    .or(entry.reference_path)
-                    .unwrap_or_default(),
+                description,
                 insertion: entry.insertion_text,
             });
         }
@@ -22943,6 +23039,59 @@ mod terminal_lifecycle_tests {
         assert_eq!(entries[0].label, "@lib.rs");
         assert_eq!(entries[0].description, "crates/vibex-mobile-ui/src/lib.rs");
         assert_eq!(entries[0].insertion, "@crates/vibex-mobile-ui/src/lib.rs ");
+    }
+
+    #[test]
+    fn command_entries_enrich_side_chat_description_with_parent_title() {
+        let side_chat = vibex_core::AgentCommandEntry {
+            id: "reference:session:session_side_1".into(),
+            trigger: vibex_core::AgentCommandTrigger::Mention,
+            source_kind: vibex_core::AgentCommandSourceKind::Reference,
+            label: "@侧聊 · 修复打开侧聊时…".into(),
+            description: Some("antigravity".into()),
+            insertion_text: "@侧聊 · 修复打开侧聊时… ".into(),
+            command_name: None,
+            provider_kind: Some(vibex_core::ProviderKind::Acp),
+            prompt_id: None,
+            skill_id: None,
+            reference_path: None,
+            selection_behavior: vibex_core::AgentCommandSelectionBehavior::Insert,
+            execution_behavior: vibex_core::AgentCommandExecutionBehavior::None,
+            destructive: false,
+            metadata: vec![
+                vibex_core::ProviderBindingMetadata {
+                    key: super::COMPOSER_SESSION_REFERENCE_KEY.into(),
+                    value: "vibex://session/session_side_1".into(),
+                },
+                vibex_core::ProviderBindingMetadata {
+                    key: super::COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY.into(),
+                    value: "session_parent_1".into(),
+                },
+                vibex_core::ProviderBindingMetadata {
+                    key: super::COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY.into(),
+                    value: "修复打开侧聊时轮次预览条抽搐问题".into(),
+                },
+            ],
+        };
+        let discovery = vibex_core::AgentCommandDiscovery {
+            response: vibex_core::AgentCommandDiscoverResponse {
+                entries: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+            slash_commands: false,
+            skills: false,
+            quick_phrases: Vec::new(),
+            delegation_entries: Vec::new(),
+            session_entries: vec![side_chat],
+        };
+
+        let entries = super::command_entries(discovery);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "@侧聊 · 修复打开侧聊时…");
+        assert_eq!(
+            entries[0].description,
+            "修复打开侧聊时轮次预览条抽搐问题 · antigravity"
+        );
     }
 
     #[test]

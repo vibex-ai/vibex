@@ -2703,6 +2703,54 @@ fn split_mention_suggestions(
 /// truncates, the preview takes the rest and truncates when even the wrapped
 /// lines are not enough, and the source badge keeps its own width. The
 /// Config Center holds the unabridged text.
+/// Extracts `(side_chat_tag, optional_parent_title)` when a composer `@`
+/// session suggestion entry represents a side chat.
+fn composer_suggestion_side_chat_display(entry: &AgentCommandEntry) -> Option<(String, Option<String>)> {
+    if !composer_suggestion_is_session(entry) || composer_suggestion_is_agent(entry) {
+        return None;
+    }
+    let display_label = entry.label.trim_start_matches(['/', '$', '@']).trim();
+    let has_parent_meta = entry
+        .metadata
+        .iter()
+        .any(|m| m.key == vibex_desktop_runtime::COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY);
+    let parsed_label = vibex_ui::inline_token::split_side_chat_mention_label(display_label);
+    if !has_parent_meta && parsed_label.is_none() {
+        return None;
+    }
+    let meta_parent_title = entry
+        .metadata
+        .iter()
+        .find(|m| m.key == vibex_desktop_runtime::COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY)
+        .map(|m| m.value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let (side_tag, label_parent) = match parsed_label {
+        Some((tag, parent)) => (tag.to_string(), parent.map(str::to_string)),
+        None => (
+            if display_label.is_empty() {
+                "Side Chat".to_string()
+            } else {
+                display_label.to_string()
+            },
+            None,
+        ),
+    };
+    Some((side_tag, meta_parent_title.or(label_parent)))
+}
+
+fn composer_suggestion_side_chat_accent(theme: &Theme) -> Hsla {
+    let syntax = &theme.highlight_theme.style.syntax;
+    syntax
+        .type_
+        .and_then(|entry| gpui::HighlightStyle::from(entry).color)
+        .or_else(|| {
+            syntax
+                .constructor
+                .and_then(|entry| gpui::HighlightStyle::from(entry).color)
+        })
+        .unwrap_or(theme.magenta)
+}
+
 fn composer_suggestion_row(
     target: ComposerTarget,
     entry: &AgentCommandEntry,
@@ -2713,6 +2761,9 @@ fn composer_suggestion_row(
     theme: &Theme,
 ) -> Stateful<Div> {
     let agent_row = agent_identity.is_some();
+    let side_chat_display = (!agent_row)
+        .then(|| composer_suggestion_side_chat_display(entry))
+        .flatten();
     let display_label = entry.label.trim_start_matches(['/', '$', '@']).to_string();
     let description = if agent_row {
         None
@@ -2727,26 +2778,89 @@ fn composer_suggestion_row(
     // and would go stale the moment they tune the chip.
     let source_label = if agent_row {
         "Agent".to_string()
+    } else if side_chat_display.is_some() {
+        description.clone().unwrap_or_else(|| "Side Chat".to_string())
     } else {
         command_source_label(entry.source_kind).to_string()
     };
-    let aria_label = description
-        .as_ref()
-        .map(|description| format!("{display_label}, {description}"))
-        .unwrap_or_else(|| display_label.clone());
+    let aria_label = if let Some((ref side_tag, ref parent_title)) = side_chat_display {
+        match (parent_title, description.as_ref()) {
+            (Some(parent), Some(desc)) => format!("{side_tag} · {parent}, {desc}"),
+            (Some(parent), None) => format!("{side_tag} · {parent}"),
+            (None, Some(desc)) => format!("{side_tag}, {desc}"),
+            (None, None) => side_tag.clone(),
+        }
+    } else {
+        description
+            .as_ref()
+            .map(|description| format!("{display_label}, {description}"))
+            .unwrap_or_else(|| display_label.clone())
+    };
+    let side_chat_accent = composer_suggestion_side_chat_accent(theme);
+    let is_side_chat_row = side_chat_display.is_some();
 
-    let name = div()
-        // The debug selector is a flat key because `debug_bounds` takes a
-        // `&'static str`; the tests that read it render a single row.
-        .debug_selector(|| "composer-suggestion-name".to_string())
-        .min_w_0()
-        .max_w(relative(COMPOSER_SUGGESTION_NAME_WIDTH_FRACTION))
-        .truncate()
-        .text_sm()
-        .font_medium()
-        .child(display_label);
+    let name = if let Some((side_tag, parent_title)) = side_chat_display {
+        let badge_bg = if selected {
+            theme.accent_foreground.opacity(0.18)
+        } else {
+            side_chat_accent.opacity(0.15)
+        };
+        let badge_fg = if selected {
+            theme.accent_foreground
+        } else {
+            side_chat_accent
+        };
+        let parent_fg = if selected {
+            theme.accent_foreground.opacity(0.92)
+        } else {
+            theme.popover_foreground.opacity(0.88)
+        };
+        h_flex()
+            .debug_selector(|| "composer-suggestion-name".to_string())
+            .min_w_0()
+            .flex_1()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .debug_selector(|| "composer-suggestion-side-chat-badge".to_string())
+                    .flex_none()
+                    .px(px(5.5))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(badge_bg)
+                    .text_xs()
+                    .font_medium()
+                    .text_color(badge_fg)
+                    .child(side_tag),
+            )
+            .when_some(parent_title, |this, parent| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_sm()
+                        .text_color(parent_fg)
+                        .child(parent),
+                )
+            })
+            .into_any_element()
+    } else {
+        div()
+            // The debug selector is a flat key because `debug_bounds` takes a
+            // `&'static str`; the tests that read it render a single row.
+            .debug_selector(|| "composer-suggestion-name".to_string())
+            .min_w_0()
+            .max_w(relative(COMPOSER_SUGGESTION_NAME_WIDTH_FRACTION))
+            .truncate()
+            .text_sm()
+            .font_medium()
+            .child(display_label)
+            .into_any_element()
+    };
 
-    let description = description.map(|description| {
+    let description = (!is_side_chat_row).then_some(description).flatten().map(|description| {
         div()
             .debug_selector(|| "composer-suggestion-description".to_string())
             .min_w_0()
@@ -2791,6 +2905,28 @@ fn composer_suggestion_row(
                 .items_center()
                 .justify_center()
                 .child(runtime_agent_icon_sized(identity, px(18.0))),
+            None if is_side_chat_row => div()
+                .size(px(22.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .bg(if selected {
+                    theme.accent_foreground.opacity(0.16)
+                } else {
+                    side_chat_accent.opacity(0.14)
+                })
+                .child(
+                    Icon::default()
+                        .path("icons/vibex/message-square.svg")
+                        .size(px(13.5))
+                        .text_color(if selected {
+                            theme.accent_foreground
+                        } else {
+                            side_chat_accent
+                        }),
+                ),
             None => div()
                 .size(px(22.0))
                 .flex_none()
@@ -16520,6 +16656,10 @@ pub struct VibexWorkbench {
     /// Side-chat sessions keyed by their own session id (hidden from the main
     /// project sidebar list, addressable like delegated sessions).
     side_chat_sessions_by_id: BTreeMap<String, AgentSession>,
+    /// Side-chat `side_chat_id -> (parent_session_id, Option<parent_title>)`
+    /// links discovered via `@` mention discovery for sessions not yet recorded
+    /// in local UI state.
+    discovered_side_chat_parents: BTreeMap<String, (String, Option<String>)>,
     /// Retained render boundaries for open Side Chat tabs in [`CodeWorkbench`].
     side_chat_pane_views: BTreeMap<String, Entity<SideChatPaneView>>,
     /// Floating selection toolbar controller (Copy / Quote / Translate / Side Chat).
@@ -18886,6 +19026,7 @@ impl VibexWorkbench {
             turn_preview_rail_views: BTreeMap::new(),
             child_agent_rail_view: None,
             side_chat_sessions_by_id: BTreeMap::new(),
+            discovered_side_chat_parents: BTreeMap::new(),
             side_chat_pane_views: BTreeMap::new(),
             selection_menu: crate::selection_menu::SelectionMenuController::default(),
             selection_menu_settle_task: None,
@@ -20797,6 +20938,7 @@ impl VibexWorkbench {
             manual_queue_session_ids: self.composer_queue_manual_session_ids.clone(),
             scheduled_sends: self.published_scheduled_sends(),
             side_chat_session_ids: self.known_side_chat_session_ids(),
+            side_chat_parents: self.known_side_chat_parents(),
         };
         // Keep the remote order complete even when a newly-created Worktree has
         // not been written to the persisted preference list yet. This lets a
@@ -31710,6 +31852,7 @@ impl VibexWorkbench {
         self.sessions.clear();
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
+        self.discovered_side_chat_parents.clear();
         self.side_chat_pane_views.clear();
         self.secondary_session_companions.clear();
         self.composer_runtime_menu_open = false;
@@ -55860,6 +56003,9 @@ impl VibexWorkbench {
                         composer_suggestion_session_id(entry)
                             .is_none_or(|session_id| !this.is_bot_session(&session_id))
                     });
+                    for entry in &session_entries {
+                        this.remember_side_chat_parent_from_entry(entry);
+                    }
                     this.delegation_suggestions = delegation_entries;
                     this.session_suggestions = session_entries;
                     // Keep the selected row where it was across a query update;
@@ -56453,6 +56599,7 @@ impl VibexWorkbench {
             self.start_immediate_delegation(agent_id, selection_ref, window, cx);
             return;
         }
+        self.remember_side_chat_parent_from_entry(&entry);
         input.update(cx, |input, cx| {
             replace_composer_trigger(input, &entry, range, window, cx);
             input.focus(window, cx);
@@ -60415,9 +60562,14 @@ impl VibexWorkbench {
         {
             let title = session.title.trim();
             if !title.is_empty() {
+                let parent_title = self.side_chat_parent_title(side_id);
+                let display_name = vibex_ui::inline_token::format_side_chat_mention_label(
+                    title,
+                    parent_title.as_deref(),
+                );
                 entities.push(vibex_ui::inline_token::KnownInlineEntity {
                     kind: vibex_ui::inline_token::InlineTokenKind::Session,
-                    name: title.to_string(),
+                    name: display_name,
                     target: format!("vibex://session/{}", session.id.as_str()),
                     agent_identity: None,
                 });
@@ -60431,10 +60583,31 @@ impl VibexWorkbench {
             if title.is_empty() {
                 continue;
             }
+            let parent_title = self.side_chat_parent_title(id);
+            let display_name = vibex_ui::inline_token::format_side_chat_mention_label(
+                title,
+                parent_title.as_deref(),
+            );
             entities.push(vibex_ui::inline_token::KnownInlineEntity {
                 kind: vibex_ui::inline_token::InlineTokenKind::Session,
-                name: title.to_string(),
+                name: display_name,
                 target: format!("vibex://session/{}", session.id.as_str()),
+                agent_identity: None,
+            });
+        }
+        for side_id in self.discovered_side_chat_parents.keys() {
+            if self.side_chat_sessions_by_id.contains_key(side_id) {
+                continue;
+            }
+            let parent_title = self.side_chat_parent_title(side_id);
+            let display_name = vibex_ui::inline_token::format_side_chat_mention_label(
+                locale::text("Side Chat", "侧聊", "側聊"),
+                parent_title.as_deref(),
+            );
+            entities.push(vibex_ui::inline_token::KnownInlineEntity {
+                kind: vibex_ui::inline_token::InlineTokenKind::Session,
+                name: display_name,
+                target: format!("vibex://session/{side_id}"),
                 agent_identity: None,
             });
         }
@@ -60457,6 +60630,7 @@ impl VibexWorkbench {
     ) -> inline_tokens::InlineTokenMarkdownPlugin {
         let known = Arc::new(self.known_inline_entities());
         let bot_avatars = self.bot_inline_avatars();
+        let side_chat_parent_titles = self.side_chat_parent_titles_map();
         let locale = self.resolved_locale();
         let on_activate: inline_tokens::InlineTokenActivate = Arc::new(move |token, window, cx| {
             let _ = entity.update(cx, |this, cx| {
@@ -60466,6 +60640,7 @@ impl VibexWorkbench {
         inline_tokens::InlineTokenMarkdownPlugin::new(
             known,
             bot_avatars,
+            side_chat_parent_titles,
             attachment_kinds,
             locale,
             on_activate,
@@ -60581,7 +60756,8 @@ impl VibexWorkbench {
                                     .map(|session| session.title.trim())
                                     .unwrap_or("侧聊");
                                 let matches_side_chat = side_title == name
-                                    || matches!(name, "Side Chat" | "侧聊" | "側聊");
+                                    || vibex_ui::inline_token::split_side_chat_mention_label(name)
+                                        .is_some();
                                 matches_side_chat
                                     .then(|| VibexSessionId::parse(side_id).ok())
                                     .flatten()
@@ -60590,10 +60766,9 @@ impl VibexWorkbench {
                 if let Some(session_id) = session_id
                     && !self.is_bot_session(&session_id)
                 {
-                    let label_is_side_chat = matches!(
-                        token.label.trim_start_matches('@').trim(),
-                        "Side Chat" | "侧聊" | "側聊"
-                    );
+                    let label_is_side_chat =
+                        vibex_ui::inline_token::split_side_chat_mention_label(&token.label)
+                            .is_some();
                     let unknown_outside_sidebar = self.sessions.iter().all(|s| s.id != session_id)
                         && !self.delegated_sessions.contains_key(session_id.as_str());
                     if self.is_side_chat_session_id(session_id.as_str())
@@ -62011,7 +62186,21 @@ impl VibexWorkbench {
             && mention.kind == vibex_core::VibexUseMentionKind::Session
             && let Some(session_id) = mention.reference.session_id()
         {
-            self.select_session(session_id, cx);
+            let label_is_side_chat = mention
+                .label
+                .as_deref()
+                .is_some_and(|label| {
+                    vibex_ui::inline_token::split_side_chat_mention_label(label).is_some()
+                });
+            let unknown_outside_sidebar = self.sessions.iter().all(|s| s.id != session_id)
+                && !self.delegated_sessions.contains_key(session_id.as_str());
+            if self.is_side_chat_session_id(session_id.as_str())
+                || (label_is_side_chat && unknown_outside_sidebar)
+            {
+                self.open_existing_side_chat_from_reference(session_id, cx);
+            } else {
+                self.select_session(session_id, cx);
+            }
             return;
         }
         let known = self.known_inline_entities();

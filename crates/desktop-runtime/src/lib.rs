@@ -146,7 +146,8 @@ pub use catalog::{
 };
 pub use composer::{
     COMPOSER_AGENT_REFERENCE_KEY, COMPOSER_DELEGATE_NOW_KEY, COMPOSER_SELECTION_REFERENCE_KEY,
-    COMPOSER_SESSION_REFERENCE_KEY, ComposerCommandSource, discover_composer_commands,
+    COMPOSER_SESSION_REFERENCE_KEY, COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY,
+    COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY, ComposerCommandSource, discover_composer_commands,
 };
 pub use composer_drafts::ComposerDraftsBridge;
 pub use compute::{

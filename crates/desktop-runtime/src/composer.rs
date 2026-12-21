@@ -142,6 +142,12 @@ pub const COMPOSER_AGENT_REFERENCE_KEY: &str = "vibexUseAgentReference";
 pub const COMPOSER_SELECTION_REFERENCE_KEY: &str = "vibexUseSelectionReference";
 /// Metadata key carrying the stable session reference of an `@session` entry.
 pub const COMPOSER_SESSION_REFERENCE_KEY: &str = "vibexUseSessionReference";
+/// Metadata key carrying the parent main session id when an `@session` entry is
+/// a side chat.
+pub const COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY: &str = "vibexUseSideChatParentSessionId";
+/// Metadata key carrying the full parent main session title when an `@session`
+/// entry is a side chat.
+pub const COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY: &str = "vibexUseSideChatParentTitle";
 /// Metadata key marking a legacy direct-action entry.
 ///
 /// Current authorities emit one `@Agent` reference per configuration and let
@@ -320,22 +326,84 @@ fn session_reference_commands(
     Ok(vibex_use
         .referenceable_session_summaries(&query, limit)?
         .iter()
-        .map(|(id, title, agent_id)| session_reference_entry(id, title, agent_id))
+        .map(session_reference_entry)
         .collect())
 }
 
+const SIDE_CHAT_PARENT_TITLE_MAX_COLS: usize = 14;
+
+fn truncate_side_chat_parent_title(title: &str, max_display_cols: usize) -> String {
+    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || max_display_cols == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for ch in collapsed.chars() {
+        let width = if ch.is_ascii() { 1 } else { 2 };
+        if cols + width > max_display_cols {
+            let trimmed = out.trim_end();
+            return format!("{trimmed}…");
+        }
+        out.push(ch);
+        cols += width;
+    }
+    out
+}
+
 fn session_reference_entry(
-    session_id: &vibex_core::VibexSessionId,
-    title: &str,
-    agent_id: &AgentId,
+    summary: &crate::vibex_use::ReferenceableSessionSummary,
 ) -> AgentCommandEntry {
+    let display_title = if summary.side_chat_parent_session_id.is_some() {
+        let base = summary.title.trim();
+        let base = if base.is_empty() { "Side Chat" } else { base };
+        if let Some(parent_title) = summary
+            .side_chat_parent_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let short_parent =
+                truncate_side_chat_parent_title(parent_title, SIDE_CHAT_PARENT_TITLE_MAX_COLS);
+            if short_parent.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base} · {short_parent}")
+            }
+        } else {
+            base.to_string()
+        }
+    } else {
+        summary.title.clone()
+    };
+    let mut metadata = vec![ProviderBindingMetadata {
+        key: COMPOSER_SESSION_REFERENCE_KEY.to_string(),
+        value: VibexUseRef::session(&summary.session_id).as_uri(),
+    }];
+    if let Some(parent_id) = summary.side_chat_parent_session_id.as_ref() {
+        metadata.push(ProviderBindingMetadata {
+            key: COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY.to_string(),
+            value: parent_id.as_str().to_string(),
+        });
+        if let Some(parent_title) = summary
+            .side_chat_parent_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            metadata.push(ProviderBindingMetadata {
+                key: COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY.to_string(),
+                value: parent_title.to_string(),
+            });
+        }
+    }
     AgentCommandEntry {
-        id: format!("reference:session:{}", session_id.as_str()),
+        id: format!("reference:session:{}", summary.session_id.as_str()),
         trigger: AgentCommandTrigger::Mention,
         source_kind: AgentCommandSourceKind::Reference,
-        label: format!("@{title}"),
-        description: Some(agent_id.to_string()),
-        insertion_text: format!("@{title} "),
+        label: format!("@{display_title}"),
+        description: Some(summary.agent_id.to_string()),
+        insertion_text: format!("@{display_title} "),
         command_name: None,
         provider_kind: Some(ProviderKind::Acp),
         prompt_id: None,
@@ -344,10 +412,7 @@ fn session_reference_entry(
         selection_behavior: AgentCommandSelectionBehavior::Insert,
         execution_behavior: AgentCommandExecutionBehavior::None,
         destructive: false,
-        metadata: vec![ProviderBindingMetadata {
-            key: COMPOSER_SESSION_REFERENCE_KEY.to_string(),
-            value: VibexUseRef::session(session_id).as_uri(),
-        }],
+        metadata,
     }
 }
 
@@ -1138,7 +1203,14 @@ mod tests {
     fn a_conversation_is_an_insert_only_reference_without_an_agent_target() {
         let agent_id = AgentId::parse("codex").unwrap();
         let session_id = VibexSessionId::new();
-        let entry = session_reference_entry(&session_id, "Fix the flaky test", &agent_id);
+        let summary = crate::vibex_use::ReferenceableSessionSummary {
+            session_id: session_id.clone(),
+            title: "Fix the flaky test".to_string(),
+            agent_id: agent_id.clone(),
+            side_chat_parent_session_id: None,
+            side_chat_parent_title: None,
+        };
+        let entry = session_reference_entry(&summary);
 
         // The conversation tab points at a session to read. It must carry no
         // Agent or selection reference: those two are what turn a row into a
@@ -1170,6 +1242,26 @@ mod tests {
             reference,
             Some(format!("vibex://session/{}", session_id.as_str()).as_str())
         );
+
+        let parent_id = VibexSessionId::new();
+        let side_id = VibexSessionId::new();
+        let side_summary = crate::vibex_use::ReferenceableSessionSummary {
+            session_id: side_id.clone(),
+            title: "侧聊".to_string(),
+            agent_id,
+            side_chat_parent_session_id: Some(parent_id.clone()),
+            side_chat_parent_title: Some("修复打开侧聊时轮次预览条抽搐问题".to_string()),
+        };
+        let side_entry = session_reference_entry(&side_summary);
+        assert_eq!(side_entry.label, "@侧聊 · 修复打开侧聊时…");
+        assert_eq!(side_entry.insertion_text, "@侧聊 · 修复打开侧聊时… ");
+        assert!(side_entry.metadata.iter().any(|m| {
+            m.key == COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY && m.value == parent_id.as_str()
+        }));
+        assert!(side_entry.metadata.iter().any(|m| {
+            m.key == COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY
+                && m.value == "修复打开侧聊时轮次预览条抽搐问题"
+        }));
     }
 
     #[test]

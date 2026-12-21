@@ -6263,6 +6263,13 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// mirrors and compact clients against stale caches or older hosts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_chat_session_ids: Vec<String>,
+    /// Mapping from side-chat session id to its parent main session id.
+    ///
+    /// Allows compact clients and mirrors to resolve a side-chat reference back
+    /// to its parent main conversation instead of mounting the side chat as a
+    /// standalone session.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub side_chat_parents: std::collections::BTreeMap<String, String>,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.

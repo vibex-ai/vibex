@@ -1704,7 +1704,7 @@ fn referenceable_sessions_and_summaries_exclude_bot_sessions_and_bot_home_worksp
         .referenceable_session_summaries("", 20)
         .unwrap()
         .into_iter()
-        .map(|(id, _, _)| id)
+        .map(|summary| summary.session_id)
         .collect();
     assert_eq!(summaries, expected);
 
@@ -1734,6 +1734,42 @@ fn referenceable_sessions_and_summaries_exclude_bot_sessions_and_bot_home_worksp
             "bot session should not match referenceable_session_summaries for query {query:?}"
         );
     }
+}
+
+#[test]
+fn referenceable_session_summaries_include_side_chat_parent_metadata_and_parent_title_search() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("修复打开侧聊时轮次预览条抽搐问题");
+    let side_chat = fixture.session("侧聊");
+    let conn = fixture.service.open().unwrap();
+    vibex_db::SessionSideChatRepository::link(&conn, &side_chat.id, &parent.id).unwrap();
+
+    let all = fixture
+        .service
+        .referenceable_session_summaries("", 20)
+        .unwrap();
+    let side_summary = all
+        .iter()
+        .find(|summary| summary.session_id == side_chat.id)
+        .expect("side chat should remain referenceable in @ suggestions");
+    assert_eq!(
+        side_summary.side_chat_parent_session_id.as_ref(),
+        Some(&parent.id)
+    );
+    assert_eq!(
+        side_summary.side_chat_parent_title.as_deref(),
+        Some("修复打开侧聊时轮次预览条抽搐问题")
+    );
+
+    // Querying by the parent main session's title also surfaces its side chat.
+    let by_parent = fixture
+        .service
+        .referenceable_session_summaries("轮次预览条", 20)
+        .unwrap();
+    assert!(
+        by_parent.iter().any(|s| s.session_id == side_chat.id),
+        "searching by parent title should match its linked side chat"
+    );
 }
 
 #[tokio::test]

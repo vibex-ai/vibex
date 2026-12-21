@@ -1462,6 +1462,77 @@ fn strip_line_col_suffix(source: &str) -> &str {
     }
 }
 
+/// Default visual column budget for a side-chat mention's parent session title.
+///
+/// Counts CJK / wide characters as 2 columns and ASCII as 1 column (7 CJK chars
+/// or 14 ASCII chars before `…`) so the `"Side Chat"` / `"侧聊"` tag remains
+/// prominent and never gets crowded out by a long main-session title.
+pub const SIDE_CHAT_PARENT_TITLE_MAX_COLS: usize = 14;
+
+/// Whether `title` is a canonical localized Side Chat title (`Side Chat` / `侧聊` / `側聊`).
+pub fn is_side_chat_base_title(title: &str) -> bool {
+    matches!(title.trim(), "Side Chat" | "侧聊" | "側聊")
+}
+
+/// Truncates a parent session title to at most `max_display_cols` display
+/// columns (CJK / wide characters = 2, ASCII = 1), collapsing whitespace and
+/// appending `…` only when truncated.
+pub fn truncate_side_chat_parent_title(title: &str, max_display_cols: usize) -> String {
+    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || max_display_cols == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for ch in collapsed.chars() {
+        let width = if ch.is_ascii() { 1 } else { 2 };
+        if cols + width > max_display_cols {
+            let trimmed = out.trim_end();
+            return format!("{trimmed}…");
+        }
+        out.push(ch);
+        cols += width;
+    }
+    out
+}
+
+/// Formats a side-chat reference label (without leading `@`) combining the side
+/// chat title with a compact parent main-chat title, e.g. `侧聊 · 主会话标题…`.
+pub fn format_side_chat_mention_label(side_chat_title: &str, parent_title: Option<&str>) -> String {
+    let base = side_chat_title.trim().trim_start_matches('@').trim();
+    let base = if base.is_empty() { "Side Chat" } else { base };
+    let Some(parent) = parent_title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return base.to_string();
+    };
+    let short_parent = truncate_side_chat_parent_title(parent, SIDE_CHAT_PARENT_TITLE_MAX_COLS);
+    if short_parent.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} · {short_parent}")
+    }
+}
+
+/// Splits a side-chat mention label (with or without leading `@`) into
+/// `(side_chat_tag, optional_parent_title)` when the label begins with a
+/// canonical Side Chat title (`Side Chat` / `侧聊` / `側聊`).
+pub fn split_side_chat_mention_label(label: &str) -> Option<(&str, Option<&str>)> {
+    let trimmed = label.trim().trim_start_matches('@').trim();
+    if is_side_chat_base_title(trimmed) {
+        return Some((trimmed, None));
+    }
+    let (prefix, suffix) = trimmed.split_once(" · ")?;
+    let prefix = prefix.trim();
+    let suffix = suffix.trim();
+    if is_side_chat_base_title(prefix) {
+        Some((prefix, (!suffix.is_empty()).then_some(suffix)))
+    } else {
+        None
+    }
+}
+
 fn compact_file_label(path: &str) -> String {
     path.rsplit(['/', '\\'])
         .find(|segment| !segment.is_empty())
@@ -1703,6 +1774,40 @@ mod tests {
         assert_eq!(
             crate::markdown::plain_text(&mixed_annotated),
             "请 助手 查看 https://example.com/a (说明)"
+        );
+    }
+
+    #[test]
+    fn side_chat_mention_label_truncates_parent_without_hiding_side_chat() {
+        assert_eq!(
+            format_side_chat_mention_label("侧聊", Some("修复打开侧聊时轮次预览条抽搐问题")),
+            "侧聊 · 修复打开侧聊时…"
+        );
+        assert_eq!(
+            format_side_chat_mention_label("侧聊", Some("短标题")),
+            "侧聊 · 短标题"
+        );
+        assert_eq!(
+            format_side_chat_mention_label("Side Chat", Some("Investigate mobile mention routing")),
+            "Side Chat · Investigate mo…"
+        );
+        assert_eq!(
+            split_side_chat_mention_label("@侧聊 · 修复打开侧聊时…"),
+            Some(("侧聊", Some("修复打开侧聊时…")))
+        );
+        assert_eq!(split_side_chat_mention_label("侧聊"), Some(("侧聊", None)));
+        assert_eq!(split_side_chat_mention_label("普通会话 · 详情"), None);
+
+        let sid = vibex_core::VibexSessionId::new();
+        let mention = VibexUseMention::session(&sid, Some("@侧聊 · 修复打开侧聊时…"));
+        let msg = "你看下 @侧聊 · 修复打开侧聊时… 中聊的内容";
+        let spans = scan_inline_tokens(msg, &[mention], &[], InlineScanOptions::USER_MESSAGE);
+        assert_eq!(spans.len(), 1, "unexpected spans: {spans:?}");
+        assert_eq!(spans[0].token.kind, InlineTokenKind::Session);
+        assert_eq!(spans[0].token.label, "侧聊 · 修复打开侧聊时…");
+        assert_eq!(
+            spans[0].token.target,
+            format!("vibex://session/{}", sid.as_str())
         );
     }
 }

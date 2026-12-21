@@ -3834,6 +3834,103 @@ fn clicking_side_chat_mention_opens_right_panel_and_blocks_nesting(cx: &mut Test
     });
 }
 
+#[gpui::test]
+fn composer_side_chat_suggestion_remembers_parent_and_routes_token_clicks_to_right_panel(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let mut main_a = session(0);
+            main_a.title = "修复打开侧聊时轮次预览条抽搐问题".to_string();
+            let main_b = session(14);
+            let side_id = session(15).id;
+            let main_a_id = main_a.id.clone();
+            let main_b_id = main_b.id.clone();
+
+            workbench.sessions = vec![main_a, main_b];
+            workbench.selected_session_id = Some(main_b_id);
+            workbench.ui_state.workbench.preview_visible = false;
+
+            let suggestion = vibex_core::AgentCommandEntry {
+                id: format!("reference:session:{}", side_id.as_str()),
+                trigger: vibex_core::AgentCommandTrigger::Mention,
+                source_kind: vibex_core::AgentCommandSourceKind::Reference,
+                label: "@侧聊 · 修复打开侧聊时…".to_string(),
+                description: Some("antigravity".to_string()),
+                insertion_text: "@侧聊 · 修复打开侧聊时… ".to_string(),
+                command_name: None,
+                provider_kind: Some(vibex_core::ProviderKind::Acp),
+                prompt_id: None,
+                skill_id: None,
+                reference_path: None,
+                selection_behavior: vibex_core::AgentCommandSelectionBehavior::Insert,
+                execution_behavior: vibex_core::AgentCommandExecutionBehavior::None,
+                destructive: false,
+                metadata: vec![
+                    vibex_core::ProviderBindingMetadata {
+                        key: vibex_desktop_runtime::COMPOSER_SESSION_REFERENCE_KEY.to_string(),
+                        value: format!("vibex://session/{}", side_id.as_str()),
+                    },
+                    vibex_core::ProviderBindingMetadata {
+                        key: vibex_desktop_runtime::COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY
+                            .to_string(),
+                        value: main_a_id.as_str().to_string(),
+                    },
+                    vibex_core::ProviderBindingMetadata {
+                        key: vibex_desktop_runtime::COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY
+                            .to_string(),
+                        value: "修复打开侧聊时轮次预览条抽搐问题".to_string(),
+                    },
+                ],
+            };
+
+            assert_eq!(
+                composer_suggestion_side_chat_display(&suggestion),
+                Some((
+                    "侧聊".to_string(),
+                    Some("修复打开侧聊时轮次预览条抽搐问题".to_string())
+                ))
+            );
+
+            // Recording the suggestion's metadata teaches the workbench about the
+            // side chat's parent before local UI state has ever opened it.
+            workbench.remember_side_chat_parent_from_entry(&suggestion);
+            assert!(workbench.is_side_chat_session_id(side_id.as_str()));
+            assert_eq!(
+                workbench.side_chat_parent_session_id(&side_id),
+                Some(main_a_id.clone())
+            );
+            assert_eq!(
+                workbench
+                    .known_side_chat_parents()
+                    .get(side_id.as_str())
+                    .map(String::as_str),
+                Some(main_a_id.as_str())
+            );
+
+            // Clicking the composer token chip directly navigates to parent
+            // main_a and opens the side chat in the right panel (never mounting
+            // the side chat as `selected_session_id`).
+            let token_id =
+                VibexUseMention::session(&side_id, Some("@侧聊 · 修复打开侧聊时…")).encode();
+            workbench.open_composer_token_reference(&token_id, window, cx);
+            assert_eq!(
+                workbench.selected_session_id.as_ref(),
+                Some(&main_a_id),
+                "clicking a composer side-chat chip should navigate to its parent main session"
+            );
+            assert!(workbench.ui_state.workbench.preview_visible);
+            assert!(
+                workbench
+                    .code_active_side_chat_session_ids
+                    .borrow()
+                    .contains(side_id.as_str())
+            );
+        });
+    });
+}
+
 /// A fanout gap re-reads the list it may have dropped a row from.
 ///
 /// The creation announcement rides the fanout stream, and no later event names

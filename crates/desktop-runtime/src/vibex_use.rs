@@ -76,6 +76,7 @@ mod remote;
 mod routine_tests;
 mod selection;
 mod team;
+pub use team::ReferenceableSessionSummary;
 
 /// Where a Vibex-use reference is resolved. Only the authority that minted a
 /// reference may resolve it.
@@ -6132,13 +6133,13 @@ impl VibexUseService {
         self.human_referenceable_sessions(query, limit)
     }
 
-    /// Lightweight `(session_id, title, agent_id)` lookup for composer `@`
-    /// conversation references without fetching per-session timeline aggregates.
+    /// Lightweight session summary lookup for composer `@` conversation
+    /// references without fetching per-session timeline aggregates.
     pub fn referenceable_session_summaries(
         &self,
         query: &str,
         limit: usize,
-    ) -> VibexResult<Vec<(VibexSessionId, String, AgentId)>> {
+    ) -> VibexResult<Vec<team::ReferenceableSessionSummary>> {
         self.human_referenceable_session_summaries(query, limit)
     }
 
