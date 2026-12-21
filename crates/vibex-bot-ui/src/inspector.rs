@@ -1939,6 +1939,7 @@ fn render_bot_details_tab(
         locale,
         now_ms,
         local_tz_offset_minutes,
+        true,
     ) {
         details_col = details_col.child(items_card);
     }
@@ -6503,19 +6504,7 @@ struct LocalizedSnoozePreset {
 }
 
 fn localize_snooze_preset_label(key: &str, fallback: &str, locale: BotSpaceLocale) -> String {
-    match key {
-        "today_18" => locale
-            .tr("Today 18:00", "今天 18:00", "今天 18:00")
-            .to_string(),
-        "in_3h" => locale.tr("In 3 hours", "3 小时后", "3 小時後").to_string(),
-        "tomorrow_9" => locale
-            .tr("Tomorrow 09:00", "明天 09:00", "明天 09:00")
-            .to_string(),
-        "next_monday_9" => locale
-            .tr("Next Monday 09:00", "下周一 09:00", "下週一 09:00")
-            .to_string(),
-        _ => fallback.to_string(),
-    }
+    vibex_ui::bot::bot_snooze_preset_label_for_locale(key, fallback, locale.shared())
 }
 
 /// Builds smart Snooze presets for an explicit timezone offset (minutes east of UTC)
@@ -6614,7 +6603,7 @@ fn resolve_wait_topic_label(
     if home_session_id.is_some_and(|home| home == session_id) {
         return locale.tr("Main", "主话题", "主話題").to_string();
     }
-    locale.tr("Topic", "旁聊话题", "旁聊話題").to_string()
+    locale.tr("Topic", "话题", "話題").to_string()
 }
 
 fn format_wait_due_label_with_offset(
@@ -6711,6 +6700,7 @@ struct BotWaitDisplayRow {
     is_due_now: bool,
     topic_label: String,
     is_current_topic: bool,
+    can_jump_to_topic: bool,
     linked_item_number: Option<u64>,
 }
 
@@ -6741,6 +6731,11 @@ fn build_wait_display_rows(
         .into_iter()
         .map(|wait| {
             let is_current_topic = active_session_id.is_some_and(|sid| sid == &wait.session_id);
+            let is_navigable_topic = home_session_id == Some(&wait.session_id)
+                || topics
+                    .iter()
+                    .any(|topic| topic.session_id == wait.session_id);
+            let can_jump_to_topic = !is_current_topic && is_navigable_topic;
             let topic_label = resolve_wait_topic_label(
                 &wait.session_id,
                 home_session_id,
@@ -6767,6 +6762,7 @@ fn build_wait_display_rows(
                 is_due_now: wait.due_at_ms <= now_ms,
                 topic_label,
                 is_current_topic,
+                can_jump_to_topic,
                 linked_item_number,
             }
         })
@@ -6783,6 +6779,7 @@ fn render_bot_items_card(
     locale: BotSpaceLocale,
     now_ms: i64,
     tz_offset_minutes: i32,
+    recompute_snooze_on_press: bool,
 ) -> Option<View> {
     if status.open_items.is_empty() {
         return None;
@@ -6861,18 +6858,31 @@ fn render_bot_items_card(
         );
 
         let mut badges = view()
+            .w_full()
+            .min_w(px(0.0))
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(4.0))
             .child(badge_pill(status_label, status_bg, status_fg));
-        for pr in item.linked_pr_refs.iter().take(3) {
+        for pr in item
+            .linked_pr_refs
+            .iter()
+            .filter(|pr| pr.number > 0)
+            .take(3)
+        {
             let pr_label = format_pr_ref_badge(pr.number);
             if let Some(url) = pr
                 .url
                 .as_deref()
                 .map(str::trim)
-                .filter(|u| !u.is_empty())
+                .filter(|u| {
+                    !u.is_empty()
+                        && matches!(
+                            vibex_ui::markdown::markdown_link_kind(u),
+                            vibex_ui::markdown::MarkdownLinkKind::Web
+                        )
+                })
                 .map(ToOwned::to_owned)
             {
                 let b_pr = bridge.clone();
@@ -6996,7 +7006,7 @@ fn render_bot_items_card(
                                 .text_color(theme.fg_muted),
                         )
                         .child(
-                            text(locale.tr("Snooze", "延后", "延後"))
+                            text(locale.tr("Snooze", "稍后提醒", "稍後提醒"))
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg_muted),
@@ -7006,6 +7016,7 @@ fn render_bot_items_card(
                 let b_snz = bridge.clone();
                 let bid_snz = bot_id.clone();
                 let iid_snz = item.id.clone();
+                let preset_key = preset.key.clone();
                 let until_ms = preset.until_ms;
                 snooze_row = snooze_row.child(pill_button(
                     preset.label.clone(),
@@ -7015,10 +7026,21 @@ fn render_bot_items_card(
                     theme.fg_secondary,
                     Some(theme.border_subtle),
                     move || {
+                        let effective_until_ms = if recompute_snooze_on_press {
+                            let press_now_ms = unix_timestamp_ms();
+                            let press_tz = local_tz_offset_minutes_at(press_now_ms);
+                            build_smart_snooze_presets(press_now_ms, press_tz)
+                                .into_iter()
+                                .find(|p| p.key == preset_key)
+                                .map(|p| p.until_ms)
+                                .unwrap_or_else(|| until_ms.max(press_now_ms + 3 * 3_600_000))
+                        } else {
+                            until_ms
+                        };
                         b_snz.send(BotSpaceCommand::SnoozeItem {
                             bot_id: bid_snz.clone(),
                             item_id: iid_snz.clone(),
-                            until_ms,
+                            until_ms: effective_until_ms,
                         })
                     },
                 ));
@@ -7109,6 +7131,7 @@ fn render_bot_waits_card(
             meta_badges = meta_badges.child(
                 view()
                     .max_w(px(140.0))
+                    .overflow_hidden()
                     .px(px(6.5))
                     .py(px(2.0))
                     .rounded_full()
@@ -7124,13 +7147,15 @@ fn render_bot_waits_card(
                     )
                     .child(
                         text(row.topic_label)
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.accent)
                             .truncate(),
                     ),
             );
-        } else {
+        } else if row.can_jump_to_topic {
             let b_topic = bridge.clone();
             let bid_topic = bot_id.clone();
             let sid_topic = row.session_id.clone();
@@ -7143,6 +7168,7 @@ fn render_bot_waits_card(
                         });
                     })
                     .max_w(px(140.0))
+                    .overflow_hidden()
                     .px(px(6.5))
                     .py(px(2.0))
                     .rounded_full()
@@ -7164,9 +7190,39 @@ fn render_bot_waits_card(
                     )
                     .child(
                         text(row.topic_label)
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.fg_secondary)
+                            .truncate(),
+                    ),
+            );
+        } else {
+            meta_badges = meta_badges.child(
+                view()
+                    .max_w(px(140.0))
+                    .overflow_hidden()
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(theme.surface_card)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.5))
+                    .child(
+                        svg(icons::message_circle())
+                            .size(px(10.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(row.topic_label)
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted)
                             .truncate(),
                     ),
             );
@@ -7179,6 +7235,7 @@ fn render_bot_waits_card(
         };
         let due_row = view()
             .w_full()
+            .min_w(px(0.0))
             .flex_row()
             .items_center()
             .gap(px(4.0))
@@ -7190,6 +7247,8 @@ fn render_bot_waits_card(
             )
             .child(
                 text(row.due_label)
+                    .min_w(px(0.0))
+                    .flex_shrink(1.0)
                     .text_size(px(10.5))
                     .text_color(due_color)
                     .truncate(),
@@ -7504,6 +7563,7 @@ mod tests {
                 locale,
                 now_ms,
                 tz_offset_minutes,
+                false,
             )
         })
     }
@@ -8163,7 +8223,7 @@ mod tests {
         )
         .unwrap()
         .all_texts();
-        assert!(!no_snooze_texts.iter().any(|t| t == "延后"));
+        assert!(!no_snooze_texts.iter().any(|t| t == "稍后提醒"));
         assert!(!no_snooze_texts.iter().any(|t| t == "今天 18:00"));
         assert!(!no_snooze_texts.iter().any(|t| t == "明天 09:00"));
 
@@ -8188,7 +8248,7 @@ mod tests {
         )
         .unwrap();
         let texts = mounted.all_texts();
-        assert!(texts.iter().any(|t| t == "延后"));
+        assert!(texts.iter().any(|t| t == "稍后提醒"));
         assert!(texts.iter().any(|t| t == "今天 18:00"));
         assert!(texts.iter().any(|t| t == "明天 09:00"));
 
@@ -8210,5 +8270,73 @@ mod tests {
             }
             other => panic!("expected SnoozeItem command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn inspector_rejects_non_web_pr_urls_and_unlisted_wait_topic_jumps() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let unlisted_sid = VibexSessionId::parse("session_routine_unlisted").unwrap();
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let mut status = make_bot_status(home_sid.clone());
+        let mut item = make_item(
+            &status.bot.id,
+            "bot_item_url",
+            9,
+            "Check links",
+            BotItemStatus::Working,
+            now_ms,
+        );
+        item.linked_pr_refs = vec![
+            BotPrRef {
+                repo: "vibex-ai/vibex".to_string(),
+                number: 0,
+                url: Some("https://github.com/vibex-ai/vibex/pull/0".to_string()),
+                state: Some("open".to_string()),
+            },
+            BotPrRef {
+                repo: "vibex-ai/vibex".to_string(),
+                number: 42,
+                url: Some("file:///etc/passwd".to_string()),
+                state: Some("open".to_string()),
+            },
+        ];
+        status.open_items.push(item);
+
+        let (bridge_items, mut rx_items) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mounted_items =
+            mount_items_card(&status, &bridge_items, BotSpaceLocale::En, now_ms, 0).unwrap();
+        let item_texts = mounted_items.all_texts();
+        assert!(!item_texts.iter().any(|t| t == "PR #0"));
+        assert!(item_texts.iter().any(|t| t == "PR #42"));
+        assert!(mounted_items.find_clickable_ancestor("PR #42").is_none());
+        assert!(rx_items.try_recv().is_err());
+
+        status.pending_waits.push(make_wait(
+            &status.bot.id,
+            "bot_wait_unlisted",
+            &unlisted_sid,
+            None,
+            BotWaitKind::CheckBack,
+            "Follow up background check",
+            now_ms + 300_000,
+        ));
+        let (bridge_waits, _rx_waits) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mounted_waits = mount_waits_card(
+            &status,
+            Some(&home_sid),
+            &[],
+            None,
+            &bridge_waits,
+            BotSpaceLocale::En,
+            now_ms,
+            0,
+        )
+        .unwrap();
+        assert!(mounted_waits.all_texts().iter().any(|t| t == "Topic"));
+        assert!(mounted_waits.find_clickable_ancestor("Topic").is_none());
     }
 }

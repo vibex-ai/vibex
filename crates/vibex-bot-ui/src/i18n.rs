@@ -3430,56 +3430,6 @@ const ROWS: &[TranslationRow] = &[
         "Ожидающие проверки"
     ),
     row!(
-        "Snooze",
-        "スヌーズ",
-        "미루기",
-        "Schlummern",
-        "Reporter",
-        "Posponer",
-        "Adiar",
-        "Отложить"
-    ),
-    row!(
-        "Today 18:00",
-        "今日 18:00",
-        "오늘 18:00",
-        "Heute 18:00",
-        "Aujourd'hui 18:00",
-        "Hoy 18:00",
-        "Hoje 18:00",
-        "Сегодня 18:00"
-    ),
-    row!(
-        "In 3 hours",
-        "3時間後",
-        "3시간 후",
-        "In 3 Stunden",
-        "Dans 3 heures",
-        "En 3 horas",
-        "Em 3 horas",
-        "Через 3 часа"
-    ),
-    row!(
-        "Tomorrow 09:00",
-        "明日 09:00",
-        "내일 09:00",
-        "Morgen 09:00",
-        "Demain 09:00",
-        "Mañana 09:00",
-        "Amanhã 09:00",
-        "Завтра 09:00"
-    ),
-    row!(
-        "Next Monday 09:00",
-        "来週月曜 09:00",
-        "다음 월요일 09:00",
-        "Nächsten Montag 09:00",
-        "Lundi prochain 09:00",
-        "Próximo lunes 09:00",
-        "Próxima segunda 09:00",
-        "В следующий понедельник 09:00"
-    ),
-    row!(
         "Due now",
         "まもなく実行",
         "곧 실행",
