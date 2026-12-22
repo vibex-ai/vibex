@@ -131509,6 +131509,12 @@ impl FoundationSettings {
                 settings.update(cx, ImChannelsController::ensure_loaded);
             });
         }
+        if section == SettingsSection::Speech {
+            let workbench = self.workbench.clone();
+            cx.defer(move |cx| {
+                let _ = workbench.update(cx, |wb, cx| wb.refresh_speech_status(cx));
+            });
+        }
         cx.notify();
     }
 

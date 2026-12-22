@@ -176,23 +176,27 @@ impl VibexWorkbench {
         auto_send: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(window_handle) = self.window_handle else {
+        let Some(handle) = self.window_handle else {
             return;
         };
-        let entity = cx.entity().downgrade();
-        let _ = window_handle.update(cx, |_, window, cx| {
-            let _ = entity.update(cx, |wb, cx| {
-                let input = wb.ensure_composer_input(window, cx);
-                let current = input.read(cx).value().to_string();
-                let next = append_dictated_text(&current, &transcript);
-                input.update(cx, |state, cx| {
-                    state.set_value(next, window, cx);
+        // Defer so the workbench lease held by `handle_speech_event` is released
+        // before re-entering the workbench inside the window update.
+        let entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(handle, move |_, window, cx| {
+                let _ = entity.update(cx, |wb, cx| {
+                    let input = wb.ensure_composer_input(window, cx);
+                    let current = input.read(cx).value().to_string();
+                    let next = append_dictated_text(&current, &transcript);
+                    input.update(cx, |state, cx| {
+                        state.set_value(next, window, cx);
+                    });
+                    if auto_send {
+                        wb.submit_composer(window, cx);
+                    } else {
+                        cx.notify();
+                    }
                 });
-                if auto_send {
-                    wb.submit_composer(window, cx);
-                } else {
-                    cx.notify();
-                }
             });
         });
     }
@@ -203,18 +207,20 @@ impl VibexWorkbench {
         is_warning: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(window_handle) = self.window_handle else {
+        let Some(handle) = self.window_handle else {
             return;
         };
         let msg = message.into();
-        let _ = window_handle.update(cx, |_, window, cx| {
-            let tone = if is_warning {
-                NotificationType::Warning
-            } else {
-                NotificationType::Info
-            };
-            let hint = hint_notification(tone, msg);
-            hint_layer::push(window, hint, cx);
+        cx.defer(move |cx| {
+            let _ = cx.update_window(handle, move |_, window, cx| {
+                let tone = if is_warning {
+                    NotificationType::Warning
+                } else {
+                    NotificationType::Info
+                };
+                let hint = hint_notification(tone, msg);
+                hint_layer::push(window, hint, cx);
+            });
         });
     }
 
