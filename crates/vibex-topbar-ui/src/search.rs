@@ -448,7 +448,9 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
     // Authoritative keyboard bindings active even while the search text input
     // has focus (`OverFocused::Always`). `input().on_key_press` only reports
     // text-editing keys (typed chars / Backspace / Enter) and never fires for
-    // arrow keys, Tab, or Escape.
+    // arrow keys, Tab, or Escape. Left/Right arrows are intentionally left
+    // unbound so users can move the text caret inside the search input; scope
+    // tabs switch via `Tab` / `Shift+Tab`.
     on_key_with(
         "up",
         KeyOptions {
@@ -471,30 +473,6 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
             ..Default::default()
         },
         move |_| move_selection(1),
-    );
-
-    on_key_with(
-        "left",
-        KeyOptions {
-            when: When::Always,
-            over_focused: OverFocused::Always,
-            repeat: false,
-            pass_through: false,
-            ..Default::default()
-        },
-        move |_| switch_scope(active_scope.get_untracked().prev()),
-    );
-
-    on_key_with(
-        "right",
-        KeyOptions {
-            when: When::Always,
-            over_focused: OverFocused::Always,
-            repeat: false,
-            pass_through: false,
-            ..Default::default()
-        },
-        move |_| switch_scope(active_scope.get_untracked().next()),
     );
 
     let b_keys_esc = bridge.clone();
@@ -903,7 +881,6 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
-                        .child(keycap("←→", theme))
                         .child(keycap("Tab", theme))
                         .child(
                             text(snap.locale.tr("Filter", "切换分组", "切換分組"))
@@ -1312,13 +1289,15 @@ mod tests {
         let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(prod_src.contains("on_key_with(\n        \"up\","));
         assert!(prod_src.contains("on_key_with(\n        \"down\","));
-        assert!(prod_src.contains("on_key_with(\n        \"left\","));
-        assert!(prod_src.contains("on_key_with(\n        \"right\","));
+        assert!(!prod_src.contains("on_key_with(\n        \"left\","));
+        assert!(!prod_src.contains("on_key_with(\n        \"right\","));
         assert!(prod_src.contains("on_key_with(\n        \"escape\","));
         assert!(prod_src.contains("on_key_with(\n        \"tab\","));
+        assert!(prod_src.contains("on_key_with(\n        \"shift+tab\","));
         assert!(prod_src.contains("over_focused: OverFocused::Always"));
         assert!(prod_src.contains("row_ref.reveal("));
         assert!(prod_src.contains(".vertical(ScrollAlignment::Nearest)"));
+        assert!(!prod_src.contains("keycap(\"←→\""));
         assert!(!prod_src.contains(".on_key_press("));
     }
 }
