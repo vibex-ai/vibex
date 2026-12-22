@@ -3949,6 +3949,176 @@ const ROWS: &[TranslationRow] = &[
         "{count} rotinas",
         "{count} задач"
     ),
+    row!(
+        "now",
+        "たった今",
+        "방금",
+        "gerade",
+        "à l'instant",
+        "ahora",
+        "agora",
+        "сейчас"
+    ),
+    row!(
+        "Yesterday",
+        "昨日",
+        "어제",
+        "Gestern",
+        "Hier",
+        "Ayer",
+        "Ontem",
+        "Вчера"
+    ),
+    row!(
+        "Search bots, tags & groups",
+        "Bot・タグ・グループを検索",
+        "Bot, 태그 및 그룹 검색",
+        "Bots, Tags & Gruppen durchsuchen",
+        "Rechercher des Bots, tags et groupes",
+        "Buscar Bots, etiquetas y grupos",
+        "Buscar Bots, tags e grupos",
+        "Поиск Bot, тегов и групп"
+    ),
+    row!(
+        "New group name",
+        "新しいグループ名",
+        "새 그룹 이름",
+        "Neuer Gruppenname",
+        "Nom du nouveau groupe",
+        "Nombre del nuevo grupo",
+        "Nome do novo grupo",
+        "Название новой группы"
+    ),
+    row!(
+        "Requires at least 2 Bots",
+        "少なくとも 2 体の Bot が必要です",
+        "최소 2개의 Bot이 필요합니다",
+        "Mindestens 2 Bots erforderlich",
+        "Nécessite au moins 2 Bots",
+        "Requiere al menos 2 Bots",
+        "Requer pelo menos 2 Bots",
+        "Требуется минимум 2 Bot"
+    ),
+    row!(
+        "Import from Disk",
+        "ディスクからインポート",
+        "디스크에서 가져오기",
+        "Von Datenträger importieren",
+        "Importer depuis le disque",
+        "Importar desde el disco",
+        "Importar do disco",
+        "Импорт с диска"
+    ),
+    row!(
+        "Running 1 background task",
+        "1 件のバックグラウンドタスクを実行中",
+        "백그라운드 작업 1개 실행 중",
+        "1 Hintergrundaufgabe läuft",
+        "1 tâche en arrière-plan en cours",
+        "Ejecutando 1 tarea en segundo plano",
+        "Executando 1 tarefa em segundo plano",
+        "Выполняется 1 фоновая задача"
+    ),
+    row!(
+        "Running {count} background tasks",
+        "{count} 件のバックグラウンドタスクを実行中",
+        "백그라운드 작업 {count}개 실행 중",
+        "{count} Hintergrundaufgaben laufen",
+        "{count} tâches en arrière-plan en cours",
+        "Ejecutando {count} tareas en segundo plano",
+        "Executando {count} tarefas em segundo plano",
+        "Выполняется фоновых задач: {count}"
+    ),
+    row!(
+        "1 managed session active",
+        "1 件の管理セッションが稼働中",
+        "관리 세션 1개 활성",
+        "1 verwaltete Sitzung aktiv",
+        "1 session gérée active",
+        "1 sesión gestionada activa",
+        "1 sessão gerenciada ativa",
+        "Активна 1 управляемая сессия"
+    ),
+    row!(
+        "{count} managed sessions active",
+        "{count} 件の管理セッションが稼働中",
+        "관리 세션 {count}개 활성",
+        "{count} verwaltete Sitzungen aktiv",
+        "{count} sessions gérées actives",
+        "{count} sesiones gestionadas activas",
+        "{count} sessões gerenciadas ativas",
+        "Активных управляемых сессий: {count}"
+    ),
+    row!(
+        "Waiting · {title}",
+        "待機中 · {title}",
+        "대기 중 · {title}",
+        "Wartet · {title}",
+        "En attente · {title}",
+        "Esperando · {title}",
+        "Aguardando · {title}",
+        "Ожидание · {title}"
+    ),
+    row!(
+        "Show {count} earlier topics",
+        "以前の {count} 件のトピックを表示",
+        "이전 토픽 {count}개 더 보기",
+        "{count} frühere Themen anzeigen",
+        "Afficher {count} sujets plus anciens",
+        "Mostrar {count} temas anteriores",
+        "Mostrar {count} tópicos anteriores",
+        "Показать более ранние темы ({count})"
+    ),
+    row!(
+        "Hide earlier topics",
+        "以前のトピックを折りたたむ",
+        "이전 토픽 접기",
+        "Frühere Themen ausblenden",
+        "Masquer les sujets plus anciens",
+        "Ocultar temas anteriores",
+        "Ocultar tópicos anteriores",
+        "Скрыть более ранние темы"
+    ),
+    row!(
+        "PR watch",
+        "PR 監視",
+        "PR 감시",
+        "PR-Beobachtung",
+        "Suivi de PR",
+        "Seguimiento de PR",
+        "Monitor de PR",
+        "Отслеживание PR"
+    ),
+    row!(
+        "Check back",
+        "定期確認",
+        "다시 확인",
+        "Später prüfen",
+        "Vérification ultérieure",
+        "Revisar luego",
+        "Verificar depois",
+        "Проверить позже"
+    ),
+    row!(
+        "Quota resume",
+        "クォータ再開",
+        "할당량 복구",
+        "Kontingent-Fortsetzung",
+        "Reprise du quota",
+        "Reanudación de cuota",
+        "Retomada de cota",
+        "Возобновление квоты"
+    ),
+    row!(
+        "Remote task",
+        "リモートタスク",
+        "원격 작업",
+        "Remote-Aufgabe",
+        "Tâche distante",
+        "Tarea remota",
+        "Tarefa remota",
+        "Удалённая задача"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

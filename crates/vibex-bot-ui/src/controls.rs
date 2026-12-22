@@ -460,6 +460,48 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats a compact sidebar relative timestamp (`now` / `2m` / `3h` /
+/// `Yesterday` / `3d` / `MM/DD`) relative to `now_ms`.
+pub fn format_short_relative_time(ts_ms: i64, now_ms: i64, locale: BotSpaceLocale) -> String {
+    use chrono::Datelike as _;
+
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let diff_secs = (now_ms - ts_ms) / 1000;
+    if diff_secs < 60 {
+        return locale.tr("now", "刚刚", "剛剛").to_string();
+    }
+    if diff_secs < 3600 {
+        return format!("{}m", diff_secs / 60);
+    }
+    if diff_secs < 24 * 3600 {
+        return format!("{}h", diff_secs / 3600);
+    }
+    if let (Some(dt), Some(now_dt)) = (
+        chrono::DateTime::from_timestamp_millis(ts_ms).map(|u| u.with_timezone(&chrono::Local)),
+        chrono::DateTime::from_timestamp_millis(now_ms).map(|u| u.with_timezone(&chrono::Local)),
+    ) {
+        let dt_date = dt.date_naive();
+        let now_date = now_dt.date_naive();
+        if now_date.pred_opt() == Some(dt_date) {
+            return locale.tr("Yesterday", "昨天", "昨天").to_string();
+        }
+        let days = diff_secs / 86_400;
+        if days < 30 {
+            return format!("{days}d");
+        }
+        if dt_date.year() == now_date.year() {
+            return dt.format("%m/%d").to_string();
+        }
+        return dt.format("%Y/%m").to_string();
+    }
+    if diff_secs < 48 * 3600 {
+        return locale.tr("Yesterday", "昨天", "昨天").to_string();
+    }
+    format!("{}d", diff_secs / 86_400)
+}
+
 /// Formats a historical session timestamp relative to `now_ms` in local time.
 pub fn format_session_timestamp(ts_ms: i64, now_ms: i64, locale: BotSpaceLocale) -> String {
     use chrono::Datelike as _;
@@ -583,8 +625,8 @@ mod tests {
     use vibex_core::{AgentSessionState, BotHomeSessionSummary, BotId, VibexSessionId};
 
     use super::{
-        direct_topic_display_title, format_message_count, format_session_timestamp, format_time_hm,
-        home_session_display_label,
+        direct_topic_display_title, format_message_count, format_session_timestamp,
+        format_short_relative_time, format_time_hm, home_session_display_label,
     };
     use crate::bridge::BotSpaceLocale;
 
@@ -616,6 +658,43 @@ mod tests {
         let older_str = format_session_timestamp(older_year, now_ms, BotSpaceLocale::En);
         assert_eq!(older_str.len(), 10);
         assert_eq!(&older_str[4..5], "-");
+    }
+
+    #[test]
+    fn format_short_relative_time_formats_compact_buckets() {
+        let now_ms = 1_775_820_000_000_i64;
+        assert_eq!(
+            format_short_relative_time(0, now_ms, BotSpaceLocale::En),
+            ""
+        );
+        assert_eq!(
+            format_short_relative_time(now_ms - 15_000, now_ms, BotSpaceLocale::En),
+            "now"
+        );
+        assert_eq!(
+            format_short_relative_time(now_ms - 15_000, now_ms, BotSpaceLocale::ZhCn),
+            "刚刚"
+        );
+        assert_eq!(
+            format_short_relative_time(now_ms - 5 * 60 * 1000, now_ms, BotSpaceLocale::En),
+            "5m"
+        );
+        assert_eq!(
+            format_short_relative_time(now_ms - 3 * 3600 * 1000, now_ms, BotSpaceLocale::ZhCn),
+            "3h"
+        );
+        assert_eq!(
+            format_short_relative_time(now_ms - 25 * 3600 * 1000, now_ms, BotSpaceLocale::En),
+            "Yesterday"
+        );
+        assert_eq!(
+            format_short_relative_time(now_ms - 25 * 3600 * 1000, now_ms, BotSpaceLocale::ZhCn),
+            "昨天"
+        );
+        assert_eq!(
+            format_short_relative_time(now_ms - 4 * 86_400 * 1000, now_ms, BotSpaceLocale::En),
+            "4d"
+        );
     }
 
     #[test]

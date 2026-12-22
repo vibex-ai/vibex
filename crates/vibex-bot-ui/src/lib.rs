@@ -128,17 +128,12 @@ pub fn BotSidebarRoot() -> impl IntoElement {
             let weight = snapshot.with(|snap| snap.appearance.clamped_interface_font_weight());
             s.font_weight(FontWeight(weight))
         })
-        .child(dynamic(move || {
-            let snap = snapshot.get();
-            let theme = SpaceTheme::from_snapshot(&snap);
-            sidebar::render_sidebar(
-                &snap,
-                theme,
-                bridge_render.clone(),
-                sidebar_signals,
-                avatar_clock,
-            )
-        }))
+        .child(sidebar::render_sidebar_root(
+            snapshot,
+            bridge_render,
+            sidebar_signals,
+            avatar_clock,
+        ))
         .child(sidebar::render_sidebar_overlays(
             snapshot,
             bridge_overlays,
