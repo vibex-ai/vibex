@@ -770,10 +770,13 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
                     }
                 }
             }
+            // A subagent's thinking never reaches the turn's live status, so
+            // its rows stay, under its card, whatever the display mode.
             turn_rows.retain(|row| {
                 !(reasoning_display_mode == ReasoningDisplayMode::LatestAtBottom
                     && row.kind == TimelineRowKind::Reasoning
-                    && row.streaming)
+                    && row.streaming
+                    && row.subagent_parent_ref.is_none())
                     && row.kind != TimelineRowKind::PermissionResolution
                     && row.kind != TimelineRowKind::ElicitationResolution
                     && row.kind != TimelineRowKind::UiSurfaceAction
@@ -789,6 +792,13 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
             if settled_for_turn {
                 for row in &mut turn_rows {
                     if row.kind == TimelineRowKind::AgentMessage {
+                        row.streaming = false;
+                    }
+                }
+            }
+            if complete || superseded {
+                for row in &mut turn_rows {
+                    if row.kind == TimelineRowKind::Reasoning && row.subagent_parent_ref.is_some() {
                         row.streaming = false;
                     }
                 }
@@ -3969,6 +3979,44 @@ mod tests {
             turn_wait_reason(turns.last().unwrap(), &items, Vec::new),
             Some(TurnWaitReason::Retry { .. })
         ));
+    }
+
+    /// A subagent's thinking is drawn under its card in every display mode;
+    /// only the main conversation's thinking moves to the live status.
+    #[test]
+    fn subagent_thinking_survives_the_latest_at_bottom_mode() {
+        let mut items = subagent_turn_items(ToolCallStatus::Started);
+        items.truncate(5);
+        let mut thought = item(
+            6,
+            None,
+            TimelinePayload::Reasoning(vibex_core::ReasoningPayload {
+                text: "Start with the envelope.".into(),
+                is_final: false,
+            }),
+        );
+        thought.provider_correlation_id = Some(vibex_core::claude_subagent_message_correlation_id(
+            "ref_a", None,
+        ));
+        items.push(thought);
+        let turns = timeline_conversation_turns(&items, Some(AgentSessionState::Running), true);
+        let turn = turns.last().unwrap();
+        let row = turn
+            .process_rows
+            .iter()
+            .find(|row| row.kind == TimelineRowKind::Reasoning)
+            .expect("the subagent's thinking keeps its row");
+        assert_eq!(row.subagent_parent_ref.as_deref(), Some("ref_a"));
+        assert!(row.streaming);
+        assert_eq!(turn.live_status, None, "it is not the turn's own thinking");
+
+        let turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        let row = turns[0]
+            .process_rows
+            .iter()
+            .find(|row| row.kind == TimelineRowKind::Reasoning)
+            .expect("a settled turn keeps it too");
+        assert!(!row.streaming, "and it no longer streams");
     }
 
     #[test]
