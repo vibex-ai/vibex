@@ -9581,6 +9581,8 @@ impl TimelineRepository {
         if let Some(detail) = full_detail {
             TimelineDetailRepository::upsert(&tx, session_id, &item.id, detail)?;
         }
+        let mut item = item;
+        item.mark_withheld_full_detail();
 
         tx.commit().map_err(storage_err(
             "timeline_transaction_commit_failed",
@@ -17613,7 +17615,7 @@ pub(crate) fn append_timeline_in_transaction(
             "failed to allocate timeline sequence",
         ))?;
     let timestamp_ms = timestamp_ms.unwrap_or_else(unix_timestamp_ms);
-    let item = TimelineItem {
+    let mut item = TimelineItem {
         id: TimelineItemId::new(),
         session_id: session_id.clone(),
         sequence,
@@ -17667,6 +17669,7 @@ pub(crate) fn append_timeline_in_transaction(
     if let Some(detail) = full_detail {
         TimelineDetailRepository::upsert(tx, session_id, &item.id, detail)?;
     }
+    item.mark_withheld_full_detail();
 
     Ok(item)
 }
@@ -20548,7 +20551,7 @@ fn map_timeline_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineItem> 
         .get::<_, Option<String>>(10)?
         .map(json_from_db_sql::<TurnExecutionAttribution>)
         .transpose()?;
-    Ok(TimelineItem {
+    let mut item = TimelineItem {
         session_id: parse_id_sql(row.get(0)?, VibexSessionId::parse)?,
         sequence: row.get(1)?,
         id: parse_id_sql(row.get(2)?, TimelineItemId::parse)?,
@@ -20566,7 +20569,11 @@ fn map_timeline_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineItem> 
         execution_attribution: execution_attribution
             .as_ref()
             .map(TurnExecutionAttribution::view),
-    })
+    };
+    // The row holds its bounded text; a full detail beside it is read on
+    // demand, so the item is a summary until then.
+    item.mark_withheld_full_detail();
+    Ok(item)
 }
 
 fn map_permission_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<PermissionRequest> {

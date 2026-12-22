@@ -1788,12 +1788,29 @@ impl TimelineItem {
         self.payload_depth == TimelinePayloadDepth::Detail
     }
 
+    /// Marks an item whose full tool detail storage keeps beside it, and that
+    /// does not hold it, as a summary.
+    ///
+    /// Storage hands out such a row with its bounded text only. Saying it is
+    /// complete would keep every reader from asking for the full output and
+    /// diffs behind it, live or after a reload alike.
+    pub fn mark_withheld_full_detail(&mut self) {
+        if self.payload.withholds_full_detail() {
+            self.payload_depth = TimelinePayloadDepth::Summary;
+        }
+    }
+
     /// Drops the unbounded tool detail, keeping every conversation field.
     ///
     /// Returns `self` unchanged when the payload carries no such detail, so a
     /// page of ordinary messages is not rewritten item by item.
     pub fn into_summary(mut self) -> Self {
         if self.payload_depth == TimelinePayloadDepth::Summary {
+            // A row whose full detail storage keeps aside reads as a summary
+            // straight out of storage, with its row text still on it.
+            if self.payload.carries_tool_detail() {
+                self.payload = self.payload.into_summary();
+            }
             return self;
         }
         if !self.payload.carries_tool_detail() {
@@ -2713,6 +2730,59 @@ mod tests {
             payload_depth: crate::TimelinePayloadDepth::Detail,
             payload,
         }
+    }
+
+    /// A row whose full detail is stored aside is a summary as it leaves
+    /// storage, and a summary of it still drops its row output.
+    #[test]
+    fn a_row_with_its_full_detail_aside_reads_as_a_summary() {
+        let mut extension = AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{}".into()),
+            Some(AgentEventRawOutput::new(AgentEventRawOutputMode::Snapshot, "out").0),
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+        )
+        .with_full_detail(Some(AgentEventFullDetail::new(
+            None,
+            Some("o".repeat(RAW_EVENT_TEXT_LIMIT * 2)),
+            None,
+            Vec::new(),
+            false,
+        )));
+        let payload = |extension: AgentEventRawExtension| {
+            TimelinePayload::ToolCall(ToolCallPayload {
+                tool_call_id: "t".into(),
+                tool_name: "execute".into(),
+                status: ToolCallStatus::Completed,
+                summary: "build".into(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: Some(extension),
+            })
+        };
+        let session_id = VibexSessionId::new();
+
+        // Holding its detail, the item is complete.
+        let mut loaded = completion_item(
+            &session_id,
+            1,
+            TimelineSource::Provider,
+            payload(extension.clone()),
+        );
+        loaded.mark_withheld_full_detail();
+        assert!(loaded.has_complete_payload());
+
+        extension.take_full_detail();
+        let mut stored = completion_item(&session_id, 1, TimelineSource::Provider, payload(extension));
+        stored.mark_withheld_full_detail();
+        assert!(!stored.has_complete_payload());
+        let summary = stored.into_summary();
+        assert!(!summary.has_complete_payload());
+        let extension = summary.payload.raw_extension().unwrap();
+        assert!(extension.raw_output.is_none(), "a summary drops the row output");
+        assert!(extension.has_full_detail, "and keeps the marker");
     }
 
     #[test]

@@ -119,25 +119,33 @@ impl TimelineDetailRepository {
         conn: &Connection,
         item_id: &TimelineItemId,
     ) -> VibexResult<Option<AgentEventFullDetail>> {
-        let json = conn
-            .prepare_cached(
-                "SELECT detail_json FROM agent_timeline_item_details WHERE timeline_item_id = ?1",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_row(params![item_id.as_str()], |row| row.get::<_, String>(0))
-                    .optional()
-            })
-            .map_err(storage_err(
-                "timeline_detail_read_failed",
-                "failed to read the tool call's full detail",
-            ))?;
-        json.map(|json| {
-            json_from_db_sql(json).map_err(storage_err(
-                "timeline_detail_decode_failed",
-                "failed to decode the tool call's full detail",
-            ))
+        Self::fetch_json(conn, item_id)?.map(Self::decode).transpose()
+    }
+
+    /// The stored text of an item's full detail, still encoded.
+    ///
+    /// Lets a reader that shares its connection give it back before paying
+    /// for the decode, which runs to megabytes.
+    pub fn fetch_json(conn: &Connection, item_id: &TimelineItemId) -> VibexResult<Option<String>> {
+        conn.prepare_cached(
+            "SELECT detail_json FROM agent_timeline_item_details WHERE timeline_item_id = ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(params![item_id.as_str()], |row| row.get::<_, String>(0))
+                .optional()
         })
-        .transpose()
+        .map_err(storage_err(
+            "timeline_detail_read_failed",
+            "failed to read the tool call's full detail",
+        ))
+    }
+
+    /// Decodes what [`Self::fetch_json`] read.
+    pub fn decode(json: String) -> VibexResult<AgentEventFullDetail> {
+        json_from_db_sql(json).map_err(storage_err(
+            "timeline_detail_decode_failed",
+            "failed to decode the tool call's full detail",
+        ))
     }
 
     /// Bytes of full detail a session holds.
