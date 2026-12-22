@@ -8053,7 +8053,13 @@ impl AcpSessionAttachment {
             state.tool_calls.remove(&tool_call_id);
             remember_completed_tool_call(&mut state, &tool_call_id);
         }
+        // A Claude subagent's call is no step of the main conversation, so it
+        // leaves the answer the main conversation is writing alone.
+        let claude_subagent_call = snapshot
+            .meta
+            .contains_key(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY);
         if status == ToolCallStatus::Started
+            && !claude_subagent_call
             && let Some(turn) = state.active_turn.as_mut()
         {
             turn.assistant_segment.clear();
@@ -29993,6 +29999,21 @@ mod tests {
                 "content": { "type": "text", "text": "Done." }
             }
         }));
+        // A subagent still working starts a call while the main conversation
+        // is writing; the answer it is writing stays whole.
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "toolu_grep",
+                "title": "Grep envelope",
+                "kind": "search",
+                "status": "pending",
+                "rawInput": { "pattern": "envelope" },
+                "_meta": {
+                    "claudeCode": { "toolName": "Grep", "parentToolUseId": "toolu_agent" }
+                }
+            }
+        }));
         payload.handle_claude_extension(
             "_claude/sdkMessage",
             &json!({
@@ -30004,7 +30025,7 @@ mod tests {
                 }
             }),
         );
-        let events = payload.finish_turn(false).unwrap();
+        let events = payload.finish_turn(true).unwrap();
 
         let canonical_meta = |wanted: &str| {
             events
@@ -30064,6 +30085,7 @@ mod tests {
             })
             .collect::<String>();
         assert!(!answer.contains("three layers"), "answer was {answer:?}");
+        assert!(answer.contains("Done."), "answer was {answer:?}");
 
         assert!(events.iter().any(|event| matches!(
             event,
