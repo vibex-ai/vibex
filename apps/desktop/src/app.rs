@@ -231,17 +231,18 @@ use vibex_desktop_model::{
     SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
     SidebarSessionSort, SidebarState, SidebarTopNavItem, SidebarTopNavMoveAction, SidebarUiState,
-    SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode, TerminalWorkingDirectory,
-    ThemeMode as ModelThemeMode, ThrottledUiStateWriter, TimelineAnchorSpan,
-    TimelineConversationTurn, TimelineDelegationProjection, TimelineFollowState, TimelineModel,
-    TimelineProcessActivityGroup, TimelineRow, TimelineRowKind, TurnWaitReason, UiStateStore,
-    UnifiedDiffLineKind, UpdateChannelPreference, WorkbenchRoute, WorkspaceContextProjection,
-    WorkspaceLayoutState, WorkspaceStateScope, WorktreeLifecycleDisplayState,
-    active_collaborations, clamp_editor_autosave_delay_ms, complete_string_order,
-    composer_trigger_at, current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
-    has_managed_child_agent_delegations, is_runtime_model_favorite, move_string_relative,
-    move_strings_relative, nest_subagent_rows, ordered_agent_ids, parse_unified_diff,
-    predicted_session_input_from_items, runtime_auth_source_use_count, runtime_selection_use_count,
+    SidebarWorkspaceProjection, StartupDestination, SubagentCardFacts, TerminalOpenMode,
+    TerminalWorkingDirectory, ThemeMode as ModelThemeMode, ThrottledUiStateWriter,
+    TimelineAnchorSpan, TimelineConversationTurn, TimelineDelegationProjection,
+    TimelineFollowState, TimelineModel, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
+    TurnWaitReason, UiStateStore, UnifiedDiffLineKind, UpdateChannelPreference, WorkbenchRoute,
+    WorkspaceContextProjection, WorkspaceLayoutState, WorkspaceStateScope,
+    WorktreeLifecycleDisplayState, active_collaborations, clamp_editor_autosave_delay_ms,
+    complete_string_order, composer_trigger_at, current_active_goal, current_agent_plan,
+    custom_worktree_path_is_absolute, has_managed_child_agent_delegations,
+    is_runtime_model_favorite, move_string_relative, move_strings_relative, nest_subagent_rows,
+    ordered_agent_ids, parse_unified_diff, predicted_session_input_from_items,
+    runtime_auth_source_use_count, runtime_selection_use_count,
     sidebar_project_custom_logo_file_is_valid, sidebar_project_items_for_workspace_with_sort,
     sidebar_project_items_with_sort, sidebar_project_projections_with_workspace_order_and_sort,
     sidebar_root_items, split_share, subagent_card_facts,
@@ -9029,6 +9030,11 @@ pub struct SessionView {
     timeline_estimated_turn_heights: BTreeMap<String, (u64, f32)>,
     timeline_turn_layout_signature_cache: BTreeMap<String, (u64, u64)>,
     timeline_process_unit_heights: BTreeMap<String, TimelineProcessUnitHeight>,
+    /// What each Claude subagent card states, keyed by its launching row and
+    /// valid for the rows it was read from.
+    claude_subagent_card_facts_cache: HashMap<String, (u64, SubagentCardFacts)>,
+    /// How many subagent cards the row being rendered sits inside.
+    claude_subagent_card_depth: usize,
     /// The process-unit walk of each turn, keyed by turn id and stamped with the
     /// fingerprint of the inputs the walk read.
     ///
@@ -9325,6 +9331,8 @@ impl SessionView {
             timeline_estimated_turn_heights: BTreeMap::new(),
             timeline_turn_layout_signature_cache: BTreeMap::new(),
             timeline_process_unit_heights: BTreeMap::new(),
+            claude_subagent_card_facts_cache: HashMap::new(),
+            claude_subagent_card_depth: 0,
             timeline_process_units_cache: BTreeMap::new(),
             timeline_group_row_heights: BTreeMap::new(),
             #[cfg(test)]
@@ -10788,6 +10796,7 @@ fn append_agent_reasoning_deltas_to_cache(
             last_turn.process_rows.last().filter(|row| {
                 row.kind == TimelineRowKind::Reasoning
                     && row.streaming
+                    && row.subagent_parent_ref.is_none()
                     && row.last_sequence == previous_sequence
                     && updates
                         .iter()
@@ -12020,6 +12029,10 @@ fn agent_generation_status_label(
     }
     agent_generation_phase_label(agent_generation_phase(turn), locale).to_string()
 }
+
+/// How many subagent cards keep their facts cached before the cache starts
+/// over.
+const CLAUDE_SUBAGENT_CARD_FACTS_CACHE_LIMIT: usize = 256;
 
 /// The [`VibexWorkbench::timeline_command_expansion`] key of a subagent card.
 fn timeline_subagent_card_key(subagent_ref: &str) -> String {
@@ -103709,6 +103722,39 @@ impl VibexWorkbench {
             })
     }
 
+    /// [`subagent_card_facts`] for a card, read once per change of the card's
+    /// rows rather than once per frame: it parses the launching call's input.
+    fn claude_subagent_card_facts(
+        &mut self,
+        row: &TimelineRow,
+        nested: &[TimelineRow],
+    ) -> SubagentCardFacts {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.child_agent_render_session
+            .as_ref()
+            .map(VibexSessionId::as_str)
+            .hash(&mut hasher);
+        row.last_sequence.hash(&mut hasher);
+        nested.len().hash(&mut hasher);
+        for nested in nested {
+            nested.id.hash(&mut hasher);
+            nested.last_sequence.hash(&mut hasher);
+        }
+        let signature = hasher.finish();
+        if let Some((cached, facts)) = self.claude_subagent_card_facts_cache.get(&row.id)
+            && *cached == signature
+        {
+            return facts.clone();
+        }
+        let facts = subagent_card_facts(row, &self.active_timeline().items, nested);
+        if self.claude_subagent_card_facts_cache.len() >= CLAUDE_SUBAGENT_CARD_FACTS_CACHE_LIMIT {
+            self.claude_subagent_card_facts_cache.clear();
+        }
+        self.claude_subagent_card_facts_cache
+            .insert(row.id.clone(), (signature, facts.clone()));
+        facts
+    }
+
     /// One Claude Code subagent as a card: its type and task, its status, and
     /// either its current step (while it works) or its totals (once done). The
     /// rows it produced open under it; collapsed by default, like the CLI.
@@ -103725,7 +103771,7 @@ impl VibexWorkbench {
             .get(&subagent_ref)
             .cloned()
             .unwrap_or_default();
-        let facts = subagent_card_facts(row, &self.active_timeline().items, &nested);
+        let facts = self.claude_subagent_card_facts(row, &nested);
         let expanded = self.timeline_subagent_card_expanded(&subagent_ref);
         let status = if row.failed {
             vibex_core::ToolCallStatus::Failed
@@ -103836,11 +103882,15 @@ impl VibexWorkbench {
                     .child(facts_line.join(" · ")),
             );
         }
-        if expanded {
+        // The projection only nests acyclic chains within the limit; the guard
+        // keeps a card from recursing past it whatever it is handed.
+        if expanded && self.claude_subagent_card_depth < SUBAGENT_NESTING_LIMIT {
+            self.claude_subagent_card_depth += 1;
             let children = nested
                 .iter()
                 .map(|child| self.render_timeline_row(child, turn, None, None, window, cx))
                 .collect::<Vec<_>>();
+            self.claude_subagent_card_depth -= 1;
             details = details.child(
                 v_flex()
                     .w_full()
