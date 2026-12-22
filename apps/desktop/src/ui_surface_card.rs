@@ -49,8 +49,24 @@ pub(super) enum UiSurfaceSnapshotEntry {
         image: Arc<Image>,
         png_bytes: Vec<u8>,
         cache_path: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
     },
     Failed,
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 24 || bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return (None, None);
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        (None, None)
+    } else {
+        (Some(width), Some(height))
+    }
 }
 
 pub(super) fn should_auto_activate_inline_ui_surface(
@@ -429,7 +445,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn write_ui_surface_preview_html(
+    pub(super) fn write_ui_surface_preview_html(
         &self,
         surface_id: &str,
         html: &str,
@@ -447,7 +463,7 @@ impl VibexWorkbench {
         Ok(path)
     }
 
-    fn insert_ui_surface_html_cache(&mut self, cache_key: String, html: String) {
+    pub(super) fn insert_ui_surface_html_cache(&mut self, cache_key: String, html: String) {
         const MAX_UI_SURFACE_HTML_CACHE: usize = 16;
         if !self.ui_surface_html_cache.contains_key(&cache_key) {
             while self.ui_surface_html_cache.len() >= MAX_UI_SURFACE_HTML_CACHE {
@@ -499,7 +515,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn resolve_ui_surface_workspace_id(
+    pub(super) fn resolve_ui_surface_workspace_id(
         &self,
         session_id: &vibex_core::VibexSessionId,
         bot_id: Option<&vibex_core::BotId>,
@@ -581,6 +597,7 @@ impl VibexWorkbench {
                                     revision,
                                     &png_bytes,
                                 );
+                                let (width, height) = parse_png_dimensions(&png_bytes);
                                 let image = Arc::new(Image::from_bytes(
                                     ImageFormat::Png,
                                     png_bytes.clone(),
@@ -589,6 +606,8 @@ impl VibexWorkbench {
                                     image,
                                     png_bytes,
                                     cache_path,
+                                    width,
+                                    height,
                                 }
                             })
                             .unwrap_or(UiSurfaceSnapshotEntry::Failed),
@@ -654,11 +673,6 @@ impl VibexWorkbench {
         let is_dark = cx.theme().is_dark();
         let surface_id_str = surface.surface_id.to_string();
         let revision = surface.revision;
-        if for_bot {
-            self.bot_shell.active_canvas_surface_id = Some(surface_id_str.clone());
-            self.bot_shell.active_canvas_revision = Some(revision);
-            self.bot_shell.active_canvas_dark = Some(is_dark);
-        }
         let cache_key = format!(
             "{}:{}:{}",
             surface_id_str,
@@ -710,12 +724,6 @@ impl VibexWorkbench {
                         this.insert_ui_surface_html_cache(cache_key, response.html.clone());
                         match this.write_ui_surface_preview_html(&surface_id_str, &response.html) {
                             Ok(path) => {
-                                if for_bot {
-                                    this.bot_shell.active_canvas_surface_id =
-                                        Some(surface_id_str.clone());
-                                    this.bot_shell.active_canvas_revision = Some(revision);
-                                    this.bot_shell.active_canvas_dark = Some(is_dark);
-                                }
                                 this.code_workbench.update(cx, |workbench, cx| {
                                     workbench.open_ui_surface_html_preview(
                                         path,

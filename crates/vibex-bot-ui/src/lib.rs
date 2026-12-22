@@ -29,15 +29,16 @@ use nsh_core::prelude::*;
 use vibex_core::{BotId, BotRoomReplyMode};
 
 pub use crate::bridge::{
-    BotBrandIcon, BotComposerQueueItem, BotCreateRemoteGrantDraft, BotCreatingSnapshot,
-    BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot,
-    BotIdleCandidate, BotMentionSessionChoice, BotPredictedInput, BotProjectChoice,
-    BotRoomStreamingReply, BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot,
-    BotSidebarGroup, BotSidebarMultiInstanceMode, BotSpaceAppearance, BotSpaceBridge,
-    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotUiSurfaceSnapshotState, BotWorkspaceChoice, BotWorkspaceFileItem,
-    DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH, MIN_BOT_CHAT_PANE_WIDTH,
-    MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba, clamp_bot_inspector_width,
+    BOT_HTML_CANVAS_COMPONENT, BotBrandIcon, BotComposerQueueItem, BotCreateRemoteGrantDraft,
+    BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
+    BotFilePreviewSnapshot, BotIdleCandidate, BotMentionSessionChoice, BotPredictedInput,
+    BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotRuntimeHealthTone,
+    BotRuntimeSectionSnapshot, BotSidebarGroup, BotSidebarMultiInstanceMode, BotSpaceAppearance,
+    BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
+    BotSpaceViewTarget, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState, BotWorkspaceChoice,
+    BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
+    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
+    clamp_bot_inspector_width,
 };
 pub use crate::live_pill::{
     BotLiveDockEdge, BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,

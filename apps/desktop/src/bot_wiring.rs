@@ -330,16 +330,9 @@ pub(super) struct BotShellState {
     pub nsh_workspace_files: Vec<vibex_bot_ui::BotWorkspaceFileItem>,
     pub nsh_file_preview: Option<vibex_bot_ui::BotFilePreviewSnapshot>,
     pub nsh_idle_review_open: bool,
-    /// Whether the desktop Preview Panel is currently displaying a Bot Agent
-    /// Canvas (`UiSurfaceMode::Html` / `McpApp`) beside the Bot NSH stage.
-    pub canvas_preview_open: bool,
-    /// Active Bot Agent Canvas surface ID currently shown in the desktop
-    /// Preview Panel, tracked so live updates and theme switches refresh it.
-    pub active_canvas_surface_id: Option<String>,
-    /// Revision currently rendered for `active_canvas_surface_id`.
-    pub active_canvas_revision: Option<u32>,
-    /// Theme polarity (`is_dark`) currently rendered for `active_canvas_surface_id`.
-    pub active_canvas_dark: Option<bool>,
+    /// Dedicated Bot Agent Canvas manager (live inline NSH components + pure
+    /// Bot Canvas Side Panel, completely decoupled from `CodeWorkbench`).
+    pub canvas_manager: super::bot_canvas::BotCanvasManager,
     /// Monotonic sequence counter for one-shot reply-quote pushes from the
     /// desktop Preview Panel into the active Bot NSH composer.
     pub reply_quote_seq: u64,
@@ -4265,7 +4258,7 @@ impl VibexWorkbench {
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
-        self.close_bot_canvas_preview(cx);
+        self.pause_bot_canvases(cx);
         if self.ui_state.bot_sidebar.enabled {
             self.pause_bot_nsh_host();
         } else {
@@ -4581,18 +4574,7 @@ impl VibexWorkbench {
     }
 
     pub(super) fn close_bot_canvas_preview(&mut self, cx: &mut Context<Self>) {
-        if !self.bot_shell.canvas_preview_open && self.bot_shell.active_canvas_surface_id.is_none()
-        {
-            return;
-        }
-        self.bot_shell.canvas_preview_open = false;
-        self.bot_shell.active_canvas_surface_id = None;
-        self.bot_shell.active_canvas_revision = None;
-        self.bot_shell.active_canvas_dark = None;
-        self.preview_overlay_open = false;
-        self.code_workbench
-            .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
-        self.close_preview_window(cx);
+        self.close_bot_canvas_side_panel(cx);
     }
 
     pub(super) fn select_bot_space_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
@@ -4705,6 +4687,7 @@ impl VibexWorkbench {
 
     pub(super) fn select_bot_space_room(&mut self, room_id: String, cx: &mut Context<Self>) {
         self.close_bot_canvas_preview(cx);
+        self.reclaim_bot_canvases_outside_session(None, cx);
         self.bot_shell.action_error = None;
         self.bot_shell.unread_room_counts.remove(&room_id);
         self.bot_shell.space_target = Some(BotSpaceTarget::Room(room_id.clone()));

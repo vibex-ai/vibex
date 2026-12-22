@@ -42,7 +42,7 @@ use crate::{
     },
     bridge::{
         BotBrandIcon, BotComposerQueueItem, BotRoomStreamingReply, BotSpaceAppearance,
-        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotUiSurfaceInlineState,
         BotUiSurfaceSnapshotState, OverlayDismissScope,
     },
     composer_extras::{
@@ -3999,6 +3999,8 @@ struct DirectStreamMemo {
     known_entities: Vec<KnownInlineEntity>,
     bot_visuals: Vec<BotTokenVisual>,
     ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState>,
+    ui_surface_inline_states: BTreeMap<String, BotUiSurfaceInlineState>,
+    inline_canvas_capable: bool,
     active_canvas_surface_id: Option<String>,
     appearance: BotSpaceAppearance,
     locale: BotSpaceLocale,
@@ -4250,17 +4252,19 @@ fn direct_stream_memo(
     );
 
     let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
+    let mut ui_surface_inline_states: BTreeMap<String, BotUiSurfaceInlineState> = BTreeMap::new();
     for surface in resolved_ui_surfaces.values() {
         if matches!(
             surface.payload.mode,
             vibex_core::UiSurfaceMode::Html | vibex_core::UiSurfaceMode::McpApp
         ) {
-            let snap_key = format!(
-                "{}:{}",
-                surface.payload.surface_id, surface.payload.revision
-            );
+            let sid = surface.payload.surface_id.as_str();
+            let snap_key = format!("{sid}:{}", surface.payload.revision);
             if let Some(state) = snap.ui_surface_snapshots.get(&snap_key) {
                 ui_surface_snapshots.insert(snap_key, state.clone());
+            }
+            if let Some(inline_state) = snap.ui_surface_inline_states.get(sid) {
+                ui_surface_inline_states.insert(sid.to_string(), inline_state.clone());
             }
         }
     }
@@ -4290,6 +4294,8 @@ fn direct_stream_memo(
         known_entities,
         bot_visuals,
         ui_surface_snapshots,
+        ui_surface_inline_states,
+        inline_canvas_capable: snap.inline_canvas_capable,
         active_canvas_surface_id,
         appearance: snap.appearance.clone(),
         locale: snap.locale,
@@ -6555,13 +6561,12 @@ pub fn render_direct_chat_stage(
 
                 match entry {
                     DirectStreamEntry::UiSurface { surface, .. } => {
-                        let snap_key = format!(
-                            "{}:{}",
-                            surface.payload.surface_id, surface.payload.revision
-                        );
+                        let sid = surface.payload.surface_id.as_str();
+                        let snap_key = format!("{sid}:{}", surface.payload.revision);
                         let snapshot_state = memo.ui_surface_snapshots.get(&snap_key);
-                        let is_canvas_active = memo.active_canvas_surface_id.as_deref()
-                            == Some(surface.payload.surface_id.as_str());
+                        let inline_state = memo.ui_surface_inline_states.get(sid);
+                        let is_canvas_active =
+                            memo.active_canvas_surface_id.as_deref() == Some(sid);
                         stream = stream.child(
                             view()
                                 .w_full()
@@ -6582,6 +6587,8 @@ pub fn render_direct_chat_stage(
                                     ui_surface_forms,
                                     reply_quote,
                                     snapshot_state,
+                                    inline_state,
+                                    memo.inline_canvas_capable,
                                     is_canvas_active,
                                 )),
                         );

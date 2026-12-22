@@ -17,12 +17,12 @@ use gpui::{
     KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
 };
 use gpui_component::button::ButtonVariants as _;
-use gpui_component::{ActiveTheme as _, WindowExt as _};
+use gpui_component::{ActiveTheme as _, WindowExt as _, h_flex};
 use vibex_backend::BackendFacade;
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
-    BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
-    BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
+    BOT_HTML_CANVAS_COMPONENT, BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot,
+    BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
     BotMentionSessionChoice, BotPredictedInput, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
     BotSidebarMultiInstanceMode, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
@@ -398,6 +398,7 @@ impl VibexWorkbench {
                 ..Default::default()
             };
             let main_overrides = theme_overrides_json.clone();
+            let canvas_factory = self.bot_shell.canvas_manager.component_factory();
             let main_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(main_options, window, cx);
                 view.set_appearance(appearance, cx);
@@ -405,6 +406,7 @@ impl VibexWorkbench {
                 view.set_ui_scale(ui_scale, cx);
                 view.set_font_scale(Some(font_scale), cx);
                 view.set_locale(nsh_locale, cx);
+                view.register_component(BOT_HTML_CANVAS_COMPONENT, canvas_factory);
                 let mut root =
                     nsh_platform_gpui::Root::of::<BotMainRoot>().app_id("ai.vibex.bot-main");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
@@ -585,6 +587,32 @@ impl VibexWorkbench {
             .expect("nsh_host initialized")
             .main_view
             .clone();
+        let side_fullscreen = self.bot_shell.canvas_manager.side_panel_is_fullscreen();
+        let side_canvas = self.render_bot_canvas_side_panel(cx);
+
+        let stage_content: AnyElement = if side_fullscreen && let Some(panel) = side_canvas {
+            panel
+        } else if let Some(panel) = side_canvas {
+            h_flex()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(main_view.cached(gpui::StyleRefinement::default().size_full())),
+                )
+                .child(panel)
+                .into_any_element()
+        } else {
+            main_view
+                .cached(gpui::StyleRefinement::default().size_full())
+                .into_any_element()
+        };
 
         div()
             .id("bot-nsh-main")
@@ -628,7 +656,7 @@ impl VibexWorkbench {
                     }
                 }
             }))
-            .child(main_view.cached(gpui::StyleRefinement::default().size_full()))
+            .child(stage_content)
             .into_any_element()
     }
 
@@ -846,8 +874,14 @@ impl VibexWorkbench {
                         }
                         super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
                             cache_path: Some(path),
+                            width,
+                            height,
                             ..
-                        } => BotUiSurfaceSnapshotState::Ready { path: path.clone() },
+                        } => BotUiSurfaceSnapshotState::Ready {
+                            path: path.clone(),
+                            width: *width,
+                            height: *height,
+                        },
                         super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
                             cache_path: None,
                             ..
@@ -860,11 +894,12 @@ impl VibexWorkbench {
                 }
             }
         }
-        let active_canvas_surface_id = if self.bot_shell.canvas_preview_open {
-            self.bot_shell.active_canvas_surface_id.clone()
-        } else {
-            None
-        };
+        let ui_surface_inline_states = active_session_id
+            .as_ref()
+            .map(|sid| self.bot_shell.canvas_manager.inline_states_for_session(sid))
+            .unwrap_or_default();
+        let inline_canvas_capable = self.can_host_bot_inline_canvas(cx);
+        let active_canvas_surface_id = self.bot_shell.canvas_manager.active_side_surface_id();
 
         let direct_offers = active_bot
             .map(|bot| self.build_inline_offer_cards(bot))
@@ -1299,6 +1334,8 @@ impl VibexWorkbench {
             speech_download_percent,
             speech_dictation_insert: self.bot_shell.pending_dictation_insert.clone(),
             ui_surface_snapshots,
+            ui_surface_inline_states,
+            inline_canvas_capable,
             active_canvas_surface_id,
             pending_reply_quote: self.bot_shell.pending_reply_quote.clone(),
             multi_instance_mode,
@@ -2133,12 +2170,26 @@ impl VibexWorkbench {
             BotSpaceCommand::DismissUiSurface { bot_id, request } => {
                 self.dismiss_bot_ui_surface_from_nsh(bot_id, request, cx);
             }
+            BotSpaceCommand::ActivateInlineUiSurface {
+                bot_id,
+                session_id,
+                surface,
+            } => {
+                self.activate_bot_inline_canvas_deferred(
+                    bot_id, session_id, surface, false, false, cx,
+                );
+            }
             BotSpaceCommand::OpenUiSurfaceCanvas {
                 bot_id,
                 session_id,
                 surface,
             } => {
-                self.open_bot_ui_surface_canvas_deferred(bot_id, session_id, surface, cx);
+                self.activate_bot_inline_canvas_deferred(
+                    bot_id, session_id, surface, true, false, cx,
+                );
+            }
+            BotSpaceCommand::CloseUiSurfaceCanvas => {
+                self.close_bot_canvas_side_panel(cx);
             }
             BotSpaceCommand::CopyUiSurfaceHtml {
                 bot_id: _,
@@ -3918,10 +3969,12 @@ impl VibexWorkbench {
                         UiSurfaceMode::Html | UiSurfaceMode::McpApp
                     )
                 {
-                    self.open_bot_ui_surface_canvas_deferred(
+                    self.activate_bot_inline_canvas_deferred(
                         bot_id,
                         session_id,
                         resolved.payload,
+                        true,
+                        false,
                         cx,
                     );
                     return;
@@ -4538,42 +4591,20 @@ impl VibexWorkbench {
         }));
     }
 
-    fn open_bot_ui_surface_canvas_deferred(
-        &mut self,
-        bot_id: BotId,
-        session_id: VibexSessionId,
-        surface: vibex_core::UiSurfacePayload,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(handle) = self.window_handle else {
-            return;
-        };
-        let entity = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = cx.update_window(handle, move |_, window, cx| {
-                let _ = entity.update(cx, |wb, cx| {
-                    wb.open_ui_surface_in_preview_for(
-                        session_id,
-                        surface,
-                        Some(bot_id),
-                        window,
-                        cx,
-                    );
-                });
-            });
-        });
-    }
-
     fn sync_bot_ui_surfaces(&mut self, cx: &mut Context<Self>) {
         if !self.bot_shell.bot_mode {
             return;
         }
         let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() else {
+            self.reclaim_bot_canvases_outside_session(None, cx);
             return;
         };
         let Some(active_session_id) = self.bot_shell.active_session_id_for_bot(&bot_id) else {
+            self.reclaim_bot_canvases_outside_session(None, cx);
             return;
         };
+        self.reclaim_bot_canvases_outside_session(Some(&active_session_id), cx);
+
         let timeline_items = if self.view_session_id.as_ref() == Some(&active_session_id) {
             self.timeline.items.as_slice()
         } else if let Some(view) = self.session_views.get(active_session_id.as_str()) {
@@ -4587,6 +4618,13 @@ impl VibexWorkbench {
         {
             return;
         }
+
+        let tail_start_seq = timeline_items
+            .len()
+            .checked_sub(6)
+            .and_then(|idx| timeline_items.get(idx))
+            .map(|item| item.sequence)
+            .unwrap_or(0);
 
         let resolved_map = vibex_ui::resolve_session_ui_surfaces(timeline_items);
         let mut html_surfaces: Vec<(vibex_ui::ResolvedUiSurface, Option<i64>)> = resolved_map
@@ -4615,61 +4653,70 @@ impl VibexWorkbench {
             self.ensure_ui_surface_snapshot_loaded_for(&active_session_id, &resolved.payload, cx);
         }
 
-        let is_dark = cx.theme().is_dark();
-
-        // 1. Live-refresh an already-open Bot canvas when its revision or dark/light
-        //    theme changes.
-        if self.bot_shell.canvas_preview_open
-            && let Some(active_surface_id) = self.bot_shell.active_canvas_surface_id.clone()
-            && let Some((resolved, _)) = html_surfaces
-                .iter()
-                .find(|(r, _)| r.payload.surface_id.as_str() == active_surface_id.as_str())
-            && (self.bot_shell.active_canvas_revision != Some(resolved.payload.revision)
-                || self.bot_shell.active_canvas_dark != Some(is_dark))
-        {
-            let auto_key = format!(
-                "{}:{}",
-                resolved.payload.surface_id, resolved.payload.revision
-            );
-            self.ui_surface_auto_activated.insert(auto_key);
-            self.bot_shell.active_canvas_revision = Some(resolved.payload.revision);
-            self.bot_shell.active_canvas_dark = Some(is_dark);
-            self.open_bot_ui_surface_canvas_deferred(
-                bot_id,
-                active_session_id,
-                resolved.payload.clone(),
-                cx,
-            );
+        if !self.can_host_bot_inline_canvas(cx) {
             return;
         }
 
-        // 2. Auto-open newly generated canvases streamed during this app run
-        //    without popping open historical canvases when browsing past chats.
-        if let Some((resolved, _)) = html_surfaces.into_iter().find(|(resolved, latest_ts)| {
-            let auto_key = format!(
-                "{}:{}",
-                resolved.payload.surface_id, resolved.payload.revision
-            );
-            !matches!(
+        let is_dark = cx.theme().is_dark();
+
+        // 1. Live-refresh any already-loaded Bot canvas (inline or side panel)
+        //    whenever its revision or desktop theme polarity changes.
+        let active_side_id = self.bot_shell.canvas_manager.active_side_surface_id();
+        for (resolved, _) in &html_surfaces {
+            let sid = resolved.payload.surface_id.as_str();
+            if self
+                .bot_shell
+                .canvas_manager
+                .needs_refresh(sid, resolved.payload.revision, is_dark)
+            {
+                let in_side = active_side_id.as_deref() == Some(sid);
+                self.activate_bot_inline_canvas_deferred(
+                    bot_id.clone(),
+                    active_session_id.clone(),
+                    resolved.payload.clone(),
+                    in_side,
+                    false,
+                    cx,
+                );
+            }
+        }
+
+        // 2. Auto-activate inline live canvas inside the chat card (never
+        //    auto-opening the side panel) for freshly streamed canvases OR the
+        //    single latest canvas in the conversation tail.
+        let mut activated_tail_once = false;
+        for (idx, (resolved, latest_ts)) in html_surfaces.into_iter().enumerate() {
+            if matches!(
                 resolved.effective_status,
                 UiSurfaceStatus::Dismissed | UiSurfaceStatus::Error
-            ) && !self.ui_surface_auto_activated.contains(&auto_key)
-                && latest_ts.is_some_and(|ts| ts >= self.app_started_at_ms)
-        }) {
-            let auto_key = format!(
-                "{}:{}",
-                resolved.payload.surface_id, resolved.payload.revision
-            );
-            self.ui_surface_auto_activated.insert(auto_key);
-            self.bot_shell.active_canvas_surface_id = Some(resolved.payload.surface_id.to_string());
-            self.bot_shell.active_canvas_revision = Some(resolved.payload.revision);
-            self.bot_shell.active_canvas_dark = Some(is_dark);
-            self.open_bot_ui_surface_canvas_deferred(
-                bot_id,
-                active_session_id,
-                resolved.payload,
-                cx,
-            );
+            ) {
+                continue;
+            }
+            let sid = resolved.payload.surface_id.as_str();
+            if self.bot_shell.canvas_manager.has_live_or_loading(sid) {
+                continue;
+            }
+            let auto_key = format!("bot:{sid}:{}", resolved.payload.revision);
+            if self.ui_surface_auto_activated.contains(&auto_key) {
+                continue;
+            }
+            let is_fresh = latest_ts.is_some_and(|ts| ts >= self.app_started_at_ms);
+            let is_latest_in_tail =
+                idx == 0 && !activated_tail_once && resolved.latest_sequence >= tail_start_seq;
+            if is_fresh || is_latest_in_tail {
+                self.ui_surface_auto_activated.insert(auto_key);
+                if is_latest_in_tail {
+                    activated_tail_once = true;
+                }
+                self.activate_bot_inline_canvas_deferred(
+                    bot_id.clone(),
+                    active_session_id.clone(),
+                    resolved.payload,
+                    false,
+                    false,
+                    cx,
+                );
+            }
         }
     }
 

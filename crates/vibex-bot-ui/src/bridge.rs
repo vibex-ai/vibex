@@ -400,13 +400,30 @@ pub struct BotFavoriteRuntimeModel {
     pub model_key: String,
 }
 
+/// Registered NSH native component name hosting a live interactive GPUI
+/// `BrowserSurface` directly inside a Bot chat card.
+pub const BOT_HTML_CANVAS_COMPONENT: &str = "vibex.bot_html_canvas";
+
 /// Host-side PNG snapshot thumbnail state for a Tier-2 HTML / MCP App
 /// `UiSurface` card rendered inside Bot direct chats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotUiSurfaceSnapshotState {
     Loading,
-    Ready { path: String },
+    Ready {
+        path: String,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
     Failed,
+}
+
+/// Host-side live inline canvas state for a Tier-2 HTML / MCP App `UiSurface`
+/// embedded directly inside Bot direct chats via [`BOT_HTML_CANVAS_COMPONENT`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BotUiSurfaceInlineState {
+    Loading { height_px: f32 },
+    Live { height_px: f32 },
+    Failed { message: String },
 }
 
 /// Active Bot creation progress snapshot shown while the backend initializes
@@ -701,8 +718,14 @@ pub struct BotSpaceSnapshot {
     /// Cached PNG snapshot preview state for Tier-2 HTML / MCP App `UiSurface`
     /// cards in the active direct Bot timeline, keyed by `"{surface_id}:{revision}"`.
     pub ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState>,
-    /// Surface ID currently open in the desktop side Preview Panel while in Bot
-    /// mode (if any), used to reflect active canvas state on the chat card.
+    /// Live inline interactive canvas state for Tier-2 HTML / MCP App `UiSurface`
+    /// cards in the active direct Bot timeline, keyed by `surface_id`.
+    pub ui_surface_inline_states: BTreeMap<String, BotUiSurfaceInlineState>,
+    /// True when the desktop host can render live interactive HTML canvases
+    /// directly inside Bot chat cards via [`BOT_HTML_CANVAS_COMPONENT`].
+    pub inline_canvas_capable: bool,
+    /// Surface ID currently open in the dedicated Bot Canvas Side Panel
+    /// (if any), used to reflect active side-panel state on the chat card.
     pub active_canvas_surface_id: Option<String>,
     /// Monotonic one-shot quote payload `(seq, scope_key, sender_title, excerpt)`
     /// pushed when the user clicks Quote inside the desktop Preview Panel while
@@ -1362,11 +1385,17 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         request: DismissUiSurfaceRequest,
     },
+    ActivateInlineUiSurface {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
     OpenUiSurfaceCanvas {
         bot_id: BotId,
         session_id: VibexSessionId,
         surface: UiSurfacePayload,
     },
+    CloseUiSurfaceCanvas,
     CopyUiSurfaceHtml {
         bot_id: BotId,
         session_id: VibexSessionId,
