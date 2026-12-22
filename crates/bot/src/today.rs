@@ -295,6 +295,8 @@ mod tests {
             worker_session_id: None,
             title: "Approve migration".to_string(),
             detail: "Needs confirmation".to_string(),
+            question_detail: None,
+            linked_pr_url: None,
             options: Vec::new(),
             approval_request_id: Some("apr_1".to_string()),
             source_instance_id: None,

@@ -1950,6 +1950,106 @@ impl BotWaitRepository {
         Ok(updated > 0)
     }
 
+    pub fn reschedule_pending_at(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        due_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> VibexResult<bool> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_waits SET due_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?1 AND status = 'pending'",
+                params![wait_id.as_str(), due_at_ms, updated_at_ms],
+            )
+            .map_err(storage_err(
+                "bot_wait_reschedule_failed",
+                "failed to reschedule pending bot wait",
+            ))?;
+        Ok(updated > 0)
+    }
+
+    pub fn update_trigger_and_reschedule_at(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        trigger: &serde_json::Value,
+        due_at_ms: i64,
+        updated_at_ms: Option<i64>,
+    ) -> VibexResult<bool> {
+        let updated = match updated_at_ms {
+            Some(ts) => conn.execute(
+                "UPDATE bot_waits
+                 SET trigger_json = ?2, due_at_ms = ?3, updated_at_ms = ?4
+                 WHERE id = ?1 AND status = 'pending'",
+                params![wait_id.as_str(), json_to_db(trigger)?, due_at_ms, ts],
+            ),
+            None => conn.execute(
+                "UPDATE bot_waits
+                 SET trigger_json = ?2, due_at_ms = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+                params![wait_id.as_str(), json_to_db(trigger)?, due_at_ms],
+            ),
+        }
+        .map_err(storage_err(
+            "bot_wait_trigger_reschedule_failed",
+            "failed to update bot wait trigger and due timestamp",
+        ))?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_attempt_trigger_and_reschedule_at(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        attempt: u32,
+        trigger: &serde_json::Value,
+        due_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> VibexResult<bool> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_waits
+                 SET attempt = ?2, trigger_json = ?3, due_at_ms = ?4, updated_at_ms = ?5
+                 WHERE id = ?1 AND status = 'pending'",
+                params![
+                    wait_id.as_str(),
+                    i64::from(attempt),
+                    json_to_db(trigger)?,
+                    due_at_ms,
+                    updated_at_ms,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_wait_attempt_reschedule_failed",
+                "failed to update bot wait attempt, trigger, and due timestamp",
+            ))?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_status_and_trigger(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        status: BotWaitStatus,
+        trigger: &serde_json::Value,
+    ) -> VibexResult<bool> {
+        let now = unix_timestamp_ms();
+        let updated = conn
+            .execute(
+                "UPDATE bot_waits
+                 SET status = ?2, trigger_json = ?3, updated_at_ms = ?4
+                 WHERE id = ?1 AND status = 'pending'",
+                params![
+                    wait_id.as_str(),
+                    enum_to_db(&status)?,
+                    json_to_db(trigger)?,
+                    now,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_wait_status_trigger_failed",
+                "failed to update bot wait status and trigger",
+            ))?;
+        Ok(updated > 0)
+    }
+
     /// Atomically transitions a single `pending` wait owned by `bot_id` to `canceled`.
     /// Returns `Some(wait)` when the row transitioned from `pending`, or `None` if it was
     /// already non-pending or did not belong to `bot_id`.
@@ -4436,5 +4536,227 @@ mod tests {
         assert!(SessionRepository::is_title_locked(&conn, &custom_topic.id).unwrap());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_pr_trigger_and_reschedule_updates_persist_and_guard_pending_status() {
+        let mut conn = migrated_conn();
+        let (_project, workspace) = crate::WorkspaceRepository::ensure(
+            &conn,
+            "~/tmp/vibex-db-watch-pr-update-test",
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let now = unix_timestamp_ms();
+        let session = vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: "Watch PR DB test session".to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path,
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        crate::TimelineRepository::insert_session_and_append_many(&mut conn, &session, &[])
+            .unwrap();
+
+        let bot = sample_bot("watch-pr-db-bot");
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let wait = BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot.id.clone(),
+            session_id: session.id.clone(),
+            item_id: None,
+            kind: BotWaitKind::WatchPr,
+            trigger: serde_json::json!({
+                "repo": "vibex-ai/vibex",
+                "prNumber": 34,
+                "ownerLogin": "owner"
+            }),
+            prompt: "Watch PR #34".to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: now,
+            status: BotWaitStatus::Pending,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        BotWaitRepository::insert(&conn, &wait).unwrap();
+
+        let updated_trigger = serde_json::json!({
+            "repo": "vibex-ai/vibex",
+            "prNumber": 34,
+            "ownerLogin": "owner",
+            "lastFailedHeadSha": "sha1",
+            "lastFailedRunId": 100,
+            "lastFailedFingerprint": "sha:sha1|run:100",
+            "expiresAtMs": now + 3_600_000
+        });
+        assert!(
+            BotWaitRepository::set_attempt_trigger_and_reschedule_at(
+                &conn,
+                &wait.id,
+                1,
+                &updated_trigger,
+                now + 180_000,
+                now + 1_000,
+            )
+            .unwrap()
+        );
+        let loaded = BotWaitRepository::get(&conn, &wait.id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(loaded.attempt, 1);
+        assert_eq!(loaded.due_at_ms, now + 180_000);
+        assert_eq!(loaded.updated_at_ms, now + 1_000);
+        assert_eq!(loaded.trigger["lastFailedHeadSha"], "sha1");
+        assert_eq!(loaded.trigger["lastFailedRunId"], 100);
+
+        let deferred_trigger = serde_json::json!({
+            "repo": "vibex-ai/vibex",
+            "prNumber": 34,
+            "ownerLogin": "owner",
+            "headSha": "sha2",
+            "lastFailedHeadSha": "sha1",
+            "lastFailedRunId": 100
+        });
+        assert!(
+            BotWaitRepository::update_trigger_and_reschedule_at(
+                &conn,
+                &wait.id,
+                &deferred_trigger,
+                now + 240_000,
+                Some(now + 2_000),
+            )
+            .unwrap()
+        );
+        let deferred = BotWaitRepository::get(&conn, &wait.id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(deferred.attempt, 1);
+        assert_eq!(deferred.due_at_ms, now + 240_000);
+        assert_eq!(deferred.updated_at_ms, now + 2_000);
+        assert_eq!(deferred.trigger["headSha"], "sha2");
+
+        // Passing `None` for `updated_at_ms` updates trigger & due_at_ms while preserving cursor.
+        let cursor_preserved_trigger = serde_json::json!({
+            "repo": "vibex-ai/vibex",
+            "prNumber": 34,
+            "ownerLogin": "owner",
+            "headSha": "sha3",
+            "lastFailedHeadSha": "sha1",
+            "lastFailedRunId": 100
+        });
+        assert!(
+            BotWaitRepository::update_trigger_and_reschedule_at(
+                &conn,
+                &wait.id,
+                &cursor_preserved_trigger,
+                now + 300_000,
+                None,
+            )
+            .unwrap()
+        );
+        let preserved = BotWaitRepository::get(&conn, &wait.id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(preserved.due_at_ms, now + 300_000);
+        assert_eq!(preserved.updated_at_ms, now + 2_000);
+        assert_eq!(preserved.trigger["headSha"], "sha3");
+
+        // Transitioning status to Fired blocks subsequent pending-only updates.
+        assert!(
+            BotWaitRepository::set_status_and_trigger(
+                &conn,
+                &wait.id,
+                BotWaitStatus::Fired,
+                &deferred_trigger,
+            )
+            .unwrap()
+        );
+        assert!(
+            !BotWaitRepository::reschedule_pending_at(&conn, &wait.id, now + 999_000, now + 3_000)
+                .unwrap()
+        );
+        assert!(
+            !BotWaitRepository::set_attempt_trigger_and_reschedule_at(
+                &conn,
+                &wait.id,
+                2,
+                &deferred_trigger,
+                now + 999_000,
+                now + 3_000,
+            )
+            .unwrap()
+        );
+        // Once non-pending (Fired), set_status_and_trigger must not overwrite status/trigger.
+        assert!(
+            !BotWaitRepository::set_status_and_trigger(
+                &conn,
+                &wait.id,
+                BotWaitStatus::Expired,
+                &cursor_preserved_trigger,
+            )
+            .unwrap()
+        );
+        let after_second_transition = BotWaitRepository::get(&conn, &wait.id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(after_second_transition.status, BotWaitStatus::Fired);
+        assert_eq!(after_second_transition.trigger["headSha"], "sha2");
+
+        // A concurrently canceled wait must never be resurrected to Fired/Expired.
+        let canceled_wait = BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot.id.clone(),
+            session_id: session.id.clone(),
+            item_id: None,
+            kind: BotWaitKind::WatchPr,
+            trigger: serde_json::json!({
+                "repo": "vibex-ai/vibex",
+                "prNumber": 35,
+                "ownerLogin": "owner",
+                "headSha": "sha_orig"
+            }),
+            prompt: "Watch PR #35".to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: now,
+            status: BotWaitStatus::Pending,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        BotWaitRepository::insert(&conn, &canceled_wait).unwrap();
+        assert!(
+            BotWaitRepository::cancel_pending_by_id(&conn, &bot.id, &canceled_wait.id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !BotWaitRepository::set_status_and_trigger(
+                &conn,
+                &canceled_wait.id,
+                BotWaitStatus::Fired,
+                &updated_trigger,
+            )
+            .unwrap(),
+            "set_status_and_trigger must guard AND status = 'pending' so canceled waits cannot be resurrected"
+        );
+        let still_canceled = BotWaitRepository::get(&conn, &canceled_wait.id)
+            .unwrap()
+            .expect("canceled wait exists");
+        assert_eq!(still_canceled.status, BotWaitStatus::Canceled);
+        assert_eq!(still_canceled.trigger["headSha"], "sha_orig");
     }
 }
