@@ -3871,7 +3871,7 @@ impl SessionService {
                                 self.schedule_streaming_publish();
                             } else {
                                 self.publish();
-                                self.reload_open_row_details();
+                                self.reload_open_row_details(sequence);
                             }
                             if gapless {
                                 self.schedule_live_timeline_save();
@@ -8610,13 +8610,16 @@ impl SessionService {
         });
     }
 
-    /// Reads the full detail of every open row that only holds its summary,
-    /// as when a live update replaced what an open row had read.
-    fn reload_open_row_details(&self) {
+    /// Reads the full detail of the open rows a live update at `sequence`
+    /// rewrote, when they only hold their summary.
+    ///
+    /// Only those rows: a row whose read failed is not asked for again on
+    /// every live event.
+    fn reload_open_row_details(&self, sequence: i64) {
         let open = self.timeline.with_untracked(|entries| {
             entries
                 .iter()
-                .filter(|entry| entry.expanded)
+                .filter(|entry| entry.expanded && entry.last_sequence == sequence)
                 .filter(|entry| {
                     entry.activity.as_ref().is_some_and(|activity| {
                         activity.details_pending && !activity.details_loading
