@@ -1,7 +1,11 @@
 //! Right Inspector panel for Direct Bots (`Details` | `Library` | `Computer`)
 //! and Multi-Bot Group Rooms (`Details` | `Library` | `Members`) in NSH.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -87,6 +91,19 @@ pub struct BotInspectorSignals {
     pub live_advanced_open: Signal<bool>,
     pub live_endpoint_draft: Signal<String>,
     pub live_model_draft: Signal<String>,
+    pub items_expanded: Signal<bool>,
+    pub waits_expanded: Signal<bool>,
+    pub today_expanded: Signal<bool>,
+    pub org_edit_open: Signal<bool>,
+    pub collab_open: Signal<bool>,
+    pub forget_open: Signal<bool>,
+    pub journal_expanded: Signal<bool>,
+    pub readiness_expanded: Signal<bool>,
+    pub projects_expanded: Signal<bool>,
+    pub expanded_remote_peers: Signal<HashSet<String>>,
+    pub handover_expanded: Signal<bool>,
+    pub files_expanded: Signal<bool>,
+    pub managed_expanded: Signal<bool>,
 }
 
 impl BotInspectorSignals {
@@ -133,6 +150,19 @@ impl BotInspectorSignals {
             live_advanced_open: signal(false),
             live_endpoint_draft: signal(String::new()),
             live_model_draft: signal(String::new()),
+            items_expanded: signal(false),
+            waits_expanded: signal(false),
+            today_expanded: signal(false),
+            org_edit_open: signal(false),
+            collab_open: signal(false),
+            forget_open: signal(false),
+            journal_expanded: signal(false),
+            readiness_expanded: signal(false),
+            projects_expanded: signal(false),
+            expanded_remote_peers: signal(HashSet::new()),
+            handover_expanded: signal(false),
+            files_expanded: signal(false),
+            managed_expanded: signal(false),
         }
     }
 
@@ -179,6 +209,19 @@ impl BotInspectorSignals {
             self.new_group_open.set(false);
             self.new_group_draft.set(String::new());
             self.live_advanced_open.set(false);
+            self.items_expanded.set(false);
+            self.waits_expanded.set(false);
+            self.today_expanded.set(false);
+            self.org_edit_open.set(false);
+            self.collab_open.set(false);
+            self.forget_open.set(false);
+            self.journal_expanded.set(false);
+            self.readiness_expanded.set(false);
+            self.projects_expanded.set(false);
+            self.expanded_remote_peers.set(HashSet::new());
+            self.handover_expanded.set(false);
+            self.files_expanded.set(false);
+            self.managed_expanded.set(false);
         } else {
             if self.profile_synced_avatar_revision.get() != status.bot.avatar.revision {
                 self.sync_avatar_fields(&status.bot.avatar);
@@ -209,19 +252,37 @@ fn contact_action_tile(
     icon: nsh_core::element::ImageSrc,
     label: &str,
     fg: Hsla,
+    bg_override: Option<Hsla>,
     badge_dot: Option<Hsla>,
     theme: SpaceTheme,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let rest_bg = bg_override.unwrap_or(theme.surface_subtle);
+    let hover_bg = if bg_override.is_some() {
+        with_alpha(fg, 0.20)
+    } else {
+        theme.surface_hover
+    };
+    let label_fg = if bg_override.is_some() {
+        fg
+    } else {
+        theme.fg_secondary
+    };
     let mut tile = button()
         .on_press(on_press)
         .relative()
         .flex_1()
         .min_w(px(0.0))
         .py(px(8.0))
-        .px(px(4.0))
+        .px(px(6.0))
         .rounded(px(12.0))
-        .bg(theme.surface_subtle)
+        .bg(rest_bg)
+        .border_1()
+        .border_color(if bg_override.is_some() {
+            with_alpha(fg, 0.26)
+        } else {
+            theme.border_subtle
+        })
         .items_center()
         .justify_center()
         .gap(px(4.0))
@@ -229,14 +290,14 @@ fn contact_action_tile(
         .transition_all()
         .duration(130.0)
         .ease_out()
-        .hover(move |s| s.bg(theme.surface_hover))
+        .hover(move |s| s.bg(hover_bg))
         .active(|s| s.scale(0.95))
         .child(svg(icon).size(px(15.0)).text_color(fg))
         .child(
             text(label.to_string())
-                .text_size(px(10.5))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg_secondary)
+                .text_color(label_fg)
                 .truncate(),
         );
 
@@ -244,8 +305,8 @@ fn contact_action_tile(
         tile = tile.child(
             view()
                 .absolute()
-                .top(px(5.0))
-                .right(px(7.0))
+                .top(px(6.0))
+                .right(px(8.0))
                 .size(px(6.0))
                 .rounded_full()
                 .bg(dot),
@@ -362,29 +423,175 @@ pub fn render_bot_inspector(
                 ),
         );
     }
+    let desc_text = if bot.description.trim().is_empty() {
+        locale.tr("Specialist Bot", "专属助手 Bot", "專屬助手 Bot")
+    } else {
+        bot.description.as_str()
+    };
     identity_block = identity_block.child(
-        text(
-            if bot.description.trim().is_empty() {
-                locale.tr("Specialist Bot", "专属 Bot", "專屬 Bot")
-            } else {
-                bot.description.as_str()
-            }
-            .to_string(),
-        )
-        .text_size(px(11.5))
-        .text_color(theme.fg_muted)
-        .truncate(),
+        text(desc_text.to_string())
+            .w_full()
+            .whitespace_normal()
+            .text_center()
+            .text_size(px(11.5))
+            .text_color(theme.fg_muted),
     );
 
-    // Contact-Sheet Hero: borderless live avatar + identity + 4-tile action strip + tabs
-    let hero = view()
+    let needs_you_count = status
+        .open_items
+        .iter()
+        .filter(|i| i.status == BotItemStatus::NeedsYou)
+        .count();
+    let active_worker_count = status.active_workers.len();
+    let managed_active_count = status
+        .managed_sessions
+        .iter()
+        .filter(|m| m.custody_state == BotManagedSessionState::Controlled)
+        .count();
+    let pending_wait_count = status.pending_waits.len();
+    let has_status_summary = needs_you_count > 0
+        || active_worker_count > 0
+        || managed_active_count > 0
+        || pending_wait_count > 0;
+
+    let mut status_ribbon = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0));
+    if needs_you_count > 0 {
+        let lbl = locale.tr_fmt(
+            "{count} need you",
+            "{count} 待确认",
+            "{count} 待確認",
+            &[("count", needs_you_count.to_string())],
+        );
+        status_ribbon = status_ribbon.child(
+            button()
+                .on_press(move || sig.tab.set(0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(with_alpha(theme.warning, 0.14))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(with_alpha(theme.warning, 0.22)))
+                .child(view().size(px(5.5)).rounded_full().bg(theme.warning))
+                .child(
+                    text(lbl)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.warning),
+                ),
+        );
+    }
+    if active_worker_count > 0 {
+        let lbl = locale.tr_fmt(
+            "{count} running",
+            "{count} 任务运行中",
+            "{count} 任務執行中",
+            &[("count", active_worker_count.to_string())],
+        );
+        status_ribbon = status_ribbon.child(
+            button()
+                .on_press(move || sig.tab.set(2))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(with_alpha(theme.success, 0.13))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(with_alpha(theme.success, 0.20)))
+                .child(
+                    view()
+                        .size(px(5.5))
+                        .rounded_full()
+                        .bg(theme.success)
+                        .animate_pulse(),
+                )
+                .child(
+                    text(lbl)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.success),
+                ),
+        );
+    }
+    if managed_active_count > 0 {
+        let lbl = locale.tr_fmt(
+            "{count} managed",
+            "{count} 托管会话",
+            "{count} 託管會話",
+            &[("count", managed_active_count.to_string())],
+        );
+        status_ribbon = status_ribbon.child(
+            button()
+                .on_press(move || sig.tab.set(2))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(theme.surface_subtle)
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(
+                    text(lbl)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                ),
+        );
+    }
+    if pending_wait_count > 0 && active_worker_count == 0 {
+        let lbl = locale.tr_fmt(
+            "{count} watching",
+            "{count} 监听中",
+            "{count} 監聽中",
+            &[("count", pending_wait_count.to_string())],
+        );
+        status_ribbon = status_ribbon.child(
+            button()
+                .on_press(move || sig.tab.set(0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(theme.surface_subtle)
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(
+                    svg(icons::clock())
+                        .size(px(10.0))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(lbl)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                ),
+        );
+    }
+
+    // Contact-Sheet Hero: borderless live avatar + identity + compact 3-action strip + tabs
+    let mut hero = view()
         .w_full()
         .relative()
         .px(px(16.0))
-        .pt(px(16.0))
+        .pt(px(14.0))
         .pb(px(12.0))
         .items_center()
-        .gap(px(10.0))
+        .gap(px(9.0))
         .border_b_1()
         .border_color(theme.border_subtle)
         .child(
@@ -395,6 +602,16 @@ pub fn render_bot_inspector(
                 .z_index(10)
                 .flex_row()
                 .items_center()
+                .gap(px(2.0))
+                .child(icon_btn(
+                    icons::share_export(),
+                    26.0,
+                    13.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || b_export.send(BotSpaceCommand::ExportBundle(bid_export.clone())),
+                ))
                 .child(icon_btn(
                     icons::star(is_pinned),
                     26.0,
@@ -419,19 +636,25 @@ pub fn render_bot_inspector(
                     bot.id.as_str(),
                     &hero_avatar,
                     status.expression,
-                    88.0,
+                    74.0,
                     theme.dark,
                     false,
                     avatar_clock,
                 )),
         )
-        .child(identity_block)
+        .child(identity_block);
+
+    if has_status_summary {
+        hero = hero.child(status_ribbon);
+    }
+
+    hero = hero
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .child(contact_action_tile(
                     if is_paused {
                         icons::play()
@@ -439,7 +662,7 @@ pub fn render_bot_inspector(
                         icons::pause()
                     },
                     if is_paused {
-                        locale.tr("Resume", "恢复", "恢復")
+                        locale.tr("Resume", "恢复运行", "恢復執行")
                     } else {
                         locale.tr("Pause", "暂停", "暫停")
                     },
@@ -448,6 +671,7 @@ pub fn render_bot_inspector(
                     } else {
                         theme.fg_secondary
                     },
+                    is_paused.then_some(with_alpha(theme.success, 0.12)),
                     None,
                     theme,
                     move || {
@@ -462,6 +686,7 @@ pub fn render_bot_inspector(
                     locale.tr("New topic", "新话题", "新話題"),
                     theme.fg_secondary,
                     None,
+                    None,
                     theme,
                     move || {
                         b_fresh.send(BotSpaceCommand::CreateDirectTopic {
@@ -472,19 +697,12 @@ pub fn render_bot_inspector(
                 ))
                 .child(contact_action_tile(
                     icons::sparkles(),
-                    "SOUL",
+                    locale.tr("Persona", "性格设定", "性格設定"),
                     theme.fg_secondary,
+                    None,
                     has_soul_drift.then_some(theme.warning),
                     theme,
                     move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())),
-                ))
-                .child(contact_action_tile(
-                    icons::share_export(),
-                    locale.tr("Export", "导出", "匯出"),
-                    theme.fg_secondary,
-                    None,
-                    theme,
-                    move || b_export.send(BotSpaceCommand::ExportBundle(bid_export.clone())),
                 )),
         )
         .child(segmented_tabs(
@@ -700,35 +918,35 @@ fn render_bot_details_tab(
             .text_color(theme.fg_muted),
     );
 
-    runtime_card = runtime_card
-        .child(runtime_trigger)
-        .child(info_row(
-            locale.tr("Agent", "Agent", "Agent"),
-            runtime_summary.agent_label,
-            theme,
-        ))
-        .child(info_row(
-            locale.tr("Provider", "模型供应商", "模型供應商"),
-            runtime_summary.auth_source_label,
-            theme,
-        ))
-        .child(info_row(
-            locale.tr("Model", "模型", "模型"),
-            runtime_summary.model_label,
-            theme,
-        ))
-        .child(info_row(
-            locale.tr("Options", "运行选项", "執行選項"),
-            runtime_summary.options_summary,
-            theme,
-        ));
+    let runtime_meta_line = format!(
+        "{} · {}",
+        runtime_summary.agent_label, runtime_summary.options_summary
+    );
+    runtime_card = runtime_card.child(runtime_trigger).child(
+        text(runtime_meta_line)
+            .w_full()
+            .text_size(px(11.0))
+            .text_color(theme.fg_muted)
+            .truncate(),
+    );
 
-    // 0.5. Sidebar Tag & Custom Group card
+    // 0.5. Sidebar Tag & Custom Group (collapsible so newcomers aren't greeted
+    //      by an empty organization form every time they open Details).
     let current_tag = snap.bot_tags.get(&bot.id).map(String::as_str).unwrap_or("");
     let tag_draft_val = sig.tag_draft.get();
     let tag_dirty = tag_draft_val.trim() != current_tag.trim();
     let has_any_tag_text = !current_tag.trim().is_empty() || !tag_draft_val.trim().is_empty();
     let current_group_id = snap.bot_group_assignments.get(&bot.id).map(String::as_str);
+    let current_group_name = current_group_id
+        .and_then(|gid| snap.custom_groups.iter().find(|g| g.id == gid))
+        .map(|g| g.name.as_str())
+        .unwrap_or_else(|| locale.tr("Ungrouped", "未分组", "未分組"));
+    let org_open = sig.org_edit_open.get();
+    let org_summary = if current_tag.trim().is_empty() {
+        current_group_name.to_string()
+    } else {
+        format!("{} · {current_group_name}", current_tag.trim())
+    };
 
     let b_tag_submit = bridge.clone();
     let bid_tag_submit = bot.id.clone();
@@ -867,60 +1085,102 @@ fn render_bot_details_tab(
     }
 
     let new_grp_open = sig.new_group_open.get();
-    let mut organization_card = card_box(theme)
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_header(
-                    locale.tr("Tag & Group", "标签与分组", "標籤與分組"),
-                    theme,
-                ))
-                .child(pill_button(
-                    if new_grp_open {
-                        locale.tr("Cancel", "取消", "取消")
-                    } else {
-                        locale.tr("New group", "新建分组", "新建分組")
-                    },
-                    if new_grp_open {
-                        None
-                    } else {
-                        Some(icons::folder_plus())
-                    },
-                    theme.surface_subtle,
-                    theme.surface_hover,
-                    if new_grp_open {
-                        theme.fg_muted
-                    } else {
-                        theme.fg_secondary
-                    },
-                    None,
-                    move || {
-                        let next = !sig.new_group_open.get();
-                        sig.new_group_open.set(next);
-                        if !next {
-                            sig.new_group_draft.set(String::new());
-                        }
-                    },
-                )),
-        )
-        .child(tag_row)
-        .child(
-            view()
-                .w_full()
-                .gap(px(5.0))
-                .child(
-                    text(locale.tr("Sidebar group", "侧边栏分组", "側邊欄分組"))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
+    let mut organization_card = card_box(theme).child(
+        button()
+            .on_press(move || sig.org_edit_open.set(!sig.org_edit_open.get()))
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(svg(icons::tag()).size(px(13.0)).text_color(theme.fg_muted))
+                    .child(section_header(
+                        locale.tr("Tag & Group", "标签与分组", "標籤與分組"),
+                        theme,
+                    )),
+            )
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        text(org_summary)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary)
+                            .truncate(),
+                    )
+                    .child(
+                        svg(if org_open {
+                            icons::chevron_up()
+                        } else {
+                            icons::chevron_down()
+                        })
+                        .size(px(12.0))
                         .text_color(theme.fg_muted),
+                    ),
+            ),
+    );
+
+    if org_open {
+        organization_card = organization_card.child(tag_row).child(
+            view()
+                .w_full()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(locale.tr("Sidebar group", "侧边栏分组", "側邊欄分組"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(pill_button(
+                            if new_grp_open {
+                                locale.tr("Cancel", "取消", "取消")
+                            } else {
+                                locale.tr("New group", "新建分组", "新建分組")
+                            },
+                            if new_grp_open {
+                                None
+                            } else {
+                                Some(icons::folder_plus())
+                            },
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            if new_grp_open {
+                                theme.fg_muted
+                            } else {
+                                theme.fg_secondary
+                            },
+                            None,
+                            move || {
+                                let next = !sig.new_group_open.get();
+                                sig.new_group_open.set(next);
+                                if !next {
+                                    sig.new_group_draft.set(String::new());
+                                }
+                            },
+                        )),
                 )
                 .child(group_pills),
         );
+    }
 
-    if new_grp_open {
+    if org_open && new_grp_open {
         let draft_grp = sig.new_group_draft.get();
         let can_create_grp = !draft_grp.trim().is_empty();
         let b_create_sub = bridge.clone();
@@ -993,7 +1253,10 @@ fn render_bot_details_tab(
         );
     }
 
-    // 1. Routines card
+    // 1. Unified Automation card (Look Around + Scheduled Routines)
+    let look_enabled = bot.look_around.enabled;
+    let b_look = bridge.clone();
+    let bid_look = bot.id.clone();
     let form_open = sig.routine_form_open.get();
     let active_routine_count = snap
         .direct_routines
@@ -1001,50 +1264,108 @@ fn render_bot_details_tab(
         .filter(|r| r.status == ScheduledTaskStatus::Active)
         .count();
 
-    let mut routines_card = card_box(theme).child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(section_header(
-                        locale.tr("Routines", "例行任务", "例行任務"),
-                        theme,
-                    ))
-                    .child(when(
-                        move || active_routine_count > 0,
-                        move || {
-                            badge_pill(
-                                active_routine_count.to_string(),
-                                theme.surface_subtle,
-                                theme.fg_secondary,
-                            )
-                        },
-                    )),
-            )
-            .child(pill_button(
-                if form_open {
-                    locale.tr("Cancel", "取消", "取消")
-                } else {
-                    locale.tr("Add", "添加", "新增")
-                },
-                if form_open { None } else { Some(icons::plus()) },
-                theme.surface_subtle,
-                theme.surface_hover,
-                if form_open {
-                    theme.fg_muted
-                } else {
-                    theme.fg_secondary
-                },
-                None,
-                move || sig.routine_form_open.set(!sig.routine_form_open.get()),
-            )),
-    );
+    let mut automation_card = card_box(theme)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    svg(icons::eye())
+                                        .size(px(13.0))
+                                        .text_color(theme.fg_secondary),
+                                )
+                                .child(
+                                    text(locale.tr("Look Around", "主动巡检", "主動巡檢"))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg),
+                                ),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Periodically checks workspace activity and highlights what matters.",
+                                "定期巡视工作区动态并主动汇报重点。",
+                                "定期巡視工作區動態並主動回報重點。",
+                            ))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(toggle_switch(
+                    look_enabled,
+                    theme.primary,
+                    theme,
+                    move || {
+                        b_look.send(BotSpaceCommand::SetLookAround {
+                            bot_id: bid_look.clone(),
+                            enabled: !look_enabled,
+                        })
+                    },
+                )),
+        )
+        .child(view().w_full().h(px(1.0)).bg(theme.border_subtle))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::clock())
+                                .size(px(13.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(section_header(
+                            locale.tr("Routines", "例行任务", "例行任務"),
+                            theme,
+                        ))
+                        .child(when(
+                            move || active_routine_count > 0,
+                            move || {
+                                badge_pill(
+                                    active_routine_count.to_string(),
+                                    theme.surface_subtle,
+                                    theme.fg_secondary,
+                                )
+                            },
+                        )),
+                )
+                .child(pill_button(
+                    if form_open {
+                        locale.tr("Cancel", "取消", "取消")
+                    } else {
+                        locale.tr("Add", "添加", "新增")
+                    },
+                    if form_open { None } else { Some(icons::plus()) },
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    if form_open {
+                        theme.fg_muted
+                    } else {
+                        theme.fg_secondary
+                    },
+                    None,
+                    move || sig.routine_form_open.set(!sig.routine_form_open.get()),
+                )),
+        );
 
     if form_open {
         let cur_title = sig.routine_title.get();
@@ -1069,7 +1390,7 @@ fn render_bot_details_tab(
         let t_sub = cur_title.clone();
         let p_sub = cur_prompt.clone();
 
-        routines_card = routines_card.child(
+        automation_card = automation_card.child(
             view()
                 .w_full()
                 .p(px(10.0))
@@ -1130,13 +1451,13 @@ fn render_bot_details_tab(
     }
 
     if snap.direct_routines.is_empty() && !form_open {
-        routines_card = routines_card.child(
+        automation_card = automation_card.child(
             text(locale.tr(
-                "No routines yet. Add one here or ask the Bot in chat.",
-                "暂无例行任务。可在此添加，或在对话中直接让 Bot 创建。",
-                "尚無例行任務。可在此新增，或在對話中直接讓 Bot 建立。",
+                "No scheduled routines yet — add one here or ask in chat.",
+                "暂无定时任务，点右上角添加，或直接在对话里让 Bot 安排。",
+                "尚無定時任務，點右上角新增，或直接在對話裡讓 Bot 安排。",
             ))
-            .text_size(px(11.5))
+            .text_size(px(11.0))
             .text_color(theme.fg_muted),
         );
     } else {
@@ -1149,7 +1470,7 @@ fn render_bot_details_tab(
             let tid_t = r.id.clone();
             let tid_d = r.id.clone();
 
-            routines_card = routines_card.child(
+            automation_card = automation_card.child(
                 view()
                     .w_full()
                     .p(px(9.0))
@@ -1208,62 +1529,6 @@ fn render_bot_details_tab(
         }
     }
 
-    // 2. Look Around card
-    let look_enabled = bot.look_around.enabled;
-    let b_look = bridge.clone();
-    let bid_look = bot.id.clone();
-    let look_around_card = card_box(theme).child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(2.0))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                svg(icons::eye())
-                                    .size(px(13.0))
-                                    .text_color(theme.fg_secondary),
-                            )
-                            .child(
-                                text(locale.tr("Look Around", "主动巡检", "主動巡檢"))
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg),
-                            ),
-                    )
-                    .child(
-                        text(locale.tr(
-                            "Periodically checks workspace signals and surfaces highlights.",
-                            "定期巡视工作区动态并主动汇报重点。",
-                            "定期巡視工作區動態並主動回報重點。",
-                        ))
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_muted),
-                    ),
-            )
-            .child(toggle_switch(
-                look_enabled,
-                theme.primary,
-                theme,
-                move || {
-                    b_look.send(BotSpaceCommand::SetLookAround {
-                        bot_id: bid_look.clone(),
-                        enabled: !look_enabled,
-                    })
-                },
-            )),
-    );
-
     // 3. Identity & Behavior card with Grok Bot-style progressive disclosure
     let edit_open = sig.profile_edit_open.get();
     let mut profile_card = card_box(theme).child(
@@ -1304,28 +1569,30 @@ fn render_bot_details_tab(
     );
 
     if !edit_open {
-        let delegate_label = if matches!(bot.execution_policy, BotExecutionPolicy::DelegateCodeWork)
-        {
-            locale.tr("Enabled", "已开启", "已開啟").to_string()
-        } else {
-            locale.tr("Off", "已关闭", "已關閉").to_string()
-        };
-        profile_card = profile_card
-            .child(info_row(
-                locale.tr("Reply style", "回复风格", "回覆風格"),
-                reply_style_label(bot.reply_style, locale).to_string(),
-                theme,
+        let mut pills = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(badge_pill(
+                reply_style_label(bot.reply_style, locale),
+                theme.surface_subtle,
+                theme.fg_secondary,
             ))
-            .child(info_row(
-                locale.tr("Autonomy", "自治级别", "自治級別"),
-                autonomy_label(bot.autonomy_preset, locale).to_string(),
-                theme,
-            ))
-            .child(info_row(
-                locale.tr("Code workers", "代码委派", "程式碼委派"),
-                delegate_label,
-                theme,
+            .child(badge_pill(
+                autonomy_label(bot.autonomy_preset, locale),
+                theme.surface_subtle,
+                theme.fg_secondary,
             ));
+        if matches!(bot.execution_policy, BotExecutionPolicy::DelegateCodeWork) {
+            pills = pills.child(badge_pill(
+                locale.tr("Can delegate code", "可委派代码任务", "可委派程式碼任務"),
+                with_alpha(theme.success, 0.12),
+                theme.success,
+            ));
+        }
+        profile_card = profile_card.child(pills);
     } else {
         let cur_name = sig.profile_name.get();
         let cur_desc = sig.profile_desc.get();
@@ -1681,10 +1948,24 @@ fn render_bot_details_tab(
                     )),
             )
     } else {
+        let b_exp_footer = bridge.clone();
+        let bid_exp_footer = bot.id.clone();
         view()
             .w_full()
-            .pt(px(2.0))
+            .pt(px(4.0))
+            .flex_row()
             .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(pill_button(
+                locale.tr("Export Bot", "导出备份", "匯出備份"),
+                Some(icons::share_export()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg_secondary,
+                Some(theme.border_subtle),
+                move || b_exp_footer.send(BotSpaceCommand::ExportBundle(bid_exp_footer.clone())),
+            ))
             .child(pill_button(
                 locale.tr("Delete Bot", "删除 Bot", "刪除 Bot"),
                 Some(icons::trash()),
@@ -1704,7 +1985,7 @@ fn render_bot_details_tab(
     let visible_history_limit = if history_expanded {
         home_sessions.len()
     } else {
-        5
+        4
     };
     let mut history_card = card_box(theme).child({
         let b_new = bridge.clone();
@@ -1886,7 +2167,7 @@ fn render_bot_details_tab(
         }
         history_card = history_card.child(list);
 
-        if home_sessions.len() > 5 {
+        if home_sessions.len() > 4 {
             let toggle_label = if history_expanded {
                 locale.tr("Show less", "收起", "收合").to_string()
             } else {
@@ -1920,15 +2201,10 @@ fn render_bot_details_tab(
 
     let code_family = SharedString::from(snap.appearance.code_font_family_or_default().to_string());
     let local_tz_offset_minutes = local_tz_offset_minutes_at(now_ms);
-    let mut details_col = view()
-        .w_full()
-        .p(px(14.0))
-        .gap(px(10.0))
-        .child(runtime_card)
-        .child(history_card)
-        .child(organization_card);
+    let items_expanded = sig.items_expanded.get();
+    let waits_expanded = sig.waits_expanded.get();
 
-    if let Some(items_card) = render_bot_items_card(
+    let items_card_opt = render_bot_items_card_with_limit(
         status,
         &code_family,
         theme,
@@ -1937,11 +2213,12 @@ fn render_bot_details_tab(
         now_ms,
         local_tz_offset_minutes,
         true,
-    ) {
-        details_col = details_col.child(items_card);
-    }
-
-    if let Some(waits_card) = render_bot_waits_card(
+        if items_expanded { None } else { Some(3) },
+        Some(Rc::new(move || {
+            sig.items_expanded.set(!sig.items_expanded.get())
+        })),
+    );
+    let waits_card_opt = render_bot_waits_card_with_limit(
         status,
         active_session_id.as_ref(),
         home_sessions,
@@ -1953,18 +2230,43 @@ fn render_bot_details_tab(
         locale,
         now_ms,
         local_tz_offset_minutes,
-    ) {
-        details_col = details_col.child(waits_card);
-    }
+        if waits_expanded { None } else { Some(3) },
+        Some(Rc::new(move || {
+            sig.waits_expanded.set(!sig.waits_expanded.get())
+        })),
+    );
 
     // Look Around `Up Next` proactive suggestions
     let listed_suggestions: Vec<_> = snap
         .direct_suggestions
         .iter()
         .filter(|s| s.status == BotSuggestionStatus::Listed)
-        .take(5)
+        .take(4)
         .cloned()
         .collect();
+    let has_activity_zone = items_card_opt.is_some()
+        || waits_card_opt.is_some()
+        || !listed_suggestions.is_empty()
+        || snap.direct_today_digest.is_some();
+
+    let mut details_col = view().w_full().p(px(14.0)).gap(px(10.0));
+
+    // Zone 1: What needs attention / is happening right now
+    if has_activity_zone {
+        details_col = details_col.child(inspector_group_eyebrow(
+            locale.tr("Now & Focus", "当前动态", "目前動態"),
+            theme,
+        ));
+    }
+
+    if let Some(items_card) = items_card_opt {
+        details_col = details_col.child(items_card);
+    }
+
+    if let Some(waits_card) = waits_card_opt {
+        details_col = details_col.child(waits_card);
+    }
+
     if !listed_suggestions.is_empty() {
         let mut sugg_card = card_box(theme).child(
             view()
@@ -1992,9 +2294,9 @@ fn render_bot_details_tab(
             sugg_card = sugg_card.child(
                 view()
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
+                    .px(px(9.0))
+                    .py(px(8.0))
+                    .rounded(px(10.0))
                     .bg(theme.surface_subtle)
                     .gap(px(5.0))
                     .child(
@@ -2053,112 +2355,178 @@ fn render_bot_details_tab(
         details_col = details_col.child(sugg_card);
     }
 
-    // 24-hour Today Digest card
+    // Collapsible 24-hour Today Digest (avoids duplicating Follow-ups inline!)
     if let Some(digest) = snap.direct_today_digest.as_ref() {
+        let today_open = sig.today_expanded.get();
         let b_ref = bridge.clone();
         let bid_ref = bot.id.clone();
-        let mut today_card = card_box(theme)
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(section_header(
-                        locale.tr("Today (24h)", "今日进展 (24h)", "今日進展 (24h)"),
-                        theme,
-                    ))
-                    .child(pill_button(
-                        locale.tr("Refresh", "刷新", "重新整理"),
-                        None,
-                        theme.surface_subtle,
-                        theme.surface_hover,
-                        theme.fg_secondary,
-                        Some(theme.border),
-                        move || b_ref.send(BotSpaceCommand::RefreshTodayDigest(bid_ref.clone())),
-                    )),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(badge_pill(
-                        &format!(
-                            "{} {}",
-                            digest.delivered.len(),
-                            locale.tr("delivered", "已交付", "已交付")
-                        ),
-                        with_alpha(theme.success, 0.14),
-                        theme.success,
-                    ))
-                    .child(badge_pill(
-                        &format!(
-                            "{} {}",
-                            digest.blockers.len(),
-                            locale.tr("blockers", "阻塞项", "阻塞項")
-                        ),
-                        if digest.blockers.is_empty() {
-                            theme.surface_subtle
-                        } else {
-                            with_alpha(theme.warning, 0.14)
-                        },
-                        if digest.blockers.is_empty() {
-                            theme.fg_muted
-                        } else {
-                            theme.warning
-                        },
-                    )),
-            );
+        let mut today_card = card_box(theme).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    button()
+                        .on_press(move || sig.today_expanded.set(!sig.today_expanded.get()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .child(section_header(
+                            locale.tr("Today (24h)", "今日进展", "今日進展"),
+                            theme,
+                        ))
+                        .child(badge_pill(
+                            &format!(
+                                "{} {}",
+                                digest.delivered.len(),
+                                locale.tr("done", "已交付", "已交付")
+                            ),
+                            with_alpha(theme.success, 0.13),
+                            theme.success,
+                        ))
+                        .child(badge_pill(
+                            &format!(
+                                "{} {}",
+                                digest.blockers.len(),
+                                locale.tr("blocked", "待处理", "待處理")
+                            ),
+                            if digest.blockers.is_empty() {
+                                theme.surface_subtle
+                            } else {
+                                with_alpha(theme.warning, 0.14)
+                            },
+                            if digest.blockers.is_empty() {
+                                theme.fg_muted
+                            } else {
+                                theme.warning
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(icon_btn(
+                            icons::refresh_cw(),
+                            24.0,
+                            12.0,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || {
+                                b_ref.send(BotSpaceCommand::RefreshTodayDigest(bid_ref.clone()))
+                            },
+                        ))
+                        .child(icon_btn(
+                            if today_open {
+                                icons::chevron_up()
+                            } else {
+                                icons::chevron_down()
+                            },
+                            24.0,
+                            12.0,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || sig.today_expanded.set(!sig.today_expanded.get()),
+                        )),
+                ),
+        );
 
-        for entry in digest
-            .blockers
-            .iter()
-            .chain(digest.delivered.iter())
-            .take(4)
-        {
-            let dot_color = if entry.is_blocker {
-                theme.warning
+        if today_open {
+            if digest.blockers.is_empty() && digest.delivered.is_empty() {
+                today_card = today_card.child(
+                    text(locale.tr(
+                        "No deliveries or blockers recorded in the last 24 hours.",
+                        "过去 24 小时暂无交付或阻塞记录。",
+                        "過去 24 小時暫無交付或阻塞記錄。",
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted),
+                );
             } else {
-                theme.success
-            };
-            today_card = today_card.child(
-                view()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(theme.surface_subtle)
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(view().size(px(6.0)).rounded_full().bg(dot_color))
-                    .child(
+                for entry in digest
+                    .blockers
+                    .iter()
+                    .chain(digest.delivered.iter())
+                    .take(6)
+                {
+                    let dot_color = if entry.is_blocker {
+                        theme.warning
+                    } else {
+                        theme.success
+                    };
+                    today_card = today_card.child(
                         view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(1.0))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(9.0))
+                            .bg(theme.surface_subtle)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
                             .child(
-                                text(entry.title.clone())
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg)
-                                    .truncate(),
+                                view()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(dot_color),
                             )
                             .child(
-                                text(entry.summary.clone())
-                                    .text_size(px(10.5))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(1.5))
+                                    .child(
+                                        text(entry.title.clone())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(entry.summary.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(theme.fg_muted)
+                                            .truncate(),
+                                    ),
                             ),
-                    ),
-            );
+                    );
+                }
+            }
         }
         details_col = details_col.child(today_card);
     }
 
-    // Peer Bot Collaboration card (Consult / Handoff) when >= 2 active bots exist
+    // Zone 2: Conversation & Model
+    details_col = details_col
+        .child(inspector_group_eyebrow(
+            locale.tr("Conversation & Model", "对话与模型", "對話與模型"),
+            theme,
+        ))
+        .child(runtime_card)
+        .child(history_card);
+
+    // Zone 3: Automation, Preferences & Collaboration
+    details_col = details_col
+        .child(inspector_group_eyebrow(
+            locale.tr("Automation & Preferences", "日常与偏好", "日常與偏好"),
+            theme,
+        ))
+        .child(automation_card)
+        .child(profile_card)
+        .child(organization_card);
+
+    // Collapsible Peer Bot Collaboration card when >= 2 active bots exist
     let peer_bots: Vec<_> = snap
         .statuses
         .iter()
@@ -2166,156 +2534,212 @@ fn render_bot_details_tab(
         .map(|s| (s.bot.id.clone(), s.bot.name.clone()))
         .collect();
     if !peer_bots.is_empty() {
-        let selected_peer = sig
-            .peer_target_bot
-            .get()
-            .filter(|id| peer_bots.iter().any(|(pid, _)| pid == id))
-            .unwrap_or_else(|| peer_bots[0].0.clone());
-        let current_kind = sig.peer_kind.get();
-        let peer_msg_val = sig.peer_message.get();
+        let collab_open = sig.collab_open.get();
+        let peer_names_preview = peer_bots
+            .iter()
+            .take(2)
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let mut collab_card = card_box(theme).child(
+            button()
+                .on_press(move || sig.collab_open.set(!sig.collab_open.get()))
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::users())
+                                .size(px(13.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(section_header(
+                            locale.tr("Ask Peer Bot", "协同其他 Bot", "協同其他 Bot"),
+                            theme,
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            text(peer_names_preview)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_secondary)
+                                .truncate(),
+                        )
+                        .child(
+                            svg(if collab_open {
+                                icons::chevron_up()
+                            } else {
+                                icons::chevron_down()
+                            })
+                            .size(px(12.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                ),
+        );
 
-        let mut peer_picker = view().w_full().flex_row().flex_wrap().gap(px(5.0));
-        for (pid, pname) in &peer_bots {
-            let active = *pid == selected_peer;
-            let pid_click = pid.clone();
-            peer_picker = peer_picker.child(pill_button(
-                pname.as_str(),
-                None,
-                if active {
-                    with_alpha(theme.primary, 0.16)
-                } else {
-                    theme.surface_subtle
-                },
-                theme.surface_hover,
-                if active {
-                    theme.primary
-                } else {
-                    theme.fg_secondary
-                },
-                Some(if active { theme.primary } else { theme.border }),
-                move || sig.peer_target_bot.set(Some(pid_click.clone())),
-            ));
+        if collab_open {
+            let selected_peer = sig
+                .peer_target_bot
+                .get()
+                .filter(|id| peer_bots.iter().any(|(pid, _)| pid == id))
+                .unwrap_or_else(|| peer_bots[0].0.clone());
+            let current_kind = sig.peer_kind.get();
+            let peer_msg_val = sig.peer_message.get();
+
+            let mut peer_picker = view().w_full().flex_row().flex_wrap().gap(px(5.0));
+            for (pid, pname) in &peer_bots {
+                let active = *pid == selected_peer;
+                let pid_click = pid.clone();
+                peer_picker = peer_picker.child(pill_button(
+                    pname.as_str(),
+                    None,
+                    if active {
+                        with_alpha(theme.primary, 0.16)
+                    } else {
+                        theme.surface_subtle
+                    },
+                    theme.surface_hover,
+                    if active {
+                        theme.primary
+                    } else {
+                        theme.fg_secondary
+                    },
+                    Some(if active { theme.primary } else { theme.border }),
+                    move || sig.peer_target_bot.set(Some(pid_click.clone())),
+                ));
+            }
+
+            let b_collab = bridge.clone();
+            let from_id = bot.id.clone();
+            let to_id = selected_peer.clone();
+            let msg_submit = peer_msg_val.clone();
+
+            collab_card = collab_card
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(peer_picker)
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(pill_button(
+                                    locale.tr("Consult", "咨询", "諮詢"),
+                                    None,
+                                    if current_kind == BotPeerMessageKind::Consult {
+                                        with_alpha(theme.primary, 0.15)
+                                    } else {
+                                        theme.surface_subtle
+                                    },
+                                    theme.surface_hover,
+                                    if current_kind == BotPeerMessageKind::Consult {
+                                        theme.primary
+                                    } else {
+                                        theme.fg_muted
+                                    },
+                                    None,
+                                    move || sig.peer_kind.set(BotPeerMessageKind::Consult),
+                                ))
+                                .child(pill_button(
+                                    locale.tr("Handoff", "转交", "轉交"),
+                                    None,
+                                    if current_kind == BotPeerMessageKind::Handoff {
+                                        with_alpha(theme.primary, 0.15)
+                                    } else {
+                                        theme.surface_subtle
+                                    },
+                                    theme.surface_hover,
+                                    if current_kind == BotPeerMessageKind::Handoff {
+                                        theme.primary
+                                    } else {
+                                        theme.fg_muted
+                                    },
+                                    None,
+                                    move || sig.peer_kind.set(BotPeerMessageKind::Handoff),
+                                )),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(theme.input_bg)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .justify_center()
+                                .child(
+                                    input()
+                                        .w_full()
+                                        .value(peer_msg_val.clone())
+                                        .placeholder(locale.tr(
+                                            "Ask or hand off a task…",
+                                            "输入要请对方协助或转交的内容…",
+                                            "輸入要請對方協助或轉交的內容…",
+                                        ))
+                                        .placeholder_color(theme.fg_muted)
+                                        .caret_color(theme.primary)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.fg)
+                                        .on_change(move |v: &str| {
+                                            sig.peer_message.set(v.to_string())
+                                        }),
+                                ),
+                        )
+                        .child(pill_button(
+                            locale.tr("Send", "发送", "發送"),
+                            Some(icons::arrow_up()),
+                            theme.primary,
+                            theme.primary_hover,
+                            theme.primary_fg,
+                            None,
+                            move || {
+                                let body = msg_submit.trim().to_string();
+                                if !body.is_empty() {
+                                    b_collab.send(BotSpaceCommand::CollaborateWithBot {
+                                        from_bot_id: from_id.clone(),
+                                        to_bot_id: to_id.clone(),
+                                        kind: current_kind,
+                                        message: body,
+                                    });
+                                    sig.peer_message.set(String::new());
+                                }
+                            },
+                        )),
+                );
         }
-
-        let b_collab = bridge.clone();
-        let from_id = bot.id.clone();
-        let to_id = selected_peer.clone();
-        let msg_submit = peer_msg_val.clone();
-        let collab_card = card_box(theme)
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(section_header(
-                        locale.tr("Ask Peer Bot", "协同其他 Bot", "協同其他 Bot"),
-                        theme,
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(pill_button(
-                                locale.tr("Consult", "咨询", "諮詢"),
-                                None,
-                                if current_kind == BotPeerMessageKind::Consult {
-                                    with_alpha(theme.primary, 0.15)
-                                } else {
-                                    theme.surface_subtle
-                                },
-                                theme.surface_hover,
-                                if current_kind == BotPeerMessageKind::Consult {
-                                    theme.primary
-                                } else {
-                                    theme.fg_muted
-                                },
-                                None,
-                                move || sig.peer_kind.set(BotPeerMessageKind::Consult),
-                            ))
-                            .child(pill_button(
-                                locale.tr("Handoff", "转交", "轉交"),
-                                None,
-                                if current_kind == BotPeerMessageKind::Handoff {
-                                    with_alpha(theme.primary, 0.15)
-                                } else {
-                                    theme.surface_subtle
-                                },
-                                theme.surface_hover,
-                                if current_kind == BotPeerMessageKind::Handoff {
-                                    theme.primary
-                                } else {
-                                    theme.fg_muted
-                                },
-                                None,
-                                move || sig.peer_kind.set(BotPeerMessageKind::Handoff),
-                            )),
-                    ),
-            )
-            .child(peer_picker)
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(theme.surface_subtle)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .justify_center()
-                            .child(
-                                input()
-                                    .w_full()
-                                    .value(peer_msg_val.clone())
-                                    .placeholder(locale.tr(
-                                        "Message peer bot…",
-                                        "向该 Bot 发送协同消息…",
-                                        "向該 Bot 發送協同訊息…",
-                                    ))
-                                    .placeholder_color(theme.fg_muted)
-                                    .caret_color(theme.primary)
-                                    .text_size(px(11.5))
-                                    .text_color(theme.fg)
-                                    .on_change(move |v: &str| sig.peer_message.set(v.to_string())),
-                            ),
-                    )
-                    .child(pill_button(
-                        locale.tr("Send", "发送", "發送"),
-                        Some(icons::arrow_up()),
-                        theme.primary,
-                        theme.primary_hover,
-                        theme.primary_fg,
-                        None,
-                        move || {
-                            let body = msg_submit.trim().to_string();
-                            if !body.is_empty() {
-                                b_collab.send(BotSpaceCommand::CollaborateWithBot {
-                                    from_bot_id: from_id.clone(),
-                                    to_bot_id: to_id.clone(),
-                                    kind: current_kind,
-                                    message: body,
-                                });
-                                sig.peer_message.set(String::new());
-                            }
-                        },
-                    )),
-            );
         details_col = details_col.child(collab_card);
     }
 
-    details_col
-        .child(routines_card)
-        .child(look_around_card)
-        .child(profile_card)
-        .child(danger_footer)
+    details_col.child(danger_footer)
 }
 
 fn render_bot_library_tab(
@@ -2327,12 +2751,14 @@ fn render_bot_library_tab(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
+    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
 
     let mem = snap.direct_memory.as_ref();
     let lines = mem.map(|m| m.global_lines).unwrap_or(0);
     let max_lines = mem.map(|m| m.global_max_lines.max(1)).unwrap_or(200);
     let bytes = mem.map(|m| m.global_bytes).unwrap_or(0);
     let fill_ratio = (lines as f32 / max_lines as f32).clamp(0.0, 1.0);
+    let forget_open = sig.forget_open.get();
 
     let b_mem = bridge.clone();
     let bid_mem = bot.id.clone();
@@ -2347,37 +2773,59 @@ fn render_bot_library_tab(
     let bid_forget = bot.id.clone();
     let forget_submit = forget_val.clone();
 
-    let memory_card = card_box(theme)
+    let capacity_caption = locale.tr_fmt(
+        "{lines} / {max} entries · {size}",
+        "已记录 {lines} / {max} 条 · {size}",
+        "已記錄 {lines} / {max} 條 · {size}",
+        &[
+            ("lines", lines.to_string()),
+            ("max", max_lines.to_string()),
+            ("size", format_bytes(bytes as u64)),
+        ],
+    );
+
+    let mut memory_card = card_box(theme)
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .child(
                     view()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
                         .child(
                             svg(icons::book_open())
                                 .size(px(14.0))
-                                .text_color(theme.fg_secondary),
+                                .flex_shrink_0()
+                                .text_color(pal.accent),
                         )
                         .child(
-                            text("MEMORY.md")
+                            text(locale.tr("Long-term Memory", "长期记忆", "長期記憶"))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        ),
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(badge_pill(
+                            "MEMORY.md",
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        )),
                 )
                 .child(
                     view()
+                        .flex_shrink_0()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(5.0))
                         .child(pill_button(
-                            locale.tr("Tidy Up", "整理", "整理"),
+                            locale.tr("Tidy", "整理", "整理"),
                             Some(icons::sparkles()),
                             theme.surface_subtle,
                             theme.surface_hover,
@@ -2399,7 +2847,7 @@ fn render_bot_library_tab(
         .child(
             view()
                 .w_full()
-                .h(px(6.0))
+                .h(px(5.0))
                 .rounded_full()
                 .bg(theme.pill_track)
                 .overflow_hidden()
@@ -2408,32 +2856,61 @@ fn render_bot_library_tab(
                         .h_full()
                         .w(percentage(fill_ratio))
                         .rounded_full()
-                        .bg(theme.fg_secondary),
+                        .bg(pal.accent),
                 ),
-        )
-        .child(
-            text(format!(
-                "{lines}/{max_lines} lines · {}",
-                format_bytes(bytes as u64)
-            ))
-            .text_size(px(11.0))
-            .text_color(theme.fg_muted),
         )
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
+                .justify_between()
                 .gap(px(6.0))
-                .pt(px(4.0))
+                .child(
+                    text(capacity_caption)
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    button()
+                        .on_press(move || sig.forget_open.set(!sig.forget_open.get()))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.5))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text(if forget_open {
+                                locale.tr("Hide forget", "收起遗忘", "收合遺忘")
+                            } else {
+                                locale.tr("Forget keyword", "按关键词遗忘", "按關鍵詞遺忘")
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                        ),
+                ),
+        );
+
+    if forget_open {
+        memory_card = memory_card.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .pt(px(2.0))
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(28.0))
+                        .h(px(29.0))
                         .px(px(8.0))
                         .rounded(px(8.0))
-                        .bg(theme.surface_subtle)
+                        .bg(theme.input_bg)
                         .border_1()
                         .border_color(theme.border_subtle)
                         .justify_center()
@@ -2442,9 +2919,9 @@ fn render_bot_library_tab(
                                 .w_full()
                                 .value(forget_val.clone())
                                 .placeholder(locale.tr(
-                                    "Forget keyword…",
-                                    "输入要遗忘的关键词…",
-                                    "輸入要遺忘的關鍵詞…",
+                                    "Enter keyword to forget…",
+                                    "输入想让 Bot 忘掉的关键词…",
+                                    "輸入想讓 Bot 忘掉的關鍵詞…",
                                 ))
                                 .placeholder_color(theme.fg_muted)
                                 .caret_color(theme.primary)
@@ -2456,7 +2933,7 @@ fn render_bot_library_tab(
                 .child(pill_button(
                     locale.tr("Forget", "遗忘", "遺忘"),
                     Some(icons::trash()),
-                    with_alpha(theme.danger, 0.08),
+                    with_alpha(theme.danger, 0.09),
                     with_alpha(theme.danger, 0.16),
                     theme.danger,
                     None,
@@ -2470,13 +2947,77 @@ fn render_bot_library_tab(
                                 query: q,
                             });
                             sig.forget_query.set(String::new());
+                            sig.forget_open.set(false);
                         }
                     },
                 )),
         );
+    }
 
     let has_drift = mem.is_some_and(|m| m.soul_drift.is_some());
-    let soul_card = card_box(theme).child(
+    let soul_card = card_box(theme)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::sparkles())
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(pal.accent),
+                        )
+                        .child(
+                            text(locale.tr("Personality & Principles", "性格与原则", "性格與原則"))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(badge_pill("SOUL.md", theme.surface_subtle, theme.fg_muted))
+                        .child(when(
+                            move || has_drift,
+                            move || {
+                                badge_pill(
+                                    locale.tr("Drifted", "有差异", "有差異"),
+                                    with_alpha(theme.warning, 0.14),
+                                    theme.warning,
+                                )
+                            },
+                        )),
+                )
+                .child(pill_button(
+                    locale.tr("Edit", "编辑", "編輯"),
+                    Some(icons::edit_pencil()),
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    theme.fg_secondary,
+                    Some(theme.border),
+                    move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())),
+                )),
+        )
+        .child(
+            text(locale.tr(
+                "Defines how this Bot speaks, collaborates, and makes decisions.",
+                "定义这个 Bot 的说话风格、工作习惯与协作边界。",
+                "定義這個 Bot 的說話風格、工作習慣與協作邊界。",
+            ))
+            .text_size(px(11.0))
+            .text_color(theme.fg_muted),
+        );
+
+    // Topic notes
+    let topic_count = mem.map(|m| m.topic_files.len()).unwrap_or(0);
+    let mut topics_card = card_box(theme).child(
         view()
             .w_full()
             .flex_row()
@@ -2487,50 +3028,21 @@ fn render_bot_library_tab(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        svg(icons::sparkles())
-                            .size(px(14.0))
-                            .text_color(theme.fg_secondary),
-                    )
-                    .child(
-                        text("SOUL.md")
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg),
-                    )
+                    .child(section_header(
+                        locale.tr("Topic Notes", "主题笔记", "主題筆記"),
+                        theme,
+                    ))
                     .child(when(
-                        move || has_drift,
+                        move || topic_count > 0,
                         move || {
                             badge_pill(
-                                locale.tr("Drifted", "有差异", "有差異"),
-                                with_alpha(theme.warning, 0.14),
-                                theme.warning,
+                                topic_count.to_string(),
+                                theme.surface_subtle,
+                                theme.fg_muted,
                             )
                         },
                     )),
             )
-            .child(pill_button(
-                locale.tr("Edit", "编辑", "編輯"),
-                Some(icons::edit_pencil()),
-                theme.surface_subtle,
-                theme.surface_hover,
-                theme.fg_secondary,
-                Some(theme.border),
-                move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())),
-            )),
-    );
-
-    // Topic notes
-    let mut topics_card = card_box(theme).child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(section_header(
-                locale.tr("Topic Notes", "主题笔记", "主題筆記"),
-                theme,
-            ))
             .child(pill_button(
                 locale.tr("New", "新建", "新建"),
                 Some(icons::plus()),
@@ -2546,11 +3058,11 @@ fn render_bot_library_tab(
         if m.topic_files.is_empty() {
             topics_card = topics_card.child(
                 text(locale.tr(
-                    "No topic notes yet.",
-                    "还没有主题笔记。",
-                    "還沒有主題筆記。",
+                    "Save project notes or playbooks here — the Bot reads them automatically.",
+                    "按项目或领域沉淀长期参考资料，对话时 Bot 会自动查阅。",
+                    "按專案或領域沉澱長期參考資料，對話時 Bot 會自動查閱。",
                 ))
-                .text_size(px(11.5))
+                .text_size(px(11.0))
                 .text_color(theme.fg_muted),
             );
         } else {
@@ -2559,6 +3071,12 @@ fn render_bot_library_tab(
                 let bid = bot.id.clone();
                 let slug = topic.slug.clone();
                 let title = topic.title.clone();
+                let lines_label = locale.tr_fmt(
+                    "{n} lines",
+                    "{n} 行",
+                    "{n} 行",
+                    &[("n", topic.lines.to_string())],
+                );
                 topics_card = topics_card.child(
                     button()
                         .on_press(move || {
@@ -2603,7 +3121,7 @@ fn render_bot_library_tab(
                                 ),
                         )
                         .child(
-                            text(format!("{}L", topic.lines))
+                            text(lines_label)
                                 .text_size(px(11.0))
                                 .text_color(theme.fg_muted),
                         ),
@@ -2612,28 +3130,31 @@ fn render_bot_library_tab(
         }
     }
 
-    // DREAM cross-session memory distillation
+    // Memory consolidation (previously geeky "Cross-Session DREAM")
     let b_dry = bridge.clone();
     let bid_dry = bot.id.clone();
     let b_apply = bridge.clone();
     let bid_apply = bot.id.clone();
 
     let mut dream_card = card_box(theme)
-        .child(section_header(
-            locale.tr(
-                "Cross-Session DREAM",
-                "跨会话记忆蒸馏 (DREAM)",
-                "跨會話記憶蒸餾 (DREAM)",
-            ),
-            theme,
-        ))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_header(
+                    locale.tr("Memory Consolidation", "历史记忆整理", "歷史記憶整理"),
+                    theme,
+                )),
+        )
         .child(
             text(locale.tr(
-                "Distill durable facts from past human-authored sessions.",
-                "从过往人工会话中提炼可复用的长期记忆候选。",
-                "從過往人工會話中提煉可複用的長期記憶候選。",
+                "Review past conversations and extract reusable preferences into long-term memory.",
+                "回顾过往人工对话，自动提炼值得长期记住的偏好与经验。",
+                "回顧過往人工對話，自動提煉值得長期記住的偏好與經驗。",
             ))
-            .text_size(px(11.5))
+            .text_size(px(11.0))
             .text_color(theme.fg_muted),
         )
         .child(
@@ -2642,7 +3163,7 @@ fn render_bot_library_tab(
                 .items_center()
                 .gap(px(6.0))
                 .child(pill_button(
-                    locale.tr("Preview", "试运行", "試運行"),
+                    locale.tr("Preview", "预览候选", "預覽候選"),
                     Some(icons::sparkles()),
                     theme.surface_subtle,
                     theme.surface_hover,
@@ -2656,12 +3177,12 @@ fn render_bot_library_tab(
                     },
                 ))
                 .child(pill_button(
-                    locale.tr("Distill & Apply", "提炼并写入", "提煉並寫入"),
+                    locale.tr("Consolidate", "提炼并写入", "提煉並寫入"),
                     None,
-                    theme.primary,
-                    theme.primary_hover,
-                    theme.primary_fg,
-                    None,
+                    pal.soft_tint,
+                    with_alpha(pal.accent, 0.22),
+                    pal.accent,
+                    Some(with_alpha(pal.accent, 0.30)),
                     move || {
                         b_apply.send(BotSpaceCommand::RunDream {
                             bot_id: bid_apply.clone(),
@@ -2672,23 +3193,27 @@ fn render_bot_library_tab(
         );
 
     if let Some(report) = &snap.direct_dream_report {
+        let report_line = locale.tr_fmt(
+            "Scanned {s} sessions · {c} candidates · {a} applied",
+            "已扫描 {s} 个会话 · {c} 条候选 · 已写入 {a} 条",
+            "已掃描 {s} 個會話 · {c} 條候選 · 已寫入 {a} 條",
+            &[
+                ("s", report.scanned_session_count.to_string()),
+                ("c", report.candidates.len().to_string()),
+                ("a", report.applied_count.to_string()),
+            ],
+        );
         dream_card = dream_card.child(
             view()
                 .w_full()
                 .p(px(9.0))
                 .rounded(px(10.0))
                 .bg(theme.surface_subtle)
-                .gap(px(4.0))
                 .child(
-                    text(format!(
-                        "{} sessions · {} candidates · {} applied",
-                        report.scanned_session_count,
-                        report.candidates.len(),
-                        report.applied_count
-                    ))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_secondary),
+                    text(report_line)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
                 ),
         );
     }
@@ -2696,10 +3221,18 @@ fn render_bot_library_tab(
     let mut library_col = view()
         .w_full()
         .p(px(14.0))
-        .gap(px(12.0))
+        .gap(px(10.0))
+        .child(inspector_group_eyebrow(
+            locale.tr("Core Memory", "核心记忆", "核心記憶"),
+            theme,
+        ))
         .child(memory_card)
         .child(soul_card)
         .child(topics_card)
+        .child(inspector_group_eyebrow(
+            locale.tr("Maintenance & History", "整理与记录", "整理與記錄"),
+            theme,
+        ))
         .child(dream_card);
 
     if let Some(mem) = &snap.direct_memory {
@@ -2708,10 +3241,13 @@ fn render_bot_library_tab(
             .iter()
             .rev()
             .filter(|entry| !entry.undone)
-            .take(6)
+            .take(8)
             .cloned()
             .collect();
         if !undoable.is_empty() {
+            let journal_expanded = sig.journal_expanded.get();
+            let visible_limit = if journal_expanded { undoable.len() } else { 3 };
+            let total_count = undoable.len();
             let mut journal_card = card_box(theme).child(
                 view()
                     .w_full()
@@ -2723,20 +3259,23 @@ fn render_bot_library_tab(
                         theme,
                     ))
                     .child(badge_pill(
-                        &undoable.len().to_string(),
+                        &total_count.to_string(),
                         theme.surface_subtle,
                         theme.fg_secondary,
                     )),
             );
-            for entry in undoable {
+            for entry in undoable.into_iter().take(visible_limit) {
                 let b_undo = bridge.clone();
                 let bid_undo = bot.id.clone();
                 let jid_undo = entry.id.clone();
-                let title_text = if entry.summary.trim().is_empty() {
+                let raw_summary = if entry.summary.trim().is_empty() {
                     entry.target_file.clone()
                 } else {
                     entry.summary.clone()
                 };
+                let title_text = clean_journal_summary(&raw_summary);
+                let (action_label, action_bg, action_fg) =
+                    humanize_memory_journal_action(&entry.action, locale, theme);
                 journal_card = journal_card.child(
                     view()
                         .w_full()
@@ -2752,13 +3291,12 @@ fn render_bot_library_tab(
                             view()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .gap(px(2.0))
-                                .child(
-                                    text(entry.action.clone())
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg_muted),
-                                )
+                                .gap(px(4.0))
+                                .child(view().flex_row().items_center().child(badge_pill(
+                                    action_label,
+                                    action_bg,
+                                    action_fg,
+                                )))
                                 .child(
                                     text(title_text)
                                         .text_size(px(11.5))
@@ -2772,7 +3310,7 @@ fn render_bot_library_tab(
                             theme.surface_card,
                             theme.surface_hover,
                             theme.fg_secondary,
-                            Some(theme.border),
+                            Some(theme.border_subtle),
                             move || {
                                 b_undo.send(BotSpaceCommand::UndoMemory {
                                     bot_id: bid_undo.clone(),
@@ -2781,6 +3319,22 @@ fn render_bot_library_tab(
                             },
                         )),
                 );
+            }
+            if total_count > 3 {
+                let toggle_label = if journal_expanded {
+                    locale.tr("Show less", "收起", "收合").to_string()
+                } else {
+                    locale.tr_fmt(
+                        "Show all ({count})",
+                        "展开全部（{count}）",
+                        "展開全部（{count}）",
+                        &[("count", total_count.to_string())],
+                    )
+                };
+                journal_card =
+                    journal_card.child(expand_list_toggle_btn(toggle_label, theme, move || {
+                        sig.journal_expanded.set(!sig.journal_expanded.get())
+                    }));
             }
             library_col = library_col.child(journal_card);
         }
@@ -2804,81 +3358,82 @@ fn render_bot_computer_tab(
         .as_ref()
         .map(|m| m.home_dir.clone())
         .unwrap_or_default();
-    let b_copy_home = bridge.clone();
-    let home_copy = home_dir.clone();
+    let host_env_card =
+        render_bot_host_environment_card(snap, status, home_dir, theme, bridge.clone(), sig);
 
-    let host_card = card_box(theme)
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            svg(icons::laptop())
-                                .size(px(14.0))
-                                .text_color(theme.fg_secondary),
-                        )
-                        .child(
-                            text(status.authority_host_label.clone())
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        ),
-                )
-                .child(badge_pill(
-                    locale.tr("Local", "本机", "本機"),
-                    with_alpha(theme.success, 0.13),
-                    theme.success,
-                )),
+    // Authorized real user projects (authorized first, collapsible overflow)
+    let authorized_count = snap
+        .projects
+        .iter()
+        .filter(|p| bot.allowed_project_ids.contains(&p.id))
+        .count();
+    let total_projects = snap.projects.len();
+    let projects_expanded = sig.projects_expanded.get();
+    let mut sorted_projects: Vec<_> = snap.projects.iter().collect();
+    sorted_projects.sort_by_key(|p| {
+        (
+            !bot.allowed_project_ids.contains(&p.id),
+            p.name.to_lowercase(),
         )
-        .child(when(
-            move || !home_dir.is_empty(),
-            move || {
-                let b_c = b_copy_home.clone();
-                let hc = home_copy.clone();
+    });
+    let visible_projects_limit = if projects_expanded {
+        sorted_projects.len()
+    } else {
+        (authorized_count + 2).max(3).min(sorted_projects.len())
+    };
+    let hidden_projects_count = sorted_projects.len().saturating_sub(visible_projects_limit);
+
+    let proj_count_label = if total_projects == 0 {
+        "0".to_string()
+    } else {
+        locale.tr_fmt(
+            "{a}/{t} allowed",
+            "已授权 {a}/{t}",
+            "已授權 {a}/{t}",
+            &[
+                ("a", authorized_count.to_string()),
+                ("t", total_projects.to_string()),
+            ],
+        )
+    };
+    let mut proj_card = card_box(theme).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
                 view()
-                    .w_full()
-                    .px(px(9.0))
-                    .py(px(6.0))
-                    .rounded(px(9.0))
-                    .bg(theme.surface_subtle)
                     .flex_row()
                     .items_center()
-                    .justify_between()
                     .gap(px(6.0))
                     .child(
-                        text(hc.clone())
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.fg_muted)
-                            .truncate(),
+                        svg(icons::folder())
+                            .size(px(13.0))
+                            .text_color(theme.fg_muted),
                     )
-                    .child(icon_btn(
-                        icons::copy(),
-                        22.0,
-                        12.0,
-                        theme.fg_muted,
-                        theme.surface_hover,
-                        None,
-                        move || b_c.send(BotSpaceCommand::CopyText(hc.clone())),
-                    ))
-            },
-        ));
+                    .child(section_header(
+                        locale.tr("Project Access", "可访问的项目", "可存取的專案"),
+                        theme,
+                    )),
+            )
+            .child(badge_pill(
+                proj_count_label,
+                if authorized_count > 0 {
+                    with_alpha(theme.success, 0.13)
+                } else {
+                    theme.surface_subtle
+                },
+                if authorized_count > 0 {
+                    theme.success
+                } else {
+                    theme.fg_muted
+                },
+            )),
+    );
 
-    // Authorized real user projects
-    let mut proj_card = card_box(theme).child(section_header(
-        locale.tr("Authorized Projects", "已授权项目", "已授權專案"),
-        theme,
-    ));
-
-    if snap.projects.is_empty() {
+    if sorted_projects.is_empty() {
         proj_card = proj_card.child(
             text(locale.tr(
                 "No repositories added yet.",
@@ -2889,7 +3444,7 @@ fn render_bot_computer_tab(
             .text_color(theme.fg_muted),
         );
     } else {
-        for proj in &snap.projects {
+        for proj in sorted_projects.iter().take(visible_projects_limit) {
             let granted = bot.allowed_project_ids.contains(&proj.id);
             let b_p = bridge.clone();
             let bid = bot.id.clone();
@@ -2897,7 +3452,14 @@ fn render_bot_computer_tab(
             proj_card = proj_card.child(
                 view()
                     .w_full()
-                    .py(px(4.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(if granted {
+                        theme.surface_subtle
+                    } else {
+                        rgba(0x00000000).into()
+                    })
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -2906,16 +3468,20 @@ fn render_bot_computer_tab(
                         view()
                             .flex_1()
                             .min_w(px(0.0))
-                            .gap(px(1.0))
+                            .gap(px(1.5))
                             .child(
                                 text(proj.name.clone())
                                     .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(if granted {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
                                     .text_color(theme.fg)
                                     .truncate(),
                             )
                             .child(
-                                text(proj.root_path.clone())
+                                text(shorten_display_path(&proj.root_path))
                                     .text_size(px(10.5))
                                     .text_color(theme.fg_muted)
                                     .truncate(),
@@ -2930,9 +3496,28 @@ fn render_bot_computer_tab(
                     })),
             );
         }
+        if hidden_projects_count > 0
+            || projects_expanded && total_projects > (authorized_count + 2).max(3)
+        {
+            let toggle_label = if projects_expanded {
+                locale
+                    .tr("Show fewer projects", "收起未授权项目", "收合未授權專案")
+                    .to_string()
+            } else {
+                locale.tr_fmt(
+                    "Manage {count} more projects",
+                    "管理其余 {count} 个项目",
+                    "管理其餘 {count} 個專案",
+                    &[("count", hidden_projects_count.to_string())],
+                )
+            };
+            proj_card = proj_card.child(expand_list_toggle_btn(toggle_label, theme, move || {
+                sig.projects_expanded.set(!sig.projects_expanded.get())
+            }));
+        }
     }
 
-    // Workspace files browser
+    // Collapsible Home Workspace files browser
     let cur_dir = snap.workspace_dir.clone();
     let parent_dir = std::path::Path::new(&cur_dir)
         .parent()
@@ -2950,6 +3535,8 @@ fn render_bot_computer_tab(
 
     let b_up = bridge.clone();
     let bid_up = bot.id.clone();
+    let files_expanded = sig.files_expanded.get();
+    let file_count = snap.workspace_files.len();
 
     let mut files_card = card_box(theme).child(
         view()
@@ -2957,120 +3544,188 @@ fn render_bot_computer_tab(
             .flex_row()
             .items_center()
             .justify_between()
-            .child(section_header(
-                locale.tr("Home Workspace", "工作区文件", "工作區檔案"),
-                theme,
-            ))
-            .child(when(
-                move || can_go_up,
-                move || {
-                    let b = b_up.clone();
-                    let bid = bid_up.clone();
-                    let up = parent_dir.clone().unwrap_or_default();
-                    pill_button(
-                        locale.tr("Up", "上级", "上層"),
-                        Some(icons::chevron_left()),
-                        theme.surface_subtle,
-                        theme.surface_hover,
-                        theme.fg_secondary,
-                        Some(theme.border_subtle),
-                        move || {
-                            b.send(BotSpaceCommand::BrowseWorkspaceDir {
-                                bot_id: bid.clone(),
-                                path: up.clone(),
-                            })
-                        },
-                    )
-                },
-            )),
-    );
-
-    if snap.workspace_files.is_empty() {
-        files_card = files_card.child(
-            text(locale.tr("Empty folder", "空目录", "空目錄"))
-                .text_size(px(11.5))
-                .text_color(theme.fg_muted),
-        );
-    } else {
-        for item in &snap.workspace_files {
-            let b_f = bridge.clone();
-            let bid = bot.id.clone();
-            let path = item.path.clone();
-            let is_dir = item.is_dir;
-
-            files_card = files_card.child(
+            .gap(px(6.0))
+            .child(
                 button()
-                    .on_press(move || {
-                        if is_dir {
-                            b_f.send(BotSpaceCommand::BrowseWorkspaceDir {
-                                bot_id: bid.clone(),
-                                path: path.clone(),
-                            });
-                        } else {
-                            b_f.send(BotSpaceCommand::PreviewWorkspaceFile {
-                                bot_id: bid.clone(),
-                                path: path.clone(),
-                            });
-                        }
-                    })
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(9.0))
+                    .on_press(move || sig.files_expanded.set(!sig.files_expanded.get()))
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .cursor_pointer()
-                    .transition_all()
-                    .duration(130.0)
-                    .ease_out()
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .active(|s| s.scale(0.985))
                     .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                svg(if is_dir {
-                                    icons::folder()
-                                } else {
-                                    icons::file_text()
-                                })
-                                .size(px(13.5))
-                                .text_color(if is_dir {
-                                    theme.fg_secondary
-                                } else {
-                                    theme.fg_muted
-                                }),
-                            )
-                            .child(
-                                text(item.name.clone())
-                                    .text_size(px(12.0))
-                                    .text_color(theme.fg)
-                                    .truncate(),
-                            ),
+                        svg(icons::file_text())
+                            .size(px(13.0))
+                            .text_color(theme.fg_muted),
                     )
-                    .child(
-                        text(if is_dir {
-                            String::new()
+                    .child(section_header(
+                        locale.tr("Home Workspace", "工作区文件", "工作區檔案"),
+                        theme,
+                    ))
+                    .child(badge_pill(
+                        file_count.to_string(),
+                        theme.surface_subtle,
+                        theme.fg_muted,
+                    )),
+            )
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(when(
+                        move || files_expanded && can_go_up,
+                        move || {
+                            let b = b_up.clone();
+                            let bid = bid_up.clone();
+                            let up = parent_dir.clone().unwrap_or_default();
+                            pill_button(
+                                locale.tr("Up", "上级", "上層"),
+                                Some(icons::chevron_left()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                Some(theme.border_subtle),
+                                move || {
+                                    b.send(BotSpaceCommand::BrowseWorkspaceDir {
+                                        bot_id: bid.clone(),
+                                        path: up.clone(),
+                                    })
+                                },
+                            )
+                        },
+                    ))
+                    .child(icon_btn(
+                        if files_expanded {
+                            icons::chevron_up()
                         } else {
-                            format_bytes(item.size_bytes)
-                        })
-                        .text_size(px(10.5))
-                        .text_color(theme.fg_muted),
-                    ),
+                            icons::chevron_down()
+                        },
+                        24.0,
+                        12.0,
+                        theme.fg_muted,
+                        theme.surface_hover,
+                        None,
+                        move || sig.files_expanded.set(!sig.files_expanded.get()),
+                    )),
+            ),
+    );
+
+    if files_expanded {
+        if snap.workspace_files.is_empty() {
+            files_card = files_card.child(
+                text(locale.tr("Empty folder", "空目录", "空目錄"))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
             );
+        } else {
+            for item in &snap.workspace_files {
+                let b_f = bridge.clone();
+                let bid = bot.id.clone();
+                let path = item.path.clone();
+                let is_dir = item.is_dir;
+
+                files_card = files_card.child(
+                    button()
+                        .on_press(move || {
+                            if is_dir {
+                                b_f.send(BotSpaceCommand::BrowseWorkspaceDir {
+                                    bot_id: bid.clone(),
+                                    path: path.clone(),
+                                });
+                            } else {
+                                b_f.send(BotSpaceCommand::PreviewWorkspaceFile {
+                                    bot_id: bid.clone(),
+                                    path: path.clone(),
+                                });
+                            }
+                        })
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(9.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .ease_out()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(|s| s.scale(0.985))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    svg(if is_dir {
+                                        icons::folder()
+                                    } else {
+                                        icons::file_text()
+                                    })
+                                    .size(px(13.5))
+                                    .text_color(if is_dir {
+                                        theme.fg_secondary
+                                    } else {
+                                        theme.fg_muted
+                                    }),
+                                )
+                                .child(
+                                    text(item.name.clone())
+                                        .text_size(px(12.0))
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            text(if is_dir {
+                                String::new()
+                            } else {
+                                format_bytes(item.size_bytes)
+                            })
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                );
+            }
         }
     }
 
-    let mut container = view().w_full().p(px(14.0)).gap(px(12.0));
+    let mut container = view().w_full().p(px(14.0)).gap(px(10.0));
+
+    let active_remote_workers: Vec<&vibex_core::BotRemoteDelegationRecord> = snap
+        .remote_delegations
+        .iter()
+        .filter(|d| d.delegation_kind == BotRemoteDelegationKind::Worker && !d.status.is_terminal())
+        .collect();
+    let mut collab_traces: Vec<&vibex_core::BotRemoteDelegationRecord> = snap
+        .remote_delegations
+        .iter()
+        .filter(|d| d.delegation_kind.is_peer_collaboration() || d.trace_id.is_some())
+        .collect();
+    collab_traces.sort_by_key(|d| std::cmp::Reverse(d.updated_at_ms));
+    collab_traces.truncate(6);
+
+    let has_active_work = !status.managed_sessions.is_empty()
+        || !status.active_workers.is_empty()
+        || !active_remote_workers.is_empty()
+        || !collab_traces.is_empty();
+    if has_active_work {
+        container = container.child(inspector_group_eyebrow(
+            locale.tr("Active Work", "协作任务", "協作任務"),
+            theme,
+        ));
+    }
 
     if !status.managed_sessions.is_empty() {
         let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+        let managed_expanded = sig.managed_expanded.get();
         let mut sorted: Vec<_> = status.managed_sessions.iter().collect();
         sorted.sort_by_key(|m| {
             let rank = match m.custody_state {
@@ -3080,6 +3735,8 @@ fn render_bot_computer_tab(
             };
             (rank, std::cmp::Reverse(m.updated_at_ms))
         });
+        let total_managed = sorted.len();
+        let visible_managed = if managed_expanded { total_managed } else { 3 };
 
         let mut managed_card = card_box(theme).child(
             view()
@@ -3096,13 +3753,13 @@ fn render_bot_computer_tab(
                     theme,
                 ))
                 .child(badge_pill(
-                    &sorted.len().to_string(),
+                    &total_managed.to_string(),
                     pal.soft_tint,
                     pal.accent,
                 )),
         );
 
-        for managed in sorted {
+        for managed in sorted.into_iter().take(visible_managed) {
             let sid_open = managed.session_id.clone();
             let b_open = bridge.clone();
             let is_running = managed.session_state == AgentSessionState::Running;
@@ -3152,7 +3809,7 @@ fn render_bot_computer_tab(
                 )
                 .child(badge_pill(
                     origin_label,
-                    theme.surface_subtle,
+                    theme.surface_card,
                     theme.fg_secondary,
                 ))
                 .child(badge_pill(state_label, state_bg, state_fg));
@@ -3170,7 +3827,7 @@ fn render_bot_computer_tab(
                         .px(px(6.0))
                         .py(px(1.5))
                         .rounded(px(6.0))
-                        .bg(theme.surface_subtle)
+                        .bg(theme.surface_card)
                         .child(
                             svg(icons::git_branch())
                                 .size(px(10.0))
@@ -3199,10 +3856,10 @@ fn render_bot_computer_tab(
                     actions_row = actions_row.child(pill_button(
                         locale.tr("Release", "释放托管", "釋放託管"),
                         None,
-                        theme.surface_subtle,
+                        theme.surface_card,
                         theme.surface_hover,
                         theme.fg_secondary,
-                        None,
+                        Some(theme.border_subtle),
                         move || {
                             b_rel.send(BotSpaceCommand::ReleaseManagedSession {
                                 bot_id: bid_rel.clone(),
@@ -3236,10 +3893,10 @@ fn render_bot_computer_tab(
                         .child(pill_button(
                             locale.tr("End", "结束托管", "結束託管"),
                             None,
-                            theme.surface_subtle,
+                            theme.surface_card,
                             theme.surface_hover,
                             theme.fg_muted,
-                            None,
+                            Some(theme.border_subtle),
                             move || {
                                 b_rel.send(BotSpaceCommand::ReleaseManagedSession {
                                     bot_id: bid_rel.clone(),
@@ -3297,6 +3954,23 @@ fn render_bot_computer_tab(
             );
         }
 
+        if total_managed > 3 {
+            let toggle_label = if managed_expanded {
+                locale.tr("Show less", "收起", "收合").to_string()
+            } else {
+                locale.tr_fmt(
+                    "Show all ({count})",
+                    "展开全部（{count}）",
+                    "展開全部（{count}）",
+                    &[("count", total_managed.to_string())],
+                )
+            };
+            managed_card =
+                managed_card.child(expand_list_toggle_btn(toggle_label, theme, move || {
+                    sig.managed_expanded.set(!sig.managed_expanded.get())
+                }));
+        }
+
         container = container.child(managed_card);
     }
 
@@ -3308,13 +3982,13 @@ fn render_bot_computer_tab(
                 .items_center()
                 .justify_between()
                 .child(section_header(
-                    locale.tr("Active Workers", "进行中的 Worker", "進行中的 Worker"),
+                    locale.tr("Background Tasks", "进行中的后台任务", "進行中的後台任務"),
                     theme,
                 ))
                 .child(badge_pill(
                     &status.active_workers.len().to_string(),
-                    theme.surface_subtle,
-                    theme.fg_secondary,
+                    with_alpha(theme.success, 0.13),
+                    theme.success,
                 )),
         );
         for worker in &status.active_workers {
@@ -3388,11 +4062,6 @@ fn render_bot_computer_tab(
         container = container.child(workers_card);
     }
 
-    let active_remote_workers: Vec<&vibex_core::BotRemoteDelegationRecord> = snap
-        .remote_delegations
-        .iter()
-        .filter(|d| d.delegation_kind == BotRemoteDelegationKind::Worker && !d.status.is_terminal())
-        .collect();
     if !active_remote_workers.is_empty() {
         let mut remote_workers_card = card_box(theme).child(
             view()
@@ -3401,7 +4070,7 @@ fn render_bot_computer_tab(
                 .items_center()
                 .justify_between()
                 .child(section_header(
-                    locale.tr("Remote Workers", "远程 Worker", "遠端 Worker"),
+                    locale.tr("Remote Tasks", "远程后台任务", "遠端後台任務"),
                     theme,
                 ))
                 .child(badge_pill(
@@ -3471,11 +4140,10 @@ fn render_bot_computer_tab(
             if pulse {
                 dot = dot.animate_pulse();
             }
-            let title_text = deleg.title.clone().unwrap_or_else(|| {
-                locale
-                    .tr("Remote worker", "远程任务", "遠端任務")
-                    .to_string()
-            });
+            let title_text = deleg
+                .title
+                .clone()
+                .unwrap_or_else(|| locale.tr("Remote task", "远程任务", "遠端任務").to_string());
             let mut top_row = view()
                 .w_full()
                 .flex_row()
@@ -3551,13 +4219,6 @@ fn render_bot_computer_tab(
         container = container.child(remote_workers_card);
     }
 
-    let mut collab_traces: Vec<&vibex_core::BotRemoteDelegationRecord> = snap
-        .remote_delegations
-        .iter()
-        .filter(|d| d.delegation_kind.is_peer_collaboration() || d.trace_id.is_some())
-        .collect();
-    collab_traces.sort_by_key(|d| std::cmp::Reverse(d.updated_at_ms));
-    collab_traces.truncate(10);
     if !collab_traces.is_empty() {
         let mut traces_card = card_box(theme).child(
             view()
@@ -3566,7 +4227,7 @@ fn render_bot_computer_tab(
                 .items_center()
                 .justify_between()
                 .child(section_header(
-                    locale.tr("Collaboration Traces", "跨实例协作追踪", "跨實例協作追蹤"),
+                    locale.tr("Collaboration Traces", "跨设备协作记录", "跨裝置協作記錄"),
                     theme,
                 ))
                 .child(badge_pill(
@@ -3591,7 +4252,7 @@ fn render_bot_computer_tab(
                 BotRemoteDelegationKind::PeerHandoff => locale.tr("Handoff", "移交", "移交"),
                 BotRemoteDelegationKind::PeerConsult => locale.tr("Consult", "咨询", "諮詢"),
                 BotRemoteDelegationKind::PeerStatus => locale.tr("Status", "同步", "同步"),
-                BotRemoteDelegationKind::Worker => locale.tr("Worker", "Worker", "Worker"),
+                BotRemoteDelegationKind::Worker => locale.tr("Task", "任务", "任務"),
             };
             let (status_label, status_bg, status_fg) = match trace.status {
                 BotRemoteDelegationStatus::Dispatching => (
@@ -3639,19 +4300,12 @@ fn render_bot_computer_tab(
                 let total_s = elapsed_ms / 1_000;
                 format!("{}m {}s", total_s / 60, total_s % 60)
             };
-            let short_trace = trace.trace_id.as_deref().map(|tid| {
-                if tid.len() > 16 {
-                    format!("{}...", &tid[..16])
-                } else {
-                    tid.to_string()
-                }
-            });
             let detail_text = trace
                 .summary
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| trace.title.as_deref().filter(|s| !s.trim().is_empty()));
-            let mut meta_row = view()
+            let meta_row = view()
                 .w_full()
                 .flex_row()
                 .flex_wrap()
@@ -3668,9 +4322,6 @@ fn render_bot_computer_tab(
                     theme.surface_card,
                     theme.fg_muted,
                 ));
-            if let Some(tid) = short_trace {
-                meta_row = meta_row.child(badge_pill(&tid, theme.surface_card, theme.fg_muted));
-            }
             let mut row_box = view()
                 .w_full()
                 .px(px(9.0))
@@ -3700,30 +4351,76 @@ fn render_bot_computer_tab(
     }
 
     let live_copilot_card = render_bot_live_copilot_card(snap, status, theme, bridge.clone(), sig);
-    let live_readiness_card = render_bot_live_readiness_card(snap, theme, bridge.clone());
 
     container = container
-        .child(host_card)
+        .child(inspector_group_eyebrow(
+            locale.tr(
+                "Live Co-Pilot & Device",
+                "实时协同与本机环境",
+                "即時協同與本機環境",
+            ),
+            theme,
+        ))
         .child(live_copilot_card)
-        .child(live_readiness_card)
+        .child(host_env_card)
+        .child(inspector_group_eyebrow(
+            locale.tr(
+                "Projects & Remote Access",
+                "项目与设备权限",
+                "專案與裝置權限",
+            ),
+            theme,
+        ))
         .child(proj_card);
 
     if !snap.peer_instances.is_empty() || !snap.remote_grants.is_empty() {
+        let expanded_peers = sig.expanded_remote_peers.get();
         let mut remote_card = card_box(theme)
-            .child(section_header(
-                locale.tr("Remote Instances", "远程实例权限", "遠端實例權限"),
-                theme,
-            ))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                svg(icons::server())
+                                    .size(px(13.0))
+                                    .text_color(theme.fg_muted),
+                            )
+                            .child(section_header(
+                                locale.tr("Remote Devices", "远程设备权限", "遠端裝置權限"),
+                                theme,
+                            )),
+                    )
+                    .child(badge_pill(
+                        snap.peer_instances.len().to_string(),
+                        theme.surface_subtle,
+                        theme.fg_muted,
+                    )),
+            )
             .child(
                 text(locale.tr(
-                    "Allow this Bot to dispatch workers or collaborate with Bots on connected remote Vibex instances.",
-                    "允许此 Bot 向已连接的远程 Vibex 实例派发 Worker 或跨实例协作。",
-                    "允許此 Bot 向已連線的遠端 Vibex 實例派發 Worker 或跨實例協作。",
+                    "Expand a connected device to grant project or Bot collaboration access.",
+                    "点击下方远程设备展开配置，授权该 Bot 访问远程项目或跨设备协作。",
+                    "點擊下方遠端裝置展開設定，授權該 Bot 存取遠端專案或跨裝置協作。",
                 ))
                 .text_size(px(11.0))
                 .text_color(theme.fg_muted),
             );
+
         for peer in &snap.peer_instances {
+            let peer_expanded = expanded_peers.contains(&peer.instance_id);
+            let peer_grant_count = snap
+                .remote_grants
+                .iter()
+                .filter(|g| g.bot_id == bot.id && g.instance_id == peer.instance_id)
+                .count();
+
             let worker_grant = snap.remote_grants.iter().find(|g| {
                 g.bot_id == bot.id
                     && g.instance_id == peer.instance_id
@@ -3755,19 +4452,6 @@ fn render_bot_computer_tab(
                     .iter()
                     .any(|c| c == REMOTE_CAPABILITY_BOT_EVENTS_V1);
 
-            let b_worker = bridge.clone();
-            let bid_worker = bot.id.clone();
-            let iid_worker = peer.instance_id.clone();
-
-            let b_worker_mut = bridge.clone();
-            let bid_worker_mut = bot.id.clone();
-            let iid_worker_mut = peer.instance_id.clone();
-            let worker_grant_id_mut = worker_grant_id.clone();
-
-            let b_peer_bot = bridge.clone();
-            let bid_peer_bot = bot.id.clone();
-            let iid_peer_bot = peer.instance_id.clone();
-
             let status_dot = view().size(px(6.5)).rounded_full().bg(if peer.online {
                 theme.success
             } else {
@@ -3785,8 +4469,7 @@ fn render_bot_computer_tab(
                 .unwrap_or(0);
             let meta_label = if peer_bot_count > 0 {
                 format!(
-                    "@{} · {} · {}",
-                    peer.instance_id,
+                    "{} · {}",
                     status_label,
                     locale.tr_fmt(
                         "{count} bots",
@@ -3796,250 +4479,182 @@ fn render_bot_computer_tab(
                     )
                 )
             } else {
-                format!("@{} · {}", peer.instance_id, status_label)
+                status_label.to_string()
+            };
+            let grant_badge_label = if peer_grant_count > 0 {
+                locale.tr_fmt(
+                    "{count} allowed",
+                    "已授权 {count}",
+                    "已授權 {count}",
+                    &[("count", peer_grant_count.to_string())],
+                )
+            } else {
+                locale.tr("No access", "未授权", "未授權").to_string()
             };
 
-            let mut worker_controls = view().flex_row().items_center().gap(px(6.0));
-            if worker_granted {
-                let mode_label = if worker_allow_mutation {
-                    locale.tr("Code Write", "可写代码", "可寫程式碼")
-                } else {
-                    locale.tr("Read-only", "仅只读", "僅唯讀")
-                };
-                worker_controls = worker_controls.child(
+            let toggle_peer_id = peer.instance_id.clone();
+            let mut peer_box = view()
+                .w_full()
+                .p(px(9.0))
+                .rounded(px(11.0))
+                .bg(theme.surface_subtle)
+                .gap(px(8.0))
+                .child(
                     button()
                         .on_press(move || {
-                            b_worker_mut.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
-                                bot_id: bid_worker_mut.clone(),
-                                instance_id: iid_worker_mut.clone(),
-                                grant_kind: BotRemoteGrantKind::WorkspaceProject,
-                                target_id: None,
-                                grant_id: worker_grant_id_mut.clone(),
-                                allow_code_mutation: !worker_allow_mutation,
-                                grant: true,
-                            })
+                            sig.expanded_remote_peers.update(|set| {
+                                if !set.remove(&toggle_peer_id) {
+                                    set.insert(toggle_peer_id.clone());
+                                }
+                            });
                         })
-                        .h(px(20.0))
-                        .px(px(7.0))
-                        .rounded_full()
-                        .bg(if worker_allow_mutation {
-                            with_alpha(theme.primary, 0.14)
-                        } else {
-                            theme.surface_subtle
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            text(mode_label)
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if worker_allow_mutation {
-                                    theme.primary
-                                } else {
-                                    theme.fg_secondary
-                                }),
-                        ),
-                );
-            }
-            worker_controls = worker_controls.child(toggle_switch(
-                worker_granted,
-                theme.primary,
-                theme,
-                move || {
-                    b_worker.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
-                        bot_id: bid_worker.clone(),
-                        instance_id: iid_worker.clone(),
-                        grant_kind: BotRemoteGrantKind::WorkspaceProject,
-                        target_id: None,
-                        grant_id: worker_grant_id.clone(),
-                        allow_code_mutation: worker_allow_mutation,
-                        grant: !worker_granted,
-                    })
-                },
-            ));
-
-            let mut controls_col = view().w_full().pl(px(12.0)).gap(px(5.0)).child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        text(locale.tr(
-                            "Remote Workers (All)",
-                            "远程 Worker（全部项目）",
-                            "遠端 Worker（全部專案）",
-                        ))
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_muted),
-                    )
-                    .child(worker_controls),
-            );
-
-            // Per-project remote workspace grants
-            if let Some(workspaces) = snap.remote_peer_workspaces.get(&peer.instance_id)
-                && !workspaces.is_empty()
-            {
-                let mut seen_projects = std::collections::HashSet::new();
-                for ws in workspaces {
-                    let proj_key = ws.project_id.as_str().to_string();
-                    if !seen_projects.insert(proj_key.clone()) {
-                        continue;
-                    }
-                    let proj_grant = snap.remote_grants.iter().find(|g| {
-                        g.bot_id == bot.id
-                            && g.instance_id == peer.instance_id
-                            && g.grant_kind == BotRemoteGrantKind::WorkspaceProject
-                            && g.target_id.as_deref() == Some(proj_key.as_str())
-                    });
-                    let proj_granted = proj_grant.is_some();
-                    let proj_grant_id = proj_grant.map(|g| g.id.clone());
-                    let proj_allow_mut = proj_grant.map(|g| g.allow_code_mutation).unwrap_or(false);
-
-                    let b_pg = bridge.clone();
-                    let bid_pg = bot.id.clone();
-                    let iid_pg = peer.instance_id.clone();
-                    let tid_pg = proj_key.clone();
-
-                    let b_pg_mut = bridge.clone();
-                    let bid_pg_mut = bot.id.clone();
-                    let iid_pg_mut = peer.instance_id.clone();
-                    let tid_pg_mut = proj_key.clone();
-                    let pg_id_mut = proj_grant_id.clone();
-
-                    let mut proj_right = view().flex_row().items_center().gap(px(5.0));
-                    if proj_granted {
-                        let mode_label = if proj_allow_mut {
-                            locale.tr("Write", "可写", "可寫")
-                        } else {
-                            locale.tr("Read-only", "只读", "唯讀")
-                        };
-                        proj_right = proj_right.child(
-                            button()
-                                .on_press(move || {
-                                    b_pg_mut.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
-                                        bot_id: bid_pg_mut.clone(),
-                                        instance_id: iid_pg_mut.clone(),
-                                        grant_kind: BotRemoteGrantKind::WorkspaceProject,
-                                        target_id: Some(tid_pg_mut.clone()),
-                                        grant_id: pg_id_mut.clone(),
-                                        allow_code_mutation: !proj_allow_mut,
-                                        grant: true,
-                                    })
-                                })
-                                .h(px(19.0))
-                                .px(px(6.0))
-                                .rounded_full()
-                                .bg(if proj_allow_mut {
-                                    with_alpha(theme.primary, 0.14)
-                                } else {
-                                    theme.surface_subtle
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    text(mode_label)
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if proj_allow_mut {
-                                            theme.primary
-                                        } else {
-                                            theme.fg_secondary
-                                        }),
-                                ),
-                        );
-                    }
-                    proj_right = proj_right.child(toggle_switch(
-                        proj_granted,
-                        theme.primary,
-                        theme,
-                        move || {
-                            b_pg.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
-                                bot_id: bid_pg.clone(),
-                                instance_id: iid_pg.clone(),
-                                grant_kind: BotRemoteGrantKind::WorkspaceProject,
-                                target_id: Some(tid_pg.clone()),
-                                grant_id: proj_grant_id.clone(),
-                                allow_code_mutation: proj_allow_mut,
-                                grant: !proj_granted,
-                            })
-                        },
-                    ));
-
-                    controls_col = controls_col.child(
-                        view()
-                            .w_full()
-                            .pl(px(8.0))
-                            .py(px(2.5))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(
-                                        text(ws.project_name.clone())
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.fg_secondary)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        text(ws.root_path.clone())
-                                            .text_size(px(9.5))
-                                            .text_color(theme.fg_muted)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(proj_right),
-                    );
-                }
-            }
-
-            // Bot Collaboration row (capability-gated on peer_federation.v1)
-            if supports_federation {
-                controls_col = controls_col.child(
-                    view()
                         .w_full()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
+                        .cursor_pointer()
                         .child(
-                            text(locale.tr(
-                                "Bot Collaboration",
-                                "跨实例 Bot 协作",
-                                "跨實例 Bot 協作",
-                            ))
-                            .text_size(px(11.5))
-                            .text_color(theme.fg_muted),
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(status_dot)
+                                        .child(
+                                            text(peer.display_name.clone())
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    text(meta_label)
+                                        .text_size(px(10.5))
+                                        .text_color(theme.fg_muted)
+                                        .truncate(),
+                                ),
                         )
-                        .child(toggle_switch(
-                            peer_bot_granted,
-                            theme.primary,
-                            theme,
-                            move || {
-                                b_peer_bot.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
-                                    bot_id: bid_peer_bot.clone(),
-                                    instance_id: iid_peer_bot.clone(),
-                                    grant_kind: BotRemoteGrantKind::PeerBot,
-                                    target_id: None,
-                                    grant_id: peer_bot_grant_id.clone(),
-                                    allow_code_mutation: false,
-                                    grant: !peer_bot_granted,
-                                })
-                            },
-                        )),
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(badge_pill(
+                                    grant_badge_label,
+                                    if peer_grant_count > 0 {
+                                        with_alpha(theme.success, 0.14)
+                                    } else {
+                                        theme.surface_card
+                                    },
+                                    if peer_grant_count > 0 {
+                                        theme.success
+                                    } else {
+                                        theme.fg_muted
+                                    },
+                                ))
+                                .child(
+                                    svg(if peer_expanded {
+                                        icons::chevron_up()
+                                    } else {
+                                        icons::chevron_down()
+                                    })
+                                    .size(px(12.0))
+                                    .text_color(theme.fg_muted),
+                                ),
+                        ),
                 );
-            } else {
-                controls_col = controls_col
+
+            if peer_expanded {
+                let b_worker = bridge.clone();
+                let bid_worker = bot.id.clone();
+                let iid_worker = peer.instance_id.clone();
+
+                let b_worker_mut = bridge.clone();
+                let bid_worker_mut = bot.id.clone();
+                let iid_worker_mut = peer.instance_id.clone();
+                let worker_grant_id_mut = worker_grant_id.clone();
+
+                let b_peer_bot = bridge.clone();
+                let bid_peer_bot = bot.id.clone();
+                let iid_peer_bot = peer.instance_id.clone();
+
+                let mut worker_controls = view().flex_row().items_center().gap(px(6.0));
+                if worker_granted {
+                    let mode_label = if worker_allow_mutation {
+                        locale.tr("Code Write", "可写代码", "可寫程式碼")
+                    } else {
+                        locale.tr("Read-only", "仅只读", "僅唯讀")
+                    };
+                    worker_controls = worker_controls.child(
+                        button()
+                            .on_press(move || {
+                                b_worker_mut.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
+                                    bot_id: bid_worker_mut.clone(),
+                                    instance_id: iid_worker_mut.clone(),
+                                    grant_kind: BotRemoteGrantKind::WorkspaceProject,
+                                    target_id: None,
+                                    grant_id: worker_grant_id_mut.clone(),
+                                    allow_code_mutation: !worker_allow_mutation,
+                                    grant: true,
+                                })
+                            })
+                            .h(px(20.0))
+                            .px(px(7.0))
+                            .rounded_full()
+                            .bg(if worker_allow_mutation {
+                                with_alpha(theme.primary, 0.14)
+                            } else {
+                                theme.surface_card
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(mode_label)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if worker_allow_mutation {
+                                        theme.primary
+                                    } else {
+                                        theme.fg_secondary
+                                    }),
+                            ),
+                    );
+                }
+                worker_controls = worker_controls.child(toggle_switch(
+                    worker_granted,
+                    theme.primary,
+                    theme,
+                    move || {
+                        b_worker.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
+                            bot_id: bid_worker.clone(),
+                            instance_id: iid_worker.clone(),
+                            grant_kind: BotRemoteGrantKind::WorkspaceProject,
+                            target_id: None,
+                            grant_id: worker_grant_id.clone(),
+                            allow_code_mutation: worker_allow_mutation,
+                            grant: !worker_granted,
+                        })
+                    },
+                ));
+
+                let mut controls_col = view()
+                    .w_full()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .gap(px(6.0))
                     .child(
                         view()
                             .w_full()
@@ -4049,163 +4664,337 @@ fn render_bot_computer_tab(
                             .gap(px(8.0))
                             .child(
                                 text(locale.tr(
-                                    "Bot Collaboration",
-                                    "跨实例 Bot 协作",
-                                    "跨實例 Bot 協作",
+                                    "All remote projects",
+                                    "全部远程项目",
+                                    "全部遠端專案",
                                 ))
                                 .text_size(px(11.5))
-                                .text_color(with_alpha(theme.fg_muted, 0.55)),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
                             )
-                            .child(badge_pill(
-                                locale.tr("Upgrade peer", "需升级远端", "需升級遠端"),
-                                theme.surface_subtle,
-                                theme.fg_muted,
-                            )),
-                    )
-                    .child(
-                        text(locale.tr(
-                            "Upgrade peer to enable cross-instance Bot collaboration.",
-                            "升级远端实例以支持跨实例 Bot 协作。",
-                            "升級遠端實例以支援跨實例 Bot 協作。",
-                        ))
-                        .text_size(px(10.0))
-                        .text_color(theme.fg_muted),
+                            .child(worker_controls),
                     );
-            }
 
-            if !supports_bot_events {
-                controls_col = controls_col.child(
-                    text(locale.tr(
-                        "Polling fallback active — upgrade peer for live event streaming.",
-                        "当前处于轮询降级模式 — 升级远端以启用实时事件流。",
-                        "目前處於輪詢降級模式 — 升級遠端以啟用即時事件流。",
-                    ))
-                    .text_size(px(10.0))
-                    .text_color(theme.warning),
-                );
-            }
+                if let Some(workspaces) = snap.remote_peer_workspaces.get(&peer.instance_id)
+                    && !workspaces.is_empty()
+                {
+                    let mut seen_projects = std::collections::HashSet::new();
+                    for ws in workspaces {
+                        let proj_key = ws.project_id.as_str().to_string();
+                        if !seen_projects.insert(proj_key.clone()) {
+                            continue;
+                        }
+                        let proj_grant = snap.remote_grants.iter().find(|g| {
+                            g.bot_id == bot.id
+                                && g.instance_id == peer.instance_id
+                                && g.grant_kind == BotRemoteGrantKind::WorkspaceProject
+                                && g.target_id.as_deref() == Some(proj_key.as_str())
+                        });
+                        let proj_granted = proj_grant.is_some();
+                        let proj_grant_id = proj_grant.map(|g| g.id.clone());
+                        let proj_allow_mut =
+                            proj_grant.map(|g| g.allow_code_mutation).unwrap_or(false);
 
-            remote_card = remote_card.child(
-                view()
-                    .w_full()
-                    .py(px(6.0))
-                    .gap(px(6.0))
-                    .child(
+                        let b_pg = bridge.clone();
+                        let bid_pg = bot.id.clone();
+                        let iid_pg = peer.instance_id.clone();
+                        let tid_pg = proj_key.clone();
+
+                        let b_pg_mut = bridge.clone();
+                        let bid_pg_mut = bot.id.clone();
+                        let iid_pg_mut = peer.instance_id.clone();
+                        let tid_pg_mut = proj_key.clone();
+                        let pg_id_mut = proj_grant_id.clone();
+
+                        let mut proj_right = view().flex_row().items_center().gap(px(5.0));
+                        if proj_granted {
+                            let mode_label = if proj_allow_mut {
+                                locale.tr("Write", "可写", "可寫")
+                            } else {
+                                locale.tr("Read-only", "只读", "唯讀")
+                            };
+                            proj_right = proj_right.child(
+                                button()
+                                    .on_press(move || {
+                                        b_pg_mut.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
+                                            bot_id: bid_pg_mut.clone(),
+                                            instance_id: iid_pg_mut.clone(),
+                                            grant_kind: BotRemoteGrantKind::WorkspaceProject,
+                                            target_id: Some(tid_pg_mut.clone()),
+                                            grant_id: pg_id_mut.clone(),
+                                            allow_code_mutation: !proj_allow_mut,
+                                            grant: true,
+                                        })
+                                    })
+                                    .h(px(19.0))
+                                    .px(px(6.0))
+                                    .rounded_full()
+                                    .bg(if proj_allow_mut {
+                                        with_alpha(theme.primary, 0.14)
+                                    } else {
+                                        theme.surface_card
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        text(mode_label)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if proj_allow_mut {
+                                                theme.primary
+                                            } else {
+                                                theme.fg_secondary
+                                            }),
+                                    ),
+                            );
+                        }
+                        proj_right = proj_right.child(toggle_switch(
+                            proj_granted,
+                            theme.primary,
+                            theme,
+                            move || {
+                                b_pg.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
+                                    bot_id: bid_pg.clone(),
+                                    instance_id: iid_pg.clone(),
+                                    grant_kind: BotRemoteGrantKind::WorkspaceProject,
+                                    target_id: Some(tid_pg.clone()),
+                                    grant_id: proj_grant_id.clone(),
+                                    allow_code_mutation: proj_allow_mut,
+                                    grant: !proj_granted,
+                                })
+                            },
+                        ));
+
+                        controls_col = controls_col.child(
+                            view()
+                                .w_full()
+                                .pl(px(6.0))
+                                .py(px(2.5))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            text(ws.project_name.clone())
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(shorten_display_path(&ws.root_path))
+                                                .text_size(px(10.0))
+                                                .text_color(theme.fg_muted)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(proj_right),
+                        );
+                    }
+                }
+
+                if supports_federation {
+                    controls_col = controls_col.child(
                         view()
                             .w_full()
-                            .gap(px(2.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
                             .child(
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(status_dot)
-                                    .child(
-                                        text(peer.display_name.clone())
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.fg)
-                                            .truncate(),
-                                    ),
+                                text(locale.tr(
+                                    "Bot Collaboration",
+                                    "跨设备 Bot 协作",
+                                    "跨裝置 Bot 協作",
+                                ))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_secondary),
                             )
-                            .child(
-                                text(meta_label)
-                                    .text_size(px(10.5))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(controls_col),
-            );
+                            .child(toggle_switch(
+                                peer_bot_granted,
+                                theme.primary,
+                                theme,
+                                move || {
+                                    b_peer_bot.send(BotSpaceCommand::ToggleRemoteInstanceGrant {
+                                        bot_id: bid_peer_bot.clone(),
+                                        instance_id: iid_peer_bot.clone(),
+                                        grant_kind: BotRemoteGrantKind::PeerBot,
+                                        target_id: None,
+                                        grant_id: peer_bot_grant_id.clone(),
+                                        allow_code_mutation: false,
+                                        grant: !peer_bot_granted,
+                                    })
+                                },
+                            )),
+                    );
+                } else {
+                    controls_col = controls_col
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    text(locale.tr(
+                                        "Bot Collaboration",
+                                        "跨设备 Bot 协作",
+                                        "跨裝置 Bot 協作",
+                                    ))
+                                    .text_size(px(11.5))
+                                    .text_color(with_alpha(theme.fg_muted, 0.55)),
+                                )
+                                .child(badge_pill(
+                                    locale.tr("Upgrade peer", "需升级远端", "需升級遠端"),
+                                    theme.surface_card,
+                                    theme.fg_muted,
+                                )),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Upgrade remote instance to enable cross-device Bot collaboration.",
+                                "升级远端实例后即可启用跨设备 Bot 协作。",
+                                "升級遠端實例後即可啟用跨裝置 Bot 協作。",
+                            ))
+                            .text_size(px(10.0))
+                            .text_color(theme.fg_muted),
+                        );
+                }
+
+                if !supports_bot_events {
+                    controls_col = controls_col.child(
+                        text(locale.tr(
+                            "Polling fallback active — upgrade peer for live event streaming.",
+                            "当前处于轮询降级模式 — 升级远端以启用实时事件流。",
+                            "目前處於輪詢降級模式 — 升級遠端以啟用即時事件流。",
+                        ))
+                        .text_size(px(10.0))
+                        .text_color(theme.warning),
+                    );
+                }
+
+                peer_box = peer_box.child(controls_col);
+            }
+
+            remote_card = remote_card.child(peer_box);
         }
         container = container.child(remote_card);
     }
 
     if !snap.workspaces.is_empty() {
-        let mut handover_card = card_box(theme)
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(section_header(
-                        locale.tr("Hand Over Workspace", "移交工作区", "移交工作區"),
-                        theme,
-                    ))
-                    .child(badge_pill(
-                        &snap.workspaces.len().to_string(),
-                        theme.surface_subtle,
-                        theme.fg_secondary,
-                    )),
-            )
-            .child(
+        let handover_expanded = sig.handover_expanded.get();
+        let mut handover_card = card_box(theme).child(
+            button()
+                .on_press(move || sig.handover_expanded.set(!sig.handover_expanded.get()))
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::git_branch())
+                                .size(px(13.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(section_header(
+                            locale.tr("Hand Over Workspace", "移交工作区", "移交工作區"),
+                            theme,
+                        ))
+                        .child(badge_pill(
+                            &snap.workspaces.len().to_string(),
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        )),
+                )
+                .child(
+                    svg(if handover_expanded {
+                        icons::chevron_up()
+                    } else {
+                        icons::chevron_down()
+                    })
+                    .size(px(12.0))
+                    .text_color(theme.fg_muted),
+                ),
+        );
+        if handover_expanded {
+            handover_card = handover_card.child(
                 text(locale.tr(
-                    "Transfer an active project worktree to this bot so it can continue the task.",
+                    "Hand an active project worktree to this Bot so it can pick up the task.",
                     "将一个项目工作区移交给该 Bot 继续推进任务。",
                     "將一個專案工作區移交給該 Bot 繼續推進任務。",
                 ))
                 .text_size(px(11.0))
                 .text_color(theme.fg_muted),
             );
-        for ws in snap.workspaces.iter().take(8) {
-            let b_ho = bridge.clone();
-            let bid_ho = bot.id.clone();
-            let wid_ho = ws.workspace_id.clone();
-            let label = if ws.label.trim().is_empty() {
-                ws.project_name.clone()
-            } else {
-                format!("{} · {}", ws.project_name, ws.label)
-            };
-            handover_card = handover_card.child(
-                view()
-                    .w_full()
-                    .px(px(9.0))
-                    .py(px(7.0))
-                    .rounded(px(10.0))
-                    .bg(theme.surface_subtle)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(
-                                text(label)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(ws.root_path.clone())
-                                    .text_size(px(10.5))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(pill_button(
-                        locale.tr("Hand to bot", "交给 Bot", "交給 Bot"),
-                        None,
-                        theme.primary,
-                        theme.primary_hover,
-                        theme.primary_fg,
-                        None,
-                        move || {
-                            b_ho.send(BotSpaceCommand::HandOverWorkspace {
-                                bot_id: bid_ho.clone(),
-                                workspace_id: wid_ho.clone(),
-                                goal: None,
-                            })
-                        },
-                    )),
-            );
+            for ws in snap.workspaces.iter().take(8) {
+                let b_ho = bridge.clone();
+                let bid_ho = bot.id.clone();
+                let wid_ho = ws.workspace_id.clone();
+                let label = if ws.label.trim().is_empty() {
+                    ws.project_name.clone()
+                } else {
+                    format!("{} · {}", ws.project_name, ws.label)
+                };
+                handover_card = handover_card.child(
+                    view()
+                        .w_full()
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(theme.surface_subtle)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    text(label)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(shorten_display_path(&ws.root_path))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.fg_muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(pill_button(
+                            locale.tr("Hand to bot", "交给 Bot", "交給 Bot"),
+                            None,
+                            theme.primary,
+                            theme.primary_hover,
+                            theme.primary_fg,
+                            None,
+                            move || {
+                                b_ho.send(BotSpaceCommand::HandOverWorkspace {
+                                    bot_id: bid_ho.clone(),
+                                    workspace_id: wid_ho.clone(),
+                                    goal: None,
+                                })
+                            },
+                        )),
+                );
+            }
         }
         container = container.child(handover_card);
     }
@@ -4939,10 +5728,107 @@ pub fn render_room_inspector(
 fn card_box(theme: SpaceTheme) -> View {
     view()
         .w_full()
-        .p(px(12.0))
+        .p(px(13.0))
         .rounded(px(14.0))
         .bg(theme.surface_card)
+        .border_1()
+        .border_color(theme.border_subtle)
         .gap(px(9.0))
+}
+
+fn inspector_group_eyebrow(label: &str, theme: SpaceTheme) -> impl IntoElement {
+    view().w_full().pt(px(4.0)).px(px(2.0)).child(
+        text(label.to_string())
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.fg_muted),
+    )
+}
+
+fn expand_list_toggle_btn(
+    label: String,
+    theme: SpaceTheme,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .on_press(on_press)
+        .w_full()
+        .h(px(28.0))
+        .rounded(px(9.0))
+        .items_center()
+        .justify_center()
+        .bg(theme.surface_subtle)
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_secondary),
+        )
+}
+
+fn humanize_memory_journal_action(
+    action: &str,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+) -> (&'static str, Hsla, Hsla) {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "save" | "append" | "write" | "add" => (
+            locale.tr("Saved", "已记住", "已記住"),
+            with_alpha(theme.success, 0.13),
+            theme.success,
+        ),
+        "forget" | "delete" | "remove" => (
+            locale.tr("Forgotten", "已遗忘", "已遺忘"),
+            with_alpha(theme.danger, 0.12),
+            theme.danger,
+        ),
+        "readd_guard_divert" | "archive" | "divert" => (
+            locale.tr("Archived", "已归档跳过", "已封存略過"),
+            theme.surface_card,
+            theme.fg_muted,
+        ),
+        "tidy" | "compact" | "dream" | "consolidate" => (
+            locale.tr("Consolidated", "已整理", "已整理"),
+            with_alpha(theme.primary, 0.13),
+            theme.primary,
+        ),
+        "undo" => (
+            locale.tr("Undone", "已撤销", "已復原"),
+            theme.surface_card,
+            theme.fg_muted,
+        ),
+        _ => (
+            locale.tr("Updated", "已更新", "已更新"),
+            theme.surface_card,
+            theme.fg_secondary,
+        ),
+    }
+}
+
+fn clean_journal_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed);
+    stripped.trim().to_string()
+}
+
+fn shorten_display_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("/home/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/Users/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    trimmed.to_string()
 }
 
 fn info_row(label: &str, value: String, theme: SpaceTheme) -> impl IntoElement {
@@ -6189,150 +7075,311 @@ fn readiness_row(
         )
 }
 
-fn render_bot_live_readiness_card(
+fn render_bot_host_environment_card(
     snap: &BotSpaceSnapshot,
+    status: &BotStatusSnapshot,
+    home_dir: String,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
+    let expanded = sig.readiness_expanded.get();
     let b_refresh = bridge.clone();
-
-    let mut card = card_box(theme).child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(section_header(
-                locale.tr("Host Readiness", "宿主机就绪状态", "宿主機就緒狀態"),
-                theme,
-            ))
-            .child(pill_button(
-                locale.tr("Check again", "重新检测", "重新檢測"),
-                Some(icons::refresh_cw()),
-                theme.surface_subtle,
-                theme.surface_hover,
-                theme.fg_secondary,
-                Some(theme.border_subtle),
-                move || {
-                    b_refresh.send(BotSpaceCommand::RefreshBotLiveCapabilities);
-                },
-            )),
-    );
-
-    let Some(caps) = snap.live_platform_capabilities.as_ref() else {
-        return card.child(
-            text(locale.tr(
-                "Run a host check to inspect desktop driver, audio devices, input monitoring, and overlay capabilities.",
-                "点击「重新检测」检查本机桌面驱动、音频设备、物理输入监听与点击穿透标注层能力。",
-                "點擊「重新檢測」檢查本機桌面驅動、音訊裝置、物理輸入監聽與點擊穿透標註層能力。",
-            ))
-            .text_size(px(11.0))
-            .text_color(theme.fg_muted),
-        );
-    };
-
-    card = card.child(info_row(
-        locale.tr("Display server", "显示会话", "顯示工作階段"),
-        display_server_label(caps.display_server, locale).to_string(),
-        theme,
-    ));
-
-    let cua_support = if caps.cua_driver_meets_floor {
-        BotLiveCapabilitySupport::Full
-    } else if caps.cua_driver_version.is_some() {
-        BotLiveCapabilitySupport::Degraded
+    let b_copy_home = bridge.clone();
+    let home_copy = home_dir.clone();
+    let host_label = if status.authority_host_label.trim().is_empty() {
+        locale.tr("This computer", "本机", "本機").to_string()
     } else {
-        BotLiveCapabilitySupport::Unavailable
+        status.authority_host_label.clone()
     };
-    let cua_detail = match caps.cua_driver_version.as_deref() {
-        Some(ver) if caps.cua_persistent_transport => Some(format!("cua-driver {ver} · MCP")),
-        Some(ver) => Some(format!("cua-driver {ver}")),
-        None => Some(
-            locale
-                .tr(
-                    "cua-driver >= 0.79.3 required",
-                    "需要 cua-driver >= 0.79.3",
-                    "需要 cua-driver >= 0.79.3",
+
+    let (ready_badge, ready_bg, ready_fg) =
+        if let Some(caps) = snap.live_platform_capabilities.as_ref() {
+            let cua_ok = caps.cua_driver_meets_floor;
+            let audio_ok = caps.audio_capture == BotLiveCapabilitySupport::Full
+                && caps.audio_playback == BotLiveCapabilitySupport::Full;
+            let checks = [
+                cua_ok,
+                audio_ok,
+                caps.physical_input_monitor == BotLiveCapabilitySupport::Full,
+                caps.click_through_overlay == BotLiveCapabilitySupport::Full,
+                caps.capture_hud_exclusion == BotLiveCapabilitySupport::Full,
+                caps.virtual_desktop_fallback == BotLiveCapabilitySupport::Full,
+            ];
+            let ready_count = checks.iter().filter(|&&ok| ok).count();
+            if ready_count == checks.len() {
+                (
+                    locale.tr("All ready", "全部就绪", "全部就緒").to_string(),
+                    with_alpha(theme.success, 0.13),
+                    theme.success,
                 )
-                .to_string(),
-        ),
-    };
+            } else {
+                (
+                    locale.tr_fmt(
+                        "{ready}/{total} ready",
+                        "{ready}/{total} 项就绪",
+                        "{ready}/{total} 項就緒",
+                        &[
+                            ("ready", ready_count.to_string()),
+                            ("total", checks.len().to_string()),
+                        ],
+                    ),
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                )
+            }
+        } else {
+            (
+                locale.tr("Not checked", "未检测", "未檢測").to_string(),
+                theme.surface_subtle,
+                theme.fg_muted,
+            )
+        };
 
-    let audio_support = match (caps.audio_capture, caps.audio_playback) {
-        (BotLiveCapabilitySupport::Full, BotLiveCapabilitySupport::Full) => {
-            BotLiveCapabilitySupport::Full
-        }
-        (BotLiveCapabilitySupport::Unavailable, BotLiveCapabilitySupport::Unavailable) => {
-            BotLiveCapabilitySupport::Unavailable
-        }
-        _ => BotLiveCapabilitySupport::Degraded,
-    };
+    let mut card = card_box(theme)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::laptop())
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            text(host_label)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(badge_pill(
+                            locale.tr("Local", "本机", "本機"),
+                            with_alpha(theme.success, 0.13),
+                            theme.success,
+                        )),
+                )
+                .child(badge_pill(ready_badge, ready_bg, ready_fg)),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    button()
+                        .on_press(move || sig.readiness_expanded.set(!sig.readiness_expanded.get()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(9.0))
+                        .bg(theme.surface_subtle)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text(locale.tr(
+                                "Diagnostics & workspace directory",
+                                "环境诊断与工作目录",
+                                "環境診斷與工作目錄",
+                            ))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary)
+                            .truncate(),
+                        )
+                        .child(
+                            svg(if expanded {
+                                icons::chevron_up()
+                            } else {
+                                icons::chevron_down()
+                            })
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(icon_btn(
+                    icons::refresh_cw(),
+                    28.0,
+                    12.5,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    Some(theme.surface_subtle),
+                    move || {
+                        b_refresh.send(BotSpaceCommand::RefreshBotLiveCapabilities);
+                    },
+                )),
+        );
 
-    card = card
-        .child(readiness_row(
-            locale.tr("Desktop driver", "桌面执行驱动", "桌面執行驅動"),
-            cua_detail,
-            cua_support,
-            locale,
-            theme,
-        ))
-        .child(readiness_row(
-            locale.tr(
-                "Audio capture & playback",
-                "音频采集与播放",
-                "音訊採集與播放",
-            ),
-            None,
-            audio_support,
-            locale,
-            theme,
-        ))
-        .child(readiness_row(
-            locale.tr(
-                "Global physical input monitor",
-                "全局物理输入监听",
-                "全域物理輸入監聽",
-            ),
-            None,
-            caps.physical_input_monitor,
-            locale,
-            theme,
-        ))
-        .child(readiness_row(
-            locale.tr("Click-through overlay", "点击穿透标注层", "點擊穿透標註層"),
-            None,
-            caps.click_through_overlay,
-            locale,
-            theme,
-        ))
-        .child(readiness_row(
-            locale.tr("HUD capture exclusion", "截屏隐藏浮条", "截圖隱藏浮條"),
-            None,
-            caps.capture_hud_exclusion,
-            locale,
-            theme,
-        ))
-        .child(readiness_row(
-            locale.tr(
-                "Virtual desktop fallback",
-                "隔离虚拟桌面回退",
-                "隔離虛擬桌面回退",
-            ),
-            None,
-            caps.virtual_desktop_fallback,
-            locale,
-            theme,
-        ));
-
-    if !caps.notes.is_empty() {
-        card = card.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
-        for note in caps.notes.iter().take(4) {
+    if expanded {
+        if !home_dir.is_empty() {
+            let b_c = b_copy_home;
+            let hc = home_copy;
+            let display_home = shorten_display_path(&home_dir);
             card = card.child(
-                text(note.clone())
-                    .text_size(px(10.5))
-                    .text_color(theme.fg_muted),
+                view()
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_subtle)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        text(display_home)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    )
+                    .child(icon_btn(
+                        icons::copy(),
+                        22.0,
+                        12.0,
+                        theme.fg_muted,
+                        theme.surface_hover,
+                        None,
+                        move || b_c.send(BotSpaceCommand::CopyText(hc.clone())),
+                    )),
+            );
+        }
+
+        if let Some(caps) = snap.live_platform_capabilities.as_ref() {
+            let cua_support = if caps.cua_driver_meets_floor {
+                BotLiveCapabilitySupport::Full
+            } else if caps.cua_driver_version.is_some() {
+                BotLiveCapabilitySupport::Degraded
+            } else {
+                BotLiveCapabilitySupport::Unavailable
+            };
+            let cua_detail = match caps.cua_driver_version.as_deref() {
+                Some(ver) if caps.cua_persistent_transport => {
+                    Some(format!("cua-driver {ver} · MCP"))
+                }
+                Some(ver) => Some(format!("cua-driver {ver}")),
+                None => Some(
+                    locale
+                        .tr(
+                            "cua-driver >= 0.79.3 required",
+                            "需要 cua-driver >= 0.79.3",
+                            "需要 cua-driver >= 0.79.3",
+                        )
+                        .to_string(),
+                ),
+            };
+            let audio_support = match (caps.audio_capture, caps.audio_playback) {
+                (BotLiveCapabilitySupport::Full, BotLiveCapabilitySupport::Full) => {
+                    BotLiveCapabilitySupport::Full
+                }
+                (BotLiveCapabilitySupport::Unavailable, BotLiveCapabilitySupport::Unavailable) => {
+                    BotLiveCapabilitySupport::Unavailable
+                }
+                _ => BotLiveCapabilitySupport::Degraded,
+            };
+
+            card = card
+                .child(view().w_full().h(px(1.0)).bg(theme.border_subtle))
+                .child(info_row(
+                    locale.tr("Display server", "显示会话", "顯示工作階段"),
+                    display_server_label(caps.display_server, locale).to_string(),
+                    theme,
+                ))
+                .child(readiness_row(
+                    locale.tr("Desktop driver", "桌面执行驱动", "桌面執行驅動"),
+                    cua_detail,
+                    cua_support,
+                    locale,
+                    theme,
+                ))
+                .child(readiness_row(
+                    locale.tr(
+                        "Audio capture & playback",
+                        "音频采集与播放",
+                        "音訊採集與播放",
+                    ),
+                    None,
+                    audio_support,
+                    locale,
+                    theme,
+                ))
+                .child(readiness_row(
+                    locale.tr(
+                        "Global physical input monitor",
+                        "全局物理输入监听",
+                        "全域物理輸入監聽",
+                    ),
+                    None,
+                    caps.physical_input_monitor,
+                    locale,
+                    theme,
+                ))
+                .child(readiness_row(
+                    locale.tr("Click-through overlay", "点击穿透标注层", "點擊穿透標註層"),
+                    None,
+                    caps.click_through_overlay,
+                    locale,
+                    theme,
+                ))
+                .child(readiness_row(
+                    locale.tr("HUD capture exclusion", "截屏隐藏浮条", "截圖隱藏浮條"),
+                    None,
+                    caps.capture_hud_exclusion,
+                    locale,
+                    theme,
+                ))
+                .child(readiness_row(
+                    locale.tr(
+                        "Virtual desktop fallback",
+                        "隔离虚拟桌面回退",
+                        "隔離虛擬桌面回退",
+                    ),
+                    None,
+                    caps.virtual_desktop_fallback,
+                    locale,
+                    theme,
+                ));
+
+            if !caps.notes.is_empty() {
+                card = card.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
+                for note in caps.notes.iter().take(4) {
+                    card = card.child(
+                        text(note.clone())
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted),
+                    );
+                }
+            }
+        } else {
+            card = card.child(
+                text(locale.tr(
+                    "Click refresh to inspect desktop driver, audio, and overlay support.",
+                    "点击右侧刷新按钮检查桌面驱动、音频与浮层支持状态。",
+                    "點擊右側重新整理按鈕檢查桌面驅動、音訊與浮層支援狀態。",
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
             );
         }
     }
@@ -6622,6 +7669,7 @@ fn build_wait_display_rows(
 }
 
 /// Renders the standalone Follow-ups (`bot_items`) card. Returns `None` when empty.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn render_bot_items_card(
     status: &BotStatusSnapshot,
@@ -6633,6 +7681,33 @@ fn render_bot_items_card(
     tz_offset_minutes: i32,
     recompute_snooze_on_press: bool,
 ) -> Option<View> {
+    render_bot_items_card_with_limit(
+        status,
+        code_family,
+        theme,
+        bridge,
+        locale,
+        now_ms,
+        tz_offset_minutes,
+        recompute_snooze_on_press,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bot_items_card_with_limit(
+    status: &BotStatusSnapshot,
+    code_family: &SharedString,
+    theme: SpaceTheme,
+    bridge: &Arc<BotSpaceBridge>,
+    locale: BotSpaceLocale,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    recompute_snooze_on_press: bool,
+    display_limit: Option<usize>,
+    on_toggle_expand: Option<Rc<dyn Fn()>>,
+) -> Option<View> {
     if status.open_items.is_empty() {
         return None;
     }
@@ -6640,6 +7715,35 @@ fn render_bot_items_card(
     let bot_id = &status.bot.id;
     let partitioned = partition_bot_items(&status.open_items, BotItemFilter::All, now_ms);
     let snooze_presets = build_localized_snooze_presets(now_ms, tz_offset_minutes, locale);
+    let total_count = status.open_items.len();
+    let needs_you_count = status
+        .open_items
+        .iter()
+        .filter(|item| item.status == BotItemStatus::NeedsYou)
+        .count();
+
+    let mut header_right = view()
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0));
+    if needs_you_count > 0 {
+        header_right = header_right.child(badge_pill(
+            locale.tr_fmt(
+                "{count} need you",
+                "{count} 待确认",
+                "{count} 待確認",
+                &[("count", needs_you_count.to_string())],
+            ),
+            with_alpha(theme.warning, 0.14),
+            theme.warning,
+        ));
+    }
+    header_right = header_right.child(badge_pill(
+        total_count.to_string(),
+        theme.surface_subtle,
+        theme.fg_muted,
+    ));
 
     let mut card = card_box(theme).child(
         view()
@@ -6647,20 +7751,22 @@ fn render_bot_items_card(
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(6.0))
             .child(section_header(
                 locale.tr("Follow-ups", "跟进事项", "跟進事項"),
                 theme,
             ))
-            .child(badge_pill(
-                status.open_items.len().to_string(),
-                theme.surface_subtle,
-                theme.fg_muted,
-            )),
+            .child(header_right),
     );
 
-    let ordered_items = partitioned.active.into_iter().chain(partitioned.stale);
-    for item in ordered_items.take(8) {
-        let stale = is_item_stale(&item, now_ms);
+    let ordered_items: Vec<_> = partitioned
+        .active
+        .into_iter()
+        .chain(partitioned.stale)
+        .collect();
+    let max_items = display_limit.unwrap_or(8).min(ordered_items.len());
+    for item in ordered_items.iter().take(max_items) {
+        let stale = is_item_stale(item, now_ms);
         let snoozed = item.snoozed_until_ms.is_some_and(|until| until > now_ms);
         let (status_label, status_bg, status_fg) = match item.status {
             BotItemStatus::NeedsYou => (
@@ -6675,12 +7781,12 @@ fn render_bot_items_card(
             ),
             BotItemStatus::Waiting => (
                 locale.tr("Waiting", "等待中", "等待中"),
-                theme.surface_active,
+                theme.surface_card,
                 theme.fg_secondary,
             ),
             BotItemStatus::Planned => (
                 locale.tr("Planned", "已计划", "已規劃"),
-                theme.surface_active,
+                theme.surface_card,
                 theme.fg_secondary,
             ),
             BotItemStatus::Done => (
@@ -6690,7 +7796,7 @@ fn render_bot_items_card(
             ),
             BotItemStatus::Canceled => (
                 locale.tr("Canceled", "已取消", "已取消"),
-                theme.surface_active,
+                theme.surface_card,
                 theme.fg_muted,
             ),
         };
@@ -6709,8 +7815,15 @@ fn render_bot_items_card(
                 .truncate(),
         );
 
-        let mut badges = view()
-            .w_full()
+        let b_done = bridge.clone();
+        let bid_done = bot_id.clone();
+        let iid_done = item.id.clone();
+        let b_cancel = bridge.clone();
+        let bid_cancel = bot_id.clone();
+        let iid_cancel = item.id.clone();
+
+        let mut meta_badges = view()
+            .flex_1()
             .min_w(px(0.0))
             .flex_row()
             .flex_wrap()
@@ -6738,7 +7851,7 @@ fn render_bot_items_card(
                 .map(ToOwned::to_owned)
             {
                 let b_pr = bridge.clone();
-                badges = badges.child(
+                meta_badges = meta_badges.child(
                     button()
                         .on_press(move || {
                             b_pr.send(BotSpaceCommand::OpenExternalUrl(url.clone()));
@@ -6763,7 +7876,7 @@ fn render_bot_items_card(
                         ),
                 );
             } else {
-                badges = badges.child(badge_pill(
+                meta_badges = meta_badges.child(badge_pill(
                     pr_label,
                     with_alpha(theme.primary, 0.12),
                     theme.primary,
@@ -6771,31 +7884,23 @@ fn render_bot_items_card(
             }
         }
         if stale {
-            badges = badges.child(badge_pill(
+            meta_badges = meta_badges.child(badge_pill(
                 locale.tr("Stale >5d", "已滞留 >5天", "已滯留 >5天"),
                 with_alpha(theme.warning, 0.16),
                 theme.warning,
             ));
         }
         if snoozed {
-            badges = badges.child(badge_pill(
+            meta_badges = meta_badges.child(badge_pill(
                 locale.tr("Snoozed", "已延后", "已延後"),
                 theme.surface_card,
                 theme.fg_muted,
             ));
         }
 
-        let b_done = bridge.clone();
-        let bid_done = bot_id.clone();
-        let iid_done = item.id.clone();
-        let b_cancel = bridge.clone();
-        let bid_cancel = bot_id.clone();
-        let iid_cancel = item.id.clone();
-
-        let actions_row = view()
-            .w_full()
+        let compact_actions = view()
+            .flex_shrink_0()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .gap(px(4.0))
             .child(pill_button(
@@ -6813,13 +7918,13 @@ fn render_bot_items_card(
                     })
                 },
             ))
-            .child(pill_button(
-                locale.tr("Cancel", "取消", "取消"),
-                None,
-                theme.surface_card,
-                theme.surface_hover,
+            .child(icon_btn(
+                icons::x_mark(),
+                22.0,
+                11.5,
                 theme.fg_muted,
-                Some(theme.border_subtle),
+                with_alpha(theme.danger, 0.14),
+                None,
                 move || {
                     b_cancel.send(BotSpaceCommand::UpdateItemStatus {
                         bot_id: bid_cancel.clone(),
@@ -6829,15 +7934,24 @@ fn render_bot_items_card(
                 },
             ));
 
+        let meta_and_actions = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(meta_badges)
+            .child(compact_actions);
+
         let mut row_box = view()
             .w_full()
-            .p(px(8.0))
-            .rounded(px(9.0))
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
             .bg(theme.surface_subtle)
-            .gap(px(5.0))
+            .gap(px(6.0))
             .child(title_row)
-            .child(badges)
-            .child(actions_row);
+            .child(meta_and_actions);
 
         if should_show_item_snooze_actions(item.status) && !snooze_presets.is_empty() {
             let mut snooze_row = view()
@@ -6854,7 +7968,7 @@ fn render_bot_items_card(
                         .pr(px(2.0))
                         .child(
                             svg(icons::clock())
-                                .size(px(11.0))
+                                .size(px(10.5))
                                 .text_color(theme.fg_muted),
                         )
                         .child(
@@ -6903,10 +8017,30 @@ fn render_bot_items_card(
         card = card.child(row_box);
     }
 
+    if let Some(on_toggle) = on_toggle_expand
+        && ordered_items.len() > 3
+    {
+        let is_collapsed = display_limit.is_some_and(|limit| ordered_items.len() > limit);
+        let toggle_label = if is_collapsed {
+            locale.tr_fmt(
+                "Show all ({count})",
+                "展开全部（{count}）",
+                "展開全部（{count}）",
+                &[("count", ordered_items.len().to_string())],
+            )
+        } else {
+            locale.tr("Show less", "收起", "收合").to_string()
+        };
+        card = card.child(expand_list_toggle_btn(toggle_label, theme, move || {
+            on_toggle()
+        }));
+    }
+
     Some(card)
 }
 
 /// Renders the standalone Pending watches (`bot_waits`) card. Returns `None` when empty.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn render_bot_waits_card(
     status: &BotStatusSnapshot,
@@ -6920,6 +8054,39 @@ fn render_bot_waits_card(
     locale: BotSpaceLocale,
     now_ms: i64,
     tz_offset_minutes: i32,
+) -> Option<View> {
+    render_bot_waits_card_with_limit(
+        status,
+        active_session_id,
+        home_sessions,
+        digest,
+        code_family,
+        pal,
+        theme,
+        bridge,
+        locale,
+        now_ms,
+        tz_offset_minutes,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bot_waits_card_with_limit(
+    status: &BotStatusSnapshot,
+    active_session_id: Option<&VibexSessionId>,
+    home_sessions: &[BotHomeSessionSummary],
+    digest: Option<&BotTodayDigest>,
+    code_family: &SharedString,
+    pal: BotPalette,
+    theme: SpaceTheme,
+    bridge: &Arc<BotSpaceBridge>,
+    locale: BotSpaceLocale,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    display_limit: Option<usize>,
+    on_toggle_expand: Option<Rc<dyn Fn()>>,
 ) -> Option<View> {
     if status.pending_waits.is_empty() {
         return None;
@@ -6938,6 +8105,8 @@ fn render_bot_waits_card(
         tz_offset_minutes,
         locale,
     );
+    let total_waits = rows.len();
+    let max_waits = display_limit.unwrap_or(6).min(total_waits);
 
     let mut card = card_box(theme).child(
         view()
@@ -6956,7 +8125,7 @@ fn render_bot_waits_card(
             )),
     );
 
-    for row in rows.into_iter().take(6) {
+    for row in rows.into_iter().take(max_waits) {
         let kind_label = match row.kind {
             BotWaitKind::CheckBack => locale.tr("Check back", "定时回查", "定時回查"),
             BotWaitKind::WatchPr => locale.tr("PR watch", "PR 监听", "PR 監聽"),
@@ -7150,6 +8319,25 @@ fn render_bot_waits_card(
                     },
                 )),
         );
+    }
+
+    if let Some(on_toggle) = on_toggle_expand
+        && total_waits > 3
+    {
+        let is_collapsed = display_limit.is_some_and(|limit| total_waits > limit);
+        let toggle_label = if is_collapsed {
+            locale.tr_fmt(
+                "Show all ({count})",
+                "展开全部（{count}）",
+                "展開全部（{count}）",
+                &[("count", total_waits.to_string())],
+            )
+        } else {
+            locale.tr("Show less", "收起", "收合").to_string()
+        };
+        card = card.child(expand_list_toggle_btn(toggle_label, theme, move || {
+            on_toggle()
+        }));
     }
 
     Some(card)
@@ -8193,5 +9381,93 @@ mod tests {
         .unwrap();
         assert!(mounted_waits.all_texts().iter().any(|t| t == "Topic"));
         assert!(mounted_waits.find_clickable_ancestor("Topic").is_none());
+    }
+
+    #[test]
+    fn memory_journal_humanizer_and_path_shortener_hide_internal_jargon() {
+        let theme = SpaceTheme::for_mode(false);
+        assert_eq!(
+            humanize_memory_journal_action("save", BotSpaceLocale::ZhCn, theme).0,
+            "已记住"
+        );
+        assert_eq!(
+            humanize_memory_journal_action("forget", BotSpaceLocale::ZhCn, theme).0,
+            "已遗忘"
+        );
+        assert_eq!(
+            humanize_memory_journal_action("readd_guard_divert", BotSpaceLocale::ZhCn, theme).0,
+            "已归档跳过"
+        );
+        assert_eq!(
+            humanize_memory_journal_action("readd_guard_divert", BotSpaceLocale::En, theme).0,
+            "Archived"
+        );
+        assert_eq!(
+            clean_journal_summary("  - Owner prefers squash merges  "),
+            "Owner prefers squash merges"
+        );
+        assert_eq!(
+            shorten_display_path("/home/peatboy/code/vibex"),
+            "~/code/vibex"
+        );
+        assert_eq!(
+            shorten_display_path("/Users/alice/projects/app"),
+            "~/projects/app"
+        );
+        assert_eq!(
+            shorten_display_path("/tmp/vibex/sessions"),
+            "/tmp/vibex/sessions"
+        );
+    }
+
+    #[test]
+    fn items_card_collapses_overflow_behind_expand_toggle_when_limited() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid);
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        for idx in 1..=5 {
+            status.open_items.push(make_item(
+                &status.bot.id,
+                &format!("bot_item_{idx}"),
+                idx,
+                &format!("Follow-up item {idx}"),
+                BotItemStatus::Working,
+                now_ms + (idx as i64) * 1_000,
+            ));
+        }
+
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let toggled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let toggled_cb = toggled.clone();
+        let status_clone = status.clone();
+        let bridge_clone = bridge.clone();
+        let mut mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let code_family = SharedString::from("monospace");
+            render_bot_items_card_with_limit(
+                &status_clone,
+                &code_family,
+                theme,
+                &bridge_clone,
+                BotSpaceLocale::ZhCn,
+                now_ms,
+                8 * 60,
+                false,
+                Some(3),
+                Some(Rc::new(move || {
+                    toggled_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+        })
+        .unwrap();
+
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "展开全部（5）"));
+        mounted.press_text("展开全部（5）");
+        assert!(toggled.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

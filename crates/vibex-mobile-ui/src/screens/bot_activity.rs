@@ -209,6 +209,13 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
     let open = host.open;
     let active_tab = signal(BotDetailTab::Details);
     let forget_query = signal(String::new());
+    let forget_open = signal(false);
+    let items_expanded = signal(false);
+    let journal_expanded = signal(false);
+    let projects_expanded = signal(false);
+    let managed_expanded = signal(false);
+    let workspace_path_open = signal(false);
+    let no_highlight = signal(false);
 
     when(
         move || open.get(),
@@ -221,6 +228,8 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
             let description = host.description;
             let is_paused = host.is_paused;
             let needs_you = host.needs_you;
+            let workers = host.workers;
+            let managed_sessions = host.managed_sessions;
             let busy = host.busy;
             let error = host.error;
             let render_avatar = host.render_avatar.clone();
@@ -378,7 +387,129 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                         .text_size(px(theme::font_caption()))
                                         .text_color(theme::text_muted),
                                     )
-                                    // 4-tile borderless quick-action bar (aligned with Desktop Inspector hero)
+                                    // Compact live status ribbon when anything needs attention or is running
+                                    .child(when(
+                                        move || {
+                                            needs_you.with(|l| !l.is_empty())
+                                                || workers.with(|l| !l.is_empty())
+                                                || managed_sessions.with(|l| !l.is_empty())
+                                        },
+                                        move || {
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(6.0))
+                                                .child(when(
+                                                    move || needs_you.with(|l| !l.is_empty()),
+                                                    move || {
+                                                        button()
+                                                            .h(px(24.0))
+                                                            .px(px(10.0))
+                                                            .rounded_full()
+                                                            .bg(theme::accent_yellow()
+                                                                .opacity(0.16))
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_press(move || {
+                                                                active_tab
+                                                                    .set(BotDetailTab::Details)
+                                                            })
+                                                            .child(
+                                                                text(move || {
+                                                                    copy::fill(
+                                                                        "{count} need you",
+                                                                        "{count} 待确认",
+                                                                        "{count} 待確認",
+                                                                        &[(
+                                                                            "count",
+                                                                            needs_you
+                                                                                .with(Vec::len)
+                                                                                .to_string(),
+                                                                        )],
+                                                                    )
+                                                                })
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme::accent_yellow),
+                                                            )
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || workers.with(|l| !l.is_empty()),
+                                                    move || {
+                                                        button()
+                                                            .h(px(24.0))
+                                                            .px(px(10.0))
+                                                            .rounded_full()
+                                                            .bg(theme::accent_green().opacity(0.14))
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_press(move || {
+                                                                active_tab
+                                                                    .set(BotDetailTab::Computer)
+                                                            })
+                                                            .child(
+                                                                text(move || {
+                                                                    copy::fill(
+                                                                        "{count} running",
+                                                                        "{count} 任务运行中",
+                                                                        "{count} 任務執行中",
+                                                                        &[(
+                                                                            "count",
+                                                                            workers
+                                                                                .with(Vec::len)
+                                                                                .to_string(),
+                                                                        )],
+                                                                    )
+                                                                })
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme::accent_green),
+                                                            )
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || {
+                                                        managed_sessions.with(|l| !l.is_empty())
+                                                    },
+                                                    move || {
+                                                        button()
+                                                            .h(px(24.0))
+                                                            .px(px(10.0))
+                                                            .rounded_full()
+                                                            .bg(theme::block_surface)
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_press(move || {
+                                                                active_tab
+                                                                    .set(BotDetailTab::Computer)
+                                                            })
+                                                            .child(
+                                                                text(move || {
+                                                                    copy::fill(
+                                                                        "{count} managed",
+                                                                        "{count} 托管会话",
+                                                                        "{count} 託管會話",
+                                                                        &[(
+                                                                            "count",
+                                                                            managed_sessions
+                                                                                .with(Vec::len)
+                                                                                .to_string(),
+                                                                        )],
+                                                                    )
+                                                                })
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::text_secondary),
+                                                            )
+                                                    },
+                                                ))
+                                        },
+                                    ))
+                                    // 3-tile quick-action bar aligned with Desktop Inspector hero
                                     .child(
                                         view()
                                             .w_full()
@@ -390,13 +521,14 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                                 icon!("pause"),
                                                 move || {
                                                     if is_paused.get() {
-                                                        copy::text("Resume", "恢复", "恢復")
+                                                        copy::text("Resume", "恢复运行", "恢復執行")
                                                             .to_owned()
                                                     } else {
                                                         copy::text("Pause", "暂停", "暫停")
                                                             .to_owned()
                                                     }
                                                 },
+                                                is_paused,
                                                 busy,
                                                 {
                                                     let on_toggle_pause = on_toggle_pause.clone();
@@ -415,9 +547,10 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                                 "bot-detail-hero-new-chat",
                                                 icon!("chat-alt-add"),
                                                 move || {
-                                                    copy::text("New chat", "新对话", "新對話")
+                                                    copy::text("New chat", "新话题", "新話題")
                                                         .to_owned()
                                                 },
+                                                no_highlight,
                                                 busy,
                                                 {
                                                     let on_start_fresh = on_start_fresh.clone();
@@ -437,6 +570,7 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                                     copy::text("Refresh", "刷新", "重新整理")
                                                         .to_owned()
                                                 },
+                                                no_highlight,
                                                 busy,
                                                 move || on_refresh(),
                                             )),
@@ -444,7 +578,12 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                             )
                             // Borderless 3-tab segmented bar matching Desktop Inspector:
                             // Details / Library / Computer
-                            .child(segmented_tab_bar(active_tab, needs_you))
+                            .child(segmented_tab_bar(
+                                active_tab,
+                                needs_you,
+                                workers,
+                                managed_sessions,
+                            ))
                             // Inline error banner if last Bot RPC failed
                             .child(when(
                                 move || error.with(Option::is_some),
@@ -468,11 +607,23 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                             ))
                             // Active tab body
                             .child(dynamic(move || match active_tab.get() {
-                                BotDetailTab::Details => details_tab(host.clone()).into_element(),
-                                BotDetailTab::Library => {
-                                    library_tab(host.clone(), forget_query).into_element()
+                                BotDetailTab::Details => {
+                                    details_tab(host.clone(), items_expanded).into_element()
                                 }
-                                BotDetailTab::Computer => computer_tab(host.clone()).into_element(),
+                                BotDetailTab::Library => library_tab(
+                                    host.clone(),
+                                    forget_query,
+                                    forget_open,
+                                    journal_expanded,
+                                )
+                                .into_element(),
+                                BotDetailTab::Computer => computer_tab(
+                                    host.clone(),
+                                    projects_expanded,
+                                    managed_expanded,
+                                    workspace_path_open,
+                                )
+                                .into_element(),
                             })),
                     ),
                 )
@@ -484,6 +635,7 @@ fn hero_action_tile(
     test_id: &'static str,
     glyph: ImageSrc,
     label: impl Fn() -> String + 'static,
+    highlight_positive: Signal<bool>,
     busy: Signal<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -496,7 +648,13 @@ fn hero_action_tile(
         .py(px(10.0))
         .px(px(6.0))
         .rounded(px(16.0))
-        .bg(theme::block_surface)
+        .bg(move || {
+            if highlight_positive.get() {
+                theme::accent_green().opacity(0.14)
+            } else {
+                theme::block_surface()
+            }
+        })
         .flex_col()
         .items_center()
         .justify_center()
@@ -509,20 +667,34 @@ fn hero_action_tile(
             svg(glyph)
                 .size(px(18.0))
                 .flex_shrink_0()
-                .text_color(theme::foreground),
+                .text_color(move || {
+                    if highlight_positive.get() {
+                        theme::accent_green()
+                    } else {
+                        theme::foreground()
+                    }
+                }),
         )
         .child(
             text(move || label())
                 .truncate()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_secondary),
+                .text_color(move || {
+                    if highlight_positive.get() {
+                        theme::accent_green()
+                    } else {
+                        theme::text_secondary()
+                    }
+                }),
         )
 }
 
 fn segmented_tab_bar(
     active_tab: Signal<BotDetailTab>,
     needs_you: Signal<Vec<NeedsYouCardView>>,
+    workers: Signal<Vec<BotWorkerRowView>>,
+    managed_sessions: Signal<Vec<BotManagedSessionRowView>>,
 ) -> impl IntoElement {
     view()
         .w_full()
@@ -552,7 +724,7 @@ fn segmented_tab_bar(
             BotDetailTab::Computer,
             "bot-detail-tab-computer",
             copy::text("Computer", "电脑", "電腦"),
-            || 0,
+            move || workers.with(Vec::len) + managed_sessions.with(Vec::len),
         ))
 }
 
@@ -718,12 +890,82 @@ fn empty_hint(copy: &'static str) -> impl IntoElement {
         .text_color(theme::text_muted)
 }
 
+fn section_eyebrow(label: &'static str) -> impl IntoElement {
+    view().w_full().pt(px(4.0)).px(px(2.0)).child(
+        text(label)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text_muted),
+    )
+}
+
+fn expand_row_button(
+    label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .w_full()
+        .h(px(34.0))
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(theme::fill)
+        .items_center()
+        .justify_center()
+        .active(|style| style.opacity(0.72))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(theme::font_caption()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_secondary),
+        )
+}
+
+fn mobile_journal_action_copy(action: &str) -> (&'static str, &'static str, &'static str) {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "save" | "append" | "write" | "add" => ("Saved", "已记住", "已記住"),
+        "forget" | "delete" | "remove" => ("Forgotten", "已遗忘", "已遺忘"),
+        "readd_guard_divert" | "archive" | "divert" => ("Archived", "已归档跳过", "已封存略過"),
+        "tidy" | "compact" | "dream" | "consolidate" => ("Consolidated", "已整理", "已整理"),
+        "undo" => ("Undone", "已撤销", "已復原"),
+        _ => ("Updated", "已更新", "已更新"),
+    }
+}
+
+fn humanize_mobile_journal_action(action: &str) -> &'static str {
+    let (en, zh_cn, zh_tw) = mobile_journal_action_copy(action);
+    copy::text(en, zh_cn, zh_tw)
+}
+
+fn clean_mobile_journal_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn shorten_mobile_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("/home/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/Users/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    trimmed.to_string()
+}
+
 // =========================================================================
-// Tab 0 — Details (Agent & Model, Routines, Identity, Needs you, Items &
-//         Waits, Up Next, Today (24h), Rooms)
+// Tab 0 — Details (Now & Focus, Model & Automation, Preferences & Rooms)
 // =========================================================================
 
-fn details_tab(host: BotActivityHost) -> impl IntoElement {
+fn details_tab(host: BotActivityHost, items_expanded: Signal<bool>) -> impl IntoElement {
     let runtime_summary = host.runtime_summary;
     let authority_host_label = host.authority_host_label;
     let is_headless_server = host.is_headless_server;
@@ -754,6 +996,16 @@ fn details_tab(host: BotActivityHost) -> impl IntoElement {
     view()
         .w_full()
         .gap(px(theme::SPACING_MD))
+        // Zone 1: Now & Focus (Needs you, Items & Waits, Up Next, Today 24h)
+        .child(when(
+            move || {
+                needs_you.with(|l| !l.is_empty())
+                    || items.with(|l| !l.is_empty())
+                    || waits.with(|l| !l.is_empty())
+                    || suggestions.with(|l| !l.is_empty())
+            },
+            move || section_eyebrow(copy::text("Now & focus", "当前动态", "目前動態")),
+        ))
         // 1. Needs you (surfaced prominently when pending approvals/decisions exist)
         .child(when(
             move || needs_you.with(|list| !list.is_empty()),
@@ -857,7 +1109,338 @@ fn details_tab(host: BotActivityHost) -> impl IntoElement {
                     ))
             },
         ))
-        // 2. Agent & Model
+        // 2. Items & Waits (progressive cap so backlogs stay scannable)
+        .child(when(
+            move || items.with(|l| !l.is_empty()) || waits.with(|l| !l.is_empty()),
+            move || {
+                let on_dismiss_item = on_dismiss_item.clone();
+                let on_cancel_wait = on_cancel_wait.clone();
+                detail_card()
+                    .child(card_header_row(
+                        icon!("list-checks"),
+                        copy::text("Follow-ups & waits", "跟进与监听", "跟進與監聽"),
+                        Some(
+                            tinted_pill(
+                                move || (items.with(Vec::len) + waits.with(Vec::len)).to_string(),
+                                theme::text_secondary,
+                                theme::fill,
+                            )
+                            .into_element(),
+                        ),
+                    ))
+                    .child(each(
+                        move || {
+                            let list = items.get();
+                            if items_expanded.get() || list.len() <= 3 {
+                                list
+                            } else {
+                                list.into_iter().take(3).collect()
+                            }
+                        },
+                        |row| row.id.clone(),
+                        move |row, _| {
+                            let on_dismiss = on_dismiss_item.clone();
+                            let item_id = row.with(|r| r.id.clone());
+                            view()
+                                .w_full()
+                                .p(px(theme::SPACING_MD))
+                                .rounded(px(theme::RADIUS_BUTTON))
+                                .bg(theme::fill)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(move || {
+                                                row.with(|r| format!("#{} {}", r.number, r.title))
+                                            })
+                                            .truncate()
+                                            .text_size(px(theme::font_caption()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(move || row.with(|r| r.status.clone()))
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_muted),
+                                        ),
+                                )
+                                .child(
+                                    action::tonal(
+                                        copy::text("Dismiss", "忽略", "忽略"),
+                                        move || {
+                                            on_dismiss(&item_id);
+                                        },
+                                    )
+                                    .h(px(theme::SEGMENT_HEIGHT))
+                                    .disabled(move || busy.get()),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || items.with(|l| l.len() > 3),
+                        move || {
+                            expand_row_button(
+                                move || {
+                                    if items_expanded.get() {
+                                        copy::text("Show less", "收起", "收合").to_owned()
+                                    } else {
+                                        copy::fill(
+                                            "Show all ({count})",
+                                            "展开全部（{count}）",
+                                            "展開全部（{count}）",
+                                            &[("count", items.with(Vec::len).to_string())],
+                                        )
+                                    }
+                                },
+                                move || items_expanded.update(|v| *v = !*v),
+                            )
+                        },
+                    ))
+                    .child(each(
+                        move || {
+                            let list = waits.get();
+                            if items_expanded.get() || list.len() <= 3 {
+                                list
+                            } else {
+                                list.into_iter().take(3).collect()
+                            }
+                        },
+                        |row| row.id.clone(),
+                        move |row, _| {
+                            let on_cancel = on_cancel_wait.clone();
+                            let wait_id = row.with(|r| r.id.clone());
+                            view()
+                                .w_full()
+                                .p(px(theme::SPACING_MD))
+                                .rounded(px(theme::RADIUS_BUTTON))
+                                .bg(theme::fill)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(move || row.with(|r| r.prompt.clone()))
+                                                .truncate()
+                                                .text_size(px(theme::font_caption()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(move || row.with(|r| r.due_label.clone()))
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_muted),
+                                        ),
+                                )
+                                .child(
+                                    action::tonal(
+                                        copy::text("Cancel", "取消", "取消"),
+                                        move || {
+                                            on_cancel(&wait_id);
+                                        },
+                                    )
+                                    .h(px(theme::SEGMENT_HEIGHT))
+                                    .disabled(move || busy.get()),
+                                )
+                        },
+                    ))
+            },
+        ))
+        // 3. Up Next (proactive suggestions)
+        .child(when(
+            move || suggestions.with(|l| !l.is_empty()),
+            move || {
+                let on_start = on_start_suggestion.clone();
+                let on_dismiss = on_dismiss_suggestion.clone();
+                detail_card()
+                    .child(card_header_row(
+                        icon!("sparkles"),
+                        copy::text("Up next", "下一步建议", "下一步建議"),
+                        None,
+                    ))
+                    .child(each(
+                        move || suggestions.get(),
+                        |s| s.id.clone(),
+                        move |s, _| {
+                            let on_start = on_start.clone();
+                            let on_dismiss = on_dismiss.clone();
+                            let start_id = s.with(|item| item.id.clone());
+                            let dismiss_id = start_id.clone();
+                            view()
+                                .w_full()
+                                .p(px(theme::SPACING_MD))
+                                .rounded(px(theme::RADIUS_BUTTON))
+                                .bg(theme::fill)
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    text(move || s.with(|item| item.title.clone()))
+                                        .text_size(px(theme::font_caption()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground),
+                                )
+                                .child(when(
+                                    move || s.with(|item| !item.detail.is_empty()),
+                                    move || {
+                                        text(move || s.with(|item| item.detail.clone()))
+                                            .text_size(px(theme::font_caption()))
+                                            .text_color(theme::text_muted)
+                                    },
+                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(
+                                            action::solid(
+                                                copy::text("Start", "开始", "開始"),
+                                                move || on_start(&start_id),
+                                            )
+                                            .h(px(theme::SEGMENT_HEIGHT))
+                                            .disabled(move || busy.get()),
+                                        )
+                                        .child(
+                                            action::tonal(
+                                                copy::text("Dismiss", "忽略", "忽略"),
+                                                move || on_dismiss(&dismiss_id),
+                                            )
+                                            .h(px(theme::SEGMENT_HEIGHT))
+                                            .disabled(move || busy.get()),
+                                        ),
+                                )
+                        },
+                    ))
+            },
+        ))
+        // 4. Today (24h) collapsible digest with inline summary counts
+        .child(
+            detail_card()
+                .child(
+                    button()
+                        .w_full()
+                        .active(|style| style.opacity(0.75))
+                        .on_press(move || today_collapsed.update(|c| *c = !*c))
+                        .child(card_header_row(
+                            icon!("activity"),
+                            copy::text("Today (24h)", "今日进展", "今日進展"),
+                            Some(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(tinted_pill(
+                                        move || {
+                                            today.with(|t| {
+                                                copy::fill(
+                                                    "{d} done · {b} blocked",
+                                                    "{d} 已交付 · {b} 待处理",
+                                                    "{d} 已交付 · {b} 待處理",
+                                                    &[
+                                                        ("d", t.delivered.len().to_string()),
+                                                        ("b", t.blockers.len().to_string()),
+                                                    ],
+                                                )
+                                            })
+                                        },
+                                        theme::text_secondary,
+                                        theme::fill,
+                                    ))
+                                    .child(
+                                        svg(if today_collapsed.get() {
+                                            icon!("chevron-right")
+                                        } else {
+                                            icon!("chevron-down")
+                                        })
+                                        .size(px(16.0))
+                                        .text_color(theme::text_muted),
+                                    )
+                                    .into_element(),
+                            ),
+                        )),
+                )
+                .child(when(
+                    move || !today_collapsed.get(),
+                    move || {
+                        view()
+                            .w_full()
+                            .gap(px(theme::SPACING_SM))
+                            .child(when(
+                                move || {
+                                    today.with(|t| t.delivered.is_empty() && t.blockers.is_empty())
+                                },
+                                move || {
+                                    empty_hint(copy::text(
+                                        "No deliveries or blockers in the last 24 hours.",
+                                        "过去 24 小时暂无交付或阻塞。",
+                                        "過去 24 小時暫無交付或阻塞。",
+                                    ))
+                                },
+                            ))
+                            .child(when(
+                                move || today.with(|t| !t.delivered.is_empty()),
+                                move || {
+                                    view()
+                                        .w_full()
+                                        .gap(px(4.0))
+                                        .child(
+                                            text(copy::text("Delivered", "已完成", "已完成"))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent_green),
+                                        )
+                                        .child(each(
+                                            move || today.with(|t| t.delivered.clone()),
+                                            |line| line.clone(),
+                                            move |line, _| {
+                                                text(move || format!("· {}", line.get()))
+                                                    .text_size(px(theme::font_caption()))
+                                                    .text_color(theme::text_secondary)
+                                            },
+                                        ))
+                                },
+                            ))
+                            .child(when(
+                                move || today.with(|t| !t.blockers.is_empty()),
+                                move || {
+                                    view()
+                                        .w_full()
+                                        .gap(px(4.0))
+                                        .child(
+                                            text(copy::text("Blockers", "待处理", "待處理"))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent_yellow),
+                                        )
+                                        .child(each(
+                                            move || today.with(|t| t.blockers.clone()),
+                                            |line| line.clone(),
+                                            move |line, _| {
+                                                text(move || format!("· {}", line.get()))
+                                                    .text_size(px(theme::font_caption()))
+                                                    .text_color(theme::text_secondary)
+                                            },
+                                        ))
+                                },
+                            ))
+                    },
+                )),
+        )
+        // Zone 2: Model & Automation
+        .child(section_eyebrow(copy::text(
+            "Model & automation",
+            "模型与日常",
+            "模型與日常",
+        )))
+        // 5. Agent & Model
         .child(
             detail_card()
                 .child(card_header_row(
@@ -890,23 +1473,23 @@ fn details_tab(host: BotActivityHost) -> impl IntoElement {
                     },
                 ))
                 .child(kv_row(
-                    copy::text("Authority", "托管主机", "託管主機"),
+                    copy::text("Device", "运行设备", "執行裝置"),
                     move || {
                         let host_label = authority_host_label.get();
                         if host_label.is_empty() {
-                            copy::text("Local host", "本机主机", "本機主機").to_owned()
+                            copy::text("This computer", "本机", "本機").to_owned()
                         } else {
                             host_label.to_string()
                         }
                     },
                 )),
         )
-        // 3. Routines (Look Around + scheduled routines)
+        // 6. Routines (Look Around + scheduled routines)
         .child(
             detail_card()
                 .child(card_header_row(
                     icon!("clock"),
-                    copy::text("Routines", "例行任务", "例行任務"),
+                    copy::text("Routines", "自动巡检与定时", "自動巡檢與定時"),
                     None,
                 ))
                 .child(
@@ -925,7 +1508,7 @@ fn details_tab(host: BotActivityHost) -> impl IntoElement {
                                 .min_w(px(0.0))
                                 .gap(px(2.0))
                                 .child(
-                                    text(copy::text("Look around", "定期巡检", "定期巡檢"))
+                                    text(copy::text("Look around", "主动巡检", "主動巡檢"))
                                         .text_size(px(theme::font_caption()))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::foreground),
@@ -1037,7 +1620,13 @@ fn details_tab(host: BotActivityHost) -> impl IntoElement {
                     },
                 )),
         )
-        // 4. Identity & Behavior
+        // Zone 3: Preferences & Rooms
+        .child(section_eyebrow(copy::text(
+            "Preferences",
+            "偏好与协作",
+            "偏好與協作",
+        )))
+        // 7. Identity & Behavior
         .child(
             detail_card()
                 .child(card_header_row(
@@ -1046,289 +1635,16 @@ fn details_tab(host: BotActivityHost) -> impl IntoElement {
                     None,
                 ))
                 .child(kv_row(
-                    copy::text("Autonomy", "自主程度", "自主程度"),
-                    move || autonomy_label.get().to_string(),
-                ))
-                .child(kv_row(
                     copy::text("Reply style", "回复风格", "回覆風格"),
                     move || reply_style_label.get().to_string(),
                 ))
                 .child(kv_row(
-                    copy::text("Execution policy", "执行策略", "執行策略"),
+                    copy::text("Autonomy", "自主程度", "自主程度"),
+                    move || autonomy_label.get().to_string(),
+                ))
+                .child(kv_row(
+                    copy::text("Code delegation", "代码委派", "程式碼委派"),
                     move || execution_policy_label.get().to_string(),
-                )),
-        )
-        // 5. Items & Waits
-        .child(
-            detail_card()
-                .child(card_header_row(
-                    icon!("list-checks"),
-                    copy::text("Items & Waits", "任务与等待", "任務與等待"),
-                    Some(
-                        tinted_pill(
-                            move || (items.with(Vec::len) + waits.with(Vec::len)).to_string(),
-                            theme::text_secondary,
-                            theme::fill,
-                        )
-                        .into_element(),
-                    ),
-                ))
-                .child(when(
-                    move || items.with(Vec::is_empty) && waits.with(Vec::is_empty),
-                    move || {
-                        empty_hint(copy::text(
-                            "No open items or scheduled waits.",
-                            "暂无待办事项或计划等待。",
-                            "暫無待辦事項或排程等待。",
-                        ))
-                    },
-                ))
-                .child(each(
-                    move || items.get(),
-                    |row| row.id.clone(),
-                    move |row, _| {
-                        let on_dismiss = on_dismiss_item.clone();
-                        let item_id = row.with(|r| r.id.clone());
-                        view()
-                            .w_full()
-                            .p(px(theme::SPACING_MD))
-                            .rounded(px(theme::RADIUS_BUTTON))
-                            .bg(theme::fill)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(theme::SPACING_SM))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(move || {
-                                            row.with(|r| format!("#{} {}", r.number, r.title))
-                                        })
-                                        .truncate()
-                                        .text_size(px(theme::font_caption()))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::foreground),
-                                    )
-                                    .child(
-                                        text(move || row.with(|r| r.status.clone()))
-                                            .text_size(px(11.0))
-                                            .text_color(theme::text_muted),
-                                    ),
-                            )
-                            .child(
-                                action::tonal(
-                                    copy::text("Dismiss", "忽略", "忽略"),
-                                    move || {
-                                        on_dismiss(&item_id);
-                                    },
-                                )
-                                .h(px(theme::SEGMENT_HEIGHT))
-                                .disabled(move || busy.get()),
-                            )
-                    },
-                ))
-                .child(each(
-                    move || waits.get(),
-                    |row| row.id.clone(),
-                    move |row, _| {
-                        let on_cancel = on_cancel_wait.clone();
-                        let wait_id = row.with(|r| r.id.clone());
-                        view()
-                            .w_full()
-                            .p(px(theme::SPACING_MD))
-                            .rounded(px(theme::RADIUS_BUTTON))
-                            .bg(theme::fill)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(theme::SPACING_SM))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(move || row.with(|r| r.prompt.clone()))
-                                            .truncate()
-                                            .text_size(px(theme::font_caption()))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::foreground),
-                                    )
-                                    .child(
-                                        text(move || row.with(|r| r.due_label.clone()))
-                                            .text_size(px(11.0))
-                                            .text_color(theme::text_muted),
-                                    ),
-                            )
-                            .child(
-                                action::tonal(
-                                    copy::text("Cancel", "取消", "取消"),
-                                    move || {
-                                        on_cancel(&wait_id);
-                                    },
-                                )
-                                .h(px(theme::SEGMENT_HEIGHT))
-                                .disabled(move || busy.get()),
-                            )
-                    },
-                )),
-        )
-        // 6. Up Next (proactive suggestions)
-        .child(when(
-            move || suggestions.with(|l| !l.is_empty()),
-            move || {
-                let on_start = on_start_suggestion.clone();
-                let on_dismiss = on_dismiss_suggestion.clone();
-                detail_card()
-                    .child(card_header_row(
-                        icon!("sparkles"),
-                        copy::text("Up next", "下一步建议", "下一步建議"),
-                        None,
-                    ))
-                    .child(each(
-                        move || suggestions.get(),
-                        |s| s.id.clone(),
-                        move |s, _| {
-                            let on_start = on_start.clone();
-                            let on_dismiss = on_dismiss.clone();
-                            let start_id = s.with(|item| item.id.clone());
-                            let dismiss_id = start_id.clone();
-                            view()
-                                .w_full()
-                                .p(px(theme::SPACING_MD))
-                                .rounded(px(theme::RADIUS_BUTTON))
-                                .bg(theme::fill)
-                                .gap(px(theme::SPACING_SM))
-                                .child(
-                                    text(move || s.with(|item| item.title.clone()))
-                                        .text_size(px(theme::font_caption()))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::foreground),
-                                )
-                                .child(when(
-                                    move || s.with(|item| !item.detail.is_empty()),
-                                    move || {
-                                        text(move || s.with(|item| item.detail.clone()))
-                                            .text_size(px(theme::font_caption()))
-                                            .text_color(theme::text_muted)
-                                    },
-                                ))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .gap(px(theme::SPACING_XS))
-                                        .child(
-                                            action::solid(
-                                                copy::text("Start", "开始", "開始"),
-                                                move || on_start(&start_id),
-                                            )
-                                            .h(px(theme::SEGMENT_HEIGHT))
-                                            .disabled(move || busy.get()),
-                                        )
-                                        .child(
-                                            action::tonal(
-                                                copy::text("Dismiss", "忽略", "忽略"),
-                                                move || on_dismiss(&dismiss_id),
-                                            )
-                                            .h(px(theme::SEGMENT_HEIGHT))
-                                            .disabled(move || busy.get()),
-                                        ),
-                                )
-                        },
-                    ))
-            },
-        ))
-        // 7. Today (24h) collapsible digest
-        .child(
-            detail_card()
-                .child(
-                    button()
-                        .w_full()
-                        .active(|style| style.opacity(0.75))
-                        .on_press(move || today_collapsed.update(|c| *c = !*c))
-                        .child(card_header_row(
-                            icon!("activity"),
-                            copy::text("Today (24h)", "今日进展 (24h)", "今日進展 (24h)"),
-                            Some(
-                                svg(if today_collapsed.get() {
-                                    icon!("chevron-right")
-                                } else {
-                                    icon!("chevron-down")
-                                })
-                                .size(px(16.0))
-                                .text_color(theme::text_muted)
-                                .into_element(),
-                            ),
-                        )),
-                )
-                .child(when(
-                    move || !today_collapsed.get(),
-                    move || {
-                        view()
-                            .w_full()
-                            .gap(px(theme::SPACING_SM))
-                            .child(when(
-                                move || {
-                                    today.with(|t| t.delivered.is_empty() && t.blockers.is_empty())
-                                },
-                                move || {
-                                    empty_hint(copy::text(
-                                        "No deliveries or blockers in the last 24 hours.",
-                                        "过去 24 小时暂无交付或阻塞。",
-                                        "過去 24 小時暫無交付或阻塞。",
-                                    ))
-                                },
-                            ))
-                            .child(when(
-                                move || today.with(|t| !t.delivered.is_empty()),
-                                move || {
-                                    view()
-                                        .w_full()
-                                        .gap(px(4.0))
-                                        .child(
-                                            text(copy::text("Delivered", "已完成", "已完成"))
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::accent_green),
-                                        )
-                                        .child(each(
-                                            move || today.with(|t| t.delivered.clone()),
-                                            |line| line.clone(),
-                                            move |line, _| {
-                                                text(move || format!("· {}", line.get()))
-                                                    .text_size(px(theme::font_caption()))
-                                                    .text_color(theme::text_secondary)
-                                            },
-                                        ))
-                                },
-                            ))
-                            .child(when(
-                                move || today.with(|t| !t.blockers.is_empty()),
-                                move || {
-                                    view()
-                                        .w_full()
-                                        .gap(px(4.0))
-                                        .child(
-                                            text(copy::text("Blockers", "阻塞项", "阻塞項"))
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::accent_yellow),
-                                        )
-                                        .child(each(
-                                            move || today.with(|t| t.blockers.clone()),
-                                            |line| line.clone(),
-                                            move |line, _| {
-                                                text(move || format!("· {}", line.get()))
-                                                    .text_size(px(theme::font_caption()))
-                                                    .text_color(theme::text_secondary)
-                                            },
-                                        ))
-                                },
-                            ))
-                    },
                 )),
         )
         // 8. Rooms (multi-Bot collaboration rooms, shown when joined)
@@ -1383,11 +1699,16 @@ fn details_tab(host: BotActivityHost) -> impl IntoElement {
 }
 
 // =========================================================================
-// Tab 1 — Library (MEMORY.md + Forget, SOUL.md, Topic Notes, DREAM,
-//         Recent Memory Changes)
+// Tab 1 — Library (Long-term Memory, Personality & Soul, Topic Notes,
+//         Memory Consolidation, Recent Memory Changes)
 // =========================================================================
 
-fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl IntoElement {
+fn library_tab(
+    host: BotActivityHost,
+    forget_query: Signal<String>,
+    forget_open: Signal<bool>,
+    journal_expanded: Signal<bool>,
+) -> impl IntoElement {
     let memory = host.memory;
     let dream = host.dream;
     let busy = host.busy;
@@ -1396,19 +1717,30 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
     view()
         .w_full()
         .gap(px(theme::SPACING_MD))
-        // 1. MEMORY.md + inline Forget
+        .child(section_eyebrow(copy::text(
+            "Core memory",
+            "核心记忆",
+            "核心記憶",
+        )))
+        // 1. Long-term Memory (MEMORY.md) + collapsible Forget
         .child(
             detail_card()
                 .child(card_header_row(
                     icon!("brain"),
-                    "MEMORY.md",
+                    copy::text("Long-term memory", "长期记忆", "長期記憶"),
                     Some(
                         tinted_pill(
                             move || {
                                 memory.with(|m| {
-                                    format!(
-                                        "{}/{} L · {} KiB",
-                                        m.global_lines, m.global_max_lines, m.global_kib
+                                    copy::fill(
+                                        "{l}/{m} · {k} KiB",
+                                        "{l}/{m} 条 · {k} KiB",
+                                        "{l}/{m} 條 · {k} KiB",
+                                        &[
+                                            ("l", m.global_lines.to_string()),
+                                            ("m", m.global_max_lines.to_string()),
+                                            ("k", m.global_kib.to_string()),
+                                        ],
                                     )
                                 })
                             },
@@ -1455,9 +1787,9 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                                 memory.with(|m| {
                                     if m.excerpt.trim().is_empty() {
                                         copy::text(
-                                            "No global memory written yet.",
-                                            "尚未写入全局记忆。",
-                                            "尚未寫入全域記憶。",
+                                            "No long-term memory recorded yet.",
+                                            "尚未记录长期记忆。",
+                                            "尚未記錄長期記憶。",
                                         )
                                         .to_owned()
                                     } else {
@@ -1469,55 +1801,99 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                             .text_color(theme::text_secondary),
                         ),
                 )
-                // Forget keyword row
                 .child(
                     view()
                         .w_full()
                         .flex_row()
                         .items_center()
-                        .gap(px(theme::SPACING_SM))
+                        .justify_between()
                         .child(
-                            field::text_field_well(
-                                forget_query,
-                                copy::text(
-                                    "Keyword to forget…",
-                                    "输入要遗忘的关键词…",
-                                    "輸入要遺忘的關鍵字…",
-                                ),
-                            )
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(38.0)),
+                            text("MEMORY.md")
+                                .text_size(px(11.0))
+                                .text_color(theme::text_muted),
                         )
                         .child(
-                            action::tonal(copy::text("Forget", "遗忘", "遺忘"), {
-                                let on_forget = on_forget_memory.clone();
-                                move || {
-                                    let kw = forget_query.get_untracked().trim().to_owned();
-                                    if !kw.is_empty() {
-                                        on_forget(&kw);
-                                        forget_query.set(String::new());
-                                    }
-                                }
-                            })
-                            .h(px(38.0))
-                            .disabled(move || {
-                                busy.get() || forget_query.with(|q| q.trim().is_empty())
-                            }),
+                            button()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(theme::fill)
+                                .active(|style| style.opacity(0.7))
+                                .on_press(move || forget_open.update(|v| *v = !*v))
+                                .child(
+                                    text(move || {
+                                        if forget_open.get() {
+                                            copy::text("Hide forget", "收起遗忘", "收合遺忘")
+                                                .to_owned()
+                                        } else {
+                                            copy::text(
+                                                "Forget keyword",
+                                                "按关键词遗忘",
+                                                "按關鍵字遺忘",
+                                            )
+                                            .to_owned()
+                                        }
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary),
+                                ),
                         ),
-                ),
+                )
+                // Collapsible Forget keyword row
+                .child(when(
+                    move || forget_open.get(),
+                    move || {
+                        let on_forget = on_forget_memory.clone();
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme::SPACING_SM))
+                            .child(
+                                field::text_field_well(
+                                    forget_query,
+                                    copy::text(
+                                        "Keyword to forget…",
+                                        "输入想让 Bot 忘掉的关键词…",
+                                        "輸入想讓 Bot 忘掉的關鍵字…",
+                                    ),
+                                )
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(38.0)),
+                            )
+                            .child(
+                                action::tonal(
+                                    copy::text("Forget", "遗忘", "遺忘"),
+                                    move || {
+                                        let kw = forget_query.get_untracked().trim().to_owned();
+                                        if !kw.is_empty() {
+                                            on_forget(&kw);
+                                            forget_query.set(String::new());
+                                            forget_open.set(false);
+                                        }
+                                    },
+                                )
+                                .h(px(38.0))
+                                .disabled(move || {
+                                    busy.get() || forget_query.with(|q| q.trim().is_empty())
+                                }),
+                            )
+                    },
+                )),
         )
-        // 2. SOUL.md
+        // 2. Personality & Principles (SOUL.md)
         .child(
             detail_card()
                 .child(card_header_row(
                     icon!("sparkles"),
-                    "SOUL.md",
+                    copy::text("Personality & soul", "性格与原则", "性格與原則"),
                     Some(
                         tinted_pill(
                             move || {
                                 if memory.with(|m| m.has_soul_drift) {
-                                    copy::text("Drifted", "已漂移", "已漂移").to_owned()
+                                    copy::text("Drifted", "有差异", "有差異").to_owned()
                                 } else {
                                     copy::text("Aligned", "一致", "一致").to_owned()
                                 }
@@ -1551,9 +1927,9 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                                 memory.with(|m| {
                                     if m.soul_excerpt.trim().is_empty() {
                                         copy::text(
-                                            "No SOUL.md notes yet.",
-                                            "暂无 SOUL.md 内容。",
-                                            "暫無 SOUL.md 內容。",
+                                            "Defines how this Bot speaks and collaborates.",
+                                            "定义该 Bot 的说话风格与协作原则。",
+                                            "定義該 Bot 的說話風格與協作原則。",
                                         )
                                         .to_owned()
                                     } else {
@@ -1585,9 +1961,9 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                     move || memory.with(|m| m.topics.is_empty()),
                     move || {
                         empty_hint(copy::text(
-                            "No topic notes stored yet.",
-                            "暂无主题记忆文件。",
-                            "暫無主題記憶檔案。",
+                            "Save project playbooks or notes here for automatic recall.",
+                            "按项目或领域沉淀参考资料，对话时 Bot 会自动查阅。",
+                            "按專案或領域沉澱參考資料，對話時 Bot 會自動查閱。",
                         ))
                     },
                 ))
@@ -1615,7 +1991,14 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                             )
                             .child(
                                 text(move || {
-                                    topic.with(|t| format!("{} L · {} KiB", t.lines, t.kib))
+                                    topic.with(|t| {
+                                        copy::fill(
+                                            "{l} lines · {k} KiB",
+                                            "{l} 行 · {k} KiB",
+                                            "{l} 行 · {k} KiB",
+                                            &[("l", t.lines.to_string()), ("k", t.kib.to_string())],
+                                        )
+                                    })
                                 })
                                 .text_size(px(11.0))
                                 .text_color(theme::text_muted),
@@ -1623,16 +2006,17 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                     },
                 )),
         )
-        // 4. Cross-Session DREAM distillation
+        .child(section_eyebrow(copy::text(
+            "Maintenance & history",
+            "整理与记录",
+            "整理與記錄",
+        )))
+        // 4. Memory Consolidation
         .child(
             detail_card()
                 .child(card_header_row(
                     icon!("database"),
-                    copy::text(
-                        "Cross-session DREAM",
-                        "跨会话记忆蒸馏",
-                        "跨工作階段記憶蒸餾",
-                    ),
+                    copy::text("Memory consolidation", "历史记忆整理", "歷史記憶整理"),
                     None,
                 ))
                 .child(
@@ -1654,7 +2038,7 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                         )),
                 ),
         )
-        // 5. Recent Memory Changes
+        // 5. Recent Memory Changes (humanized action pills + progressive cap)
         .child(when(
             move || memory.with(|m| !m.recent_journal.is_empty()),
             move || {
@@ -1662,10 +2046,24 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                     .child(card_header_row(
                         icon!("history"),
                         copy::text("Recent memory changes", "最近记忆变更", "最近記憶變更"),
-                        None,
+                        Some(
+                            tinted_pill(
+                                move || memory.with(|m| m.recent_journal.len().to_string()),
+                                theme::text_secondary,
+                                theme::fill,
+                            )
+                            .into_element(),
+                        ),
                     ))
                     .child(each(
-                        move || memory.with(|m| m.recent_journal.clone()),
+                        move || {
+                            let list = memory.with(|m| m.recent_journal.clone());
+                            if journal_expanded.get() || list.len() <= 3 {
+                                list
+                            } else {
+                                list.into_iter().take(3).collect()
+                            }
+                        },
                         |entry| entry.id.clone(),
                         move |entry, _| {
                             view()
@@ -1673,18 +2071,46 @@ fn library_tab(host: BotActivityHost, forget_query: Signal<String>) -> impl Into
                                 .p(px(theme::SPACING_MD))
                                 .rounded(px(theme::RADIUS_BUTTON))
                                 .bg(theme::fill)
-                                .gap(px(2.0))
+                                .gap(px(4.0))
+                                .child(view().flex_row().items_center().child(tinted_pill(
+                                    move || {
+                                        entry.with(|e| {
+                                            humanize_mobile_journal_action(&e.action).to_owned()
+                                        })
+                                    },
+                                    theme::text_secondary,
+                                    theme::block_surface,
+                                )))
                                 .child(
-                                    text(move || entry.with(|e| e.action.clone()))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::foreground),
+                                    text(move || {
+                                        entry.with(|e| clean_mobile_journal_summary(&e.summary))
+                                    })
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_secondary),
                                 )
-                                .child(
-                                    text(move || entry.with(|e| e.summary.clone()))
-                                        .text_size(px(theme::font_caption()))
-                                        .text_color(theme::text_secondary),
-                                )
+                        },
+                    ))
+                    .child(when(
+                        move || memory.with(|m| m.recent_journal.len() > 3),
+                        move || {
+                            expand_row_button(
+                                move || {
+                                    if journal_expanded.get() {
+                                        copy::text("Show less", "收起", "收合").to_owned()
+                                    } else {
+                                        copy::fill(
+                                            "Show all ({count})",
+                                            "展开全部（{count}）",
+                                            "展開全部（{count}）",
+                                            &[(
+                                                "count",
+                                                memory.with(|m| m.recent_journal.len().to_string()),
+                                            )],
+                                        )
+                                    }
+                                },
+                                move || journal_expanded.update(|v| *v = !*v),
+                            )
                         },
                     ))
             },
@@ -1716,11 +2142,16 @@ fn stat_well(label: &'static str, value: impl IntoReactive<SharedString>) -> Vie
 }
 
 // =========================================================================
-// Tab 2 — Computer (Host & Home Dir, Authorized Projects, Managed Project
-//         Sessions, Active Workers)
+// Tab 2 — Computer (Active Work first, Project Access with authorized-first
+//         sorting, and calm Host & Workspace)
 // =========================================================================
 
-fn computer_tab(host: BotActivityHost) -> impl IntoElement {
+fn computer_tab(
+    host: BotActivityHost,
+    projects_expanded: Signal<bool>,
+    managed_expanded: Signal<bool>,
+    workspace_path_open: Signal<bool>,
+) -> impl IntoElement {
     let authority_host_label = host.authority_host_label;
     let is_headless_server = host.is_headless_server;
     let memory = host.memory;
@@ -1738,199 +2169,49 @@ fn computer_tab(host: BotActivityHost) -> impl IntoElement {
     view()
         .w_full()
         .gap(px(theme::SPACING_MD))
-        // 1. Host & Home Workspace
-        .child(
-            detail_card()
-                .child(card_header_row(
-                    icon!("square-terminal"),
-                    copy::text("Host & home workspace", "主机与工作区", "主機與工作區"),
-                    Some(
-                        tinted_pill(
-                            move || {
-                                if is_headless_server.get() {
-                                    copy::text("Server", "服务端", "伺服器").to_owned()
-                                } else {
-                                    copy::text("Local", "本机", "本機").to_owned()
-                                }
-                            },
-                            theme::text_secondary,
-                            theme::fill,
-                        )
-                        .into_element(),
-                    ),
-                ))
-                .child(kv_row(copy::text("Host", "主机", "主機"), move || {
-                    let label = authority_host_label.get();
-                    if label.is_empty() {
-                        copy::text("Local host", "本机主机", "本機主機").to_owned()
-                    } else {
-                        label.to_string()
-                    }
-                }))
-                .child(when(
-                    move || memory.with(|m| !m.home_dir.is_empty()),
-                    move || {
-                        view()
-                            .w_full()
-                            .p(px(theme::SPACING_MD))
-                            .rounded(px(theme::RADIUS_BUTTON))
-                            .bg(theme::fill)
-                            .child(
-                                text(move || memory.with(|m| m.home_dir.clone()))
-                                    .text_size(px(11.0))
-                                    .text_color(theme::text_secondary),
+        // Zone 1: Active Work (shown first when active!)
+        .child(when(
+            move || managed_sessions.with(|l| !l.is_empty()) || workers.with(|l| !l.is_empty()),
+            move || section_eyebrow(copy::text("Active work", "协作任务", "協作任務")),
+        ))
+        // 1. Managed Project Sessions
+        .child(when(move || managed_sessions.with(|l| !l.is_empty()), {
+            let on_open_worker_session = on_open_worker_session.clone();
+            move || {
+                let on_open_managed = on_open_worker_session.clone();
+                let on_resume_managed = on_resume_managed_session.clone();
+                let on_release_managed = on_release_managed_session.clone();
+                detail_card()
+                    .child(card_header_row(
+                        icon!("layers"),
+                        copy::text(
+                            "Managed project sessions",
+                            "托管的项目会话",
+                            "託管的專案工作階段",
+                        ),
+                        Some(
+                            tinted_pill(
+                                move || managed_sessions.with(|l| l.len().to_string()),
+                                theme::text_secondary,
+                                theme::fill,
                             )
-                    },
-                )),
-        )
-        // 2. Authorized Projects
-        .child(
-            detail_card()
-                .child(card_header_row(
-                    icon!("folder"),
-                    copy::text("Authorized projects", "已授权项目", "已授權專案"),
-                    Some(
-                        tinted_pill(
-                            move || {
-                                authorized_projects.with(|list| {
-                                    list.iter().filter(|p| p.authorized).count().to_string()
-                                })
-                            },
-                            theme::accent_green,
-                            move || theme::accent_green().opacity(0.14),
-                        )
-                        .into_element(),
-                    ),
-                ))
-                .child(when(
-                    move || authorized_projects.with(Vec::is_empty),
-                    move || {
-                        empty_hint(copy::text(
-                            "No projects available on this host yet.",
-                            "此主机上暂无可用项目。",
-                            "此主機上暫無可用專案。",
-                        ))
-                    },
-                ))
-                .child(each(
-                    move || authorized_projects.get(),
-                    |proj| proj.project_id.clone(),
-                    move |proj, _| {
-                        let on_toggle = on_toggle_project_auth.clone();
-                        let project_id = proj.with(|p| p.project_id.clone());
-                        view()
-                            .w_full()
-                            .p(px(theme::SPACING_MD))
-                            .rounded(px(theme::RADIUS_BUTTON))
-                            .bg(theme::fill)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(theme::SPACING_SM))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(move || proj.with(|p| p.name.clone()))
-                                            .truncate()
-                                            .text_size(px(theme::font_caption()))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::foreground),
-                                    )
-                                    .child(when(
-                                        move || proj.with(|p| !p.root_path.is_empty()),
-                                        move || {
-                                            text(move || proj.with(|p| p.root_path.clone()))
-                                                .truncate()
-                                                .text_size(px(11.0))
-                                                .text_color(theme::text_muted)
-                                        },
-                                    )),
-                            )
-                            .child(
-                                button()
-                                    .h(px(28.0))
-                                    .px(px(10.0))
-                                    .rounded_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .active(|style| style.opacity(0.7))
-                                    .disabled(move || busy.get())
-                                    .bg(move || {
-                                        if proj.with(|p| p.authorized) {
-                                            theme::accent_green().opacity(0.16)
-                                        } else {
-                                            theme::block_surface()
-                                        }
-                                    })
-                                    .on_press(move || {
-                                        let next = !proj.with_untracked(|p| p.authorized);
-                                        on_toggle(&project_id, next);
-                                    })
-                                    .child(
-                                        text(move || {
-                                            if proj.with(|p| p.authorized) {
-                                                copy::text("Allowed", "已授权", "已授權").to_owned()
-                                            } else {
-                                                copy::text("Allow", "授权", "授權").to_owned()
-                                            }
-                                        })
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(
-                                            move || {
-                                                if proj.with(|p| p.authorized) {
-                                                    theme::accent_green()
-                                                } else {
-                                                    theme::text_secondary()
-                                                }
-                                            },
-                                        ),
-                                    ),
-                            )
-                    },
-                )),
-        )
-        // 3. Managed Project Sessions
-        .child(
-            detail_card()
-                .child(card_header_row(
-                    icon!("layers"),
-                    copy::text(
-                        "Managed project sessions",
-                        "托管的项目会话",
-                        "託管的專案工作階段",
-                    ),
-                    Some(
-                        tinted_pill(
-                            move || managed_sessions.with(|l| l.len().to_string()),
-                            theme::text_secondary,
-                            theme::fill,
-                        )
-                        .into_element(),
-                    ),
-                ))
-                .child(when(
-                    move || managed_sessions.with(Vec::is_empty),
-                    move || {
-                        empty_hint(copy::text(
-                            "No project sessions are currently managed by this Bot.",
-                            "当前没有由该 Bot 托管的项目会话。",
-                            "目前沒有由該 Bot 託管的專案工作階段。",
-                        ))
-                    },
-                ))
-                .child(each(
-                    move || managed_sessions.get(),
-                    |row| row.session_id.clone(),
-                    {
-                        let on_open_managed = on_open_worker_session.clone();
+                            .into_element(),
+                        ),
+                    ))
+                    .child(each(
+                        move || {
+                            let list = managed_sessions.get();
+                            if managed_expanded.get() || list.len() <= 3 {
+                                list
+                            } else {
+                                list.into_iter().take(3).collect()
+                            }
+                        },
+                        |row| row.session_id.clone(),
                         move |row: ReadSignal<BotManagedSessionRowView>, _| {
                             let on_open = on_open_managed.clone();
-                            let on_resume = on_resume_managed_session.clone();
-                            let on_release = on_release_managed_session.clone();
+                            let on_resume = on_resume_managed.clone();
+                            let on_release = on_release_managed.clone();
                             let open_sid = row.with(|r| r.session_id.clone());
                             let resume_sid = open_sid.clone();
                             let release_sid = open_sid.clone();
@@ -2011,109 +2292,390 @@ fn computer_tab(host: BotActivityHost) -> impl IntoElement {
                                             .disabled(move || busy.get()),
                                         ),
                                 )
-                        }
-                    },
-                )),
-        )
-        // 4. Active Workers
+                        },
+                    ))
+                    .child(when(
+                        move || managed_sessions.with(|l| l.len() > 3),
+                        move || {
+                            expand_row_button(
+                                move || {
+                                    if managed_expanded.get() {
+                                        copy::text("Show less", "收起", "收合").to_owned()
+                                    } else {
+                                        copy::fill(
+                                            "Show all ({count})",
+                                            "展开全部（{count}）",
+                                            "展開全部（{count}）",
+                                            &[(
+                                                "count",
+                                                managed_sessions.with(Vec::len).to_string(),
+                                            )],
+                                        )
+                                    }
+                                },
+                                move || managed_expanded.update(|v| *v = !*v),
+                            )
+                        },
+                    ))
+            }
+        }))
+        // 2. Active Background Tasks (humanized from "Active workers")
+        .child(when(
+            move || workers.with(|l| !l.is_empty()),
+            move || {
+                let on_open_worker = on_open_worker_session.clone();
+                let on_diff_worker = on_open_worker_diff.clone();
+                detail_card()
+                    .child(card_header_row(
+                        icon!("git-branch"),
+                        copy::text("Background tasks", "进行中的后台任务", "進行中的後台任務"),
+                        Some(
+                            tinted_pill(
+                                move || workers.with(|l| l.len().to_string()),
+                                theme::accent_green,
+                                move || theme::accent_green().opacity(0.14),
+                            )
+                            .into_element(),
+                        ),
+                    ))
+                    .child(each(
+                        move || workers.get(),
+                        |row| row.delegation_id.clone(),
+                        move |row, _| {
+                            let on_open = on_open_worker.clone();
+                            let on_diff = on_diff_worker.clone();
+                            let child_sid = row.with(|r| r.child_session_id.clone());
+                            let diff_sid = child_sid.clone();
+                            view()
+                                .w_full()
+                                .p(px(theme::SPACING_MD))
+                                .rounded(px(theme::RADIUS_BUTTON))
+                                .bg(theme::fill)
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(theme::SPACING_SM))
+                                        .child(
+                                            text(move || row.with(|r| r.title.clone()))
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(theme::font_caption()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(tinted_pill(
+                                            move || row.with(|r| r.status.clone()),
+                                            theme::accent_green,
+                                            move || theme::accent_green().opacity(0.14),
+                                        )),
+                                )
+                                .child(when(
+                                    move || row.with(|r| r.human_controlled),
+                                    move || {
+                                        text(copy::text(
+                                            "Taken over manually",
+                                            "已由人工接管该任务",
+                                            "已由人工接管該任務",
+                                        ))
+                                        .text_size(px(11.0))
+                                        .text_color(theme::accent_yellow)
+                                    },
+                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(theme::SPACING_XS))
+                                        .children(child_sid.map(move |sid| {
+                                            let on_open = on_open.clone();
+                                            action::tonal(
+                                                copy::text("Open", "打开", "開啟"),
+                                                move || {
+                                                    on_open(&sid);
+                                                    open.set(false);
+                                                },
+                                            )
+                                            .h(px(theme::SEGMENT_HEIGHT))
+                                        }))
+                                        .children(diff_sid.map(move |sid| {
+                                            let on_diff = on_diff.clone();
+                                            action::tonal(
+                                                copy::text("Diff", "查看变更", "檢視變更"),
+                                                move || {
+                                                    on_diff(&sid);
+                                                    open.set(false);
+                                                },
+                                            )
+                                            .h(px(theme::SEGMENT_HEIGHT))
+                                        })),
+                                )
+                        },
+                    ))
+            },
+        ))
+        // Zone 2: Projects & Device
+        .child(section_eyebrow(copy::text(
+            "Projects & device",
+            "项目与本机",
+            "專案與本機",
+        )))
+        // 3. Project Access (authorized sorted first, progressive overflow)
         .child(
             detail_card()
                 .child(card_header_row(
-                    icon!("git-branch"),
-                    copy::text("Active workers", "进行中的 Worker", "進行中的 Worker"),
+                    icon!("folder"),
+                    copy::text("Project access", "可访问的项目", "可存取的專案"),
                     Some(
                         tinted_pill(
-                            move || workers.with(|l| l.len().to_string()),
+                            move || {
+                                authorized_projects.with(|list| {
+                                    let granted = list.iter().filter(|p| p.authorized).count();
+                                    copy::fill(
+                                        "{g}/{t}",
+                                        "已授权 {g}/{t}",
+                                        "已授權 {g}/{t}",
+                                        &[
+                                            ("g", granted.to_string()),
+                                            ("t", list.len().to_string()),
+                                        ],
+                                    )
+                                })
+                            },
+                            theme::accent_green,
+                            move || theme::accent_green().opacity(0.14),
+                        )
+                        .into_element(),
+                    ),
+                ))
+                .child(when(
+                    move || authorized_projects.with(Vec::is_empty),
+                    move || {
+                        empty_hint(copy::text(
+                            "No projects available on this host yet.",
+                            "此主机上暂无可用项目。",
+                            "此主機上暫無可用專案。",
+                        ))
+                    },
+                ))
+                .child(each(
+                    move || {
+                        let mut list = authorized_projects.get();
+                        list.sort_by_key(|p| (!p.authorized, p.name.to_lowercase()));
+                        if projects_expanded.get() {
+                            list
+                        } else {
+                            let granted_count = list.iter().filter(|p| p.authorized).count();
+                            let cap = (granted_count + 2).max(3).min(list.len());
+                            list.into_iter().take(cap).collect()
+                        }
+                    },
+                    |proj| proj.project_id.clone(),
+                    move |proj, _| {
+                        let on_toggle = on_toggle_project_auth.clone();
+                        let project_id = proj.with(|p| p.project_id.clone());
+                        view()
+                            .w_full()
+                            .p(px(theme::SPACING_MD))
+                            .rounded(px(theme::RADIUS_BUTTON))
+                            .bg(theme::fill)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(theme::SPACING_SM))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(move || proj.with(|p| p.name.clone()))
+                                            .truncate()
+                                            .text_size(px(theme::font_caption()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::foreground),
+                                    )
+                                    .child(when(
+                                        move || proj.with(|p| !p.root_path.is_empty()),
+                                        move || {
+                                            text(move || {
+                                                proj.with(|p| shorten_mobile_path(&p.root_path))
+                                            })
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_muted)
+                                        },
+                                    )),
+                            )
+                            .child(
+                                button()
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|style| style.opacity(0.7))
+                                    .disabled(move || busy.get())
+                                    .bg(move || {
+                                        if proj.with(|p| p.authorized) {
+                                            theme::accent_green().opacity(0.16)
+                                        } else {
+                                            theme::block_surface()
+                                        }
+                                    })
+                                    .on_press(move || {
+                                        let next = !proj.with_untracked(|p| p.authorized);
+                                        on_toggle(&project_id, next);
+                                    })
+                                    .child(
+                                        text(move || {
+                                            if proj.with(|p| p.authorized) {
+                                                copy::text("Allowed", "已授权", "已授權").to_owned()
+                                            } else {
+                                                copy::text("Allow", "授权", "授權").to_owned()
+                                            }
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(
+                                            move || {
+                                                if proj.with(|p| p.authorized) {
+                                                    theme::accent_green()
+                                                } else {
+                                                    theme::text_secondary()
+                                                }
+                                            },
+                                        ),
+                                    ),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || {
+                        authorized_projects.with(|list| {
+                            let granted = list.iter().filter(|p| p.authorized).count();
+                            let cap = (granted + 2).max(3);
+                            list.len() > cap
+                        })
+                    },
+                    move || {
+                        expand_row_button(
+                            move || {
+                                if projects_expanded.get() {
+                                    copy::text(
+                                        "Show fewer projects",
+                                        "收起未授权项目",
+                                        "收合未授權專案",
+                                    )
+                                    .to_owned()
+                                } else {
+                                    let hidden = authorized_projects.with(|list| {
+                                        let granted = list.iter().filter(|p| p.authorized).count();
+                                        let cap = (granted + 2).max(3);
+                                        list.len().saturating_sub(cap)
+                                    });
+                                    copy::fill(
+                                        "Manage {count} more projects",
+                                        "管理其余 {count} 个项目",
+                                        "管理其餘 {count} 個專案",
+                                        &[("count", hidden.to_string())],
+                                    )
+                                }
+                            },
+                            move || projects_expanded.update(|v| *v = !*v),
+                        )
+                    },
+                )),
+        )
+        // 4. Host & Workspace (with collapsible directory path)
+        .child(
+            detail_card()
+                .child(card_header_row(
+                    icon!("square-terminal"),
+                    copy::text("Host environment", "运行设备", "執行裝置"),
+                    Some(
+                        tinted_pill(
+                            move || {
+                                if is_headless_server.get() {
+                                    copy::text("Server", "服务端", "伺服器").to_owned()
+                                } else {
+                                    copy::text("Local", "本机", "本機").to_owned()
+                                }
+                            },
                             theme::text_secondary,
                             theme::fill,
                         )
                         .into_element(),
                     ),
                 ))
-                .child(when(
-                    move || workers.with(Vec::is_empty),
+                .child(kv_row(
+                    copy::text("Device", "设备", "裝置"),
                     move || {
-                        empty_hint(copy::text(
-                            "No active delegated workers right now.",
-                            "当前没有运行中的委派 Worker。",
-                            "目前沒有執行中的委派 Worker。",
-                        ))
+                        let label = authority_host_label.get();
+                        if label.is_empty() {
+                            copy::text("This computer", "本机", "本機").to_owned()
+                        } else {
+                            label.to_string()
+                        }
                     },
                 ))
-                .child(each(
-                    move || workers.get(),
-                    |row| row.delegation_id.clone(),
-                    move |row, _| {
-                        let on_open = on_open_worker_session.clone();
-                        let on_diff = on_open_worker_diff.clone();
-                        let child_sid = row.with(|r| r.child_session_id.clone());
-                        let diff_sid = child_sid.clone();
+                .child(when(
+                    move || memory.with(|m| !m.home_dir.is_empty()),
+                    move || {
                         view()
                             .w_full()
-                            .p(px(theme::SPACING_MD))
-                            .rounded(px(theme::RADIUS_BUTTON))
-                            .bg(theme::fill)
-                            .gap(px(theme::SPACING_SM))
+                            .gap(px(theme::SPACING_XS))
                             .child(
-                                view()
+                                button()
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(px(theme::RADIUS_BUTTON))
+                                    .bg(theme::fill)
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(theme::SPACING_SM))
+                                    .active(|style| style.opacity(0.75))
+                                    .on_press(move || workspace_path_open.update(|v| *v = !*v))
                                     .child(
-                                        text(move || row.with(|r| r.title.clone()))
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .text_size(px(theme::font_caption()))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::foreground),
+                                        text(copy::text(
+                                            "Workspace directory",
+                                            "查看工作目录",
+                                            "檢視工作目錄",
+                                        ))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_secondary),
                                     )
-                                    .child(tinted_pill(
-                                        move || row.with(|r| r.status.clone()),
-                                        theme::accent_green,
-                                        move || theme::accent_green().opacity(0.14),
-                                    )),
+                                    .child(
+                                        svg(if workspace_path_open.get() {
+                                            icon!("chevron-down")
+                                        } else {
+                                            icon!("chevron-right")
+                                        })
+                                        .size(px(14.0))
+                                        .text_color(theme::text_muted),
+                                    ),
                             )
                             .child(when(
-                                move || row.with(|r| r.human_controlled),
+                                move || workspace_path_open.get(),
                                 move || {
-                                    text(copy::text(
-                                        "Human took over this worker",
-                                        "已由人工接管该 Worker",
-                                        "已由人工接管該 Worker",
-                                    ))
-                                    .text_size(px(11.0))
-                                    .text_color(theme::accent_yellow)
+                                    view()
+                                        .w_full()
+                                        .p(px(theme::SPACING_MD))
+                                        .rounded(px(theme::RADIUS_BUTTON))
+                                        .bg(theme::fill)
+                                        .child(
+                                            text(move || {
+                                                memory.with(|m| shorten_mobile_path(&m.home_dir))
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_secondary),
+                                        )
                                 },
                             ))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap(px(theme::SPACING_XS))
-                                    .children(child_sid.map(move |sid| {
-                                        let on_open = on_open.clone();
-                                        action::tonal(
-                                            copy::text("Open", "打开", "開啟"),
-                                            move || {
-                                                on_open(&sid);
-                                                open.set(false);
-                                            },
-                                        )
-                                        .h(px(theme::SEGMENT_HEIGHT))
-                                    }))
-                                    .children(diff_sid.map(move |sid| {
-                                        let on_diff = on_diff.clone();
-                                        action::tonal(
-                                            copy::text("Diff", "查看变更", "檢視變更"),
-                                            move || {
-                                                on_diff(&sid);
-                                                open.set(false);
-                                            },
-                                        )
-                                        .h(px(theme::SEGMENT_HEIGHT))
-                                    })),
-                            )
                     },
                 )),
         )
@@ -2133,5 +2695,26 @@ mod tests {
         assert_eq!(tabs.len(), 3);
         assert_ne!(tabs[0], tabs[1]);
         assert_ne!(tabs[1], tabs[2]);
+    }
+
+    #[test]
+    fn mobile_bot_detail_helpers_humanize_journal_and_shorten_paths() {
+        assert_eq!(
+            clean_mobile_journal_summary("- Owner prefers concise replies"),
+            "Owner prefers concise replies"
+        );
+        assert_eq!(
+            shorten_mobile_path("/home/peatboy/code/vibex"),
+            "~/code/vibex"
+        );
+        assert_eq!(shorten_mobile_path("/Users/alice/work/repo"), "~/work/repo");
+        assert_eq!(
+            mobile_journal_action_copy("readd_guard_divert"),
+            ("Archived", "已归档跳过", "已封存略過")
+        );
+        assert_eq!(
+            mobile_journal_action_copy("save"),
+            ("Saved", "已记住", "已記住")
+        );
     }
 }
