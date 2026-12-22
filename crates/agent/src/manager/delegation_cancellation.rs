@@ -79,6 +79,8 @@ impl AgentManager {
                 let mut conn = self.open_migrated()?;
                 self.cancel_pending_user_input_requests(&mut conn, &session, "task_cancelled")?
             };
+            let had_abandoned = !abandoned.is_empty();
+            let mut interrupted_session = false;
             if let Some(execution) = admitted {
                 match self
                     .interrupt_captured_execution(&session, &execution)
@@ -86,6 +88,7 @@ impl AgentManager {
                 {
                     Ok(()) => {
                         interrupted_any = true;
+                        interrupted_session = true;
                     }
                     Err(error) => {
                         transition_delegation(
@@ -104,12 +107,15 @@ impl AgentManager {
             for resolution in abandoned.drain(..) {
                 self.drain_expired_permission(&session, resolution).await;
             }
-            // The cleared rows are a fact every client must see: a surface that
-            // keeps painting the card would still offer a button whose answer
-            // is now refused.
-            let conn = self.open_migrated()?;
-            if let Some(settled) = self.client_session_snapshot(&conn, &session)? {
-                self.publish_root_session_update(&conn, settled);
+            // Broadcast a fresh session snapshot only when this pass actually
+            // cleared pending cards or interrupted a live round; otherwise a
+            // maintenance retry on an already-archived child session would
+            // spam `SessionUpdated` events on every tick.
+            if had_abandoned || interrupted_session {
+                let conn = self.open_migrated()?;
+                if let Some(settled) = self.client_session_snapshot(&conn, &session)? {
+                    self.publish_root_session_update(&conn, settled);
+                }
             }
         }
         // Synchronously reconcile any captured execution whose durable

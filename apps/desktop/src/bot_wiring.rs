@@ -333,6 +333,10 @@ pub(super) struct BotShellState {
     /// Dedicated Bot Agent Canvas manager (live inline NSH components + pure
     /// Bot Canvas Side Panel, completely decoupled from `CodeWorkbench`).
     pub canvas_manager: super::bot_canvas::BotCanvasManager,
+    /// Monotonic render frame counter incremented once at the start of
+    /// `VibexWorkbench::render`, used to ensure `ensure_bot_nsh_host` syncs at
+    /// most once per frame when both Bot sidebar and Bot main stage render.
+    pub nsh_render_frame_id: u64,
     /// Monotonic sequence counter for one-shot reply-quote pushes from the
     /// desktop Preview Panel into the active Bot NSH composer.
     pub reply_quote_seq: u64,
@@ -1074,6 +1078,7 @@ impl BotShellState {
         self.all_managed_sessions.clear();
         self.bot_created_session_ids.clear();
         self.bot_controlled_session_ids.clear();
+        self.canvas_manager.reset_transport_cache();
         self.snapshot_stale_after_switch = true;
         self.has_applied_backend_snapshot = false;
     }

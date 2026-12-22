@@ -173,6 +173,13 @@ pub use lan_pairing::{
     LAN_PAIRING_SERVICE_TYPE, LanPairingAdvertiser, MdnsLanPairingAdvertiser,
     MdnsZeroConfigLanPairingAdvertiser, ZeroConfigLanPairingAdvertiser,
 };
+
+const TIMELINE_COMPACTION_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+const TIMELINE_COMPACTION_MIN_PACING_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(150);
+const TIMELINE_COMPACTION_ACTIVE_PACING_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(250);
+const TIMELINE_COMPACTION_MAX_PACING_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 pub use management::{
     BackupProgress, ExternalOpenUrl, ManagementMutationGuard, ProviderManagementFacade,
     validate_external_open_url,
@@ -5786,23 +5793,49 @@ impl DesktopRuntime {
     /// produced. Each slice writes one chunk through the streamed-append
     /// connection and yields, so a live turn's appends wait for a chunk rather
     /// than for a session.
-    fn spawn_timeline_compaction(&self) -> VibexResult<()> {
+    fn spawn_timeline_compaction(self: &Arc<Self>) -> VibexResult<()> {
         let mut tasks = self.tasks.lock().map_err(|_| {
             VibexError::process(
                 "desktop_runtime_task_lock_failed",
                 "desktop runtime task ownership is unavailable",
             )
         })?;
-        let manager = self.agent.manager();
+        let weak_runtime = Arc::downgrade(self);
+        let isolated_or_test = cfg!(test) || self.config.is_isolated_test();
         tasks.push(tokio::spawn(async move {
+            // Give cold startup and UI hydration breathing room before scanning
+            // historical timelines on multi-GB databases.
+            if !isolated_or_test {
+                tokio::time::sleep(TIMELINE_COMPACTION_STARTUP_DELAY).await;
+            }
             loop {
-                let pass = match manager.compact_historical_timelines() {
-                    Ok(pass) => pass,
-                    Err(error) => {
+                let Some(runtime) = weak_runtime.upgrade() else {
+                    return;
+                };
+                if runtime.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+                let started = std::time::Instant::now();
+                let pass_manager = runtime.agent.manager();
+                let pass = match tokio::task::spawn_blocking(move || {
+                    pass_manager.compact_historical_timelines()
+                })
+                .await
+                {
+                    Ok(Ok(pass)) => pass,
+                    Ok(Err(error)) => {
                         tracing::warn!(
                             target: "vibex_desktop",
                             error_code = %error.code,
                             "Timeline compaction sweep failed"
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error = %error,
+                            "Timeline compaction blocking task failed"
                         );
                         return;
                     }
@@ -5815,16 +5848,37 @@ impl DesktopRuntime {
                         "Timeline compaction collapsed historical update runs"
                     );
                 }
-                if !pass.more {
+                if !pass.more || runtime.shutting_down.load(Ordering::Acquire) {
                     return;
                 }
-                // Yield between chunks: the sweep is scenery, and a reader
-                // waiting on a window is what it exists to keep fast.
-                tokio::task::yield_now().await;
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                drop(runtime);
+                // Offloaded onto the blocking pool and duty-cycle paced so a
+                // large historical database compacts gently in the background
+                // without starving Tokio async workers or live SQLite writes.
+                let delay = if isolated_or_test {
+                    std::time::Duration::from_millis(25)
+                } else {
+                    Self::timeline_compaction_pacing_delay(started.elapsed(), pass.removed)
+                };
+                tokio::time::sleep(delay).await;
             }
         }));
         Ok(())
+    }
+
+    fn timeline_compaction_pacing_delay(
+        elapsed: std::time::Duration,
+        removed: usize,
+    ) -> std::time::Duration {
+        let floor = if removed > 0 {
+            TIMELINE_COMPACTION_ACTIVE_PACING_DELAY
+        } else {
+            TIMELINE_COMPACTION_MIN_PACING_DELAY
+        };
+        elapsed
+            .saturating_mul(3)
+            .max(floor)
+            .min(TIMELINE_COMPACTION_MAX_PACING_DELAY)
     }
 
     fn spawn_usage_consumer(

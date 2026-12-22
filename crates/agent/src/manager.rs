@@ -3426,13 +3426,85 @@ impl AgentManager {
     /// running while the sweep advances is never folded underneath the live
     /// stream.
     pub fn compact_historical_timelines(&self) -> VibexResult<TimelineCompactionPass> {
+        let has_current = {
+            let mut sweep = self
+                .timeline_compaction_sweep
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if sweep.current.is_none() {
+                while let Some(session_id) = sweep.pending.pop_front() {
+                    if sweep.settled.contains(&session_id) {
+                        continue;
+                    }
+                    sweep.current = Some(TimelineCompactionCursor {
+                        session_id,
+                        from: 0,
+                        removed: 0,
+                    });
+                    return Ok(TimelineCompactionPass {
+                        sessions: 0,
+                        removed: 0,
+                        more: true,
+                    });
+                }
+            }
+            sweep.current.is_some()
+        };
+
+        if !has_current {
+            // Run the read-only selector scan on a dedicated connection so live
+            // turn streaming never blocks behind `stream_writer` while SQLite
+            // scans `agent_timeline_items`.
+            let selector_conn = self.open_migrated()?;
+            let batch = TimelineRepository::sessions_with_uncompacted_timelines(
+                &selector_conn,
+                TIMELINE_COMPACTION_SESSION_BATCH,
+            )?;
+            let mut sweep = self
+                .timeline_compaction_sweep
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if sweep.current.is_some() {
+                return Ok(TimelineCompactionPass {
+                    sessions: 0,
+                    removed: 0,
+                    more: true,
+                });
+            }
+            sweep.pending = batch.into();
+            while let Some(session_id) = sweep.pending.pop_front() {
+                if sweep.settled.contains(&session_id) {
+                    continue;
+                }
+                sweep.current = Some(TimelineCompactionCursor {
+                    session_id,
+                    from: 0,
+                    removed: 0,
+                });
+                return Ok(TimelineCompactionPass {
+                    sessions: 0,
+                    removed: 0,
+                    more: true,
+                });
+            }
+            // The selector keeps reporting a settled session, because its
+            // question is coarser than the fold's. When a whole batch is
+            // settled there is nothing left this sweep is willing to take, and
+            // asking again would only return the same answer.
+            return Ok(TimelineCompactionPass::settled());
+        }
+
         self.with_stream_writer(|conn| {
             let mut sweep = self
                 .timeline_compaction_sweep
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(cursor) = sweep.current.as_mut() else {
-                return Self::open_sweep_session(conn, &mut sweep);
+                return Ok(TimelineCompactionPass {
+                    sessions: 0,
+                    removed: 0,
+                    more: true,
+                });
             };
             let session_id = cursor.session_id.clone();
             let end = TimelineRepository::timeline_end_sequence(conn, &session_id)?;
@@ -3477,48 +3549,6 @@ impl AgentManager {
                 more: true,
             })
         })
-    }
-
-    /// Picks the next session for the sweep, or reports that it is over.
-    fn open_sweep_session(
-        conn: &mut DbConnection,
-        sweep: &mut TimelineCompactionSweep,
-    ) -> VibexResult<TimelineCompactionPass> {
-        loop {
-            while let Some(session_id) = sweep.pending.pop_front() {
-                if sweep.settled.contains(&session_id) {
-                    continue;
-                }
-                sweep.current = Some(TimelineCompactionCursor {
-                    session_id,
-                    from: 0,
-                    removed: 0,
-                });
-                return Ok(TimelineCompactionPass {
-                    sessions: 0,
-                    removed: 0,
-                    more: true,
-                });
-            }
-            // A selector pass is a full scan of the timeline table, so it is
-            // asked for a batch and the answers are kept.
-            sweep.pending = TimelineRepository::sessions_with_uncompacted_timelines(
-                conn,
-                TIMELINE_COMPACTION_SESSION_BATCH,
-            )?
-            .into();
-            // The selector keeps reporting a settled session, because its
-            // question is coarser than the fold's. When a whole batch is
-            // settled there is nothing left this sweep is willing to take, and
-            // asking again would only return the same answer.
-            if sweep
-                .pending
-                .iter()
-                .all(|session_id| sweep.settled.contains(session_id))
-            {
-                return Ok(TimelineCompactionPass::settled());
-            }
-        }
     }
 
     /// Runs `f` against the shared streamed-append write connection.

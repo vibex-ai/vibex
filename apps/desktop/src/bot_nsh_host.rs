@@ -246,6 +246,7 @@ pub(super) struct BotNshHostState {
     pub text_system_font_count: usize,
     pub last_snapshot: Option<BotSpaceSnapshot>,
     pub revision: u64,
+    pub last_synced_frame_id: u64,
     pub paused: bool,
 }
 
@@ -274,6 +275,16 @@ impl VibexWorkbench {
     /// and `main_view`) against the latest workbench state, typography, scale,
     /// locale, and theme mode.
     fn ensure_bot_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let frame_id = self.bot_shell.nsh_render_frame_id;
+        if frame_id != 0
+            && self
+                .bot_shell
+                .nsh_host
+                .as_ref()
+                .is_some_and(|host| !host.paused && host.last_synced_frame_id == frame_id)
+        {
+            return;
+        }
         self.maybe_drain_bot_composer_queue(cx);
         if self.bot_shell.live_platform_capabilities.is_none()
             && !self.bot_shell.live_capabilities_probing
@@ -440,10 +451,12 @@ impl VibexWorkbench {
                 text_system_font_count,
                 last_snapshot: Some(snapshot),
                 revision: 1,
+                last_synced_frame_id: frame_id,
                 paused: false,
             });
         } else if let Some(host) = self.bot_shell.nsh_host.as_mut() {
             host.paused = false;
+            host.last_synced_frame_id = frame_id;
             host.bridge.set_animations_paused(animations_paused);
             host.bridge.set_reduced_motion(reduced_motion);
             if host.last_dark != is_dark {

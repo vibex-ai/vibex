@@ -223,13 +223,73 @@ impl VibexUseCancellationRepository {
     /// Maintenance retries manual and deadline cancellations after restarts.
     /// Terminal task rows can still own an unfinished cascade execution.
     pub fn pending_tasks(conn: &Connection) -> VibexResult<Vec<AgentDelegation>> {
+        Self::pending_tasks_due(conn, unix_timestamp_ms(), 0)
+    }
+
+    /// Like [`Self::pending_tasks`], but applies a retry backoff
+    /// (`ambiguous_retry_interval_ms`) to cancelling tasks that have no live
+    /// `queued`/`running` executions and no pending child permission or
+    /// elicitation prompts left, and are only blocked from settling by
+    /// already-settled `ambiguous` execution(s). This prevents the 1-second
+    /// maintenance loop from spinning SQLite writes and timeline scans on
+    /// irreducibly ambiguous historical cancellations while keeping live and
+    /// confirmable cancellations immediate.
+    pub fn pending_tasks_due(
+        conn: &Connection,
+        now_ms: i64,
+        ambiguous_retry_interval_ms: i64,
+    ) -> VibexResult<Vec<AgentDelegation>> {
+        let retry_cutoff_ms = now_ms.saturating_sub(ambiguous_retry_interval_ms.max(0));
         let mut statement = conn
             .prepare(
                 "SELECT d.delegation_id FROM agent_delegations d
-             WHERE d.task_phase = 'cancelling' OR EXISTS (
-                SELECT 1 FROM vibex_use_cancellation_executions c
-                JOIN vibex_use_executions e ON e.execution_id = c.execution_id
-                WHERE c.task_id = d.delegation_id AND e.outcome IN ('queued', 'running'))
+             WHERE (
+                d.task_phase = 'cancelling' OR EXISTS (
+                    SELECT 1 FROM vibex_use_cancellation_executions c
+                    JOIN vibex_use_executions e ON e.execution_id = c.execution_id
+                    WHERE c.task_id = d.delegation_id AND e.outcome IN ('queued', 'running')
+                )
+             )
+             AND NOT (
+                ?1 > 0
+                AND d.cancellation_last_attempt_at_ms IS NOT NULL
+                AND d.cancellation_last_attempt_at_ms > ?2
+                AND NOT EXISTS (
+                    SELECT 1 FROM vibex_use_executions e
+                    WHERE e.outcome IN ('queued', 'running')
+                      AND (
+                          e.task_id = d.delegation_id
+                          OR e.execution_id IN (
+                              SELECT c.execution_id FROM vibex_use_cancellation_executions c
+                              WHERE c.task_id = d.delegation_id
+                          )
+                      )
+                )
+                AND EXISTS (
+                    SELECT 1 FROM vibex_use_executions e
+                    WHERE e.outcome = 'ambiguous'
+                      AND (
+                          e.task_id = d.delegation_id
+                          OR e.execution_id IN (
+                              SELECT c.execution_id FROM vibex_use_cancellation_executions c
+                              WHERE c.task_id = d.delegation_id
+                          )
+                      )
+                )
+                AND (
+                    d.child_session_id IS NULL
+                    OR (
+                        NOT EXISTS (
+                            SELECT 1 FROM permission_requests p
+                            WHERE p.session_id = d.child_session_id AND p.status = 'pending'
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM elicitation_requests el
+                            WHERE el.session_id = d.child_session_id AND el.status = 'pending'
+                        )
+                    )
+                )
+             )
              ORDER BY COALESCE(d.cancellation_last_attempt_at_ms, 0), d.updated_at_ms, d.delegation_id LIMIT 64",
             )
             .map_err(storage_err(
@@ -237,7 +297,10 @@ impl VibexUseCancellationRepository {
                 "failed to read pending cancellations",
             ))?;
         let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map(
+                params![ambiguous_retry_interval_ms, retry_cutoff_ms],
+                |row| row.get::<_, String>(0),
+            )
             .map_err(storage_err(
                 "vibex_use_cancellation_read_failed",
                 "failed to read pending cancellations",
@@ -253,7 +316,7 @@ impl VibexUseCancellationRepository {
         for id in &ids {
             conn.execute(
                 "UPDATE agent_delegations SET cancellation_last_attempt_at_ms = ?2 WHERE delegation_id = ?1",
-                params![id, unix_timestamp_ms()],
+                params![id, now_ms],
             ).map_err(storage_err("vibex_use_cancellation_write_failed", "failed to record cancellation attempt"))?;
         }
         ids.into_iter()

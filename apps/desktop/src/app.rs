@@ -40942,9 +40942,11 @@ impl VibexWorkbench {
         // that carried the archive, so remote clients are told from the same
         // event rather than from this teardown.
         if !session_belongs_on_sidebar(&session) {
-            self.forget_session_row(session.id.as_str());
-            self.reconcile_sidebar_state();
-            self.queue_ui_state();
+            if self.has_tracked_session_row(session.id.as_str()) {
+                self.forget_session_row(session.id.as_str());
+                self.reconcile_sidebar_state();
+                self.queue_ui_state();
+            }
             return;
         }
         let session = self.retain_known_terminal_link(session);
@@ -53485,7 +53487,7 @@ impl VibexWorkbench {
                         .session_active_controls
                         .remove(session.id.as_str())
                         .is_some();
-                    let row_dropped = !hidden;
+                    let row_dropped = !hidden && self.has_tracked_session_row(session.id.as_str());
                     if row_dropped {
                         self.forget_session_row(session.id.as_str());
                         self.reconcile_sidebar_state();
@@ -70543,6 +70545,50 @@ impl VibexWorkbench {
     /// home. It deliberately does not touch the mutation bookkeeping — an
     /// archive and a deletion hide their row through different sets — nor the
     /// sidebar reconciliation, which the caller runs once for the whole batch.
+    fn has_tracked_session_row(&self, session_id: &str) -> bool {
+        self.selected_session_id
+            .as_ref()
+            .is_some_and(|selected| selected.as_str() == session_id)
+            || self
+                .sessions
+                .iter()
+                .any(|session| session.id.as_str() == session_id)
+            || self.delegated_sessions.contains_key(session_id)
+            || self.delegated_tree.contains_key(session_id)
+            || self.delegated_pages.iter().any(|(parent, page)| {
+                parent.as_deref() == Some(session_id)
+                    || page.session_ids.iter().any(|id| id == session_id)
+            })
+            || self.session_views.contains_key(session_id)
+            || self.composer_drafts.get(session_id).is_some()
+            || self
+                .composer_queue
+                .iter()
+                .any(|message| message.session_id.as_str() == session_id)
+            || self.pending_new_session_titles.contains_key(session_id)
+            || self.pending_agent_turn_session_ids.contains(session_id)
+            || self
+                .unread_agent_completion_session_ids
+                .contains(session_id)
+            || self.pending_user_request_ids.contains_key(session_id)
+            || self
+                .ui_state
+                .session
+                .dismissed_permission_alerts
+                .contains_key(session_id)
+            || self.session_search_index.contains_key(session_id)
+            || self
+                .sidebar_state
+                .row_order
+                .iter()
+                .any(|id| id == session_id)
+            || self
+                .sidebar_state
+                .pinned_ids
+                .iter()
+                .any(|id| id == session_id)
+    }
+
     fn forget_session_row(&mut self, session_id: &str) {
         let session_ids = BTreeSet::from([session_id.to_string()]);
         let removing_selected_session = self
@@ -137648,6 +137694,8 @@ fn startup_loading_overlay(show_loading_indicator: bool, cx: &App) -> AnyElement
 
 impl Render for VibexWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.bot_shell.nsh_render_frame_id =
+            self.bot_shell.nsh_render_frame_id.wrapping_add(1).max(1);
         // Manual hover fades tick exactly once per frame here; every view that
         // still has a blend mid-flight is asked for its next frame directly, so
         // a fade inside a cached subtree advances without rebuilding the window.

@@ -1494,3 +1494,75 @@ fn activity_slides_task_deadlines_forward_for_active_work_and_ancestors_only() {
         extended_child
     );
 }
+
+#[test]
+fn pending_tasks_due_backs_off_ambiguous_only_tasks_without_delaying_live_work() {
+    let fixture = Fixture::new();
+    fixture.policy(64, 64);
+    let root = fixture.session("Backoff root", "codex");
+    let ambiguous_worker = fixture.session("Ambiguous worker", "codex");
+    let live_worker = fixture.session("Live worker", "codex");
+    fixture.own(&root, &ambiguous_worker);
+    fixture.own(&root, &live_worker);
+
+    let ambiguous_task = fixture.task(&root, &ambiguous_worker, "ambiguous-task");
+    let live_task = fixture.task(&root, &live_worker, "live-task");
+    fixture.reserve(&ambiguous_task).unwrap();
+    fixture.reserve(&live_task).unwrap();
+
+    let ambiguous_round = running_cancellation_round(
+        &fixture,
+        &root,
+        &ambiguous_worker,
+        Some(&ambiguous_task),
+        "ambiguous-round",
+    );
+    let _live_round = running_cancellation_round(
+        &fixture,
+        &root,
+        &live_worker,
+        Some(&live_task),
+        "live-round",
+    );
+
+    let mut conn = fixture.open();
+    request_delegation_tree_cancellation(&mut conn, &ambiguous_task.id, true).unwrap();
+    request_delegation_tree_cancellation(&mut conn, &live_task.id, true).unwrap();
+    let settled =
+        settle_cancellation_round(&mut conn, &ambiguous_round, ExecutionOutcome::Ambiguous);
+    assert_eq!(settled.outcome, ExecutionOutcome::Ambiguous);
+
+    let t0 = 1_700_000_000_000_i64;
+    let backoff_ms = 60_000_i64;
+
+    // First pass picks both because neither has been attempted yet.
+    let first: std::collections::BTreeSet<_> =
+        VibexUseCancellationRepository::pending_tasks_due(&conn, t0, backoff_ms)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+    assert!(first.contains(&ambiguous_task.id));
+    assert!(first.contains(&live_task.id));
+
+    // Within the backoff window, the ambiguous-only task is skipped while the
+    // live running task remains immediately eligible.
+    let within_window: std::collections::BTreeSet<_> =
+        VibexUseCancellationRepository::pending_tasks_due(&conn, t0 + 1_000, backoff_ms)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+    assert!(!within_window.contains(&ambiguous_task.id));
+    assert!(within_window.contains(&live_task.id));
+
+    // Once the backoff window elapses, the ambiguous task is eligible again.
+    let after_window: std::collections::BTreeSet<_> =
+        VibexUseCancellationRepository::pending_tasks_due(&conn, t0 + backoff_ms, backoff_ms)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+    assert!(after_window.contains(&ambiguous_task.id));
+    assert!(after_window.contains(&live_task.id));
+}

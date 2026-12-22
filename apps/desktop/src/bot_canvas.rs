@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
@@ -43,9 +44,66 @@ const MAX_BOT_LIVE_CANVASES: usize = 4;
 const BOT_CANVAS_MIN_HEIGHT_PX: f32 = 240.0;
 const BOT_CANVAS_MAX_HEIGHT_PX: f32 = 960.0;
 const BOT_CANVAS_DEFAULT_HEIGHT_PX: f32 = 460.0;
-const BOT_CANVAS_RESIZE_DEADBAND_PX: f32 = 6.0;
+const BOT_CANVAS_RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
+const BOT_CANVAS_RESIZE_DEADBAND_PX: f32 = 12.0;
+const BOT_CANVAS_RUNAWAY_GROW_WINDOW: Duration = Duration::from_secs(3);
 const BOT_CANVAS_SIDE_MIN_WIDTH_PX: f32 = 340.0;
 const BOT_CANVAS_SIDE_DEFAULT_WIDTH_PX: f32 = 520.0;
+
+/// Stabilizes host-side `vibex:resize` updates for an embedded Bot Agent Canvas
+/// so viewport-coupled layouts (`min-height: 100vh` + padding) cannot oscillate
+/// height in a feedback loop.
+#[derive(Debug, Default)]
+struct BotCanvasResizeGuard {
+    applied_height_px: Option<f32>,
+    last_grow_at: Option<Instant>,
+    grow_streak: u8,
+    locked: bool,
+}
+
+impl BotCanvasResizeGuard {
+    fn reset(&mut self) {
+        self.applied_height_px = None;
+        self.last_grow_at = None;
+        self.grow_streak = 0;
+        self.locked = false;
+    }
+
+    fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    fn evaluate(&mut self, target_height: f32, now: Instant) -> Option<f32> {
+        if self.locked {
+            return None;
+        }
+        if let Some(prev) = self.applied_height_px {
+            if (prev - target_height).abs() < BOT_CANVAS_RESIZE_DEADBAND_PX {
+                return None;
+            }
+            if target_height > prev {
+                let rapid_repeat = self.last_grow_at.is_some_and(|prev_at| {
+                    now.saturating_duration_since(prev_at) <= BOT_CANVAS_RUNAWAY_GROW_WINDOW
+                });
+                if rapid_repeat {
+                    self.grow_streak = self.grow_streak.saturating_add(1);
+                    if self.grow_streak >= 2 {
+                        self.locked = true;
+                        return None;
+                    }
+                } else {
+                    self.grow_streak = 1;
+                }
+                self.last_grow_at = Some(now);
+            } else {
+                self.grow_streak = 0;
+                self.last_grow_at = None;
+            }
+        }
+        self.applied_height_px = Some(target_height);
+        Some(target_height)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct BotCanvasMeta {
@@ -67,6 +125,8 @@ pub(super) struct BotLiveCanvasSlot {
     pub meta: BotCanvasMeta,
     pub measured_height_px: Option<f32>,
     pub last_used_seq: u64,
+    resize_guard: BotCanvasResizeGuard,
+    resize_debounce_task: Option<Task<()>>,
     _observer: Subscription,
 }
 
@@ -82,15 +142,21 @@ pub(super) struct BotCanvasNativeRegistry {
     surfaces: HashMap<String, Entity<BrowserSurface>>,
     side_panel_surface_id: Option<String>,
     next_listener_id: u64,
-    listeners: HashMap<u64, ComponentContext>,
+    listeners: HashMap<u64, (ComponentContext, Option<String>)>,
 }
 
 impl BotCanvasNativeRegistry {
     fn register_listener(&mut self, ctx: ComponentContext) -> u64 {
         self.next_listener_id = self.next_listener_id.saturating_add(1);
         let id = self.next_listener_id;
-        self.listeners.insert(id, ctx);
+        self.listeners.insert(id, (ctx, None));
         id
+    }
+
+    fn set_listener_surface(&mut self, id: u64, surface_id: Option<String>) {
+        if let Some((_, bound)) = self.listeners.get_mut(&id) {
+            *bound = surface_id;
+        }
     }
 
     fn unregister_listener(&mut self, id: u64) {
@@ -98,8 +164,19 @@ impl BotCanvasNativeRegistry {
     }
 
     fn redraw_all(&self) {
-        for ctx in self.listeners.values() {
+        for (ctx, _) in self.listeners.values() {
             ctx.redraw();
+        }
+    }
+
+    fn redraw_surface(&self, surface_id: &str) {
+        if self.side_panel_surface_id.as_deref() == Some(surface_id) {
+            return;
+        }
+        for (ctx, bound) in self.listeners.values() {
+            if bound.as_deref() == Some(surface_id) {
+                ctx.redraw();
+            }
         }
     }
 }
@@ -164,7 +241,14 @@ impl NativeComponent for BotHtmlCanvasNativeComponent {
         _cx: &mut App,
     ) {
         if name == "surface_id" {
-            self.surface_id = value.and_then(|v| v.as_str()).map(str::to_string);
+            let next = value.and_then(|v| v.as_str()).map(str::to_string);
+            if self.surface_id == next {
+                return;
+            }
+            self.surface_id = next.clone();
+            if let Ok(mut reg) = self.registry.lock() {
+                reg.set_listener_surface(self.listener_id, next);
+            }
             self.cx.redraw();
         }
     }
@@ -183,6 +267,8 @@ pub(super) struct BotCanvasManager {
     pub side_panel: Option<BotCanvasSidePanelState>,
     pub side_panel_width_px: f32,
     seq: u64,
+    cached_local_transport: Option<Arc<LocalBrowserTransport>>,
+    cached_remote_transport: Option<Arc<LocalBrowserTransport>>,
     event_bridge_transport: Option<Arc<LocalBrowserTransport>>,
     event_bridge_task: Option<Task<()>>,
 }
@@ -199,6 +285,8 @@ impl Default for BotCanvasManager {
             side_panel: None,
             side_panel_width_px: BOT_CANVAS_SIDE_DEFAULT_WIDTH_PX,
             seq: 0,
+            cached_local_transport: None,
+            cached_remote_transport: None,
             event_bridge_transport: None,
             event_bridge_task: None,
         }
@@ -299,19 +387,36 @@ impl BotCanvasManager {
             .is_some_and(|panel| panel.fullscreen)
     }
 
-    pub(super) fn redraw_native_canvases(&self) {
+    pub(super) fn reset_transport_cache(&mut self) {
+        self.cached_local_transport = None;
+        self.cached_remote_transport = None;
+        self.event_bridge_transport = None;
+        self.event_bridge_task = None;
+    }
+
+    pub(super) fn redraw_native_canvas(&self, surface_id: &str) {
         if let Ok(reg) = self.native_registry.lock() {
-            reg.redraw_all();
+            reg.redraw_surface(surface_id);
         }
     }
 
     fn sync_native_registry(&self) {
         if let Ok(mut reg) = self.native_registry.lock() {
+            let next_side_panel = self.side_panel.as_ref().map(|p| p.surface_id.clone());
+            let surfaces_changed = reg.surfaces.len() != self.slots.len()
+                || self
+                    .slots
+                    .iter()
+                    .any(|(sid, slot)| reg.surfaces.get(sid) != Some(&slot.surface));
+            let side_changed = reg.side_panel_surface_id != next_side_panel;
+            if !surfaces_changed && !side_changed {
+                return;
+            }
             reg.surfaces.clear();
             for (sid, slot) in &self.slots {
                 reg.surfaces.insert(sid.clone(), slot.surface.clone());
             }
-            reg.side_panel_surface_id = self.side_panel.as_ref().map(|p| p.surface_id.clone());
+            reg.side_panel_surface_id = next_side_panel;
             reg.redraw_all();
         }
     }
@@ -352,10 +457,23 @@ impl VibexWorkbench {
         if self.remote_client.is_none()
             && let Some(runtime) = self.runtime.as_ref()
         {
-            return Some(Arc::new(LocalBrowserTransport::new(
+            if let Some(cached) = self.bot_shell.canvas_manager.cached_local_transport.clone() {
+                return Some(cached);
+            }
+            let transport = Arc::new(LocalBrowserTransport::new(
                 runtime.browser().service().clone(),
                 tokio_handle,
-            )));
+            ));
+            self.bot_shell.canvas_manager.cached_local_transport = Some(Arc::clone(&transport));
+            return Some(transport);
+        }
+        if let Some(cached) = self
+            .bot_shell
+            .canvas_manager
+            .cached_remote_transport
+            .clone()
+        {
+            return Some(cached);
         }
         let service = if let Some(service) = self.remote_ui_browser_service.clone() {
             service
@@ -374,7 +492,9 @@ impl VibexWorkbench {
             self.remote_ui_browser_service = Some(service.clone());
             service
         };
-        Some(Arc::new(LocalBrowserTransport::new(service, tokio_handle)))
+        let transport = Arc::new(LocalBrowserTransport::new(service, tokio_handle));
+        self.bot_shell.canvas_manager.cached_remote_transport = Some(Arc::clone(&transport));
+        Some(transport)
     }
 
     pub(super) fn can_host_bot_inline_canvas(&self, cx: &App) -> bool {
@@ -465,14 +585,36 @@ impl VibexWorkbench {
                 slot.surface.update(cx, |surface, _| {
                     surface.set_reported_content_height(Some(bounded_raw));
                 });
+                if slot.resize_guard.is_locked() {
+                    return;
+                }
                 let changed = slot.measured_height_px.is_none_or(|prev| {
                     (prev - target_height).abs() >= BOT_CANVAS_RESIZE_DEADBAND_PX
                 });
-                if changed {
-                    slot.measured_height_px = Some(target_height);
-                    self.bot_shell.canvas_manager.sync_native_registry();
-                    cx.notify();
+                if !changed {
+                    return;
                 }
+                let resize_sid = surface_id.clone();
+                let debounce_task = cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(BOT_CANVAS_RESIZE_DEBOUNCE)
+                        .await;
+                    let _ = this.update(cx, |wb, cx| {
+                        let Some(slot) = wb.bot_shell.canvas_manager.slots.get_mut(&resize_sid)
+                        else {
+                            return;
+                        };
+                        slot.resize_debounce_task = None;
+                        if let Some(applied) =
+                            slot.resize_guard.evaluate(target_height, Instant::now())
+                        {
+                            slot.measured_height_px = Some(applied);
+                            wb.bot_shell.canvas_manager.sync_native_registry();
+                            cx.notify();
+                        }
+                    });
+                });
+                slot.resize_debounce_task = Some(debounce_task);
             }
             "vibex:mcp_request" => {
                 let Some(backend) = self.backend.clone() else {
@@ -870,6 +1012,8 @@ impl VibexWorkbench {
                 }
             });
             if needs_reload {
+                slot.resize_guard.reset();
+                slot.resize_debounce_task = None;
                 cx.spawn(async move |this, cx| {
                     let _ = reload_transport.reload(&reload_tab_id, true).await;
                     let _ = this.update(cx, |wb, cx| {
@@ -960,8 +1104,11 @@ impl VibexWorkbench {
                             surface.refresh_tab(cx);
                         });
 
-                        let observer = cx.observe(&browser_entity, |this, _, _| {
-                            this.bot_shell.canvas_manager.redraw_native_canvases();
+                        let observed_sid = surface_id.clone();
+                        let observer = cx.observe(&browser_entity, move |this, _, _| {
+                            this.bot_shell
+                                .canvas_manager
+                                .redraw_native_canvas(&observed_sid);
                         });
 
                         this.bot_shell.canvas_manager.seq =
@@ -980,6 +1127,8 @@ impl VibexWorkbench {
                                 meta,
                                 measured_height_px: None,
                                 last_used_seq: seq,
+                                resize_guard: BotCanvasResizeGuard::default(),
+                                resize_debounce_task: None,
                                 _observer: observer,
                             },
                         );
@@ -1494,5 +1643,36 @@ impl VibexWorkbench {
         }
 
         Some(container.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_canvas_resize_guard_locks_on_runaway_growth_and_resets_on_reload() {
+        let mut guard = BotCanvasResizeGuard::default();
+        let t0 = Instant::now();
+
+        assert_eq!(guard.evaluate(420.0, t0), Some(420.0));
+        // Within deadband -> ignored.
+        assert_eq!(guard.evaluate(426.0, t0 + Duration::from_millis(100)), None);
+        // First genuine grow accepted.
+        assert_eq!(
+            guard.evaluate(520.0, t0 + Duration::from_millis(200)),
+            Some(520.0)
+        );
+        // Second rapid consecutive grow locks automatic resizing.
+        assert_eq!(guard.evaluate(640.0, t0 + Duration::from_millis(400)), None);
+        assert!(guard.is_locked());
+        assert_eq!(guard.evaluate(760.0, t0 + Duration::from_millis(600)), None);
+
+        guard.reset();
+        assert!(!guard.is_locked());
+        assert_eq!(
+            guard.evaluate(480.0, t0 + Duration::from_millis(800)),
+            Some(480.0)
+        );
     }
 }

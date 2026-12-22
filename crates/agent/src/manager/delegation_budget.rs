@@ -2,6 +2,9 @@ use super::*;
 
 const DEADLINE_CANCELLATION_CONCURRENCY: usize = 4;
 const DEADLINE_CANCELLATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Backoff for retrying cancelling tasks whose executions are all already
+/// settled as `ambiguous` with no pending child approval prompts remaining.
+const AMBIGUOUS_CANCELLATION_RETRY_INTERVAL_MS: i64 = 60_000;
 
 impl AgentManager {
     pub fn observability(&self) -> Arc<RuntimeObservability> {
@@ -32,13 +35,20 @@ impl AgentManager {
                     }
                 }
             }
-            for task in vibex_db::VibexUseCancellationRepository::pending_tasks(&conn)? {
+            for task in vibex_db::VibexUseCancellationRepository::pending_tasks_due(
+                &conn,
+                now_ms,
+                AMBIGUOUS_CANCELLATION_RETRY_INTERVAL_MS,
+            )? {
                 if seen.insert(task.id.clone()) {
                     tasks.push(task);
                 }
             }
             tasks
         };
+        if tasks.is_empty() {
+            return Ok(0);
+        }
         self.execution_progress.notify_waiters();
         let count = tasks.len();
         let mut pending = tasks.into_iter();
