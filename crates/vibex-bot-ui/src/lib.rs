@@ -479,7 +479,16 @@ pub fn BotMainRoot() -> impl IntoElement {
                         .route
                         .set(BotInspectorRoute::ItemDetail(item_id));
                 }
+                RevealInspectorTarget::Settings(page) => {
+                    inspector_signals
+                        .route_preserved_for_bot
+                        .set(Some(req.bot_id.clone()));
+                    inspector_signals
+                        .route
+                        .set(BotInspectorRoute::SettingsSubpage(page));
+                }
             }
+            inspector_signals.trigger_reveal_highlight();
             inspector_open.set(true);
         }
     });

@@ -307,10 +307,30 @@ pub(crate) fn render_bot_item_detail_view(
         ));
     }
 
+    let reveal_hl = sig.reveal_highlight_active.get();
+    let mut title_block = view()
+        .w_full()
+        .gap(px(5.0))
+        .rounded(px(9.0))
+        .transition_colors()
+        .duration(240.0)
+        .border_1()
+        .border_color(if reveal_hl {
+            with_alpha(pal.accent, 0.38)
+        } else {
+            Hsla::transparent_black()
+        })
+        .bg(if reveal_hl {
+            with_alpha(pal.accent, if theme.dark { 0.14 } else { 0.09 })
+        } else {
+            Hsla::transparent_black()
+        });
+    if reveal_hl {
+        title_block = title_block.px(px(8.0)).py(px(6.0));
+    }
+
     body = body.child(
-        view()
-            .w_full()
-            .gap(px(5.0))
+        title_block
             .child(
                 text(item.title.clone())
                     .text_size(px(14.0))

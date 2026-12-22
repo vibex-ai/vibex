@@ -8226,11 +8226,26 @@ pub fn render_direct_chat_stage(
                                     ),
                             );
                         }
+                        let b_title = bridge.clone();
+                        let bid_title = memo.bot_id.clone();
+                        let iid_title = item_id.clone();
                         title_row_left = title_row_left.child(
                             button()
                                 .on_press(move || {
-                                    inspector_tab.set(0);
-                                    inspector_open.set(true);
+                                    if let Some(iid) = &iid_title {
+                                        b_title.reveal_inspector(
+                                            crate::bridge::RevealInspectorRequest {
+                                                bot_id: bid_title.clone(),
+                                                target: crate::bridge::RevealInspectorTarget::Item(
+                                                    iid.clone(),
+                                                ),
+                                            },
+                                        );
+                                        inspector_open.set(true);
+                                    } else {
+                                        inspector_tab.set(0);
+                                        inspector_open.set(true);
+                                    }
                                 })
                                 .flex_1()
                                 .min_w(px(0.0))
@@ -8566,6 +8581,9 @@ pub fn render_direct_chat_stage(
                             let b_hide = bridge.clone();
                             let bid_hide = memo.bot_id.clone();
                             let iid_hide = iid.clone();
+                            let b_view = bridge.clone();
+                            let bid_view = memo.bot_id.clone();
+                            let iid_view = iid.clone();
                             item_box = item_box.child(
                                 view()
                                     .w_full()
@@ -8584,7 +8602,15 @@ pub fn render_direct_chat_stage(
                                         None,
                                         move || {
                                             expanded_needs_you_more.set(None);
-                                            inspector_tab.set(0);
+                                            b_view.reveal_inspector(
+                                                crate::bridge::RevealInspectorRequest {
+                                                    bot_id: bid_view.clone(),
+                                                    target:
+                                                        crate::bridge::RevealInspectorTarget::Item(
+                                                            iid_view.clone(),
+                                                        ),
+                                                },
+                                            );
                                             inspector_open.set(true);
                                         },
                                     ))

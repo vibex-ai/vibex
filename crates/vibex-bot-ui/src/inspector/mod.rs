@@ -11,7 +11,7 @@ mod room;
 mod settings;
 mod workspace_tab;
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use nsh_core::prelude::*;
 use vibex_core::{
@@ -60,6 +60,8 @@ pub enum BotSettingsPage {
 pub struct BotInspectorSignals {
     pub route: Signal<BotInspectorRoute>,
     pub route_preserved_for_bot: Signal<Option<BotId>>,
+    pub reveal_highlight_active: Signal<bool>,
+    pub reveal_highlight_seq: Signal<u64>,
     pub tab: Signal<usize>,
     pub compact_header: Signal<bool>,
     pub work_scroll_y: Signal<f32>,
@@ -150,6 +152,8 @@ impl BotInspectorSignals {
         Self {
             route: signal(BotInspectorRoute::WorkTabs),
             route_preserved_for_bot: signal(None),
+            reveal_highlight_active: signal(false),
+            reveal_highlight_seq: signal(0u64),
             tab: signal(0usize),
             compact_header: signal(false),
             work_scroll_y: signal(0.0f32),
@@ -251,6 +255,22 @@ impl BotInspectorSignals {
         });
     }
 
+    /// Briefly highlights the revealed target in the Right Inspector (~1.2s)
+    /// after a cross-panel deep-link jump from the sidebar Hover Card, Room
+    /// Activity Board, or Chat NeedsYou tray.
+    pub fn trigger_reveal_highlight(&self) {
+        let next_seq = self.reveal_highlight_seq.get_untracked().wrapping_add(1);
+        self.reveal_highlight_seq.set(next_seq);
+        self.reveal_highlight_active.set(true);
+        let active = self.reveal_highlight_active;
+        let seq = self.reveal_highlight_seq;
+        set_timeout(Duration::from_millis(1200), move || {
+            if seq.get_untracked() == next_seq {
+                active.set(false);
+            }
+        });
+    }
+
     /// Resets transient inspector chrome when switching stages or closing.
     pub fn reset_transient_overlays(&self) {
         self.runtime_edit_open.set(false);
@@ -264,6 +284,7 @@ impl BotInspectorSignals {
         self.item_detail_snooze_menu_open.set(false);
         self.room_settings_open.set(false);
         self.room_member_dropdown_open.set(false);
+        self.reveal_highlight_active.set(false);
     }
 
     /// Navigates back to the Work-mode tab view (e.g. when a chat shortcut
@@ -2324,5 +2345,134 @@ mod tests {
             }
             None => panic!("expected RevealInspectorRequest for clicked room NeedsYou item"),
         }
+    }
+
+    #[test]
+    fn room_inspector_settings_drilldown_and_member_dropdown_preserve_federated_controls() {
+        let now_ms = 20 * 86_400 * 1000_i64;
+        let home_a = VibexSessionId::parse("session_ra").unwrap();
+        let mut bot_a = make_bot_status(home_a);
+        bot_a.bot.id = BotId::parse("bot_lead").unwrap();
+        bot_a.bot.name = "LeadBot".to_string();
+
+        let room = BotRoomRecord {
+            id: "room_fed".to_string(),
+            group_id: None,
+            title: "Ops Room".to_string(),
+            member_bot_ids: vec![bot_a.bot.id.clone()],
+            member_refs: vec![
+                vibex_core::QualifiedBotRef {
+                    instance_id: None,
+                    bot_id: bot_a.bot.id.clone(),
+                    cached_name: Some("LeadBot".to_string()),
+                },
+                vibex_core::QualifiedBotRef::remote(
+                    "prod-box".to_string(),
+                    BotId::parse("bot_remote").unwrap(),
+                    Some("Sentinel".to_string()),
+                ),
+            ],
+            lead_bot_id: bot_a.bot.id.clone(),
+            reply_mode: vibex_core::BotRoomReplyMode::MentionsOnly,
+            last_addressed_bot_id: None,
+            created_at_ms: now_ms - 5_000,
+            updated_at_ms: now_ms,
+        };
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(bot_a);
+        snap.rooms.push(room.clone());
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+
+        // 1. Member live status dropdown shows local + remote @instance members
+        let snap_dd = snap.clone();
+        let room_dd = room.clone();
+        let bridge_dd = bridge.clone();
+        let mounted_dd = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            sig.room_synced_id.set(Some(room_dd.id.clone()));
+            sig.room_member_dropdown_open.set(true);
+            Some(
+                view()
+                    .w(px(340.0))
+                    .h(px(720.0))
+                    .child(render_room_inspector(
+                        &snap_dd, &room_dd, theme, bridge_dd, sig,
+                    )),
+            )
+        })
+        .unwrap();
+        let dd_texts = mounted_dd.all_texts();
+        assert!(dd_texts.iter().any(|t| t == "LeadBot"));
+        assert!(dd_texts.iter().any(|t| t == "Sentinel"));
+        assert!(dd_texts.iter().any(|t| t == "@prod-box"));
+        assert!(dd_texts.iter().any(|t| t == "管理成员与路由"));
+
+        // 2. Room Settings drill-down preserves routing, lead Bot, remote members & delete
+        let snap_cfg = snap;
+        let room_cfg = room;
+        let bridge_cfg = bridge;
+        let mounted_cfg = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            sig.room_synced_id.set(Some(room_cfg.id.clone()));
+            sig.room_title.set(room_cfg.title.clone());
+            sig.room_settings_open.set(true);
+            Some(
+                view()
+                    .w(px(340.0))
+                    .h(px(720.0))
+                    .child(render_room_inspector(
+                        &snap_cfg, &room_cfg, theme, bridge_cfg, sig,
+                    )),
+            )
+        })
+        .unwrap();
+        let cfg_texts = mounted_cfg.all_texts();
+        assert!(cfg_texts.iter().any(|t| t == "Ops Room"));
+        assert!(cfg_texts.iter().any(|t| t == "设置"));
+        assert!(cfg_texts.iter().any(|t| t == "消息路由"));
+        assert!(cfg_texts.iter().any(|t| t == "群聊成员"));
+        assert!(cfg_texts.iter().any(|t| t == "@prod-box"));
+        assert!(cfg_texts.iter().any(|t| t == "删除群聊"));
+    }
+
+    #[test]
+    fn reveal_inspector_channel_supports_activity_item_and_settings() {
+        let snap = BotSpaceSnapshot::default();
+        let (bridge, _rx) = BotSpaceBridge::new(snap);
+        let mut reveal_rx = bridge.subscribe_reveal_inspector();
+        let bid = BotId::parse("bot_rev").unwrap();
+        let iid = BotItemId::parse("bot_item_99").unwrap();
+
+        bridge.reveal_inspector(crate::bridge::RevealInspectorRequest {
+            bot_id: bid.clone(),
+            target: crate::bridge::RevealInspectorTarget::Activity,
+        });
+        bridge.reveal_inspector(crate::bridge::RevealInspectorRequest {
+            bot_id: bid.clone(),
+            target: crate::bridge::RevealInspectorTarget::Item(iid.clone()),
+        });
+        bridge.reveal_inspector(crate::bridge::RevealInspectorRequest {
+            bot_id: bid.clone(),
+            target: crate::bridge::RevealInspectorTarget::Settings(BotSettingsPage::Automation),
+        });
+
+        assert_eq!(
+            reveal_rx.try_recv().unwrap().target,
+            crate::bridge::RevealInspectorTarget::Activity
+        );
+        assert_eq!(
+            reveal_rx.try_recv().unwrap().target,
+            crate::bridge::RevealInspectorTarget::Item(iid)
+        );
+        assert_eq!(
+            reveal_rx.try_recv().unwrap().target,
+            crate::bridge::RevealInspectorTarget::Settings(BotSettingsPage::Automation)
+        );
     }
 }
