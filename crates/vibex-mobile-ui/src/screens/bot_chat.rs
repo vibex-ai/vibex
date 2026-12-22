@@ -2878,8 +2878,10 @@ pub(crate) fn bot_user_bubble(
 /// with grouped corners so `[[NEXT]]` bursts read as natural consecutive messages.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bot_agent_bubble(
+    row_id: Memo<String>,
     body: Memo<String>,
     streaming: Memo<bool>,
+    clock: crate::ui::activity::ActivityClock,
     same_as_prev: Memo<bool>,
     same_as_next: Memo<bool>,
     query: Signal<String>,
@@ -2888,6 +2890,7 @@ pub(crate) fn bot_agent_bubble(
     on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
 ) -> impl IntoElement {
     let images = computed(move || crate::screens::session::markdown_images(&body.get()));
+    let paced_body = crate::motion::paced_streaming_body(row_id, body, streaming);
     view()
         .w_full()
         .flex_col()
@@ -2923,13 +2926,22 @@ pub(crate) fn bot_agent_bubble(
                 .gap(px(6.0))
                 .child(
                     crate::screens::session::find::marked_markdown_view_with_tokens(
-                        body,
+                        paced_body,
                         query,
                         active,
                         streaming,
                         known_entities,
                         on_activate_inline_token,
-                        |view| view.selectable(true),
+                        move |view| {
+                            view.selectable(true).streaming_caret(when(
+                                move || {
+                                    streaming.get()
+                                        && !crate::motion::reduce_motion()
+                                        && !paced_body.with(String::is_empty)
+                                },
+                                move || crate::ui::activity::streaming_caret(clock, theme::primary),
+                            ))
+                        },
                     ),
                 )
                 .child(when(

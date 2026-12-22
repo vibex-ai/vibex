@@ -3159,6 +3159,7 @@ fn timeline_view(
             }));
         });
     }
+    let entrance_tracker = crate::motion::LiveRowEntranceTracker::new();
     let row_actions = TranscriptActions {
         find: FindMarking {
             query: find_query,
@@ -3176,6 +3177,7 @@ fn timeline_view(
         tick: seconds_tick,
         reveal: reveal_row.clone(),
         clock: crate::ui::activity::ActivityClock::start(),
+        entrance: entrance_tracker.clone(),
         open_file: {
             let open_files = host.on_open_files.clone();
             let open_file = host.on_open_file.clone();
@@ -3559,28 +3561,48 @@ fn timeline_view(
                                     move || show_older_row.get(),
                                     move || older_history_row(loading_older),
                                 ))
-                                .keys(move || {
-                                    visible.with(|indices| {
-                                        source.with(|entries| {
-                                            let mut keys = Vec::with_capacity(indices.len());
-                                            keys.extend(indices.iter().filter_map(|&index| {
-                                                entries.get(index).map(|entry| {
-                                                    entry
+                                .keys({
+                                    let entrance_tracker = entrance_tracker.clone();
+                                    move || {
+                                        let active_id = active.get_untracked();
+                                        visible.with(|indices| {
+                                            source.with(|entries| {
+                                                let mut keys = Vec::with_capacity(indices.len());
+                                                let mut observed =
+                                                    Vec::with_capacity(indices.len());
+                                                for &index in indices {
+                                                    let Some(entry) = entries.get(index) else {
+                                                        continue;
+                                                    };
+                                                    let key = entry
                                                         .render_key
                                                         .as_deref()
-                                                        .unwrap_or(entry.id.as_str())
-                                                        .to_owned()
-                                                })
-                                            }));
-                                            keys
+                                                        .unwrap_or(entry.id.as_str());
+                                                    observed.push(crate::motion::ObservedRow {
+                                                        key,
+                                                        turn_id: entry.turn_id.as_str(),
+                                                        is_agent: entry.kind == EntryKind::Agent,
+                                                        streaming: entry.streaming,
+                                                        is_generating: entry.kind
+                                                            == EntryKind::Generating,
+                                                    });
+                                                    keys.push(key.to_owned());
+                                                }
+                                                entrance_tracker.observe_snapshot(
+                                                    active_id.as_deref(),
+                                                    &observed,
+                                                );
+                                                keys
+                                            })
                                         })
-                                    })
+                                    }
                                 })
                                 .estimated_item_size(px(72.0))
                                 .element_ref(&list_ref)
                                 .test_id("transcript")
                                 .alignment(ListAlignment::Bottom)
                                 .follow_end(px(120.0))
+                                .follow_end_animated(move || !crate::motion::reduce_motion())
                                 .load_more_at_start_threshold(0.35)
                                 .on_load_more_at_start({
                                     let on_load_older = on_load_older.clone();
@@ -3655,6 +3677,7 @@ fn timeline_view(
                                         px(top_bar_inset_for(bot_chat_active.get()))
                                     }
                                 })
+                                .content_padding_bottom(px(theme::SPACING_SM))
                                 .on_scroll({
                                     let on_load_older = on_load_older.clone();
                                     move |event: &ScrollEvent| {
@@ -3704,25 +3727,34 @@ fn timeline_view(
                             .child(when(
                                 move || away_from_end.get() && !find_open.get(),
                                 move || {
-                                    surface::round_button(
-                                        icon!("chevron-down"),
-                                        copy::text(
-                                            "Jump to latest",
-                                            "跳到最新消息",
-                                            "跳到最新訊息",
-                                        ),
-                                        move || {
-                                            list_ref.scroll_to_end(!crate::motion::reduce_motion());
-                                            away_from_end.set(false);
-                                        },
+                                    crate::motion::bind_fade_rise(
+                                        view()
+                                            .absolute()
+                                            .bottom(px(theme::SPACING_MD))
+                                            .right(px(theme::SPACING_LG))
+                                            .child(
+                                                surface::round_button(
+                                                    icon!("chevron-down"),
+                                                    copy::text(
+                                                        "Jump to latest",
+                                                        "跳到最新消息",
+                                                        "跳到最新訊息",
+                                                    ),
+                                                    move || {
+                                                        list_ref.scroll_to_end(
+                                                            !crate::motion::reduce_motion(),
+                                                        );
+                                                        away_from_end.set(false);
+                                                    },
+                                                )
+                                                .bg(theme::block_surface)
+                                                .border_1()
+                                                .border_color(theme::hairline)
+                                                .shadow_md(),
+                                            ),
+                                        crate::motion::JUMP_BUTTON_REVEAL_MS,
+                                        crate::motion::JUMP_BUTTON_REVEAL_OFFSET_PT,
                                     )
-                                    .absolute()
-                                    .bottom(px(theme::SPACING_MD))
-                                    .right(px(theme::SPACING_LG))
-                                    .bg(theme::block_surface)
-                                    .border_1()
-                                    .border_color(theme::hairline)
-                                    .shadow_md()
                                 },
                             ))
                     })
@@ -4218,6 +4250,8 @@ struct TranscriptActions {
     open_file: Rc<dyn Fn(&str)>,
     /// The clock every working mark in the transcript turns by.
     clock: crate::ui::activity::ActivityClock,
+    /// Tracks which newly arriving live rows qualify for a one-shot entrance.
+    entrance: crate::motion::LiveRowEntranceTracker,
     /// A signal that changes once a second while a turn is running, so the
     /// elapsed label on a working fold is rebuilt while the Agent works
     /// instead of only when some other event redraws the row.
@@ -4283,7 +4317,7 @@ fn edge_fade() -> impl IntoElement {
     // end of the list wherever the page took its stepped tone.
     edge_fade_between(
         false,
-        theme::SPACING_MD,
+        16.0,
         theme::page_adaptive,
         theme::page_clear_adaptive,
     )
@@ -4643,14 +4677,42 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
             )
         }),
     };
-    view()
+    let initial_key = untracked(|| {
+        let row = at.index();
+        visible.with_untracked(|indices| {
+            indices.get(row).and_then(|&index| {
+                entries.with_untracked(|entries| {
+                    entries.get(index).map(|entry| {
+                        entry
+                            .render_key
+                            .as_deref()
+                            .unwrap_or(entry.id.as_str())
+                            .to_owned()
+                    })
+                })
+            })
+        })
+    });
+    let should_enter = initial_key
+        .as_deref()
+        .is_some_and(|key| actions.entrance.take_entrance(key));
+    let row_view = view()
         .w_full()
         .px(px(theme::SPACING_LG))
         // No row-level tint: what a find marks is the word, not the message
         // around it. A whole row painted made the reader hunt for their own
         // query inside a highlighted paragraph, which is the opposite of what
         // a find is for. `entry_element` marks the matched text instead.
-        .child(entry_element(entry, rail, bot_group, actions))
+        .child(entry_element(entry, rail, bot_group, actions));
+    if should_enter {
+        crate::motion::bind_fade_rise(
+            row_view,
+            crate::motion::LIVE_ROW_ENTRANCE_MS,
+            crate::motion::LIVE_ROW_ENTRANCE_OFFSET_PT,
+        )
+    } else {
+        row_view
+    }
 }
 
 fn entry_element(
@@ -4846,6 +4908,7 @@ fn entry_element(
                 let on_activate_inline_token = on_activate_inline_token.clone();
                 move || {
                     agent_prose(
+                        row_id,
                         title,
                         body,
                         streaming,
@@ -4853,6 +4916,7 @@ fn entry_element(
                         prompt,
                         jump,
                         conclusion,
+                        clock,
                         on_fork.clone(),
                         find.query,
                         find_active,
@@ -4868,8 +4932,10 @@ fn entry_element(
                 let on_activate_inline_token = on_activate_inline_token.clone();
                 move || {
                     crate::screens::bot_chat::bot_agent_bubble(
+                        row_id,
                         body,
                         streaming,
+                        clock,
                         bot_group.same_as_prev,
                         bot_group.same_as_next,
                         find.query,
@@ -4886,6 +4952,7 @@ fn entry_element(
                 let toggle = toggle_detail.clone();
                 move || {
                     reasoning_row(
+                        row_id,
                         body,
                         streaming,
                         expanded,
@@ -5308,6 +5375,7 @@ fn work_duration(started_at_ms: i64, ended_at_ms: i64, complete: bool) -> String
 /// reader can do with the answer.
 #[allow(clippy::too_many_arguments)]
 fn agent_prose(
+    row_id: Memo<String>,
     _title: Memo<String>,
     body: Memo<String>,
     streaming: Memo<bool>,
@@ -5315,6 +5383,7 @@ fn agent_prose(
     prompt: Memo<Option<i64>>,
     jump: Signal<Option<i64>>,
     conclusion: Memo<bool>,
+    clock: crate::ui::activity::ActivityClock,
     on_fork: Rc<dyn Fn(i64)>,
     query: Signal<String>,
     active: Memo<bool>,
@@ -5322,6 +5391,7 @@ fn agent_prose(
     on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
 ) -> impl IntoElement {
     let images = computed(move || markdown_images(&body.get()));
+    let paced_body = crate::motion::paced_streaming_body(row_id, body, streaming);
     view()
         .w_full()
         .flex_col()
@@ -5337,13 +5407,22 @@ fn agent_prose(
         // ring there, over a paragraph that is already arriving, only pushed
         // it further. The fold's header says the turn is still working.
         .child(find::marked_markdown_view_with_tokens(
-            body,
+            paced_body,
             query,
             active,
             streaming,
             known_entities,
             on_activate_inline_token,
-            |view| view.selectable(true),
+            move |view| {
+                view.selectable(true).streaming_caret(when(
+                    move || {
+                        streaming.get()
+                            && !crate::motion::reduce_motion()
+                            && !paced_body.with(String::is_empty)
+                    },
+                    move || crate::ui::activity::streaming_caret(clock, theme::primary),
+                ))
+            },
         ))
         .child(when(
             move || images.with(|images| !images.is_empty()),
@@ -5472,6 +5551,7 @@ fn share_message(body: Memo<String>) -> ButtonElement {
 
 #[allow(clippy::too_many_arguments)]
 fn reasoning_row(
+    row_id: Memo<String>,
     body: Memo<String>,
     streaming: Memo<bool>,
     expanded: Memo<bool>,
@@ -5483,6 +5563,7 @@ fn reasoning_row(
     active: Memo<bool>,
 ) -> impl IntoElement {
     let title = computed(move || copy::text("Thought", "思考", "思考").to_owned());
+    let paced_body = crate::motion::paced_streaming_body(row_id, body, streaming);
     // An opened thought hangs off its icon: the desktop draws a hairline from
     // under the brain down beside the body, so the prose reads as that row's
     // rather than as a paragraph that happens to sit below it. The fold's own
@@ -5528,15 +5609,28 @@ fn reasoning_row(
                         },
                     )
                     .child(find::marked_markdown_view(
-                        body,
+                        paced_body,
                         query,
                         active,
                         streaming,
-                        |view| {
+                        move |view| {
                             view.flex_shrink_0()
                                 .selectable(true)
                                 .text_size(px(theme::font_detail()))
                                 .text_color(theme::text_muted)
+                                .streaming_caret(when(
+                                    move || {
+                                        streaming.get()
+                                            && !crate::motion::reduce_motion()
+                                            && !paced_body.with(String::is_empty)
+                                    },
+                                    move || {
+                                        crate::ui::activity::streaming_caret(
+                                            clock,
+                                            theme::text_muted,
+                                        )
+                                    },
+                                ))
                         },
                     ))
             },
