@@ -397,7 +397,7 @@ pub fn activity_ring_frames(tier: GlyphTier) -> &'static [&'static str] {
 /// light travelling around the ring rather than as a glyph being replaced. The
 /// desktop sweeps a lap in its working spinner's 8 × 100ms; this client's 120ms
 /// clock takes the same six steps in 720ms.
-pub const ACTIVITY_RING_TICKS_PER_FRAME: u32 = 1;
+pub const ACTIVITY_RING_TICKS_PER_FRAME: u32 = 2;
 
 /// The idle pulse: a ring that fills and empties. One column each.
 ///
@@ -416,13 +416,13 @@ pub fn idle_pulse_frames(tier: GlyphTier) -> &'static [&'static str] {
 ///
 /// A spinner that changes every frame at 120ms is a flicker; holding each frame
 /// for a few ticks reads as rotation.
-pub const SPINNER_TICKS_PER_FRAME: u32 = 3;
+pub const SPINNER_TICKS_PER_FRAME: u32 = 6;
 
 /// How many ticks each idle-pulse frame is held.
 ///
 /// The idle pulse is deliberately slower than the working spinner: it says
 /// "alive", not "busy".
-pub const IDLE_PULSE_TICKS_PER_FRAME: u32 = 6;
+pub const IDLE_PULSE_TICKS_PER_FRAME: u32 = 12;
 
 /// Pick a frame from a cycle held for `ticks_per_frame`.
 pub fn frame_at<'a>(frames: &'a [&'a str], phase: u32, ticks_per_frame: u32) -> &'a str {

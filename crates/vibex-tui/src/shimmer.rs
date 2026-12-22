@@ -48,24 +48,18 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::theme::{ColorMode, TuiTheme};
 
-/// One lap of the light, in milliseconds: the desktop's own sweep.
+/// One lap of the light, in milliseconds.
 ///
-/// `TIMELINE_SHIMMER_SWEEP` in `apps/desktop` is 1200 ms, and every live label
-/// on every surface laps at that pace. The number is named here rather than
-/// copied into a frame count so that the parity is the thing being checked.
+/// Matches the calm rhythm of desktop's live-label sweep while keeping every
+/// tick in the terminal visually active from frame 1 onward.
 pub const SWEEP_MILLIS: u128 = 1_200;
 
 /// One lap of the light, in frames of this client's animation clock.
 ///
-/// Ten frames is the desktop's 1200 ms at the 120 ms tick the client runs while
-/// a turn is streaming; that tick belongs to the event loop
-/// ([`crate::run::ANIMATION_TICK`]) and this layer does not read it. The slow
-/// tick the client falls back to when nothing else is moving stretches a lap to
-/// two seconds, which is the same trade the landing mark's light makes. The
-/// clock is the client's own rather than a wall clock read at draw time: that
-/// is what keeps a frame a pure function of the phase, so the same phase draws
-/// the same picture twice and a test can say what a frame of a lap looks like.
-pub const SWEEP_FRAMES: u32 = 10;
+/// Twenty frames at the 60 ms tick (`1200 ms`) doubles the spatial resolution
+/// over the old 10-frame / 120 ms clock so the band moves sub-column across
+/// typical status labels instead of jumping over whole characters.
+pub const SWEEP_FRAMES: u32 = 20;
 
 /// The light's half-width, as a fraction of the label's own width.
 ///
@@ -74,13 +68,12 @@ pub const SWEEP_FRAMES: u32 = 10;
 /// a four-character phase word either unlit or entirely white.
 const SPREAD: f32 = 0.42;
 
-/// How far outside the label the light's centre starts and ends, as a fraction
-/// of the label's width.
+/// Extra off-edge pad beyond `half` at lap open/close.
 ///
-/// The desktop's own margin. It is what puts the head of the band clear of the
-/// first column when a lap opens and the tail clear of the last one when it
-/// closes, rather than clipping a band against the edge of the text.
-const REST_PAD: f32 = 0.05;
+/// Zero extra dead frames keeps frame 0 cleanly unlit (`centre == -half`, so
+/// every cell centre `>= 0.5` sits strictly past `half`) while frame 1 softly
+/// touches the leading glyph right away.
+const REST_PAD: f32 = 0.0;
 
 /// Above this much light a cell is drawn in weight instead of in colour.
 pub(crate) const LIT: f32 = 0.45;
@@ -131,8 +124,11 @@ fn light_at(column: f32, width: f32, phase: u32) -> f32 {
     let pad = half + width * REST_PAD;
     let crossed = (phase % SWEEP_FRAMES) as f32 / SWEEP_FRAMES as f32;
     let centre = crossed * (width + 2.0 * pad) - pad;
-    let falloff = (1.0 - (column - centre).abs() / half).clamp(0.0, 1.0);
-    falloff * falloff * (3.0 - 2.0 * falloff)
+    let dist = (column - centre).abs() / half;
+    if dist >= 1.0 {
+        return 0.0;
+    }
+    0.5 * (1.0 + (dist * std::f32::consts::PI).cos())
 }
 
 /// The label with the light crossing it, one span per grapheme.

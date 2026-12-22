@@ -212,6 +212,38 @@ pub fn spinner(size: f32, color: impl Fn() -> Hsla + Copy + 'static) -> View {
     }
 }
 
+/// How bright the inline streaming caret is at normalized cycle `phase`
+/// (`0.0..=1.0`).
+fn caret_brightness(phase: f32) -> f32 {
+    let intensity = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
+    0.26 + 0.70 * intensity
+}
+
+/// A quiet inline breathing dot rendered at the end of a streaming Markdown
+/// reply via `TextView::streaming_caret`.
+///
+/// Shares the transcript's [`ActivityClock`] so it runs on the platform's own
+/// animation clock with zero per-frame Rust wakeups. Under Reduce Motion it
+/// stays static at a restrained opacity.
+pub fn streaming_caret(clock: ActivityClock, color: impl Fn() -> Hsla + Copy + 'static) -> View {
+    const STOPS: usize = 16;
+    let stops: Vec<f32> = (0..=STOPS).map(|step| step as f32 / STOPS as f32).collect();
+    let dot = view()
+        .test_id("streaming-caret")
+        .w(px(6.0))
+        .h(px(6.0))
+        .ml(px(4.0))
+        .mb(px(2.0))
+        .rounded_full()
+        .bg(color);
+    if clock.moving {
+        let levels: Vec<f32> = stops.iter().map(|&stop| caret_brightness(stop)).collect();
+        dot.bind_opacity(&clock.phase.interpolate(&stops, &levels))
+    } else {
+        dot.opacity(0.65)
+    }
+}
+
 /// Three horizontal pulsing dots for Bot chat typing bubbles, driven on the
 /// platform's own animation clock.
 pub fn typing_dots(color: impl Fn() -> Hsla + Copy + 'static) -> View {
@@ -318,5 +350,13 @@ mod tests {
             }
             previous_peak_step = Some(peak_step);
         }
+    }
+
+    #[test]
+    fn streaming_caret_breathes_within_restrained_bounds_and_closes_seamlessly() {
+        assert!((caret_brightness(0.0) - caret_brightness(1.0)).abs() < 1e-5);
+        assert!((caret_brightness(0.0) - 0.96).abs() < 1e-5);
+        assert!((caret_brightness(0.5) - 0.26).abs() < 1e-5);
+        assert!((caret_brightness(0.25) - caret_brightness(0.75)).abs() < 1e-5);
     }
 }

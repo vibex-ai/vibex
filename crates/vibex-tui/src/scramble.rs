@@ -53,9 +53,10 @@ pub enum Slot {
 
 /// Frames one transition takes.
 ///
-/// Six animation ticks settle the text in 720 ms. Runtime and workspace
-/// changes remain readable without holding noise on screen between choices.
-pub const FRAMES: u32 = 6;
+/// Twelve animation ticks at 60 ms settle the text in 720 ms. Runtime and
+/// workspace changes remain readable without holding noise on screen between
+/// choices.
+pub const FRAMES: u32 = 12;
 
 /// The characters a cell wears while it waits its turn.
 ///

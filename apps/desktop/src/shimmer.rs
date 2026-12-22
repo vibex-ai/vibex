@@ -16,10 +16,9 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, App, Bounds, ContentMask, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, LineLayout, ParentElement as _, Pixels, Point,
-    RenderOnce, SharedString, StyleRefinement, Styled, StyledText, TextAlign, Window, WrapBoundary,
-    div, point, px, size,
+    Animation, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement, LayoutId, LineLayout, ParentElement as _, Pixels, Point, RenderOnce, SharedString,
+    StyleRefinement, Styled, StyledText, TextAlign, Window, WrapBoundary, div, point, px,
 };
 use gpui_component::{ActiveTheme as _, Colorize as _, StyledExt as _};
 
@@ -27,13 +26,23 @@ use crate::motion;
 
 /// Frames per second a running label's sweep is sampled at.
 ///
-/// A sweep lasts 1.2s, so 30fps is a 36-sample arc; the eye cannot tell it from
-/// the display-refresh cadence at the sizes these labels draw, while the
-/// workbench repaints half as often.
-const SHIMMER_MAX_FPS: f32 = 30.0;
+/// Every `ShimmerText` renders inside an isolated `.cached()` animated host
+/// (`motion::animated_host_cached`) and paints each glyph in a single pass
+/// without `paint_layer` or 12-layer `ContentMask` overdraw. Sampling at 60fps
+/// on GPUI's shared `synced_animation_epoch` grid keeps character light sweeps
+/// velvety smooth on 60–144Hz displays while spending ~6× fewer GPU glyph draws
+/// per second than the previous 30fps × 13-pass implementation.
+pub(crate) const SHIMMER_MAX_FPS: f32 = 60.0;
 
-const SHIMMER_LAYER_COUNT: usize = 12;
+/// Fraction of one shimmer cycle spent actively sweeping across the label; the
+/// remaining 12% sits quietly at rest so the light always exits completely
+/// before re-entering on the left with zero loop seam.
+const SHIMMER_ACTIVE_FRACTION: f32 = 0.88;
 const DEFAULT_SHIMMER_SPREAD: f32 = 0.3;
+/// Physical half-width bounds (px) for standalone relative shimmer bands so
+/// short words stay proportional while wide file paths keep a crisp focused beam.
+const MIN_RELATIVE_HALF_WIDTH_PX: f32 = 24.0;
+const MAX_RELATIVE_HALF_WIDTH_PX: f32 = 120.0;
 /// Lightness difference below which a highlight would be indistinguishable from the text.
 const MIN_HIGHLIGHT_LIGHTNESS_GAP: f32 = 0.1;
 
@@ -78,6 +87,7 @@ pub struct ShimmerStyle {
     duration: Duration,
     highlight_color: Option<Hsla>,
     spread: ShimmerSpread,
+    sweep_segment: (f32, f32),
     reverse: bool,
     once: bool,
 }
@@ -121,6 +131,20 @@ impl ShimmerStyle {
         self
     }
 
+    /// Restrict this label to a normalized `[start, end]` slice of a shared
+    /// multi-part row sweep (e.g., an activity row's action verb flowing
+    /// seamlessly into its target label on the same synced clock).
+    pub fn sweep_segment(mut self, start: f32, end: f32) -> Self {
+        if start.is_finite() && end.is_finite() {
+            let start = start.clamp(0.0, 1.0);
+            let end = end.clamp(0.0, 1.0);
+            if end > start + 0.01 {
+                self.sweep_segment = (start, end);
+            }
+        }
+        self
+    }
+
     /// Set whether the highlight should move from right to left.
     pub fn reverse(mut self, reverse: bool) -> Self {
         self.reverse = reverse;
@@ -144,6 +168,7 @@ impl Default for ShimmerStyle {
             duration: Duration::from_secs(2),
             highlight_color: None,
             spread: ShimmerSpread::default(),
+            sweep_segment: (0.0, 1.0),
             reverse: false,
             once: false,
         }
@@ -212,6 +237,13 @@ impl ShimmerText {
         self
     }
 
+    /// Restrict this label to a normalized `[start, end]` slice of a shared
+    /// multi-part row sweep so adjacent labels share one unbroken light wave.
+    pub fn sweep_segment(mut self, start: f32, end: f32) -> Self {
+        self.shimmer_style = self.shimmer_style.sweep_segment(start, end);
+        self
+    }
+
     /// Set whether the highlight should move from right to left.
     pub fn reverse(mut self, reverse: bool) -> Self {
         self.shimmer_style = self.shimmer_style.reverse(reverse);
@@ -260,6 +292,7 @@ impl RenderOnce for ShimmerText {
         let text = self.text;
         let highlight_color = self.shimmer_style.highlight_color;
         let spread = self.shimmer_style.spread;
+        let sweep_segment = self.shimmer_style.sweep_segment;
         let background = tokens.colors.background;
         let foreground = tokens.colors.foreground;
         let dark = cx.theme().is_dark();
@@ -271,8 +304,13 @@ impl RenderOnce for ShimmerText {
         // a `.cached()` view lays out without measuring children, a zero-paint
         // `ShimmerLayoutSizer` keeps the exact intrinsic text size, wrapping,
         // and truncation in flow while the cached host paints over `inset_0()`.
+        // Key the cached host by `id` alone (not `text`) so live label updates
+        // reuse the same entity instead of recreating it and hitching mid-sweep.
         let sizer_text = text.clone();
-        let key = ElementId::NamedChild(std::sync::Arc::new(id.clone()), text.clone());
+        let key = ElementId::NamedChild(
+            std::sync::Arc::new(id.clone()),
+            SharedString::from("shimmer-host"),
+        );
         let overlay = motion::animated_host_cached(
             window,
             cx,
@@ -291,7 +329,9 @@ impl RenderOnce for ShimmerText {
                         foreground,
                         dark,
                         spread,
-                        phase: if reverse { 1. - phase } else { phase },
+                        sweep_segment,
+                        reverse,
+                        phase,
                     }
                     .into_any_element()
                 },
@@ -359,11 +399,14 @@ impl Element for ShimmerLayoutSizer {
     }
 }
 
-/// Paint an animated highlight over glyphs already laid out by `StyledText`.
+/// Paint glyphs laid out by `StyledText` in a single pass with a smooth
+/// continuous per-glyph Oklab shimmer wave.
 ///
 /// Keeping `StyledText` as the layout owner preserves wrapping, truncation,
-/// inherited typography, and GPUI's glyph cache. Nested content masks produce
-/// a soft continuous band without rebuilding text runs on every frame.
+/// inherited typography, and GPUI's glyph cache. Painting each glyph once at
+/// its exact raised-cosine wave color eliminates the vertical Mach-banding
+/// seams, antialiased fringe thickening, and 12× overdraw of nested content
+/// masks.
 struct ShimmerGlyphs {
     text: StyledText,
     highlight_color: Option<Hsla>,
@@ -371,108 +414,159 @@ struct ShimmerGlyphs {
     foreground: Hsla,
     dark: bool,
     spread: ShimmerSpread,
+    sweep_segment: (f32, f32),
+    reverse: bool,
     phase: f32,
 }
 
 impl ShimmerGlyphs {
-    fn paint_highlight(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let masks = std::array::from_fn::<_, SHIMMER_LAYER_COUNT, _>(|layer| {
-            shimmer_band_bounds(bounds, self.phase, self.spread, layer)
-                .map(|bounds| ContentMask { bounds })
-        });
-
-        if masks.iter().all(Option::is_none) {
-            return;
-        }
-
-        let color = shimmer_highlight_color(
-            window.text_style().color,
+    fn paint_shimmered(
+        &self,
+        bounds: Bounds<Pixels>,
+        travel: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let base_color = window.text_style().color;
+        let peak_color = shimmer_peak_color(
+            base_color,
             self.background,
             self.foreground,
             self.dark,
             self.highlight_color,
         );
         let layout = self.text.layout();
+        let _ = layout.paint_background(window, cx);
+
         let line_height = layout.line_height();
         let text_align = window.text_style().text_align;
+        let content_mask = window.content_mask().bounds;
+        let (seg_start, seg_end) = self.sweep_segment;
+        let seg_span = (seg_end - seg_start).max(0.01);
+        let coordinated = seg_start > 0.0 || seg_end < 1.0;
         let mut line_origin = bounds.origin;
 
-        window.paint_layer(bounds, |window| {
-            for wrapped_line in layout.line_layouts() {
-                let line = &wrapped_line.unwrapped_layout;
-                let baseline_offset = point(
-                    px(0.),
-                    (line_height - line.ascent - line.descent) / 2. + line.ascent,
-                );
-                let mut wraps = wrapped_line.wrap_boundaries.iter().peekable();
-                let mut glyph_origin = point(
-                    shimmer_aligned_origin_x(
-                        line_origin,
-                        bounds.size.width,
-                        px(0.),
-                        text_align,
-                        line,
-                        wraps.peek().copied(),
-                    ),
-                    line_origin.y,
-                );
-                let mut previous_glyph_position = Point::default();
+        for wrapped_line in layout.line_layouts() {
+            let line = &wrapped_line.unwrapped_layout;
+            let baseline_offset = point(
+                px(0.),
+                (line_height - line.ascent - line.descent) / 2. + line.ascent,
+            );
+            let mut wraps = wrapped_line.wrap_boundaries.iter().peekable();
+            let mut sub_line_start_pos_x = px(0.);
+            let mut sub_line_end_pos_x = wraps
+                .peek()
+                .map(|wrap| line.runs[wrap.run_ix].glyphs[wrap.glyph_ix].position.x)
+                .unwrap_or(line.width);
+            let mut sub_line_origin_x = shimmer_aligned_origin_x(
+                line_origin,
+                bounds.size.width,
+                sub_line_start_pos_x,
+                text_align,
+                line,
+                wraps.peek().copied(),
+            );
+            let mut sub_line_width = (sub_line_end_pos_x - sub_line_start_pos_x)
+                .min(bounds.size.width)
+                .max(px(1.));
+            let (mut half_u, mut center_u) = shimmer_line_wave(
+                sub_line_width.as_f32(),
+                self.spread,
+                seg_span,
+                coordinated,
+                travel,
+            );
+            let mut glyph_origin = point(sub_line_origin_x, line_origin.y);
+            let mut previous_glyph_position = Point::default();
 
-                for (run_index, run) in line.runs.iter().enumerate() {
-                    let glyph_size = cx
-                        .text_system()
-                        .bounding_box(run.font_id, line.font_size)
-                        .size;
+            for (run_index, run) in line.runs.iter().enumerate() {
+                let glyph_size = cx
+                    .text_system()
+                    .bounding_box(run.font_id, line.font_size)
+                    .size;
 
-                    for (glyph_index, glyph) in run.glyphs.iter().enumerate() {
-                        glyph_origin.x += glyph.position.x - previous_glyph_position.x;
+                for (glyph_index, glyph) in run.glyphs.iter().enumerate() {
+                    glyph_origin.x += glyph.position.x - previous_glyph_position.x;
 
-                        if wraps.peek().is_some_and(|wrap| {
-                            wrap.run_ix == run_index && wrap.glyph_ix == glyph_index
-                        }) {
-                            wraps.next();
-                            glyph_origin.x = shimmer_aligned_origin_x(
-                                line_origin,
-                                bounds.size.width,
-                                glyph.position.x,
-                                text_align,
-                                line,
-                                wraps.peek().copied(),
-                            );
-                            glyph_origin.y += line_height;
-                        }
-
-                        previous_glyph_position = glyph.position;
-
-                        if glyph.is_emoji {
-                            continue;
-                        }
-
-                        let glyph_bounds = Bounds::new(glyph_origin, glyph_size);
-                        let paint_origin =
-                            glyph_origin + baseline_offset + point(px(0.), glyph.position.y);
-
-                        for mask in masks.iter().flatten() {
-                            if !glyph_bounds.intersects(&mask.bounds) {
-                                continue;
-                            }
-
-                            window.with_content_mask(Some(*mask), |window| {
-                                let _ = window.paint_glyph(
-                                    paint_origin,
-                                    run.font_id,
-                                    glyph.id,
-                                    line.font_size,
-                                    color,
-                                );
-                            });
-                        }
+                    if wraps.peek().is_some_and(|wrap| {
+                        wrap.run_ix == run_index && wrap.glyph_ix == glyph_index
+                    }) {
+                        wraps.next();
+                        sub_line_start_pos_x = glyph.position.x;
+                        sub_line_end_pos_x = wraps
+                            .peek()
+                            .map(|wrap| line.runs[wrap.run_ix].glyphs[wrap.glyph_ix].position.x)
+                            .unwrap_or(line.width);
+                        sub_line_origin_x = shimmer_aligned_origin_x(
+                            line_origin,
+                            bounds.size.width,
+                            sub_line_start_pos_x,
+                            text_align,
+                            line,
+                            wraps.peek().copied(),
+                        );
+                        sub_line_width = (sub_line_end_pos_x - sub_line_start_pos_x)
+                            .min(bounds.size.width)
+                            .max(px(1.));
+                        (half_u, center_u) = shimmer_line_wave(
+                            sub_line_width.as_f32(),
+                            self.spread,
+                            seg_span,
+                            coordinated,
+                            travel,
+                        );
+                        glyph_origin.x = sub_line_origin_x;
+                        glyph_origin.y += line_height;
                     }
-                }
 
-                line_origin.y += wrapped_line.size(line_height).height;
+                    previous_glyph_position = glyph.position;
+
+                    let glyph_bounds = Bounds::new(glyph_origin, glyph_size);
+                    if !glyph_bounds.intersects(&content_mask) {
+                        continue;
+                    }
+
+                    let paint_origin =
+                        glyph_origin + baseline_offset + point(px(0.), glyph.position.y);
+
+                    if glyph.is_emoji {
+                        let _ =
+                            window.paint_emoji(paint_origin, run.font_id, glyph.id, line.font_size);
+                        continue;
+                    }
+
+                    let next_x = next_glyph_x_on_subline(
+                        line,
+                        run_index,
+                        glyph_index,
+                        wraps.peek().copied(),
+                        sub_line_end_pos_x,
+                    );
+                    let advance = if next_x > glyph.position.x {
+                        (next_x - glyph.position.x).clamp(px(2.), glyph_size.width * 1.5)
+                    } else {
+                        (glyph_size.width * 0.5).max(px(2.))
+                    };
+                    let glyph_center_x = glyph_origin.x + advance * 0.5;
+                    let local_u = ((glyph_center_x - sub_line_origin_x).as_f32()
+                        / sub_line_width.as_f32())
+                    .clamp(0.0, 1.0);
+                    let global_u = seg_start + local_u * seg_span;
+                    let intensity = shimmer_wave_intensity((global_u - center_u) / half_u);
+                    let color = shimmer_glyph_color(base_color, peak_color, intensity);
+
+                    let _ = window.paint_glyph(
+                        paint_origin,
+                        run.font_id,
+                        glyph.id,
+                        line.font_size,
+                        color,
+                    );
+                }
             }
-        });
+
+            line_origin.y += wrapped_line.size(line_height).height;
+        }
     }
 }
 
@@ -522,16 +616,36 @@ impl Element for ShimmerGlyphs {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.text.paint(
-            global_id,
-            inspector_id,
-            bounds,
-            layout,
-            prepaint,
-            window,
-            cx,
-        );
-        self.paint_highlight(bounds, window, cx);
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            self.text.paint(
+                global_id,
+                inspector_id,
+                bounds,
+                layout,
+                prepaint,
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(progress) = shimmer_active_progress(self.phase) else {
+            self.text.paint(
+                global_id,
+                inspector_id,
+                bounds,
+                layout,
+                prepaint,
+                window,
+                cx,
+            );
+            return;
+        };
+        let travel = if self.reverse {
+            1.0 - progress
+        } else {
+            progress
+        };
+        self.paint_shimmered(bounds, travel, window, cx);
     }
 }
 
@@ -543,62 +657,126 @@ pub(crate) fn loading_animation(duration: Duration, once: bool) -> Animation {
     }
 }
 
-fn shimmer_highlight_color(
+/// Maps raw animation phase (`0.0..=1.0`) to smooth active sweep travel
+/// (`0.0..=1.0`), returning `None` during the brief quiet rest beat at the end
+/// of the loop so the wave always clears completely before repeating.
+fn shimmer_active_progress(phase: f32) -> Option<f32> {
+    if !phase.is_finite() || phase < 0.0 || phase >= SHIMMER_ACTIVE_FRACTION {
+        return None;
+    }
+    let t = (phase / SHIMMER_ACTIVE_FRACTION).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    Some(t * 0.85 + smooth * 0.15)
+}
+
+/// Smooth C² raised-cosine bell curve: `1.0` at center (`d == 0`), easing with
+/// zero slope to `0.0` at `|d| >= 1.0` (no hard edge cliff or Mach banding).
+fn shimmer_wave_intensity(normalized_distance: f32) -> f32 {
+    let d = normalized_distance.abs();
+    if !d.is_finite() || d >= 1.0 {
+        return 0.0;
+    }
+    let hann = 0.5 * (1.0 + (d * std::f32::consts::PI).cos());
+    hann.powf(1.15)
+}
+
+/// Resolves `(half_width_u, center_u)` in normalized `[0, 1]` sweep space for a
+/// visual line of `line_width` pixels.
+fn shimmer_line_wave(
+    line_width: f32,
+    spread: ShimmerSpread,
+    seg_span: f32,
+    coordinated: bool,
+    travel: f32,
+) -> (f32, f32) {
+    let width = line_width.max(1.0);
+    let half_u = if coordinated {
+        match spread {
+            ShimmerSpread::Relative(fraction) => (fraction * 0.68).clamp(0.14, 0.36),
+            ShimmerSpread::Absolute(length) => {
+                let virtual_row_width = (width / seg_span.max(0.01)).max(1.0);
+                (length.as_f32() / virtual_row_width).clamp(0.08, 0.45)
+            }
+        }
+    } else {
+        let half_px = match spread {
+            ShimmerSpread::Relative(fraction) => {
+                let min_px = (width * 0.75).min(MIN_RELATIVE_HALF_WIDTH_PX);
+                (width * fraction).clamp(min_px, MAX_RELATIVE_HALF_WIDTH_PX)
+            }
+            ShimmerSpread::Absolute(length) => length.as_f32().max(1.0),
+        };
+        (half_px / width).max(0.05)
+    };
+    let pad_u = half_u * 1.10 + 0.04;
+    let center_u = travel.mul_add(1.0 + pad_u * 2.0, -pad_u);
+    (half_u, center_u)
+}
+
+fn shimmer_peak_color(
     text: Hsla,
     background: Hsla,
     foreground: Hsla,
     dark: bool,
     override_color: Option<Hsla>,
 ) -> Hsla {
-    let highlight = override_color.unwrap_or_else(|| {
-        let (target, opposite) = if dark {
-            (foreground, background)
-        } else {
-            (background, foreground)
-        };
-        // Text already in the target's lightness (e.g. `foreground` text in a dark
-        // theme) would get a band in its own color; sweep toward the other end.
-        let target = if (target.l - text.l).abs() < MIN_HIGHLIGHT_LIGHTNESS_GAP {
-            opposite
-        } else {
-            target
-        };
-        text.mix_oklab(target, 0.2)
-    });
-    let peak_opacity: f32 = if dark { 0.6 } else { 0.75 };
-    let layer_opacity = 1. - (1. - peak_opacity).powf(1. / SHIMMER_LAYER_COUNT as f32);
-
-    highlight.opacity(layer_opacity)
+    if let Some(color) = override_color {
+        return color;
+    }
+    if (foreground.l - text.l).abs() >= MIN_HIGHLIGHT_LIGHTNESS_GAP {
+        // Muted labels sweep strongly toward foreground ink: bright silver-white
+        // on dark surfaces, crisp deep ink on light surfaces (never washing out).
+        let base_weight = if dark { 0.15 } else { 0.18 };
+        let mut peak = text.mix_oklab(foreground, base_weight);
+        peak.a = text.a.max(foreground.a * 0.92);
+        peak
+    } else {
+        // Text already at foreground lightness sweeps gently toward a sheen of
+        // the canvas opposite without losing legibility.
+        let base_weight = if dark { 0.55 } else { 0.48 };
+        let mut peak = text.mix_oklab(background, base_weight);
+        peak.a = text.a;
+        peak
+    }
 }
 
-fn shimmer_band_bounds(
-    bounds: Bounds<Pixels>,
-    phase: f32,
-    spread: ShimmerSpread,
-    layer: usize,
-) -> Option<Bounds<Pixels>> {
-    let width = bounds.size.width.as_f32();
-
-    if width <= 0. || bounds.size.height <= px(0.) || layer >= SHIMMER_LAYER_COUNT {
-        return None;
+fn shimmer_glyph_color(base: Hsla, peak: Hsla, intensity: f32) -> Hsla {
+    let intensity = intensity.clamp(0.0, 1.0);
+    if intensity <= 0.002 {
+        return base;
     }
+    if intensity >= 0.998 {
+        return peak;
+    }
+    // `Colorize::mix_oklab(other, factor)` weights `self` by `factor` and
+    // `other` by `1.0 - factor`.
+    base.mix_oklab(peak, 1.0 - intensity)
+}
 
-    let half_width = match spread {
-        ShimmerSpread::Relative(fraction) => width * fraction,
-        ShimmerSpread::Absolute(length) => length.as_f32(),
-    };
-    let padding = half_width / width + 0.05;
-    let center = phase.mul_add(1. + padding * 2., -padding) * width;
-    let radius = half_width * (1. - layer as f32 / SHIMMER_LAYER_COUNT as f32);
-    let left = (center - radius).max(0.);
-    let right = (center + radius).min(width);
-
-    (right > left).then(|| {
-        Bounds::new(
-            point(bounds.origin.x + px(left), bounds.origin.y),
-            size(px(right - left), bounds.size.height),
-        )
-    })
+fn next_glyph_x_on_subline(
+    line: &LineLayout,
+    run_index: usize,
+    glyph_index: usize,
+    next_wrap: Option<&WrapBoundary>,
+    sub_line_end_pos_x: Pixels,
+) -> Pixels {
+    let run = &line.runs[run_index];
+    if glyph_index + 1 < run.glyphs.len() {
+        if next_wrap.is_some_and(|w| w.run_ix == run_index && w.glyph_ix == glyph_index + 1) {
+            return sub_line_end_pos_x;
+        }
+        return run.glyphs[glyph_index + 1].position.x;
+    }
+    for (next_run_ix, next_run) in line.runs.iter().enumerate().skip(run_index + 1) {
+        if next_run.glyphs.is_empty() {
+            continue;
+        }
+        if next_wrap.is_some_and(|w| w.run_ix == next_run_ix && w.glyph_ix == 0) {
+            return sub_line_end_pos_x;
+        }
+        return next_run.glyphs[0].position.x;
+    }
+    sub_line_end_pos_x
 }
 
 fn shimmer_aligned_origin_x(
@@ -631,13 +809,109 @@ mod tests {
     #[test]
     fn shimmer_sweep_is_capped_at_the_animation_budget() {
         for once in [false, true] {
-            let animation = loading_animation(Duration::from_millis(1_200), once);
+            let animation = loading_animation(Duration::from_millis(1_600), once);
             assert_eq!(
                 animation.max_fps,
                 Some(SHIMMER_MAX_FPS),
                 "every shimmer path must share the app's repeating-animation budget"
             );
         }
+    }
+
+    #[test]
+    fn shimmer_wave_is_continuous_and_clears_both_edges_without_wrap_seam() {
+        assert_eq!(shimmer_wave_intensity(0.0), 1.0);
+        assert_eq!(shimmer_wave_intensity(1.0), 0.0);
+        assert_eq!(shimmer_wave_intensity(-1.0), 0.0);
+        assert!(shimmer_wave_intensity(0.25) > shimmer_wave_intensity(0.5));
+        assert!(shimmer_wave_intensity(0.5) > shimmer_wave_intensity(0.75));
+        assert!(shimmer_wave_intensity(0.75) > 0.0);
+
+        // Endpoints of the active sweep leave every position in [0.0, 1.0] dark,
+        // and the trailing rest window returns None so wrap-around has zero cut.
+        let start = shimmer_active_progress(0.0).expect("sweep opens active");
+        let near_end =
+            shimmer_active_progress(SHIMMER_ACTIVE_FRACTION - 1e-4).expect("still active");
+        assert!(shimmer_active_progress(SHIMMER_ACTIVE_FRACTION).is_none());
+        assert!(shimmer_active_progress(0.99).is_none());
+
+        for width in [32.0_f32, 120.0, 420.0] {
+            let (half_u, start_center) =
+                shimmer_line_wave(width, ShimmerSpread::Relative(0.42), 1.0, false, start);
+            let (_, end_center) =
+                shimmer_line_wave(width, ShimmerSpread::Relative(0.42), 1.0, false, near_end);
+            assert_eq!(
+                shimmer_wave_intensity((0.0 - start_center) / half_u),
+                0.0,
+                "left edge must start completely dark at width={width}"
+            );
+            assert_eq!(
+                shimmer_wave_intensity((1.0 - end_center) / half_u),
+                0.0,
+                "right edge must clear completely before rest beat at width={width}"
+            );
+        }
+
+        // Coordinated segments share the exact same wave center and half-width
+        // so light flows unbroken from an action verb into its target label.
+        let (action_half, action_center) =
+            shimmer_line_wave(48.0, ShimmerSpread::Relative(0.42), 0.25, true, 0.30);
+        let (target_half, target_center) =
+            shimmer_line_wave(220.0, ShimmerSpread::Relative(0.42), 0.70, true, 0.30);
+        assert_eq!(action_half, target_half);
+        assert_eq!(action_center, target_center);
+    }
+
+    #[test]
+    fn shimmer_glyph_color_interpolates_from_base_to_peak_in_oklab() {
+        let base = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.45,
+            a: 1.0,
+        };
+        let peak = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.95,
+            a: 1.0,
+        };
+        assert_eq!(shimmer_glyph_color(base, peak, 0.0), base);
+        assert_eq!(shimmer_glyph_color(base, peak, 1.0), peak);
+        let mid = shimmer_glyph_color(base, peak, 0.5);
+        assert!(mid.l > base.l && mid.l < peak.l);
+
+        // Dark muted text brightens toward foreground; light muted text deepens
+        // toward foreground ink rather than washing out into white.
+        let dark_bg = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.08,
+            a: 1.0,
+        };
+        let dark_fg = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.96,
+            a: 1.0,
+        };
+        let dark_peak = shimmer_peak_color(base, dark_bg, dark_fg, true, None);
+        assert!(dark_peak.l > base.l + 0.3);
+
+        let light_bg = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.98,
+            a: 1.0,
+        };
+        let light_fg = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.12,
+            a: 1.0,
+        };
+        let light_peak = shimmer_peak_color(base, light_bg, light_fg, false, None);
+        assert!(light_peak.l < base.l - 0.2);
     }
 
     #[gpui::test]

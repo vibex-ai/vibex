@@ -522,6 +522,54 @@ Tests that assert a notice was announced — or that none was — must mount the
 screen that owns the `notice` signal, because `ui::toast::toast` reads that
 signal directly rather than a global queue.
 
+## Mobile Streaming Motion & Smooth Bottom-Follow
+
+Streaming responses on the mobile session page (both project sessions and Bot
+chat) balance velvety perceived smoothness with mobile battery/CPU discipline
+and touch-scroll authority:
+
+- **30 Hz leading+trailing delta coalescing (`apps/mobile/src/session.rs`).**
+  Pure streaming payloads (`TimelinePayload::AgentMessageDelta` and non-final
+  `TimelinePayload::Reasoning`) publish immediately on the leading edge (0 ms
+  added TTFT) and coalesce subsequent deltas within a 33 ms window into a single
+  timeline projection. Structural events (final `AgentMessage`, final
+  `Reasoning`, tools, approvals, errors, session state changes, sequence gaps)
+  always publish immediately, and session switches invalidate pending coalesced
+  timers via generation fencing. Streaming Bot bubbles anchor their row IDs to
+  the first delta sequence of the burst (`bot-stream:{flush}:{first_seq}:{idx}`)
+  so `nsh`'s virtual list and `MarkdownStream` stay stably mounted across
+  consecutive deltas.
+- **Adaptive 33 ms streaming reveal pacing (`crates/vibex-mobile-ui/src/motion.rs`).**
+  Active streaming `agent_prose`, `bot_agent_bubble`, and expanded
+  `reasoning_row` views pass their body through `motion::paced_streaming_body`,
+  which advances along UTF-8, ASCII-word, trailing-punctuation, and same-line
+  inline Markdown delimiter boundaries at ~30 Hz without holding idle timers.
+  Streaming rows first observed longer than 96 bytes (session switches, cached
+  resumes, virtual-list cell recycles) cold-seed immediately to full length, and
+  copy, share, image extraction, and transcript find always read the unpaced
+  authoritative `body`.
+- **Native animated bottom-follow and inline streaming caret.**
+  The transcript `list` pairs `.alignment(ListAlignment::Bottom)` and
+  `.follow_end(px(120.0))` with
+  `.follow_end_animated(move || !motion::reduce_motion())` so large arriving
+  blocks (code blocks, tables, cards) glide into view via platform-native scroll
+  animation while small line arrivals stay tightly anchored and user touch
+  gestures retain immediate cancel authority. Streaming Markdown views render a
+  restrained inline breathing dot (`ui::activity::streaming_caret`) driven by
+  the transcript's shared platform-clock `ActivityClock`.
+- **One-shot native row & jump-button entrances.**
+  `motion::LiveRowEntranceTracker` permits a one-shot platform-composited
+  opacity + upward-rise entrance (`160 ms` / `6 pt`) only for newly arriving
+  tail rows (`<= 4` unseen rows per update), silently suppressing initial load,
+  session switch, older-history prepends, bulk syncs, virtual-list cell
+  recycles, and streaming-to-final Agent handoffs. The floating "Jump to latest"
+  button enters with a matching `150 ms` / `8 pt` native fade-rise.
+- **Reduce Motion compliance.**
+  When `motion::reduce_motion()` is enabled, streaming pacing bypasses
+  immediately to full text, `follow_end_animated` disables animated catch-up,
+  the inline breathing caret is omitted, and row/button fade-rise animations
+  snap instantly with zero allocated `AnimatedValue`s.
+
 ## Native Mobile Device Validation
 
 Device qualification is tied to the exact source, Cargo lock, and produced

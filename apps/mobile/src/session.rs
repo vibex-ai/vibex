@@ -165,6 +165,10 @@ const LEGACY_TIMELINE_CACHE_KEY: &str = "vibex.mobile.timeline.v1";
 const PINS_KEY: &str = "vibex.mobile.pins.v1";
 /// How long the open transcript's live growth waits before it is kept on disk.
 const LIVE_TIMELINE_SAVE_DELAY: Duration = Duration::from_secs(5);
+/// Coalescing window for pure streaming timeline deltas (`AgentMessageDelta`
+/// and non-final `Reasoning`), capping full-timeline re-projections at ~30 Hz
+/// while keeping the leading delta and all structural events immediate.
+const STREAMING_PUBLISH_COALESCE_DELAY: Duration = Duration::from_millis(33);
 
 /// Maximum sessions kept warm in memory across session switches.
 const SESSION_MEMORY_CACHE_LIMIT: usize = 24;
@@ -839,6 +843,10 @@ pub struct SessionService {
     opened_from_cache: Rc<Cell<bool>>,
     /// A save of the open transcript's live growth is waiting.
     live_timeline_save_scheduled: Rc<Cell<bool>>,
+    /// Leading+trailing throttle state for coalescing pure streaming deltas.
+    streaming_publish_cooldown: Rc<Cell<bool>>,
+    streaming_publish_dirty: Rc<Cell<bool>>,
+    streaming_publish_generation: Rc<Cell<u64>>,
     /// The composer draft of each session this phone has seen.
     drafts: Rc<RefCell<BTreeMap<String, String>>>,
     attachment_drafts: Rc<RefCell<BTreeMap<String, Vec<AttachmentItem>>>>,
@@ -1257,6 +1265,9 @@ impl SessionService {
             connect_replayed_timeline: Rc::new(Cell::new(false)),
             opened_from_cache: Rc::new(Cell::new(false)),
             live_timeline_save_scheduled: Rc::new(Cell::new(false)),
+            streaming_publish_cooldown: Rc::new(Cell::new(false)),
+            streaming_publish_dirty: Rc::new(Cell::new(false)),
+            streaming_publish_generation: Rc::new(Cell::new(0)),
             drafts: Rc::new(RefCell::new(load_drafts())),
             attachment_drafts: Rc::new(RefCell::new(BTreeMap::new())),
             drafts_snapshot: Rc::new(RefCell::new(String::new())),
@@ -3330,6 +3341,48 @@ impl SessionService {
         }
     }
 
+    /// Coalesces bursty streaming timeline deltas (`AgentMessageDelta` and
+    /// non-final `Reasoning`) with a leading+trailing 33 ms (~30 Hz) window:
+    /// the first delta publishes immediately for 0 ms TTFT, subsequent deltas
+    /// inside the window mark dirty, and one trailing publish flushes them
+    /// together. Any immediate `publish()` clears the dirty flag and session
+    /// switches invalidate in-flight timers via `streaming_publish_generation`.
+    fn schedule_streaming_publish(&self) {
+        if self.streaming_publish_cooldown.get() {
+            self.streaming_publish_dirty.set(true);
+            return;
+        }
+        self.publish();
+        self.streaming_publish_cooldown.set(true);
+        self.streaming_publish_dirty.set(false);
+        let generation = self.streaming_publish_generation.get().wrapping_add(1);
+        self.streaming_publish_generation.set(generation);
+        let service = self.clone();
+        spawn(async move {
+            loop {
+                timer(STREAMING_PUBLISH_COALESCE_DELAY).await;
+                if !service.alive.get() || service.streaming_publish_generation.get() != generation
+                {
+                    break;
+                }
+                if service.streaming_publish_dirty.replace(false) {
+                    service.publish();
+                } else {
+                    service.streaming_publish_cooldown.set(false);
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Cancels any pending coalesced streaming publish (for session switches).
+    fn cancel_streaming_publish(&self) {
+        self.streaming_publish_generation
+            .set(self.streaming_publish_generation.get().wrapping_add(1));
+        self.streaming_publish_cooldown.set(false);
+        self.streaming_publish_dirty.set(false);
+    }
+
     /// Keeps the open transcript's live growth on disk, at most every few
     /// seconds, so a force-quit does not replay (or re-read) it all again.
     /// A window with a gap is not kept: its reload will write it whole.
@@ -3798,6 +3851,7 @@ impl SessionService {
                         }
                         queue.push(live);
                     } else {
+                        let is_streaming_delta = is_streaming_timeline_delta(&live.item.payload);
                         let was_flagged = model.needs_authoritative_refetch;
                         let changed = model.apply_live(live);
                         let gapless = !model.needs_authoritative_refetch;
@@ -3806,7 +3860,11 @@ impl SessionService {
                         }
                         drop(model);
                         if changed {
-                            self.publish();
+                            if is_streaming_delta && gapless {
+                                self.schedule_streaming_publish();
+                            } else {
+                                self.publish();
+                            }
                             if gapless {
                                 self.schedule_live_timeline_save();
                             }
@@ -4370,6 +4428,7 @@ impl SessionService {
         let same_workspace = previous_workspace.is_some() && previous_workspace == next_workspace;
 
         if switching_session {
+            self.cancel_streaming_publish();
             self.stash_active_session();
             self.stash_draft();
             self.attachments.set(swap_attachment_draft(
@@ -7835,6 +7894,7 @@ impl SessionService {
 
     /// Re-projects the kept model into the shell's rows.
     fn publish(&self) {
+        self.streaming_publish_dirty.set(false);
         let active = self.active.get_untracked();
         let state = active
             .as_ref()
@@ -18338,6 +18398,17 @@ fn format_bot_timeline_event_label(event: &vibex_core::BotTimelineEventPayload) 
     }
 }
 
+/// Returns `true` when `payload` is a pure incremental streaming delta whose
+/// timeline projection can be coalesced on the 33 ms (~30 Hz) window without
+/// delaying structural turn state changes.
+fn is_streaming_timeline_delta(payload: &TimelinePayload) -> bool {
+    match payload {
+        TimelinePayload::AgentMessageDelta(_) => true,
+        TimelinePayload::Reasoning(reasoning) => !reasoning.is_final,
+        _ => false,
+    }
+}
+
 /// Projects a direct Bot session's raw timeline items into conversational IM
 /// entries aligned with Desktop's Bot chat view:
 /// - Splits `[[NEXT]]` bursts into consecutive Bot bubbles (streaming and final).
@@ -18359,6 +18430,7 @@ fn project_bot_timeline_entries(
     let mut current_turn_id = String::from("bot-turn");
     let mut pending_text = String::new();
     let mut pending_ts: Option<i64> = None;
+    let mut pending_first_seq: Option<i64> = None;
     let mut pending_seq: i64 = 0;
     let mut pending_turn_id = current_turn_id.clone();
     let mut pending_saw_final_answer = false;
@@ -18367,18 +18439,20 @@ fn project_bot_timeline_entries(
     let mut flush_pending = |entries: &mut Vec<TimelineEntry>,
                              pending_text: &mut String,
                              pending_ts: &mut Option<i64>,
+                             pending_first_seq: &mut Option<i64>,
                              pending_seq: i64,
                              pending_turn_id: &str,
                              pending_saw_final_answer: &mut bool| {
         let raw = std::mem::take(pending_text);
         let ts_ms = pending_ts.unwrap_or(0);
+        let anchor_seq = pending_first_seq.take().unwrap_or(pending_seq);
         let bubbles = vibex_core::split_bot_message_bubbles_streaming(&raw);
         if !bubbles.is_empty() {
             let flush_id = stream_flush_count;
             stream_flush_count += 1;
             for (idx, bubble) in bubbles.into_iter().enumerate() {
                 entries.push(TimelineEntry {
-                    id: format!("bot-stream:{flush_id}:{pending_seq}:{idx}"),
+                    id: format!("bot-stream:{flush_id}:{anchor_seq}:{idx}"),
                     kind: EntryKind::Agent,
                     body: bubble,
                     streaming: true,
@@ -18402,6 +18476,7 @@ fn project_bot_timeline_entries(
                     &mut entries,
                     &mut pending_text,
                     &mut pending_ts,
+                    &mut pending_first_seq,
                     pending_seq,
                     &pending_turn_id,
                     &mut pending_saw_final_answer,
@@ -18448,11 +18523,13 @@ fn project_bot_timeline_entries(
                     }
                     pending_text.push_str(&delta.text_delta);
                     pending_ts.get_or_insert(item.timestamp_ms);
+                    pending_first_seq.get_or_insert(item.sequence);
                     pending_seq = item.sequence;
                     pending_turn_id = current_turn_id.clone();
                 } else if !pending_saw_final_answer {
                     pending_text.push_str(&delta.text_delta);
                     pending_ts.get_or_insert(item.timestamp_ms);
+                    pending_first_seq.get_or_insert(item.sequence);
                     pending_seq = item.sequence;
                     pending_turn_id = current_turn_id.clone();
                 }
@@ -18460,6 +18537,7 @@ fn project_bot_timeline_entries(
             TimelinePayload::AgentMessage(msg) => {
                 pending_text.clear();
                 pending_ts = None;
+                pending_first_seq = None;
                 pending_saw_final_answer = false;
                 if msg.text.trim().is_empty() || vibex_core::is_bot_quiet_reply(&msg.text) {
                     continue;
@@ -18486,6 +18564,7 @@ fn project_bot_timeline_entries(
                     &mut entries,
                     &mut pending_text,
                     &mut pending_ts,
+                    &mut pending_first_seq,
                     pending_seq,
                     &pending_turn_id,
                     &mut pending_saw_final_answer,
@@ -18507,6 +18586,7 @@ fn project_bot_timeline_entries(
                     &mut entries,
                     &mut pending_text,
                     &mut pending_ts,
+                    &mut pending_first_seq,
                     pending_seq,
                     &pending_turn_id,
                     &mut pending_saw_final_answer,
@@ -18563,6 +18643,7 @@ fn project_bot_timeline_entries(
                     &mut entries,
                     &mut pending_text,
                     &mut pending_ts,
+                    &mut pending_first_seq,
                     pending_seq,
                     &pending_turn_id,
                     &mut pending_saw_final_answer,
@@ -18586,6 +18667,7 @@ fn project_bot_timeline_entries(
         &mut entries,
         &mut pending_text,
         &mut pending_ts,
+        &mut pending_first_seq,
         pending_seq,
         &pending_turn_id,
         &mut pending_saw_final_answer,
@@ -27659,6 +27741,86 @@ mod background_send_reconciliation_tests {
         assert_eq!(streaming_entries[2].kind, EntryKind::Agent);
         assert_eq!(streaming_entries[2].body, "Part 2");
         assert!(streaming_entries[2].streaming);
+
+        let first_bubble_id = streaming_entries[1].id.clone();
+        let second_bubble_id = streaming_entries[2].id.clone();
+        streaming_items.push(make_item(
+            4,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "XT]]\nPart 3".to_owned(),
+                chunk_index: 2,
+                phase: Some(AgentMessagePhase::FinalAnswer),
+            }),
+        ));
+        let continued_entries = project_bot_timeline_entries(
+            &streaming_items,
+            None,
+            false,
+            Some(AgentSessionState::Running),
+            &BTreeMap::new(),
+        );
+        assert_eq!(continued_entries.len(), 4);
+        assert_eq!(
+            continued_entries[1].id, first_bubble_id,
+            "streaming Bot bubble 0 id must remain stable across consecutive deltas"
+        );
+        assert_eq!(
+            continued_entries[2].id, second_bubble_id,
+            "streaming Bot bubble 1 id must remain stable across consecutive deltas"
+        );
+        assert_eq!(continued_entries[3].body, "Part 3");
+    }
+
+    #[test]
+    fn streaming_timeline_delta_classification_separates_deltas_from_structural_events() {
+        use super::{MessageProvenance, UserMessageDelivery, is_streaming_timeline_delta};
+        use vibex_core::{
+            AgentMessageDeltaPayload, AgentMessagePayload, ReasoningPayload, TimelineErrorPayload,
+            UserMessagePayload,
+        };
+
+        assert!(is_streaming_timeline_delta(
+            &TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "hi".to_owned(),
+                chunk_index: 0,
+                phase: None,
+            })
+        ));
+        assert!(is_streaming_timeline_delta(&TimelinePayload::Reasoning(
+            ReasoningPayload {
+                text: "thinking".to_owned(),
+                is_final: false,
+            }
+        )));
+        assert!(!is_streaming_timeline_delta(&TimelinePayload::Reasoning(
+            ReasoningPayload {
+                text: "thought complete".to_owned(),
+                is_final: true,
+            }
+        )));
+        assert!(!is_streaming_timeline_delta(
+            &TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "done".to_owned(),
+                is_final: true,
+            })
+        ));
+        assert!(!is_streaming_timeline_delta(&TimelinePayload::UserMessage(
+            UserMessagePayload {
+                text: "prompt".to_owned(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                delivery: UserMessageDelivery::Prompt,
+                provenance: MessageProvenance::HumanInput,
+            }
+        )));
+        assert!(!is_streaming_timeline_delta(&TimelinePayload::Error(
+            TimelineErrorPayload {
+                code: "failed".to_owned(),
+                message: "boom".to_owned(),
+                recoverable: false,
+            }
+        )));
     }
 
     fn lag_event(domain: &str, observed_live: bool) -> BackendEvent {
