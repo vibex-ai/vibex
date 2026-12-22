@@ -428,6 +428,10 @@ pub fn on_worker_opened_pr(
         delegation_id: None,
         head_sha: Some(head_sha),
         trusted_bot_logins,
+        last_failed_head_sha: None,
+        last_failed_run_id: None,
+        last_failed_fingerprint: None,
+        expires_at_ms: None,
     };
 
     Ok(WorkflowTransitionOutcome {

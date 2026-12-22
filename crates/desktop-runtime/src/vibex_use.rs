@@ -6758,31 +6758,45 @@ impl VibexUseService {
             .ok_or_else(|| {
                 VibexError::validation(use_codes::REQUEST_INVALID, "prNumber is required")
             })?;
-        let note = optional_string(arguments, "note", 2048)
-            .unwrap_or_else(|| format!("Check status of {repo}#{pr_number}"));
         let timeout_minutes = arguments
             .get("timeoutMinutes")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(15)
             .clamp(5, 1440);
+        let max_attempts = arguments
+            .get("maxAttempts")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v.clamp(1, 5) as u32);
         let item_id = optional_string(arguments, "itemId", 128)
             .map(vibex_core::BotItemId::parse)
             .transpose()?;
         let owner_login =
             optional_string(arguments, "ownerLogin", 128).unwrap_or_else(|| bot.slug.clone());
-        let wait = bots.schedule_wait(
+        let trigger = vibex_core::BotPrWatchTrigger {
+            repo,
+            pr_number,
+            pr_url: optional_string(arguments, "prUrl", 1024),
+            head_sha: optional_string(arguments, "headSha", 128),
+            owner_login,
+            worker_session_id: optional_string(arguments, "workerSessionId", 128)
+                .map(vibex_core::VibexSessionId::parse)
+                .transpose()?,
+            delegation_id: optional_string(arguments, "delegationId", 128)
+                .map(vibex_core::AgentDelegationId::parse)
+                .transpose()?,
+            trusted_bot_logins: Vec::new(),
+            last_failed_head_sha: None,
+            last_failed_run_id: None,
+            last_failed_fingerprint: None,
+            expires_at_ms: None,
+        };
+        let wait = bots.register_pr_watch(
             &bot.id,
             actor.session_id.clone(),
             item_id,
-            vibex_core::BotWaitKind::WatchPr,
+            trigger,
+            max_attempts,
             timeout_minutes.saturating_mul(60),
-            serde_json::json!({
-                "repo": repo,
-                "prNumber": pr_number,
-                "ownerLogin": owner_login,
-                "maxAttempts": arguments.get("maxAttempts").and_then(serde_json::Value::as_u64).unwrap_or(2),
-            }),
-            note,
         )?;
         serde_json::to_value(&wait).map_err(internal_encode_error)
     }
