@@ -14971,9 +14971,7 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
         || combined.contains("usage_limit")
         || combined.contains("usage limit")
         || combined.contains("resource_exhausted")
-        || combined.contains("you've hit your")
-        || combined.contains("you have hit your")
-        || combined.contains("you've reached your")
+        || names_claude_subscription_limit(&combined)
         || combined.contains("http 429")
         || combined.contains("status 429")
         || combined.contains("error 429")
@@ -14995,6 +14993,25 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
         truncate_chars(message, 200)
     };
     Some((reason, now_ms.saturating_add(delay_ms)))
+}
+
+/// Claude Code's own wording for a subscription limit ("You've hit your
+/// session limit", "You're out of extra usage"). The opening alone also starts
+/// sentences about other things ("You've reached your max turns"), so a
+/// `limit` must follow it.
+fn names_claude_subscription_limit(lower: &str) -> bool {
+    lower.contains("you're out of extra usage")
+        || [
+            "you've hit your",
+            "you have hit your",
+            "you've reached your",
+        ]
+        .iter()
+        .any(|opening| {
+            lower
+                .find(opening)
+                .is_some_and(|start| lower[start + opening.len()..].contains("limit"))
+        })
 }
 
 /// The reset a usage-limit failure states as `Resets at <RFC 3339>`, in epoch
@@ -27789,8 +27806,19 @@ mod tests {
             "the sentence form still parses"
         );
 
-        let claude =
-            detect_quota_exhaustion("acp_rpc_error", "You've hit your session limit", now_ms);
-        assert!(claude.is_some(), "Claude's own wording is a quota failure");
+        for claude in [
+            "You've hit your session limit",
+            "You're out of extra usage · resets 3pm",
+        ] {
+            assert!(
+                detect_quota_exhaustion("acp_rpc_error", claude, now_ms).is_some(),
+                "Claude's own wording is a quota failure: {claude}"
+            );
+        }
+        assert!(
+            detect_quota_exhaustion("acp_rpc_error", "You've reached your max turns", now_ms)
+                .is_none(),
+            "an opening without a limit is something else"
+        );
     }
 }

@@ -2718,10 +2718,6 @@ fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailu
         "usage limit exceeded",
         "free usage exceeded",
         "plan limit reached",
-        // Claude Code's own wording for a subscription limit.
-        "you've hit your",
-        "you have hit your",
-        "you've reached your",
         "you're out of extra usage",
         "额度已用尽",
         "额度不足",
@@ -2729,6 +2725,7 @@ fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailu
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || names_claude_subscription_limit(&lower)
     {
         return Some(ProviderAccessFailureKind::QuotaExceeded);
     }
@@ -2746,6 +2743,24 @@ fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailu
     }
 
     None
+}
+
+/// Claude Code's own wording for a subscription limit ("You've hit your
+/// session limit", "You've reached your weekly limit"). The opening alone also
+/// starts sentences about other things ("You've reached your max turns"), so a
+/// `limit` must follow it.
+fn names_claude_subscription_limit(lower: &str) -> bool {
+    [
+        "you've hit your",
+        "you have hit your",
+        "you've reached your",
+    ]
+    .iter()
+    .any(|opening| {
+        lower
+            .find(opening)
+            .is_some_and(|start| lower[start + opening.len()..].contains("limit"))
+    })
 }
 
 #[cfg(test)]
@@ -32054,9 +32069,20 @@ mod tests {
 
     #[test]
     fn claude_wording_for_a_subscription_limit_is_a_quota_failure() {
+        for message in [
+            "You've hit your weekly limit · resets Mon 9am",
+            "You've reached your session limit",
+            "You're out of extra usage · resets 3pm",
+        ] {
+            assert_eq!(
+                classify_provider_access_failure(message),
+                Some(ProviderAccessFailureKind::QuotaExceeded),
+                "{message}"
+            );
+        }
         assert_eq!(
-            classify_provider_access_failure("You've hit your weekly limit · resets Mon 9am"),
-            Some(ProviderAccessFailureKind::QuotaExceeded)
+            classify_provider_access_failure("You've reached your max turns"),
+            None
         );
     }
 
