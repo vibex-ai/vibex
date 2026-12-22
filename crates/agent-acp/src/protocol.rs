@@ -413,6 +413,10 @@ impl AcpUsageLimitFailure {
     }
 }
 
+/// The first epoch second (2286-11-20) that `rateLimit.resetsAt` cannot be:
+/// any later value is a timestamp in milliseconds.
+const USAGE_LIMIT_RESET_MAX_EPOCH_SECONDS: i64 = 10_000_000_000;
+
 /// Reads the structured usage-limit failure `claude-agent-acp` attaches to a
 /// refused turn: `data.errorKind == "rate_limit"`, with the reset time in
 /// `data.resetsAt` (or, from older adapters, `data.rateLimit.resetsAt` in
@@ -433,7 +437,12 @@ pub(crate) fn classify_usage_limit_failure(data: Option<&Value>) -> Option<AcpUs
         })
         .map(str::to_string)
         .or_else(|| {
-            let seconds = data.pointer("/rateLimit/resetsAt")?.as_i64()?;
+            // Epoch seconds. Zero, a negative value or one in the millisecond
+            // range (past the year 2286 read as seconds) is not a reset time.
+            let seconds = data
+                .pointer("/rateLimit/resetsAt")?
+                .as_i64()
+                .filter(|seconds| (1..USAGE_LIMIT_RESET_MAX_EPOCH_SECONDS).contains(seconds))?;
             chrono::DateTime::from_timestamp(seconds, 0)
                 .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         });
@@ -1859,6 +1868,15 @@ mod tests {
                 .as_deref()
                 .is_some_and(|value| value.ends_with('Z'))
         );
+
+        for implausible in [json!(0), json!(-60), json!(1_797_588_000_000_i64)] {
+            let limit = classify_usage_limit_failure(Some(&json!({
+                "errorKind": "rate_limit",
+                "rateLimit": { "resetsAt": implausible }
+            })))
+            .expect("a rate-limit error kind");
+            assert_eq!(limit.resets_at, None, "{implausible} is no reset time");
+        }
 
         let unparseable = classify_usage_limit_failure(Some(&json!({
             "errorKind": "rate_limit",

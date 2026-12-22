@@ -156,9 +156,16 @@ impl ClaudeCodeMeta {
             duration_ms: response.get("totalDurationMs").and_then(Value::as_u64),
             tool_use_count: response.get("totalToolUseCount").and_then(Value::as_u64),
         };
-        parsed.elapsed_seconds = response
-            .get("elapsedTimeSeconds")
-            .and_then(|value| value.as_u64().or_else(|| value.as_f64().map(|v| v as u64)));
+        // Whole seconds; a negative, infinite or non-numeric value is no
+        // reading rather than zero.
+        parsed.elapsed_seconds = response.get("elapsedTimeSeconds").and_then(|value| {
+            value.as_u64().or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                    .map(|seconds| seconds as u64)
+            })
+        });
         parsed
     }
 
@@ -338,6 +345,22 @@ mod tests {
             "toolResponse": { "status": "async_launched", "agentId": "agent_2" }
         }));
         assert!(launched.started_background_work());
+    }
+
+    #[test]
+    fn elapsed_time_is_whole_non_negative_seconds() {
+        let elapsed = |value: Value| {
+            ClaudeCodeMeta::from_namespace(&json!({
+                "toolName": "Bash",
+                "toolResponse": { "elapsedTimeSeconds": value }
+            }))
+            .elapsed_seconds
+        };
+        assert_eq!(elapsed(json!(12)), Some(12));
+        assert_eq!(elapsed(json!(12.7)), Some(12));
+        assert_eq!(elapsed(json!(-3.5)), None);
+        assert_eq!(elapsed(json!(-3)), None);
+        assert_eq!(elapsed(json!("12")), None);
     }
 
     #[test]
