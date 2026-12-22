@@ -92,17 +92,22 @@ pub(crate) struct ClaudeHookReport {
 }
 
 impl ClaudeHookReport {
-    /// Whether the hook failed or was cancelled.
+    /// Whether the hook failed.
     ///
     /// Exit code 2 is a hook *blocking* on purpose: Claude Code feeds its
     /// reason to the model and reports it as a notice of its own, so it is not
-    /// counted as a failure here.
+    /// counted as a failure here. A cancelled hook did not fail either; see
+    /// [`Self::cancelled`].
     pub fn failed(&self) -> bool {
-        if self.exit_code == Some(2) {
+        if self.exit_code == Some(2) || self.cancelled() {
             return false;
         }
-        matches!(self.outcome.as_deref(), Some("error" | "cancelled"))
-            || self.exit_code.is_some_and(|code| code != 0)
+        self.outcome.as_deref() == Some("error") || self.exit_code.is_some_and(|code| code != 0)
+    }
+
+    /// Whether the hook was cancelled before it finished, such as by a stop.
+    pub fn cancelled(&self) -> bool {
+        self.outcome.as_deref() == Some("cancelled")
     }
 
     /// The hook as a reader knows it: its event and, when it has one, its name.
@@ -714,5 +719,15 @@ mod tests {
             "exit 2 is a deliberate block that Claude Code reports itself"
         );
         assert_eq!(blocking.label(), "Stop hook");
+
+        let ClaudeSdkSystemMessage::HookResponse(cancelled) = decode(json!({
+            "type": "system", "subtype": "hook_response", "hook_id": "h3",
+            "hook_name": "lint", "hook_event": "PostToolUse", "output": "", "stdout": "",
+            "stderr": "", "exit_code": 1, "outcome": "cancelled"
+        })) else {
+            panic!("a hook response");
+        };
+        assert!(cancelled.cancelled());
+        assert!(!cancelled.failed(), "a cancelled hook is not a failed one");
     }
 }

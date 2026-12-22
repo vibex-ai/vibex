@@ -7764,6 +7764,9 @@ impl AcpSessionAttachment {
         use crate::claude_sdk::ClaudeSdkSystemMessage as Message;
         match message {
             Message::ApiRetry(retry) => {
+                // A retry is the turn still working, also on a turn the Agent
+                // started on its own, where nothing else may arrive meanwhile.
+                self.touch_active_turn_activity();
                 self.emit_retry_signal(AcpRetrySignal {
                     kind: RetryKind::ModelRequest,
                     phase: RetryPhase::Started,
@@ -7783,7 +7786,13 @@ impl AcpSessionAttachment {
             }
             Message::HookResponse(hook) => {
                 self.touch_active_turn_activity();
-                if hook.failed() {
+                if hook.cancelled() {
+                    let message = format!("The {} was cancelled", hook.label());
+                    self.emit_session_state_event(AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Info,
+                        message: bounded_session_content(&message),
+                    });
+                } else if hook.failed() {
                     let label = hook.label();
                     let message = match (hook.exit_code, hook.detail()) {
                         (Some(code), Some(detail)) => {
@@ -29576,6 +29585,11 @@ mod tests {
             "stderr": "eslint: 3 problems", "exit_code": 1, "outcome": "error"
         }));
         sdk(json!({
+            "type": "system", "subtype": "hook_response", "hook_id": "h2",
+            "hook_name": "fmt", "hook_event": "Stop", "output": "", "stdout": "",
+            "stderr": "", "exit_code": 1, "outcome": "cancelled"
+        }));
+        sdk(json!({
             "type": "system", "subtype": "notification", "key": "update",
             "text": "Claude Code has an update", "priority": "high"
         }));
@@ -29614,6 +29628,18 @@ mod tests {
             AcpEvent::SystemNotice { level: SystemNoticeLevel::Warning, message }
                 if message == "Claude Code has an update"
         )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Info, message }
+                if message == "The Stop hook \"fmt\" was cancelled"
+        )));
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AcpEvent::SystemNotice { message, .. } if message.contains("\"fmt\" failed")
+            )),
+            "a cancelled hook is not reported as failed"
+        );
 
         // The monitor and the wakeup both hold the idle sweep off, without
         // posing as confirmed work that would block a runtime switch.
