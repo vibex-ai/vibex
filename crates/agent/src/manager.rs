@@ -9624,12 +9624,15 @@ fn resolve_fork_through_sequence(
 ///
 /// Only a segment the provider identified carries a correlation id, so an
 /// Agent whose chunks are anonymous yields `None` and the fork keeps the
-/// fresh-session path.
+/// fresh-session path. A Claude subagent's text and thinking carry a
+/// correlation id Vibex made to attribute them, which names no message of the
+/// main conversation the provider could cut at, so they are passed over.
 fn fork_cut_point(items: &[TimelineItem], through_sequence: i64) -> Option<(i64, String)> {
     items
         .iter()
         .rev()
         .filter(|item| item.sequence <= through_sequence)
+        .filter(|item| item.subagent_parent_ref().is_none())
         .find_map(|item| {
             let assistant_segment = matches!(
                 &item.payload,
@@ -9663,8 +9666,21 @@ fn fork_timeline_appends(items: &[TimelineItem]) -> Vec<TimelineAppend> {
             timestamp_ms: Some(item.timestamp_ms),
             correlation_id: None,
             // Provider ids name rows in the source provider session; a fork's
-            // own turns publish their own, so the copy carries none.
-            provider_correlation_id: None,
+            // own turns publish their own, so the copy carries none. A Claude
+            // subagent's text keeps the part that says whose it is, so it
+            // stays under its card rather than read as the main conversation.
+            // A tool row says so in its metadata, which the payload keeps.
+            provider_correlation_id: matches!(
+                &item.payload,
+                TimelinePayload::AgentMessageDelta(_)
+                    | TimelinePayload::AgentMessage(_)
+                    | TimelinePayload::Reasoning(_)
+            )
+            .then(|| item.subagent_parent_ref())
+            .flatten()
+            .map(|subagent_ref| {
+                vibex_core::claude_subagent_message_correlation_id(subagent_ref, None)
+            }),
             redaction_state: item.redaction_state,
             execution_attribution: None,
         })
@@ -16090,6 +16106,27 @@ mod tests {
         assert_eq!(fork_cut_point(&anonymous, 1), None);
         let empty: Vec<TimelineItem> = Vec::new();
         assert_eq!(fork_cut_point(&empty, 4), None);
+
+        // A Claude subagent's text names no message of the main conversation:
+        // the cut stays at the main conversation's own last message, and the
+        // copy keeps whose text it was.
+        let subagent_message =
+            vibex_core::claude_subagent_message_correlation_id("ref_a", Some("msg_sub"));
+        let with_subagent = vec![
+            segment(1, delta("one"), Some("1:1")),
+            segment(2, delta("sub"), Some(subagent_message.as_str())),
+        ];
+        assert_eq!(
+            fork_cut_point(&with_subagent, 2),
+            Some((1, "1:1".to_string()))
+        );
+        let copied = fork_timeline_appends(&with_subagent);
+        assert_eq!(copied[0].provider_correlation_id, None);
+        assert_eq!(
+            copied[1].provider_correlation_id.as_deref(),
+            Some(vibex_core::claude_subagent_message_correlation_id("ref_a", None).as_str()),
+            "the copy keeps the subagent, not the provider's message id"
+        );
     }
 
     #[test]
