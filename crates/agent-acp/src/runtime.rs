@@ -290,6 +290,9 @@ const ACP_FINISHED_PATCH_CALL_MEMORY: usize = 16;
 /// The longest output a kept finished call holds on to. Edit and Write
 /// report a line; anything longer is already in the stored full detail.
 const ACP_FINISHED_PATCH_OUTPUT_LIMIT: usize = 16 * 1024;
+/// The newest output of a running command a tool call snapshot keeps for its
+/// row. The row shows a few kilobytes of it (`running_output_tail`).
+const ACP_TERMINAL_OUTPUT_TAIL_LIMIT: usize = 8 * 1024;
 const ACP_PENDING_ELICITATION_LIMIT: usize = 32;
 const ACP_ELICITATION_FIELD_LIMIT: usize = 32;
 const ACP_ELICITATION_OPTION_LIMIT: usize = 64;
@@ -3891,14 +3894,22 @@ struct ToolCallSnapshot {
     output_summary: Option<String>,
     raw_input: Option<Value>,
     raw_output_state: Option<ToolCallOutputState>,
-    /// Accumulated `_meta.terminal_output.data` text.
+    /// Accumulated `_meta.terminal_output.data` text, up to
+    /// [`vibex_core::FULL_DETAIL_TEXT_LIMIT`].
     ///
     /// An adapter that streams a command sends each chunk exactly once instead
     /// of resending the whole output, so the host has to hold the running text:
     /// `raw_output_delta` derives an append by comparing against the previous
     /// full text, and handing it one chunk at a time would report every chunk
     /// after the first as a replacement snapshot and drop what came before it.
+    /// Past the limit the head stays and [`Self::terminal_output_truncated`]
+    /// says more came.
     terminal_output: String,
+    /// The command printed more than [`Self::terminal_output`] holds.
+    terminal_output_truncated: bool,
+    /// The newest output, at least [`ACP_TERMINAL_OUTPUT_TAIL_LIMIT`] bytes of
+    /// it once there is that much: what a running command's row shows.
+    terminal_output_tail: String,
     /// The process asked for `_meta.terminal_output_delta`, so a
     /// `terminal_output` it sends is the whole output so far, not a chunk.
     ///
@@ -3907,8 +3918,12 @@ struct ToolCallSnapshot {
     /// `terminal_output` to replace them (`withStreamedTerminal`).
     terminal_output_replaces: bool,
     /// The whole latest output, up to [`vibex_core::FULL_DETAIL_TEXT_LIMIT`];
-    /// the events carry it cut to a row.
+    /// the events carry it cut to a row. Set by an update that reported the
+    /// output itself, or settled the call: a running command's output is
+    /// read whole once, when it ends.
     full_raw_output: Option<String>,
+    /// The output was longer than [`Self::full_raw_output`] keeps.
+    full_raw_output_truncated: bool,
     /// The `content` of the update that reported the result, as opposed to
     /// the display copy of the input an Agent sends when the call starts.
     result_content: Option<Value>,
@@ -3916,6 +3931,69 @@ struct ToolCallSnapshot {
     locations: Vec<vibex_core::AgentEventLocation>,
     meta: BTreeMap<String, String>,
     started: bool,
+}
+
+impl ToolCallSnapshot {
+    /// Adds streamed command output: to the head, up to the full detail's
+    /// limit, and to the rolling tail a running row shows.
+    fn append_terminal_output(&mut self, fragment: &str) {
+        let room = vibex_core::FULL_DETAIL_TEXT_LIMIT.saturating_sub(self.terminal_output.len());
+        if fragment.len() <= room {
+            self.terminal_output.push_str(fragment);
+        } else {
+            self.terminal_output
+                .push_str(&fragment[..floor_char_boundary(fragment, room)]);
+            self.terminal_output_truncated = true;
+        }
+        let start = ceil_char_boundary(
+            fragment,
+            fragment.len().saturating_sub(ACP_TERMINAL_OUTPUT_TAIL_LIMIT),
+        );
+        self.terminal_output_tail.push_str(&fragment[start..]);
+        // Trimmed in steps of the limit, so a chunk costs its own size.
+        if self.terminal_output_tail.len() > 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT {
+            let start = ceil_char_boundary(
+                &self.terminal_output_tail,
+                self.terminal_output_tail.len() - ACP_TERMINAL_OUTPUT_TAIL_LIMIT,
+            );
+            self.terminal_output_tail.drain(..start);
+        }
+    }
+
+    fn clear_terminal_output(&mut self) {
+        self.terminal_output.clear();
+        self.terminal_output_truncated = false;
+        self.terminal_output_tail.clear();
+    }
+
+    /// A copy for the events of an update that did not settle the call.
+    ///
+    /// The output head can hold a megabyte and a running command sends an
+    /// update per chunk; the events of a running call only read its newest
+    /// lines, so the copy carries the tail in place of the head.
+    fn live_copy(&mut self) -> Self {
+        let head = std::mem::take(&mut self.terminal_output);
+        let mut copy = self.clone();
+        self.terminal_output = head;
+        copy.terminal_output = std::mem::take(&mut copy.terminal_output_tail);
+        copy
+    }
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 /// A finished tool call kept for its late final patch.
@@ -8125,11 +8203,13 @@ impl AcpSessionAttachment {
         snapshot.terminal_output_replaces = terminal_output_replaces;
         let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
         let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
-        let mut snapshot = snapshot.clone();
-        if completed {
-            state.tool_calls.remove(&tool_call_id);
+        let mut snapshot = if completed {
+            let snapshot = state.tool_calls.remove(&tool_call_id).unwrap_or_default();
             remember_completed_tool_call(&mut state, &tool_call_id);
-        }
+            snapshot
+        } else {
+            snapshot.live_copy()
+        };
         // A Claude subagent's call is no step of the main conversation, so it
         // leaves the answer the main conversation is writing alone.
         let claude_subagent_call = snapshot
@@ -8459,34 +8539,6 @@ fn merge_tool_call_snapshot(
         snapshot.raw_input = Some(raw_input.clone());
         snapshot.input_summary = truncate_optional_summary(raw_input.to_string());
     }
-    // An adapter that streams a terminal-backed command delivers each chunk
-    // once, under the spec's reserved `_meta`, and settles with the
-    // un-streamed tail plus `_meta.terminal_exit`. Accumulate the chunks so
-    // the delta below sees a growing text rather than a lone fragment.
-    let streamed_terminal = streamed_terminal_output(update);
-    if let Some(fragment) = streamed_terminal {
-        if snapshot.terminal_output_replaces {
-            snapshot.terminal_output.clear();
-        }
-        snapshot.terminal_output.push_str(fragment);
-    }
-    let streamed_terminal_delta = streamed_terminal_output_delta(update);
-    if let Some(fragment) = streamed_terminal_delta {
-        snapshot.terminal_output.push_str(fragment);
-    }
-    let streamed_terminal = streamed_terminal.or(streamed_terminal_delta);
-    let raw_output_text = update
-        .get("rawOutput")
-        .map(|value| match value {
-            Value::String(value) => value.clone(),
-            _ => value.to_string(),
-        })
-        .and_then(safe_tool_raw_output)
-        .or_else(|| {
-            (!snapshot.terminal_output.is_empty())
-                .then(|| snapshot.terminal_output.clone())
-                .and_then(safe_tool_raw_output)
-        });
     let status_raw =
         update
             .get("status")
@@ -8500,6 +8552,45 @@ fn merge_tool_call_snapshot(
         status_raw,
         "completed" | "failed" | "cancelled" | "canceled"
     );
+    // An adapter that streams a terminal-backed command delivers each chunk
+    // once, under the spec's reserved `_meta`, and settles with the
+    // un-streamed tail plus `_meta.terminal_exit`. Accumulate the chunks so
+    // the delta below sees a growing text rather than a lone fragment. An
+    // empty chunk adds nothing, and must not wipe what a replacing adapter
+    // streamed before it.
+    let streamed_terminal = streamed_terminal_output(update);
+    if let Some(fragment) = streamed_terminal.filter(|fragment| !fragment.is_empty()) {
+        if snapshot.terminal_output_replaces {
+            snapshot.clear_terminal_output();
+        }
+        snapshot.append_terminal_output(fragment);
+    }
+    let streamed_terminal_delta = streamed_terminal_output_delta(update);
+    if let Some(fragment) = streamed_terminal_delta {
+        snapshot.append_terminal_output(fragment);
+    }
+    let streamed_terminal = streamed_terminal.or(streamed_terminal_delta);
+    let reported_raw_output = update
+        .get("rawOutput")
+        .map(|value| match value {
+            Value::String(value) => value.clone(),
+            _ => value.to_string(),
+        })
+        .and_then(safe_tool_raw_output);
+    let from_terminal = reported_raw_output.is_none() && !snapshot.terminal_output.is_empty();
+    let raw_output_text = reported_raw_output.or_else(|| {
+        if !from_terminal {
+            return None;
+        }
+        // A running command's row only shows its newest lines; the head is
+        // read once, when the call settles.
+        let text = if snapshot.terminal_output_replaces && !settled {
+            snapshot.terminal_output_tail.clone()
+        } else {
+            snapshot.terminal_output.clone()
+        };
+        safe_tool_raw_output(text)
+    });
     let raw_output = if snapshot.terminal_output_replaces {
         // Every event carries the output as a whole: the newest lines while
         // the command runs, and the output itself once it settles. An append
@@ -8518,14 +8609,23 @@ fn merge_tool_call_snapshot(
             .as_deref()
             .and_then(|next| raw_output_delta(&mut snapshot.raw_output_state, next))
     };
-    if let Some(text) = raw_output_text.as_deref() {
-        snapshot.full_raw_output = Some(bounded_full_detail_text(text));
+    if let Some(text) = raw_output_text.as_deref()
+        && (settled || !from_terminal)
+    {
+        let (text, cut) = bounded_full_detail_text(text);
+        snapshot.full_raw_output = Some(text);
+        snapshot.full_raw_output_truncated =
+            cut || (from_terminal && snapshot.terminal_output_truncated);
     }
     let raw_output_provided = update.get("rawOutput").is_some() || streamed_terminal.is_some();
     if raw_output_provided {
-        snapshot.output_summary = raw_output_text
-            .as_deref()
-            .and_then(truncate_optional_summary);
+        // A running command's summary still opens on its first line.
+        let summary = if from_terminal {
+            safe_tool_raw_output(snapshot.terminal_output.clone())
+        } else {
+            raw_output_text.clone()
+        };
+        snapshot.output_summary = summary.as_deref().and_then(truncate_optional_summary);
     }
     if let Some(content) = update.get("content") {
         snapshot.content = Some(content.clone());
@@ -8806,7 +8906,7 @@ fn normalize_tool_call_snapshot(
                 snapshot.full_raw_output.clone(),
                 display_output.clone(),
                 diffs,
-                diffs_truncated,
+                diffs_truncated || snapshot.full_raw_output_truncated,
             )
         })
         .flatten();
@@ -28119,17 +28219,14 @@ fn is_terminal_only_update(update: &Value) -> bool {
         && meta.keys().any(|key| key.starts_with("terminal_"))
 }
 
-/// `text` cut to what a tool call's full detail keeps.
-fn bounded_full_detail_text(text: &str) -> String {
+/// `text` cut to what a tool call's full detail keeps, and whether it had to
+/// be cut.
+fn bounded_full_detail_text(text: &str) -> (String, bool) {
     let limit = vibex_core::FULL_DETAIL_TEXT_LIMIT;
     if text.len() <= limit {
-        return text.to_string();
+        return (text.to_string(), false);
     }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
+    (text[..floor_char_boundary(text, limit)].to_string(), true)
 }
 
 /// The exit status an adapter reports beside the settled terminal tail.
@@ -32131,6 +32228,131 @@ mod tests {
         assert_eq!(detail.raw_output.as_deref(), Some(whole.as_str()));
         assert_eq!(detail.display_output.as_deref(), Some(whole.trim_end()));
         assert_eq!(extension.reader_output(), Some(whole.trim_end()));
+    }
+
+    /// A command that prints more than a full detail keeps holds its head
+    /// and a short tail, not its whole output, and its stored detail says it
+    /// was cut.
+    #[test]
+    fn a_long_command_output_is_held_bounded_and_settles_marked_cut() {
+        let mut snapshot = ToolCallSnapshot {
+            terminal_output_replaces: true,
+            ..ToolCallSnapshot::default()
+        };
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({ "toolCallId": "bash-1", "title": "yes", "kind": "execute", "status": "pending" }),
+        );
+        let chunk = "y\n".repeat(32 * 1024);
+        let chunks = vibex_core::FULL_DETAIL_TEXT_LIMIT / chunk.len() + 4;
+        for index in 0..chunks {
+            let data = format!("{chunk}chunk {index}\n");
+            let (_, running) = merge_tool_call_snapshot(
+                &mut snapshot,
+                "tool_call_update",
+                &json!({
+                    "toolCallId": "bash-1",
+                    "_meta": { "terminal_output_delta": { "terminal_id": "bash-1", "data": data } }
+                }),
+            );
+            let running = running.expect("a running command reports its newest lines");
+            assert!(running.text.ends_with(&format!("chunk {index}\n")));
+            assert!(snapshot.terminal_output.len() <= vibex_core::FULL_DETAIL_TEXT_LIMIT);
+            assert!(snapshot.terminal_output_tail.len() <= 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT);
+            assert!(
+                snapshot.full_raw_output.is_none(),
+                "a running command's output is read whole once, when it ends"
+            );
+            // What a running update's events carry is the tail, not the head.
+            let live = snapshot.live_copy();
+            assert!(live.terminal_output.len() <= 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT);
+        }
+        assert!(snapshot.terminal_output_truncated);
+        assert!(snapshot.terminal_output.starts_with("y\ny\n"));
+
+        // An empty chunk leaves what streamed before it.
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "_meta": { "terminal_output": { "terminal_id": "bash-1", "data": "" } }
+            }),
+        );
+        assert_eq!(
+            snapshot.terminal_output.len(),
+            vibex_core::FULL_DETAIL_TEXT_LIMIT
+        );
+
+        let (status, settled) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "status": "completed",
+                "_meta": { "terminal_exit": { "terminal_id": "bash-1", "exit_code": 0 } }
+            }),
+        );
+        assert!(snapshot.full_raw_output_truncated);
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "bash-1".to_string(),
+            status,
+            snapshot,
+            settled,
+        );
+        let detail = tool_call_of(&events)
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the head is kept");
+        assert!(detail.truncated, "the detail says the output was cut");
+        assert_eq!(
+            detail.raw_output.as_ref().map(String::len),
+            Some(vibex_core::FULL_DETAIL_TEXT_LIMIT)
+        );
+    }
+
+    /// An output an Agent reports whole, past the limit, is kept cut and
+    /// said to be.
+    #[test]
+    fn a_reported_output_past_the_limit_is_marked_cut() {
+        let (text, cut) = bounded_full_detail_text(&"é".repeat(vibex_core::FULL_DETAIL_TEXT_LIMIT));
+        assert!(cut);
+        assert!(text.len() <= vibex_core::FULL_DETAIL_TEXT_LIMIT);
+        assert_eq!(bounded_full_detail_text("ok"), ("ok".to_string(), false));
+
+        let mut snapshot = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({ "toolCallId": "grep-1", "title": "Grep", "kind": "search", "status": "pending" }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "grep-1",
+                "status": "completed",
+                "rawOutput": "m".repeat(vibex_core::FULL_DETAIL_TEXT_LIMIT + 1)
+            }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::StandardCoding,
+            "standard-test",
+            "grep-1".to_string(),
+            status,
+            snapshot,
+            raw_output,
+        );
+        let detail = tool_call_of(&events)
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the output is kept");
+        assert!(detail.truncated);
     }
 
     #[test]
