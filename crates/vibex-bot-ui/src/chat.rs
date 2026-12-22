@@ -5340,9 +5340,15 @@ pub fn render_direct_chat_stage(
         let bot_id = bot_id.clone();
         computed(move || {
             snapshot.with(|snap| {
-                snap.active_live_copilot
+                let active_here = snap
+                    .active_live_copilot
                     .as_ref()
                     .is_some_and(|live| live.bot_id == bot_id)
+                    && snap
+                        .takeoff_pending_live_bot_id
+                        .as_ref()
+                        .is_none_or(|id| id != &bot_id);
+                active_here
                     || snap
                         .returning_live_bot_id
                         .as_ref()
@@ -5397,18 +5403,14 @@ pub fn render_direct_chat_stage(
             }
         })
         .scale(move || {
-            if live_detached_here_memo.get() {
-                0.92_f32
-            } else if inspector_open.get() || is_initial_empty_memo.get() {
+            if inspector_open.get() || is_initial_empty_memo.get() {
                 0.88_f32
             } else {
                 1.0_f32
             }
         })
         .translate_y(move || {
-            if live_detached_here_memo.get() {
-                px(-28.0)
-            } else if inspector_open.get() || is_initial_empty_memo.get() {
+            if inspector_open.get() || is_initial_empty_memo.get() {
                 px(-10.0)
             } else {
                 px(0.0)
@@ -5418,7 +5420,11 @@ pub fn render_direct_chat_stage(
         .duration(160.0)
         .ease_out()
         .child(dynamic(move || {
-            if is_initial_empty_memo.get() {
+            // Completely unmount the top Bot avatar & nameplate while SayGo is
+            // active or flying back for this Bot so inner `canvas` elements
+            // disappear immediately (parent `ViewStyle.opacity` alone does not
+            // hide nested GPUI canvases).
+            if is_initial_empty_memo.get() || live_detached_here_memo.get() {
                 return view().into_element();
             }
             let Some(hdr) = header_memo.get() else {
@@ -7622,6 +7628,10 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
+                let hero_bot_id = memo.bot_id.clone();
+                let hero_avatar = hero.avatar.clone();
+                let hero_expr = hero.expression;
+                let hero_dark = theme.dark;
                 stream = stream.child(
                     view()
                         .w_full()
@@ -7630,61 +7640,40 @@ pub fn render_direct_chat_stage(
                         .items_center()
                         .gap(px(12.0))
                         .child(
-                            button()
-                                .on_press(move || {
-                                    if live_detached_here_memo.get() {
-                                        return;
-                                    }
-                                    let next = !inspector_open.get();
-                                    if next {
-                                        avatar_clock.trigger_happy();
-                                    }
-                                    inspector_open.set(next);
-                                })
-                                .pointer_events(move || {
-                                    if live_detached_here_memo.get() {
-                                        PointerEvents::None
-                                    } else {
-                                        PointerEvents::Auto
-                                    }
-                                })
-                                .opacity(move || {
-                                    if live_detached_here_memo.get() {
-                                        0.0_f32
-                                    } else {
-                                        1.0_f32
-                                    }
-                                })
-                                .scale(move || {
-                                    if live_detached_here_memo.get() {
-                                        0.88_f32
-                                    } else {
-                                        1.0_f32
-                                    }
-                                })
-                                .translate_y(move || {
-                                    if live_detached_here_memo.get() {
-                                        px(-28.0)
-                                    } else {
-                                        px(0.0)
-                                    }
-                                })
-                                .p(px(4.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .transition_all()
-                                .duration(160.0)
-                                .ease_out()
-                                .hover(|s| s.scale(1.06))
-                                .active(|s| s.scale(0.96))
-                                .child(bot_avatar_live_passive(
-                                    memo.bot_id.as_str(),
-                                    &hero.avatar,
-                                    hero.expression,
-                                    96.0,
-                                    theme.dark,
-                                    false,
-                                    avatar_clock,
+                            view()
+                                .w(px(104.0))
+                                .h(px(104.0))
+                                .items_center()
+                                .justify_center()
+                                .child(when(
+                                    move || !live_detached_here_memo.get(),
+                                    move || {
+                                        button()
+                                            .on_press(move || {
+                                                let next = !inspector_open.get();
+                                                if next {
+                                                    avatar_clock.trigger_happy();
+                                                }
+                                                inspector_open.set(next);
+                                            })
+                                            .p(px(4.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .transition_all()
+                                            .duration(160.0)
+                                            .ease_out()
+                                            .hover(|s| s.scale(1.06))
+                                            .active(|s| s.scale(0.96))
+                                            .child(bot_avatar_live_passive(
+                                                hero_bot_id.as_str(),
+                                                &hero_avatar,
+                                                hero_expr,
+                                                96.0,
+                                                hero_dark,
+                                                false,
+                                                avatar_clock,
+                                            ))
+                                    },
                                 )),
                         )
                         .child(
@@ -11382,8 +11371,8 @@ pub fn render_direct_chat_stage(
                                     locale.tr("Open computer view", "打开电脑画面", "開啟電腦畫面"),
                                     locale.tr(
                                         "Watch or take over desktop control beside chat",
-                                        "在伴随舞台查看实时桌面并随时接管或急停",
-                                        "在伴隨舞台查看即時桌面並隨時接管或急停",
+                                        "在对话旁查看实时桌面，随时接管或急停",
+                                        "在對話旁查看即時桌面，隨時接管或急停",
                                     ),
                                     theme.fg_secondary,
                                     theme,
@@ -11413,8 +11402,8 @@ pub fn render_direct_chat_stage(
                                     &phone_title,
                                     locale.tr(
                                         "Open live virtual phone screen beside chat",
-                                        "在右侧竖屏舞台打开实时手机画面并支持点按接管",
-                                        "在右側直式舞台開啟即時手機畫面並支援點按接管",
+                                        "在对话旁查看实时手机画面，支持点按接管",
+                                        "在對話旁查看即時手機畫面，支援點按接管",
                                     ),
                                     theme.fg_secondary,
                                     theme,
@@ -18570,6 +18559,7 @@ mod tests {
         #[derive(Clone, Copy)]
         enum SayGoCase {
             Inactive,
+            TakeoffPendingHere,
             ActiveHere,
             ReturningHere,
             ActiveOtherBot,
@@ -18631,6 +18621,11 @@ mod tests {
             ));
             match case {
                 SayGoCase::Inactive => {}
+                SayGoCase::TakeoffPendingHere => {
+                    snap.active_live_copilot =
+                        Some(sample_live_snapshot(bot_id.clone(), "SayGoCapsuleBot"));
+                    snap.takeoff_pending_live_bot_id = Some(bot_id.clone());
+                }
                 SayGoCase::ActiveHere => {
                     snap.active_live_copilot =
                         Some(sample_live_snapshot(bot_id.clone(), "SayGoCapsuleBot"));
@@ -18675,6 +18670,10 @@ mod tests {
             build_stage(SayGoCase::Inactive)
         }
         #[component]
+        fn TakeoffPendingHereStage() -> impl IntoElement {
+            build_stage(SayGoCase::TakeoffPendingHere)
+        }
+        #[component]
         fn ActiveHereStage() -> impl IntoElement {
             build_stage(SayGoCase::ActiveHere)
         }
@@ -18687,7 +18686,7 @@ mod tests {
             build_stage(SayGoCase::ActiveOtherBot)
         }
 
-        let inspect_capsule_opacity = |root: Root| -> f32 {
+        let count_mounted_capsule_nodes = |root: Root| -> usize {
             let mut core = Core::new(
                 SimpleTextEngine,
                 Size {
@@ -18697,52 +18696,37 @@ mod tests {
             );
             core.mount_root(&root);
             let batch = core.commit().expect("commit stage");
-            let mut parent_by_id = std::collections::HashMap::new();
-            let mut opacity_by_id = std::collections::HashMap::new();
-            let mut name_node = None;
-            for item in batch.items {
-                match item {
-                    MountItem::Insert { parent, child, .. } => {
-                        parent_by_id.insert(child, parent);
-                    }
-                    MountItem::ViewStyle { id, style } => {
-                        opacity_by_id.insert(id, style.opacity);
-                    }
-                    MountItem::Text { id, text, .. } if text.text == "SayGoCapsuleBot" => {
-                        name_node = Some(id);
-                    }
-                    _ => {}
-                }
-            }
-            let mut cur = name_node.expect("capsule bot name mounted");
-            let mut min_opacity = 1.0_f32;
-            while let Some(&parent) = parent_by_id.get(&cur) {
-                if parent == cur {
-                    break;
-                }
-                if let Some(&opacity) = opacity_by_id.get(&parent) {
-                    min_opacity = min_opacity.min(opacity);
-                }
-                cur = parent;
-            }
-            min_opacity
+            batch
+                .items
+                .into_iter()
+                .filter(|item| {
+                    matches!(item, MountItem::Text { text, .. } if text.text == "SayGoCapsuleBot")
+                })
+                .count()
         };
 
+        // Top Bot avatar & nameplate stay mounted normally and during the
+        // pre-configure takeoff handshake, then completely unmount (0 nodes)
+        // while SayGo is active or flying back for this Bot.
         assert_eq!(
-            inspect_capsule_opacity(Root::new::<InactiveStage>(|| ())),
-            1.0
+            count_mounted_capsule_nodes(Root::new::<InactiveStage>(|| ())),
+            1
         );
         assert_eq!(
-            inspect_capsule_opacity(Root::new::<ActiveHereStage>(|| ())),
-            0.0
+            count_mounted_capsule_nodes(Root::new::<TakeoffPendingHereStage>(|| ())),
+            1
         );
         assert_eq!(
-            inspect_capsule_opacity(Root::new::<ReturningHereStage>(|| ())),
-            0.0
+            count_mounted_capsule_nodes(Root::new::<ActiveHereStage>(|| ())),
+            0
         );
         assert_eq!(
-            inspect_capsule_opacity(Root::new::<ActiveOtherStage>(|| ())),
-            1.0
+            count_mounted_capsule_nodes(Root::new::<ReturningHereStage>(|| ())),
+            0
+        );
+        assert_eq!(
+            count_mounted_capsule_nodes(Root::new::<ActiveOtherStage>(|| ())),
+            1
         );
     }
 

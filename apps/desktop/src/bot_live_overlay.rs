@@ -116,6 +116,235 @@ pub fn ensure_hyprland_layer_rules() {
     }
 }
 
+/// Exact compositor placement of the current process's main window on Hyprland,
+/// used to align Wayland LayerShell SayGo flight animations with the Bot chat
+/// header avatar slot across multi-monitor and reserved-bar (Waybar) layouts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HyprlandWindowPlacement {
+    /// Main window top-left in monitor-local logical coordinates (`client.at - monitor.origin`).
+    pub monitor_local_origin: (f32, f32),
+    /// Monitor reserved insets `(left, top, right, bottom)` in logical px.
+    pub monitor_reserved: (f32, f32, f32, f32),
+    /// Monitor logical size `(width, height)` after scale & rotation transform.
+    pub monitor_logical_size: (f32, f32),
+    /// Exact `(win_x - layer_x, win_y - layer_y)` when the `vibex-bot-live-pill`
+    /// LayerShell surface is already mapped on the same monitor.
+    pub layer_relative_origin: Option<(f32, f32)>,
+}
+
+impl HyprlandWindowPlacement {
+    /// Resolves the main window's top-left origin inside the `vibex-bot-live-pill`
+    /// LayerShell surface's local logical coordinate space.
+    pub fn resolve_in_layer_surface(&self, surface_size: (f32, f32)) -> (f32, f32) {
+        if let Some(exact) = self.layer_relative_origin {
+            return exact;
+        }
+        let (rx, ry, rr, rb) = self.monitor_reserved;
+        let (mw, mh) = self.monitor_logical_size;
+        let work_w = (mw - rx - rr).max(1.0);
+        let work_h = (mh - ry - rb).max(1.0);
+        let uses_work_area_x =
+            (rx > 0.5 || rr > 0.5) && (surface_size.0 - work_w).abs() < (surface_size.0 - mw).abs();
+        let uses_work_area_y =
+            (ry > 0.5 || rb > 0.5) && (surface_size.1 - work_h).abs() < (surface_size.1 - mh).abs();
+        (
+            self.monitor_local_origin.0 - if uses_work_area_x { rx } else { 0.0 },
+            self.monitor_local_origin.1 - if uses_work_area_y { ry } else { 0.0 },
+        )
+    }
+}
+
+/// Pure parser for `hyprctl -j clients`, `hyprctl -j monitors`, and optional
+/// `hyprctl -j layers` outputs to locate the largest mapped window owned by `pid`.
+pub fn parse_hyprland_window_placement(
+    clients_json: &str,
+    monitors_json: &str,
+    layers_json: Option<&str>,
+    pid: u32,
+) -> Option<HyprlandWindowPlacement> {
+    let clients: Vec<serde_json::Value> = serde_json::from_str(clients_json).ok()?;
+    let monitors: Vec<serde_json::Value> = serde_json::from_str(monitors_json).ok()?;
+
+    let mut best_client: Option<(&serde_json::Value, f64)> = None;
+    for client in &clients {
+        let c_pid = client.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        if c_pid != pid {
+            continue;
+        }
+        if client.get("mapped").and_then(|v| v.as_bool()) == Some(false)
+            || client.get("hidden").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let sw = client
+            .get("size")
+            .and_then(|v| v.get(0))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let sh = client
+            .get("size")
+            .and_then(|v| v.get(1))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let area = sw * sh;
+        if best_client.is_none_or(|(_, best_area)| area > best_area) {
+            best_client = Some((client, area));
+        }
+    }
+    let (client, _) = best_client?;
+
+    let cx = client
+        .get("at")
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.as_f64())? as f32;
+    let cy = client
+        .get("at")
+        .and_then(|v| v.get(1))
+        .and_then(|v| v.as_f64())? as f32;
+    let client_mon_id = client.get("monitor").and_then(|v| v.as_i64());
+
+    let monitor = client_mon_id
+        .and_then(|mid| {
+            monitors
+                .iter()
+                .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(mid))
+        })
+        .or_else(|| {
+            monitors
+                .iter()
+                .find(|m| m.get("focused").and_then(|v| v.as_bool()) == Some(true))
+        })
+        .or_else(|| monitors.first())?;
+
+    let mx = monitor.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let my = monitor.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let raw_w = monitor
+        .get("width")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1920.0) as f32;
+    let raw_h = monitor
+        .get("height")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1080.0) as f32;
+    let scale = (monitor.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32).max(0.1);
+    let transform = monitor
+        .get("transform")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let (rot_w, rot_h) = if transform % 2 == 1 {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    let monitor_logical_size = (rot_w / scale, rot_h / scale);
+    let reserved = monitor.get("reserved");
+    let monitor_reserved = (
+        reserved
+            .and_then(|r| r.get(0))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
+        reserved
+            .and_then(|r| r.get(1))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
+        reserved
+            .and_then(|r| r.get(2))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
+        reserved
+            .and_then(|r| r.get(3))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
+    );
+
+    let monitor_name = monitor.get("name").and_then(|v| v.as_str());
+    let layer_relative_origin = layers_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|root| {
+            let mon_entry = monitor_name.and_then(|name| root.get(name))?;
+            let levels = mon_entry.get("levels")?.as_object()?;
+            let mut matched: Option<(f32, f32, bool)> = None;
+            for surfaces in levels.values() {
+                let Some(arr) = surfaces.as_array() else {
+                    continue;
+                };
+                for surface in arr {
+                    let ns = surface
+                        .get("namespace")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if ns != "vibex-bot-live-pill" {
+                        continue;
+                    }
+                    let lx = surface.get("x").and_then(|v| v.as_f64())? as f32;
+                    let ly = surface.get("y").and_then(|v| v.as_f64())? as f32;
+                    let same_pid =
+                        surface.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32 == pid;
+                    if matched.is_none() || same_pid {
+                        matched = Some((cx - lx, cy - ly, same_pid));
+                    }
+                }
+            }
+            matched.map(|(x, y, _)| (x, y))
+        });
+
+    Some(HyprlandWindowPlacement {
+        monitor_local_origin: (cx - mx, cy - my),
+        monitor_reserved,
+        monitor_logical_size,
+        layer_relative_origin,
+    })
+}
+
+/// Queries Hyprland for the current Vibex process's main window placement when
+/// running inside a Hyprland Wayland session (`None` on other compositors/OSes).
+pub fn hyprland_process_window_placement() -> Option<HyprlandWindowPlacement> {
+    #[cfg(target_os = "linux")]
+    {
+        if !is_wayland_session() {
+            return None;
+        }
+        let has_hyprland = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if !has_hyprland {
+            return None;
+        }
+        let clients_out = std::process::Command::new("hyprctl")
+            .args(["-j", "clients"])
+            .output()
+            .ok()?;
+        if !clients_out.status.success() {
+            return None;
+        }
+        let monitors_out = std::process::Command::new("hyprctl")
+            .args(["-j", "monitors"])
+            .output()
+            .ok()?;
+        if !monitors_out.status.success() {
+            return None;
+        }
+        let layers_str = std::process::Command::new("hyprctl")
+            .args(["-j", "layers"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok());
+        let clients_str = String::from_utf8(clients_out.stdout).ok()?;
+        let monitors_str = String::from_utf8(monitors_out.stdout).ok()?;
+        parse_hyprland_window_placement(
+            &clients_str,
+            &monitors_str,
+            layers_str.as_deref(),
+            std::process::id(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Builds platform-appropriate [`WindowOptions`] for the transparent,
 /// non-focus-stealing live overlay window.
 pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowOptions {
@@ -1736,5 +1965,50 @@ mod tests {
         );
         assert_eq!(placed.x, 200.0 + (800.0 - CONFIRM_PILL_WIDTH_PX) * 0.5);
         assert_eq!(placed.y, 144.0);
+    }
+
+    #[test]
+    fn hyprland_window_placement_handles_multimonitor_waybar_and_layer_origin() {
+        let clients = r#"[
+            {"pid": 4242, "mapped": true, "hidden": false, "at": [-1438, 36], "size": [1436, 2522], "monitor": 0},
+            {"pid": 4242, "mapped": true, "hidden": false, "at": [-1200, 120], "size": [360, 225], "monitor": 0},
+            {"pid": 9999, "mapped": true, "hidden": false, "at": [2, 36], "size": [1916, 1042], "monitor": 1}
+        ]"#;
+        let monitors = r#"[
+            {"id": 0, "name": "DP-1", "width": 2560, "height": 1440, "x": -1440, "y": 0, "scale": 1.0, "transform": 1, "reserved": [0, 34, 0, 0], "focused": true},
+            {"id": 1, "name": "HDMI-A-1", "width": 1920, "height": 1080, "x": 0, "y": 0, "scale": 1.0, "transform": 0, "reserved": [0, 34, 0, 0], "focused": false}
+        ]"#;
+        let layers = r#"{
+            "DP-1": {
+                "levels": {
+                    "3": [
+                        {"x": -1440, "y": 34, "w": 1440, "h": 2526, "namespace": "vibex-bot-live-pill", "pid": 4242}
+                    ]
+                }
+            }
+        }"#;
+
+        let without_layer =
+            parse_hyprland_window_placement(clients, monitors, None, 4242).expect("parsed");
+        assert_eq!(without_layer.monitor_local_origin, (2.0, 36.0));
+        assert_eq!(without_layer.monitor_logical_size, (1440.0, 2560.0));
+        // Work-area LayerShell surface (height = 2560 - 34 = 2526) subtracts Waybar top inset.
+        assert_eq!(
+            without_layer.resolve_in_layer_surface((1440.0, 2526.0)),
+            (2.0, 2.0)
+        );
+        // Full-output LayerShell surface keeps monitor-local origin untouched.
+        assert_eq!(
+            without_layer.resolve_in_layer_surface((1440.0, 2560.0)),
+            (2.0, 36.0)
+        );
+
+        let with_layer =
+            parse_hyprland_window_placement(clients, monitors, Some(layers), 4242).expect("parsed");
+        assert_eq!(with_layer.layer_relative_origin, Some((2.0, 2.0)));
+        assert_eq!(
+            with_layer.resolve_in_layer_surface((1440.0, 2526.0)),
+            (2.0, 2.0)
+        );
     }
 }

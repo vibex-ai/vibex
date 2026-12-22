@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures_util::StreamExt as _;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
     IntoElement as _, MouseButton, ParentElement as _, Styled as _, Subscription, Task, Window,
@@ -133,6 +134,16 @@ impl BotBrowserSessionState {
     }
 }
 
+/// Drops an owned Tokio task handle cleanly whenever the owning GPUI task is
+/// cancelled or dropped (e.g. during a backend switch).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Unified state manager for the desktop `Bot Live Stage` companion pane.
 pub(in super::super) struct BotStageManager {
     pub open: bool,
@@ -147,6 +158,7 @@ pub(in super::super) struct BotStageManager {
     pub browser_sessions: HashMap<VibexSessionId, BotBrowserSessionState>,
     pub browser_session_to_agent: HashMap<BrowserSessionId, VibexSessionId>,
     pub browser_tab_to_agent: HashMap<BrowserTabId, VibexSessionId>,
+    pub browser_opening_sessions: HashSet<VibexSessionId>,
     pub browser_file_picker_task: Option<Task<()>>,
 
     // Computer Use tracking & docked/floating surfaces owned by Bot stage.
@@ -186,6 +198,7 @@ impl Default for BotStageManager {
             browser_sessions: HashMap::new(),
             browser_session_to_agent: HashMap::new(),
             browser_tab_to_agent: HashMap::new(),
+            browser_opening_sessions: HashSet::new(),
             browser_file_picker_task: None,
             computer_active_sessions: HashSet::new(),
             computer_paused_sessions: HashSet::new(),
@@ -228,6 +241,7 @@ impl BotStageManager {
         self.browser_sessions.clear();
         self.browser_session_to_agent.clear();
         self.browser_tab_to_agent.clear();
+        self.browser_opening_sessions.clear();
         self.browser_file_picker_task = None;
         self.computer_active_sessions.clear();
         self.computer_paused_sessions.clear();
@@ -348,85 +362,137 @@ impl VibexWorkbench {
         }
         self.bot_shell.stage_manager.attached_runtime_ptr = Some(ptr);
 
+        let tokio = gpui_tokio::Tokio::handle(cx);
+
         // 1. Embedded Browser live event bridge (tabs, dialogs, file choosers,
         //    downloads, request_help actions, and session execution source).
+        //    All `BrowserService` calls run inside the Tokio runtime because
+        //    `vibex-browser` uses Tokio processes (`pidfd_reaper`) and timers.
         {
+            enum BrowserBridgeMsg {
+                InitialActive(Vec<VibexSessionId>),
+                Event(BrowserServiceEvent),
+            }
             let service = runtime.browser().service().clone();
-            let mut rx = service.subscribe();
+            let (tx, mut rx) = futures_channel::mpsc::unbounded::<BrowserBridgeMsg>();
+            let pump = AbortOnDrop(tokio.spawn(async move {
+                let mut sub = service.subscribe();
+                let initial_active = service.active_agent_control_sessions().await;
+                if tx
+                    .unbounded_send(BrowserBridgeMsg::InitialActive(initial_active))
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    match sub.recv().await {
+                        Ok(event) => {
+                            if tx.unbounded_send(BrowserBridgeMsg::Event(event)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
             self.bot_shell.stage_manager.browser_event_task =
                 Some(cx.spawn_in(window, async move |this, cx| {
-                    // Initial hydrate of any already-active Bot browser sessions.
-                    let initial_active = service.active_agent_control_sessions().await;
-                    let _ = this.update_in(cx, |wb, window, cx| {
-                        for sid in initial_active {
-                            if wb.bot_shell.session_to_bot.contains_key(&sid) {
-                                wb.refresh_bot_browser_session_for_agent(sid, window, cx);
-                            }
-                        }
-                    });
-
-                    loop {
-                        match rx.recv().await {
-                            Ok(event) => {
-                                let alive = this.update_in(cx, |wb, window, cx| {
-                                    wb.handle_bot_browser_service_event(event, window, cx);
-                                });
-                                if alive.is_err() {
-                                    break;
+                    let _pump = pump;
+                    while let Some(msg) = rx.next().await {
+                        let alive = this.update_in(cx, |wb, window, cx| match msg {
+                            BrowserBridgeMsg::InitialActive(initial_active) => {
+                                for sid in initial_active {
+                                    if wb.bot_shell.session_to_bot.contains_key(&sid) {
+                                        wb.refresh_bot_browser_session_for_agent(sid, window, cx);
+                                    }
                                 }
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            BrowserBridgeMsg::Event(event) => {
+                                wb.handle_bot_browser_service_event(event, window, cx);
+                            }
+                        });
+                        if alive.is_err() {
+                            break;
                         }
                     }
                 }));
         }
 
-        // 2. Computer Use live event bridge for Bot sessions.
+        // 2. Computer Use live event bridge for Bot sessions (pumped on Tokio).
         {
+            enum ComputerBridgeMsg {
+                InitialActive(Vec<VibexSessionId>),
+                Event(ComputerServiceEvent),
+            }
             let service = runtime.computer().service().clone();
-            let mut rx = service.subscribe();
+            let (tx, mut rx) = futures_channel::mpsc::unbounded::<ComputerBridgeMsg>();
+            let pump = AbortOnDrop(tokio.spawn(async move {
+                let mut sub = service.subscribe();
+                let initial_ids = service.active_agent_control_sessions().await;
+                if tx
+                    .unbounded_send(ComputerBridgeMsg::InitialActive(initial_ids))
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    match sub.recv().await {
+                        Ok(event) => {
+                            if tx.unbounded_send(ComputerBridgeMsg::Event(event)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
             self.bot_shell.stage_manager.computer_event_task =
                 Some(cx.spawn(async move |this, cx| {
-                    let initial_ids = service.active_agent_control_sessions().await;
-                    let _ = this.update(cx, |wb, cx| {
-                        for sid in initial_ids {
-                            if wb.bot_shell.session_to_bot.contains_key(&sid) {
-                                wb.bot_shell
-                                    .stage_manager
-                                    .computer_active_sessions
-                                    .insert(sid);
-                            }
-                        }
-                        cx.notify();
-                    });
-
-                    loop {
-                        match rx.recv().await {
-                            Ok(event) => {
-                                let alive = this.update(cx, |wb, cx| {
-                                    wb.handle_bot_computer_service_event(event, cx);
-                                });
-                                if alive.is_err() {
-                                    break;
+                    let _pump = pump;
+                    while let Some(msg) = rx.next().await {
+                        let alive = this.update(cx, |wb, cx| match msg {
+                            ComputerBridgeMsg::InitialActive(initial_ids) => {
+                                for sid in initial_ids {
+                                    if wb.bot_shell.session_to_bot.contains_key(&sid) {
+                                        wb.bot_shell
+                                            .stage_manager
+                                            .computer_active_sessions
+                                            .insert(sid);
+                                    }
                                 }
+                                cx.notify();
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            ComputerBridgeMsg::Event(event) => {
+                                wb.handle_bot_computer_service_event(event, cx);
+                            }
+                        });
+                        if alive.is_err() {
+                            break;
                         }
                     }
                 }));
         }
 
-        // 3. Phone Control lease bridge for Bot sessions.
+        // 3. Phone Control lease bridge for Bot sessions (pumped on Tokio).
         {
             let phone = runtime.phone();
-            let mut revisions = phone.subscribe_leases();
+            let (tx, mut rx) = futures_channel::mpsc::unbounded::<()>();
+            let pump = AbortOnDrop(tokio.spawn(async move {
+                let mut revisions = phone.subscribe_leases();
+                while revisions.changed().await.is_ok() {
+                    if tx.unbounded_send(()).is_err() {
+                        break;
+                    }
+                }
+            }));
             self.bot_shell.stage_manager.phone_lease_task =
                 Some(cx.spawn(async move |this, cx| {
-                    while revisions.changed().await.is_ok() {
+                    let _pump = pump;
+                    while rx.next().await.is_some() {
                         let alive = this.update(cx, |wb, cx| {
-                            // Auto-open phone stage if a Bot lease entered UserTakeover
+                            // Auto-open phone view if a Bot lease entered UserTakeover
                             // (`phone_handoff(to_user)`) and the user is viewing that Bot.
                             wb.maybe_surface_bot_phone_handoff(cx);
                             cx.notify();
@@ -519,8 +585,11 @@ impl VibexWorkbench {
                 };
                 let service = runtime.browser().service().clone();
                 let lookup_sid = session_id.clone();
+                let snap_task = gpui_tokio::Tokio::spawn(cx, async move {
+                    service.session_snapshot(&lookup_sid).await
+                });
                 cx.spawn_in(window, async move |this, cx| {
-                    let Ok(snapshot) = service.session_snapshot(&lookup_sid).await else {
+                    let Ok(Ok(snapshot)) = snap_task.await else {
                         return;
                     };
                     let owner_agent_sid = snapshot
@@ -828,19 +897,22 @@ impl VibexWorkbench {
             .get(&agent_session_id)
             .map(|s| s.browser_session_id.clone());
 
-        cx.spawn_in(window, async move |this, cx| {
+        let query_sid = agent_session_id.clone();
+        let snap_task = gpui_tokio::Tokio::spawn(cx, async move {
             let bsid = match existing_bsid {
                 Some(id) => Some(id),
                 None => {
                     service
-                        .session_for_key(&BrowserSessionKey::Agent(agent_session_id.clone()))
+                        .session_for_key(&BrowserSessionKey::Agent(query_sid))
                         .await
                 }
             };
-            let Some(bsid) = bsid else {
-                return;
-            };
-            let Ok(snapshot) = service.session_snapshot(&bsid).await else {
+            let bsid = bsid?;
+            service.session_snapshot(&bsid).await.ok()
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Some(snapshot)) = snap_task.await else {
                 return;
             };
             let _ = this.update_in(cx, |wb, window, cx| {
@@ -1439,6 +1511,39 @@ impl VibexWorkbench {
         target_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        // Never open an empty right-side pane when the requested modality has
+        // nothing ready or available to display.
+        match modality {
+            BotStageModality::Canvas => {
+                if self.bot_shell.canvas_manager.side_panel.is_none() {
+                    return;
+                }
+            }
+            BotStageModality::Browser => {
+                if self.active_bot_direct_session_id().is_none() || self.local_authority().is_none()
+                {
+                    return;
+                }
+            }
+            BotStageModality::Computer => {
+                if self.computer_runtime.is_none() || self.computer_tokio.is_none() {
+                    return;
+                }
+            }
+            BotStageModality::Phone => {
+                let resolved_device = target_id
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| self.resolve_bot_phone_device_id());
+                if resolved_device.is_none()
+                    || self.local_authority().is_none()
+                    || self.computer_tokio.is_none()
+                {
+                    return;
+                }
+            }
+        }
+
         // Switching away from Phone stops phone video streaming immediately.
         if modality != BotStageModality::Phone {
             self.drop_bot_docked_phone(true);
@@ -1466,8 +1571,7 @@ impl VibexWorkbench {
             }
             BotStageModality::Phone => {
                 self.sync_bot_browser_surface_activity(cx);
-                let device_id = target_id.or_else(|| self.resolve_bot_phone_device_id());
-                if let Some(device_id) = device_id {
+                if let Some(device_id) = target_id.or_else(|| self.resolve_bot_phone_device_id()) {
                     let agent_sid = self
                         .active_bot_direct_session_id()
                         .map(|s| s.as_str().to_string());
@@ -1576,38 +1680,83 @@ impl VibexWorkbench {
             .iter()
             .find(|b| b.id == bot_id)
             .map(|b| b.home_workspace_id.clone());
+        if !self
+            .bot_shell
+            .stage_manager
+            .browser_opening_sessions
+            .insert(agent_sid.clone())
+        {
+            cx.notify();
+            return;
+        }
         let service = runtime.browser().service().clone();
         let entity = cx.weak_entity();
-
-        cx.spawn(async move |_, cx| {
-            let bsid = match service
-                .ensure_session(BrowserSessionKey::Agent(agent_sid.clone()), workspace_id)
+        let spawn_sid = agent_sid.clone();
+        let browser_launch = gpui_tokio::Tokio::spawn(cx, async move {
+            let bsid = service
+                .ensure_session(BrowserSessionKey::Agent(spawn_sid), workspace_id)
                 .await
-            {
-                Ok(id) => id,
-                Err(err) => {
-                    tracing::warn!("bot live stage failed to start browser session: {err}");
-                    return;
-                }
-            };
+                .map_err(|err| format!("failed to start browser session: {err}"))?;
             let existing = service.session_snapshot(&bsid).await.ok();
             let has_non_canvas_tab = existing
                 .as_ref()
                 .is_some_and(|snap| !snap.session.tabs.is_empty());
-            if !has_non_canvas_tab
-                && let Err(err) = service.create_tab(&bsid, None, BrowserTabOwner::User).await
-            {
-                tracing::warn!("bot live stage failed to create initial browser tab: {err}");
-                return;
+            if !has_non_canvas_tab {
+                service
+                    .create_tab(&bsid, None, BrowserTabOwner::User)
+                    .await
+                    .map_err(|err| format!("failed to create initial browser tab: {err}"))?;
             }
-            let Ok(snapshot) = service.session_snapshot(&bsid).await else {
-                return;
+            service
+                .session_snapshot(&bsid)
+                .await
+                .map_err(|err| format!("failed to snapshot browser session: {err}"))
+        });
+
+        cx.spawn(async move |_, cx| {
+            let outcome = match browser_launch.await {
+                Ok(res) => res,
+                Err(err) => Err(format!("browser launch task aborted: {err}")),
             };
-            let _ = cx.update_window(handle, move |_, window, cx| {
-                let _ = entity.update(cx, |wb, cx| {
-                    wb.apply_bot_browser_snapshot(agent_sid, snapshot, window, cx);
-                });
-            });
+            match outcome {
+                Ok(snapshot) => {
+                    let _ = cx.update_window(handle, move |_, window, cx| {
+                        let _ = entity.update(cx, |wb, cx| {
+                            wb.bot_shell
+                                .stage_manager
+                                .browser_opening_sessions
+                                .remove(&agent_sid);
+                            wb.apply_bot_browser_snapshot(agent_sid, snapshot, window, cx);
+                        });
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!("bot browser stage launch failed: {err}");
+                    let _ = cx.update_window(handle, move |_, _, cx| {
+                        let _ = entity.update(cx, |wb, cx| {
+                            wb.bot_shell
+                                .stage_manager
+                                .browser_opening_sessions
+                                .remove(&agent_sid);
+                            let still_empty_browser = wb.bot_shell.stage_manager.active_modality
+                                == Some(BotStageModality::Browser)
+                                && wb.active_bot_direct_session_id().as_ref() == Some(&agent_sid)
+                                && wb
+                                    .bot_shell
+                                    .stage_manager
+                                    .browser_sessions
+                                    .get(&agent_sid)
+                                    .is_none_or(|s| s.tabs.is_empty());
+                            if still_empty_browser {
+                                wb.bot_shell.stage_manager.open = false;
+                                wb.bot_shell.stage_manager.fullscreen = false;
+                                wb.bot_shell.stage_manager.active_modality = None;
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -1636,10 +1785,15 @@ impl VibexWorkbench {
         };
         let service = runtime.browser().service().clone();
         let entity = cx.weak_entity();
+        let create_task = gpui_tokio::Tokio::spawn(cx, async move {
+            let tab = service
+                .create_tab(&bsid, None, BrowserTabOwner::User)
+                .await?;
+            let snapshot = service.session_snapshot(&bsid).await?;
+            Ok::<_, vibex_core::VibexError>((tab, snapshot))
+        });
         cx.spawn(async move |_, cx| {
-            if let Ok(tab) = service.create_tab(&bsid, None, BrowserTabOwner::User).await
-                && let Ok(snapshot) = service.session_snapshot(&bsid).await
-            {
+            if let Ok(Ok((tab, snapshot))) = create_task.await {
                 let _ = cx.update_window(handle, move |_, window, cx| {
                     let _ = entity.update(cx, |wb, cx| {
                         wb.apply_bot_browser_snapshot(agent_sid.clone(), snapshot, window, cx);
@@ -1672,11 +1826,10 @@ impl VibexWorkbench {
             return;
         };
         let service = runtime.browser().service().clone();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = service.close_tab(&tab_id).await;
-            })
-            .detach();
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        tokio.spawn(async move {
+            let _ = service.close_tab(&tab_id).await;
+        });
     }
 
     pub(in super::super) fn hand_back_bot_device_control_from_ui(
@@ -2311,17 +2464,35 @@ impl VibexWorkbench {
         let active_sid = self.active_bot_direct_session_id();
         let active_bot_id = self.current_direct_bot_and_session().map(|(bid, _)| bid)?;
 
-        // Collect all modalities currently present in this Bot session so the
-        // stage switcher only shows real live slots (never empty placeholders).
-        let mut available_modalities = Vec::new();
-        if active_sid.as_ref().is_some_and(|sid| {
+        // Never paint an empty right-side pane when the active modality has
+        // nothing live or in-flight to display.
+        let browser_has_surface = active_sid.as_ref().is_some_and(|sid| {
             self.bot_shell
                 .stage_manager
                 .browser_sessions
                 .get(sid)
-                .is_some_and(|s| !s.tabs.is_empty())
-        }) || modality == BotStageModality::Browser
-        {
+                .is_some_and(|s| !s.tabs.is_empty() && !s.surfaces.is_empty())
+        });
+        let browser_is_opening = active_sid.as_ref().is_some_and(|sid| {
+            self.bot_shell
+                .stage_manager
+                .browser_opening_sessions
+                .contains(sid)
+        });
+        let active_has_content = match modality {
+            BotStageModality::Browser => browser_has_surface || browser_is_opening,
+            BotStageModality::Computer => self.bot_shell.stage_manager.docked_computer.is_some(),
+            BotStageModality::Phone => self.bot_shell.stage_manager.docked_phone.is_some(),
+            BotStageModality::Canvas => self.bot_shell.canvas_manager.side_panel.is_some(),
+        };
+        if !active_has_content {
+            return None;
+        }
+
+        // Collect all modalities currently present in this Bot session so the
+        // switcher only shows real live slots (never empty placeholders).
+        let mut available_modalities = Vec::new();
+        if browser_has_surface || browser_is_opening {
             available_modalities.push(BotStageModality::Browser);
         }
         if active_sid.as_ref().is_some_and(|sid| {
@@ -2335,7 +2506,6 @@ impl VibexWorkbench {
                     .computer_paused_sessions
                     .contains(sid)
         }) || self.bot_shell.stage_manager.docked_computer.is_some()
-            || modality == BotStageModality::Computer
         {
             available_modalities.push(BotStageModality::Computer);
         }
@@ -2343,13 +2513,10 @@ impl VibexWorkbench {
             self.local_authority()
                 .is_some_and(|rt| rt.phone().active_lease_for_session(sid.as_str()).is_some())
         }) || self.bot_shell.stage_manager.docked_phone.is_some()
-            || modality == BotStageModality::Phone
         {
             available_modalities.push(BotStageModality::Phone);
         }
-        if self.bot_shell.canvas_manager.side_panel.is_some()
-            || modality == BotStageModality::Canvas
-        {
+        if self.bot_shell.canvas_manager.side_panel.is_some() {
             available_modalities.push(BotStageModality::Canvas);
         }
 
@@ -2536,7 +2703,7 @@ impl VibexWorkbench {
                     .tooltip(if effective_fullscreen {
                         locale::text("Restore split view", "还原分栏", "還原分割檢視")
                     } else {
-                        locale::text("Expand stage", "全屏展开", "全螢幕展開")
+                        locale::text("Full screen", "全屏查看", "全螢幕檢視")
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.bot_shell.stage_manager.fullscreen =
@@ -2550,9 +2717,9 @@ impl VibexWorkbench {
                     .ghost()
                     .icon(IconName::Close)
                     .tooltip(locale::text(
-                        "Hide stage (keeps background control running)",
-                        "收起舞台（不中断后台控制）",
-                        "收起舞台（不中斷後台控制）",
+                        "Hide panel (keeps background control running)",
+                        "收起右侧画面（不中断后台控制）",
+                        "收起右側畫面（不中斷後台控制）",
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_bot_stage_from_ui(cx);

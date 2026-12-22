@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use gpui::{
-    Context, DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window,
-    WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, size,
+    Bounds, Context, DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, WindowControlArea, canvas, div, fill, outline, point,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
@@ -38,13 +39,13 @@ const DOUBLE_ESC_WINDOW_MS: u128 = 1_000;
 const HOVER_COLLAPSE_GRACE_MS: u64 = 240;
 /// Duration (seconds) of the SayGo Companion Pill takeoff arc from the Bot
 /// chat header up to the screen-top resting position.
-const FLIGHT_TAKEOFF_DURATION_SECS: f32 = 0.34;
+const FLIGHT_TAKEOFF_DURATION_SECS: f32 = 0.38;
 /// Duration (seconds) of the SayGo Companion Pill return arc back down into
 /// the Bot chat header when stopping SayGo while that Bot's chat is open.
-const FLIGHT_RETURN_DURATION_SECS: f32 = 0.30;
+const FLIGHT_RETURN_DURATION_SECS: f32 = 0.36;
 /// Maximum safety timeout (ms) for a return flight before forcing closure in
 /// case the OS compositor pauses frame callbacks on an occluded window.
-const FLIGHT_RETURN_SAFETY_TIMEOUT_MS: u64 = 650;
+const FLIGHT_RETURN_SAFETY_TIMEOUT_MS: u64 = 750;
 /// Local vertical travel (logical px) used on platforms whose floating window
 /// does not translate across global screen coordinates.
 const FLIGHT_LOCAL_TRAVEL_Y_PX: f32 = 34.0;
@@ -62,23 +63,30 @@ pub struct BotLiveFlightAnchor {
     /// Main workbench window's top-left origin in display logical coordinates
     /// when reported by the platform (`None` on Wayland `xdg_toplevel`).
     pub main_window_origin: Option<(f32, f32)>,
+    /// Exact Hyprland compositor placement used on Wayland to translate the
+    /// main window's coordinates into `vibex-bot-live-pill`'s LayerShell grid.
+    pub hyprland_placement: Option<crate::bot_live_overlay::HyprlandWindowPlacement>,
     /// Main workbench window viewport size in logical px.
     pub main_window_size: (f32, f32),
 }
 
 impl BotLiveFlightAnchor {
     /// Resolves the `352 × 486` Companion Pill container's top-left origin in
-    /// display logical coordinates so its 68 px Bot mascot aligns directly over
-    /// the Bot chat's top-center avatar slot.
+    /// display/surface logical coordinates so its 68 px Bot mascot aligns
+    /// directly over the Bot chat's top-center avatar slot.
     pub fn resolve_canvas_origin(&self, display_size: (f32, f32)) -> (f32, f32) {
         let disp_w = display_size.0.max(PILL_EXPANDED_WIDTH_PX);
         let disp_h = display_size.1.max(PILL_COLLAPSED_HEIGHT_PX);
-        let (win_x, win_y) = self.main_window_origin.unwrap_or_else(|| {
-            (
-                ((disp_w - self.main_window_size.0) * 0.5).max(0.0),
-                ((disp_h - self.main_window_size.1) * 0.5).max(0.0),
-            )
-        });
+        let (win_x, win_y) = self
+            .hyprland_placement
+            .map(|p| p.resolve_in_layer_surface((disp_w, disp_h)))
+            .or(self.main_window_origin)
+            .unwrap_or_else(|| {
+                (
+                    ((disp_w - self.main_window_size.0) * 0.5).max(0.0),
+                    ((disp_h - self.main_window_size.1) * 0.5).max(0.0),
+                )
+            });
         let mascot_center_x = win_x + self.stage_center_x;
         let mascot_top_y = win_y + self.stage_avatar_top_y;
         let mascot_half_pad = (PILL_EXPANDED_WIDTH_PX - PILL_MASCOT_DRAG_WIDTH_PX) * 0.5;
@@ -108,6 +116,7 @@ enum BotLiveFlightKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BotLiveFlightSample {
     origin: (f32, f32),
+    eased_u: f32,
     scale: f32,
     opacity: f32,
     local_offset_y: f32,
@@ -123,17 +132,9 @@ struct BotLiveFlightState {
     duration_secs: f32,
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
+fn ease_out_quart(t: f32) -> f32 {
     let inv = 1.0 - t;
-    1.0 - inv * inv * inv
-}
-
-fn ease_in_out_quad(t: f32) -> f32 {
-    if t < 0.5 {
-        2.0 * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(2) * 0.5
-    }
+    1.0 - inv * inv * inv * inv
 }
 
 fn ease_in_out_cubic(t: f32) -> f32 {
@@ -148,6 +149,51 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// Computes the quadratic Bézier control point for a smooth curved flight arc
+/// between the Bot chat header dock and the floating screen-top resting slot.
+fn flight_bezier_control(
+    kind: BotLiveFlightKind,
+    start: (f32, f32),
+    end: (f32, f32),
+) -> (f32, f32) {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    let dist = (dx * dx + dy * dy).sqrt();
+    // Add a subtle lateral arc bow when the trajectory is almost purely
+    // vertical so takeoff and return feel organic rather than mechanical.
+    let vertical_bow = if dx.abs() < 48.0 && dist > 24.0 {
+        let magnitude = (dist * 0.10).clamp(10.0, 26.0);
+        match kind {
+            BotLiveFlightKind::Takeoff => magnitude,
+            BotLiveFlightKind::Return => -magnitude,
+        }
+    } else {
+        0.0
+    };
+    match kind {
+        BotLiveFlightKind::Takeoff => (
+            lerp(start.0, end.0, 0.24) + vertical_bow,
+            lerp(start.1, end.1, 0.74),
+        ),
+        BotLiveFlightKind::Return => (
+            lerp(start.0, end.0, 0.76) + vertical_bow,
+            lerp(start.1, end.1, 0.26),
+        ),
+    }
+}
+
+fn eval_quad_bezier(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), u: f32) -> (f32, f32) {
+    let u = u.clamp(0.0, 1.0);
+    let inv = 1.0 - u;
+    let inv2 = inv * inv;
+    let two_inv_u = 2.0 * inv * u;
+    let u2 = u * u;
+    (
+        inv2 * p0.0 + two_inv_u * p1.0 + u2 * p2.0,
+        inv2 * p0.1 + two_inv_u * p1.1 + u2 * p2.1,
+    )
+}
+
 fn sample_flight(
     kind: BotLiveFlightKind,
     start: (f32, f32),
@@ -156,48 +202,49 @@ fn sample_flight(
     translates_globally: bool,
 ) -> BotLiveFlightSample {
     let t = progress.clamp(0.0, 1.0);
-    let arc_bump = (std::f32::consts::PI * t).sin();
+    let ctrl = flight_bezier_control(kind, start, end);
     match kind {
         BotLiveFlightKind::Takeoff => {
-            // Detach vertically out of the Bot chat header first, then glide
-            // smoothly horizontally into screen-top center with a soft bloom.
-            let tx = ease_in_out_quad(t);
-            let ty = ease_out_cubic(t);
-            let origin = (lerp(start.0, end.0, tx), lerp(start.1, end.1, ty));
-            let scale = 0.94 + 0.06 * ty + 0.055 * arc_bump;
-            let opacity = (t / 0.16).clamp(0.0, 1.0);
+            let u = ease_out_quart(t);
+            let origin = eval_quad_bezier(start, ctrl, end, u);
+            let opacity = if translates_globally {
+                1.0
+            } else {
+                (t / 0.18).clamp(0.0, 1.0)
+            };
             let local_offset_y = if translates_globally {
                 0.0
             } else {
-                FLIGHT_LOCAL_TRAVEL_Y_PX * (1.0 - ty)
+                FLIGHT_LOCAL_TRAVEL_Y_PX * (1.0 - u)
             };
             BotLiveFlightSample {
                 origin,
-                scale,
+                eased_u: u,
+                scale: 1.0,
                 opacity,
                 local_offset_y,
             }
         }
         BotLiveFlightKind::Return => {
-            // Align horizontally over the Bot chat column first, then sweep
-            // gently down into the avatar dock slot and crossfade on landing.
-            let tx = ease_out_cubic(t);
-            let ty = ease_in_out_cubic(t);
-            let origin = (lerp(start.0, end.0, tx), lerp(start.1, end.1, ty));
-            let scale = 1.0 - 0.04 * ease_in_out_quad(t) + 0.045 * arc_bump;
-            let opacity = if t < 0.78 {
+            let u = ease_in_out_cubic(t);
+            let origin = eval_quad_bezier(start, ctrl, end, u);
+            // Keep the mascot solid all the way down to the exact chat avatar
+            // slot when translating globally so there is never a mid-air vanish
+            // before touchdown.
+            let opacity = if translates_globally || t < 0.72 {
                 1.0
             } else {
-                ((1.0 - t) / 0.22).clamp(0.0, 1.0)
+                ((1.0 - t) / 0.28).clamp(0.0, 1.0)
             };
             let local_offset_y = if translates_globally {
                 0.0
             } else {
-                FLIGHT_LOCAL_TRAVEL_Y_PX * ty
+                FLIGHT_LOCAL_TRAVEL_Y_PX * u
             };
             BotLiveFlightSample {
                 origin,
-                scale,
+                eased_u: u,
+                scale: 1.0,
                 opacity,
                 local_offset_y,
             }
@@ -230,6 +277,10 @@ fn undocked_return_start_origin(
 pub enum BotLivePillSurfaceEvent {
     SnapshotUpdated(Option<Box<BotLiveCoPilotSnapshot>>),
     OpenWorkerSession(VibexSessionId),
+    /// Emitted on the exact first configured frame when the Companion Pill
+    /// launches out of the Bot chat header so the workbench hides the chat's
+    /// top avatar atomically without a blank gap or duplicate avatar.
+    TakeoffStarted(BotId),
     /// Requests the owning workbench to close this pill (animating a return
     /// flight back to the Bot chat header when that Bot's chat is open).
     CloseRequested(BotId),
@@ -318,6 +369,7 @@ impl BotLivePillSurface {
             None
         };
         let starting_takeoff = pending_takeoff_anchor.is_some();
+        let translates_globally = canvas_overlay_mode || cfg!(target_os = "windows");
         let initial_snapshot = BotLivePillSnapshot {
             locale: BotSpaceLocale::from_shared(crate::locale::shared_locale()),
             dark_mode: cx.theme().is_dark(),
@@ -335,11 +387,13 @@ impl BotLivePillSurface {
             status_error: initial_error,
             pointer_gaze: None,
             in_flight: starting_takeoff,
-            flight_scale: if starting_takeoff { 0.94 } else { 1.0 },
-            flight_opacity: if starting_takeoff { 0.0 } else { 1.0 },
-            flight_offset_y: if starting_takeoff
-                && !(canvas_overlay_mode || cfg!(target_os = "windows"))
-            {
+            flight_scale: 1.0,
+            flight_opacity: if starting_takeoff && !translates_globally {
+                0.0
+            } else {
+                1.0
+            },
+            flight_offset_y: if starting_takeoff && !translates_globally {
                 FLIGHT_LOCAL_TRAVEL_Y_PX
             } else {
                 0.0
@@ -562,8 +616,8 @@ impl BotLivePillSurface {
         }
     }
 
-    fn try_begin_pending_takeoff(&mut self, window: &mut Window, cx: &gpui::App) {
-        let Some(anchor) = self.pending_takeoff_anchor else {
+    fn try_begin_pending_takeoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut anchor) = self.pending_takeoff_anchor else {
             return;
         };
 
@@ -573,9 +627,19 @@ impl BotLivePillSurface {
             if vp_w <= 1.0 || vp_h <= 1.0 {
                 // Wait for Wayland LayerShell initial configure before launching
                 // the takeoff arc so display dimensions are exact.
+                cx.on_next_frame(window, |_this, _window, cx| {
+                    cx.notify();
+                });
                 return;
             }
             self.pending_takeoff_anchor = None;
+            // Re-query Hyprland placement now that `vibex-bot-live-pill` is
+            // mapped so `layer_relative_origin` aligns pixel-for-pixel.
+            if let Some(live_placement) =
+                crate::bot_live_overlay::hyprland_process_window_placement()
+            {
+                anchor.hyprland_placement = Some(live_placement);
+            }
             let disp = (vp_w, vp_h);
             let start = anchor.resolve_canvas_origin(disp);
             let end = BotLiveFlightAnchor::default_resting_origin(disp);
@@ -588,6 +652,9 @@ impl BotLivePillSurface {
                 started_at: Instant::now(),
                 duration_secs: FLIGHT_TAKEOFF_DURATION_SECS,
             });
+            cx.emit(BotLivePillSurfaceEvent::TakeoffStarted(
+                self.snapshot.bot_id.clone(),
+            ));
             return;
         }
 
@@ -621,10 +688,13 @@ impl BotLivePillSurface {
                 started_at: Instant::now(),
                 duration_secs: FLIGHT_TAKEOFF_DURATION_SECS,
             });
+            cx.emit(BotLivePillSurfaceEvent::TakeoffStarted(
+                self.snapshot.bot_id.clone(),
+            ));
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (anchor, cx);
+            let _ = anchor;
             self.flight = Some(BotLiveFlightState {
                 kind: BotLiveFlightKind::Takeoff,
                 start_origin: (0.0, 0.0),
@@ -633,6 +703,9 @@ impl BotLivePillSurface {
                 started_at: Instant::now(),
                 duration_secs: FLIGHT_TAKEOFF_DURATION_SECS,
             });
+            cx.emit(BotLivePillSurfaceEvent::TakeoffStarted(
+                self.snapshot.bot_id.clone(),
+            ));
         }
     }
 
@@ -656,12 +729,14 @@ impl BotLivePillSurface {
         }
     }
 
-    fn step_flight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn step_flight(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(BotLiveFlightState, f32, BotLiveFlightSample)> {
         self.try_begin_pending_takeoff(window, cx);
 
-        let Some(flight) = self.flight else {
-            return;
-        };
+        let flight = self.flight?;
 
         let reduced = crate::motion::reduced_motion(cx);
         let progress = if reduced || flight.duration_secs <= 0.0 {
@@ -695,26 +770,37 @@ impl BotLivePillSurface {
                     self.bridge.push_snapshot(self.snapshot.clone());
                 }
                 BotLiveFlightKind::Return => {
-                    self.snapshot.in_flight = true;
-                    self.snapshot.flight_scale = sample.scale;
-                    self.snapshot.flight_opacity = 0.0;
-                    self.snapshot.flight_offset_y = sample.local_offset_y;
-                    self.bridge.push_snapshot(self.snapshot.clone());
+                    if flight.translates_globally {
+                        self.apply_flight_origin(flight.end_origin, window);
+                    } else {
+                        self.snapshot.in_flight = true;
+                        self.snapshot.flight_scale = sample.scale;
+                        self.snapshot.flight_opacity = 0.0;
+                        self.snapshot.flight_offset_y = sample.local_offset_y;
+                        self.bridge.push_snapshot(self.snapshot.clone());
+                    }
                     self.emit_return_flight_finished(cx);
                 }
             }
-            return;
+            return None;
         }
 
-        self.snapshot.in_flight = true;
-        self.snapshot.flight_scale = sample.scale;
-        self.snapshot.flight_opacity = sample.opacity;
-        self.snapshot.flight_offset_y = sample.local_offset_y;
-        self.bridge.push_snapshot(self.snapshot.clone());
+        // For global-coordinate flight (Wayland LayerShell & Windows), avoid
+        // pushing NSH snapshots every frame so `BotLivePillRoot` never rebuilds
+        // its DOM mid-arc; GPUI translates `content_layer` and paints the trail
+        // at native vsync with zero async lag.
+        if !flight.translates_globally {
+            self.snapshot.in_flight = true;
+            self.snapshot.flight_scale = sample.scale;
+            self.snapshot.flight_opacity = sample.opacity;
+            self.snapshot.flight_offset_y = sample.local_offset_y;
+            self.bridge.push_snapshot(self.snapshot.clone());
+        }
 
         cx.on_next_frame(window, |_this, _window, cx| {
             cx.notify();
         });
+        Some((flight, progress, sample))
     }
 
     /// Updates the live session snapshot or inline error from the owning workbench
@@ -1617,7 +1703,7 @@ impl BotLivePillSurface {
 
 impl Render for BotLivePillSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.step_flight(window, cx);
+        let active_flight = self.step_flight(window, cx);
         if self.fixed_region_mode {
             self.sync_window_size(window);
         }
@@ -1626,6 +1712,16 @@ impl Render for BotLivePillSurface {
         if self.nsh_env.sync(&self.nsh_view, reduced_motion, cx) {
             self.snapshot.appearance.reduced_motion = reduced_motion;
             self.push_snapshot(cx);
+        }
+
+        // Wait until LayerShell configure delivers real viewport dimensions
+        // before showing the flying mascot so it never flashes at `(0, 12)`.
+        if self.canvas_overlay_mode && self.pending_takeoff_anchor.is_some() {
+            return div()
+                .id("bot-live-pill-window")
+                .relative()
+                .size_full()
+                .track_focus(&self.focus_handle);
         }
 
         let (origin_x, origin_y, container_w) = self.companion_layout_metrics(window);
@@ -1638,6 +1734,108 @@ impl Render for BotLivePillSurface {
             self.snapshot.dragging,
         );
         let use_custom_drag = self.custom_drag_enabled();
+
+        let trail_accent = cx.theme().primary;
+        let flight_trail_layer = if self.canvas_overlay_mode
+            && !reduced_motion
+            && let Some((flight, progress, sample)) = active_flight
+        {
+            Some(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _cx| {
+                        let ctrl = flight_bezier_control(
+                            flight.kind,
+                            flight.start_origin,
+                            flight.end_origin,
+                        );
+                        let env = (std::f32::consts::PI * progress).sin().clamp(0.0, 1.0);
+                        let mascot_cx_offset = PILL_EXPANDED_WIDTH_PX * 0.5;
+                        let mascot_cy_offset = PILL_MASCOT_TOP_PAD_PX + 34.0;
+
+                        // 1. Subtle trailing glow halos along the Bézier wake.
+                        const TRAIL_STEPS: [(f32, f32, f32); 3] = [
+                            (0.055, 29.0, 0.16),
+                            (0.115, 21.0, 0.10),
+                            (0.180, 14.0, 0.055),
+                        ];
+                        for (lag, radius, base_alpha) in TRAIL_STEPS {
+                            let u_trail = sample.eased_u - lag;
+                            if u_trail <= 0.0 {
+                                continue;
+                            }
+                            let pos = eval_quad_bezier(
+                                flight.start_origin,
+                                ctrl,
+                                flight.end_origin,
+                                u_trail,
+                            );
+                            let cx_pt = pos.0 + mascot_cx_offset;
+                            let cy_pt = pos.1 + mascot_cy_offset;
+                            let halo_bounds = Bounds::new(
+                                point(px(cx_pt - radius), px(cy_pt - radius)),
+                                size(px(radius * 2.0), px(radius * 2.0)),
+                            );
+                            window.paint_quad(
+                                fill(
+                                    halo_bounds,
+                                    Hsla {
+                                        a: base_alpha * env,
+                                        ..trail_accent
+                                    },
+                                )
+                                .corner_radii(px(radius)),
+                            );
+                        }
+
+                        // 2. Gentle dock ring at the Bot chat header avatar slot
+                        //    (expanding softly on takeoff, settling in on return).
+                        let (dock_origin, ring_radius, ring_alpha) = match flight.kind {
+                            BotLiveFlightKind::Takeoff if progress < 0.48 => {
+                                let k = (progress / 0.48).clamp(0.0, 1.0);
+                                (
+                                    flight.start_origin,
+                                    lerp(34.0, 50.0, ease_out_quart(k)),
+                                    0.26 * (1.0 - k),
+                                )
+                            }
+                            BotLiveFlightKind::Return if progress > 0.48 => {
+                                let k = ((progress - 0.48) / 0.52).clamp(0.0, 1.0);
+                                (
+                                    flight.end_origin,
+                                    lerp(50.0, 34.0, ease_out_quart(k)),
+                                    0.26 * (std::f32::consts::PI * k).sin(),
+                                )
+                            }
+                            _ => (flight.start_origin, 0.0, 0.0),
+                        };
+                        if ring_alpha > 0.005 && ring_radius > 1.0 {
+                            let dock_cx = dock_origin.0 + mascot_cx_offset;
+                            let dock_cy = dock_origin.1 + mascot_cy_offset;
+                            let ring_bounds = Bounds::new(
+                                point(px(dock_cx - ring_radius), px(dock_cy - ring_radius)),
+                                size(px(ring_radius * 2.0), px(ring_radius * 2.0)),
+                            );
+                            window.paint_quad(
+                                outline(
+                                    ring_bounds,
+                                    Hsla {
+                                        a: ring_alpha,
+                                        ..trail_accent
+                                    },
+                                    gpui::BorderStyle::Solid,
+                                )
+                                .corner_radii(px(ring_radius)),
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        } else {
+            None
+        };
 
         let content_layer = if self.canvas_overlay_mode {
             div()
@@ -1734,6 +1932,7 @@ impl Render for BotLivePillSurface {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(drag_capture_layer)
+            .when_some(flight_trail_layer, |el, trail| el.child(trail))
             .child(content_layer)
             .child(
                 // Hover (and macOS/X11 native drag) hitbox aligned strictly to
@@ -1765,6 +1964,7 @@ mod tests {
             stage_center_x: 720.0,
             stage_avatar_top_y: 56.0,
             main_window_origin: Some((100.0, 40.0)),
+            hyprland_placement: None,
             main_window_size: (1200.0, 800.0),
         };
         let (ox, oy) = anchor.resolve_canvas_origin((1920.0, 1080.0));
@@ -1775,11 +1975,32 @@ mod tests {
     }
 
     #[test]
+    fn flight_anchor_prefers_exact_hyprland_layer_placement() {
+        let placement = crate::bot_live_overlay::HyprlandWindowPlacement {
+            monitor_local_origin: (2.0, 36.0),
+            monitor_reserved: (0.0, 34.0, 0.0, 0.0),
+            monitor_logical_size: (1920.0, 1080.0),
+            layer_relative_origin: Some((2.0, 2.0)),
+        };
+        let anchor = BotLiveFlightAnchor {
+            stage_center_x: 960.0,
+            stage_avatar_top_y: 48.0,
+            main_window_origin: None,
+            hyprland_placement: Some(placement),
+            main_window_size: (1916.0, 1042.0),
+        };
+        let (ox, oy) = anchor.resolve_canvas_origin((1920.0, 1046.0));
+        assert!(((ox + PILL_EXPANDED_WIDTH_PX * 0.5) - 962.0).abs() < 0.01);
+        assert!(((oy + PILL_MASCOT_TOP_PAD_PX) - 50.0).abs() < 0.01);
+    }
+
+    #[test]
     fn flight_anchor_estimates_centered_window_when_origin_unavailable() {
         let anchor = BotLiveFlightAnchor {
             stage_center_x: 600.0,
             stage_avatar_top_y: 48.0,
             main_window_origin: None,
+            hyprland_placement: None,
             main_window_size: (1200.0, 800.0),
         };
         let (ox, oy) = anchor.resolve_canvas_origin((1920.0, 1080.0));
@@ -1789,18 +2010,17 @@ mod tests {
     }
 
     #[test]
-    fn takeoff_and_return_flight_samples_hit_exact_endpoints() {
+    fn takeoff_and_return_flight_samples_hit_exact_endpoints_and_stay_solid() {
         let start = (820.0, 180.0);
         let top_rest = (784.0, 12.0);
 
         let t0 = sample_flight(BotLiveFlightKind::Takeoff, start, top_rest, 0.0, true);
         assert_eq!(t0.origin, start);
-        assert_eq!(t0.opacity, 0.0);
+        assert_eq!(t0.opacity, 1.0);
         assert_eq!(t0.local_offset_y, 0.0);
 
         let t_mid = sample_flight(BotLiveFlightKind::Takeoff, start, top_rest, 0.5, true);
         assert!(t_mid.origin.1 < (start.1 + top_rest.1) * 0.5);
-        assert!(t_mid.scale > 1.0);
         assert_eq!(t_mid.opacity, 1.0);
 
         let t1 = sample_flight(BotLiveFlightKind::Takeoff, start, top_rest, 1.0, true);
@@ -1812,9 +2032,12 @@ mod tests {
         assert_eq!(r0.origin, top_rest);
         assert_eq!(r0.opacity, 1.0);
 
+        let r_near = sample_flight(BotLiveFlightKind::Return, top_rest, start, 0.9, true);
+        assert_eq!(r_near.opacity, 1.0);
+
         let r1 = sample_flight(BotLiveFlightKind::Return, top_rest, start, 1.0, true);
         assert_eq!(r1.origin, start);
-        assert_eq!(r1.opacity, 0.0);
+        assert_eq!(r1.opacity, 1.0);
 
         // Non-global floating fallback smoothly animates vertical local offset.
         let local_takeoff_start = sample_flight(
@@ -1832,7 +2055,9 @@ mod tests {
             false,
         );
         assert_eq!(local_takeoff_start.local_offset_y, FLIGHT_LOCAL_TRAVEL_Y_PX);
+        assert_eq!(local_takeoff_start.opacity, 0.0);
         assert_eq!(local_takeoff_end.local_offset_y, 0.0);
+        assert_eq!(local_takeoff_end.opacity, 1.0);
     }
 
     #[test]

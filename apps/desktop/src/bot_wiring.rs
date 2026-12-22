@@ -386,6 +386,12 @@ pub(super) struct BotShellState {
     /// `render_bot_nsh_main` (excluding any open Bot Canvas Side Panel) so SayGo
     /// takeoff & return animations anchor directly to the Bot chat avatar slot.
     pub nsh_main_stage_geometry: BotStageGeometryCell,
+    /// Bot whose SayGo Companion Pill is awaiting its first configured takeoff
+    /// frame (keeps the chat top avatar visible until `TakeoffStarted` fires).
+    pub takeoff_pending_live_bot_id: Option<BotId>,
+    /// Defensive timeout clearing `takeoff_pending_live_bot_id` if the OS
+    /// compositor never delivers an initial configure frame.
+    pub takeoff_pending_fallback_task: Option<Task<()>>,
     /// Bot whose SayGo Companion Pill is currently flying back to its direct
     /// chat header (keeps the chat avatar hidden until touchdown).
     pub returning_live_bot_id: Option<BotId>,
@@ -1099,6 +1105,8 @@ impl BotShellState {
         self.pending_queue_steer_after_interrupt.clear();
         self.queue_steer_tasks.clear();
         self.home_session_tasks.clear();
+        self.takeoff_pending_live_bot_id = None;
+        self.takeoff_pending_fallback_task = None;
         self.returning_live_bot_id = None;
         self.live_avatar_landed = None;
         self.stage_manager.reset_for_backend_switch();

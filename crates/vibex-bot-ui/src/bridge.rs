@@ -748,6 +748,10 @@ pub struct BotSpaceSnapshot {
     pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
+    /// Bot whose SayGo Companion Pill is still waiting for its first configured
+    /// takeoff frame (keeps the chat avatar visible until the Pill lifts off so
+    /// there is zero blank flash between click and takeoff).
+    pub takeoff_pending_live_bot_id: Option<BotId>,
     /// Bot whose top-center chat avatar stays hidden while its SayGo Companion
     /// Pill is flying back into the Bot chat header (prevents duplicate avatars
     /// mid-flight).
@@ -1087,6 +1091,7 @@ impl BotSpaceSnapshot {
             remote_peer_workspaces: self.remote_peer_workspaces.clone(),
             room_unreachable_members: self.room_unreachable_members.clone(),
             active_live_copilot: self.active_live_copilot.clone(),
+            takeoff_pending_live_bot_id: self.takeoff_pending_live_bot_id.clone(),
             returning_live_bot_id: self.returning_live_bot_id.clone(),
             live_avatar_landed: self.live_avatar_landed.clone(),
             active_device_controls: self.active_device_controls.clone(),

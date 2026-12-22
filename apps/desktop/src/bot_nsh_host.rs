@@ -1358,6 +1358,7 @@ impl VibexWorkbench {
             remote_peer_workspaces: self.bot_shell.remote_peer_workspaces.clone(),
             room_unreachable_members: self.bot_shell.room_unreachable_members.clone(),
             active_live_copilot: self.bot_shell.active_live_copilot.clone(),
+            takeoff_pending_live_bot_id: self.bot_shell.takeoff_pending_live_bot_id.clone(),
             returning_live_bot_id: self.bot_shell.returning_live_bot_id.clone(),
             live_avatar_landed: self.bot_shell.live_avatar_landed.clone(),
             bot_live_configs,
@@ -6266,7 +6267,9 @@ impl VibexWorkbench {
             tokio.spawn(async move { start_backend.bot().start_bot_live_copilot(request).await });
 
         // Close any previous Bot's floating pill & overlay immediately before
-        // starting the new session (cancelling any in-flight return animation).
+        // starting the new session (cancelling any in-flight flight animation).
+        self.bot_shell.takeoff_pending_live_bot_id = None;
+        self.bot_shell.takeoff_pending_fallback_task = None;
         self.bot_shell.returning_live_bot_id = None;
         if let Some(prev) = self.bot_live_pill_window.take() {
             let _ = prev.update(cx, |_, window, _| window.remove_window());
@@ -6291,6 +6294,28 @@ impl VibexWorkbench {
                         this.bot_shell.active_live_copilot = Some(live.clone());
                         this.bot_shell.live_platform_capabilities = Some(live.capabilities.clone());
                         let takeoff_anchor = this.bot_live_chat_avatar_anchor(&bot_for_open.id, cx);
+                        if takeoff_anchor.is_some() {
+                            let pending_id = bot_for_open.id.clone();
+                            this.bot_shell.takeoff_pending_live_bot_id = Some(pending_id.clone());
+                            this.bot_shell.takeoff_pending_fallback_task =
+                                Some(cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(300))
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        if this.bot_shell.takeoff_pending_live_bot_id.as_ref()
+                                            == Some(&pending_id)
+                                        {
+                                            this.bot_shell.takeoff_pending_live_bot_id = None;
+                                            this.bot_shell.takeoff_pending_fallback_task = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }));
+                        } else {
+                            this.bot_shell.takeoff_pending_live_bot_id = None;
+                            this.bot_shell.takeoff_pending_fallback_task = None;
+                        }
                         // Open the click-through overlay first and the interactive
                         // Companion Pill second so the Pill stays above the overlay
                         // in topmost Z-order.
@@ -6373,10 +6398,13 @@ impl VibexWorkbench {
         }
         let win_ox = f32::from(win_bounds.origin.x);
         let win_oy = f32::from(win_bounds.origin.y);
-        let main_window_origin = if !crate::bot_live_overlay::is_wayland_session()
-            || win_ox.abs() > 0.5
-            || win_oy.abs() > 0.5
-        {
+        let is_wayland = crate::bot_live_overlay::is_wayland_session();
+        let hyprland_placement = if is_wayland {
+            crate::bot_live_overlay::hyprland_process_window_placement()
+        } else {
+            None
+        };
+        let main_window_origin = if !is_wayland || win_ox.abs() > 0.5 || win_oy.abs() > 0.5 {
             Some((win_ox, win_oy))
         } else {
             None
@@ -6385,6 +6413,7 @@ impl VibexWorkbench {
             stage_center_x: f32::from(stage_bounds.origin.x) + stage_w * 0.5,
             stage_avatar_top_y: f32::from(stage_bounds.origin.y) + 8.0,
             main_window_origin,
+            hyprland_placement,
             main_window_size: (
                 f32::from(win_bounds.size.width),
                 f32::from(win_bounds.size.height),
@@ -6402,6 +6431,8 @@ impl VibexWorkbench {
         allow_return_animation: bool,
         cx: &mut Context<Self>,
     ) {
+        self.bot_shell.takeoff_pending_live_bot_id = None;
+        self.bot_shell.takeoff_pending_fallback_task = None;
         self.bot_live_overlay_open_task = None;
         if let Some(handle) = self.bot_live_overlay_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -6757,6 +6788,18 @@ impl VibexWorkbench {
                                     this.ui_state.workbench.active_tab = "agent".to_string();
                                 }
                                 this.select_session(sid, cx);
+                            });
+                        }
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::TakeoffStarted(bot_id) => {
+                            let bot_id = bot_id.clone();
+                            let _ = workbench.update(cx, |this, cx| {
+                                if this.bot_shell.takeoff_pending_live_bot_id.as_ref()
+                                    == Some(&bot_id)
+                                {
+                                    this.bot_shell.takeoff_pending_live_bot_id = None;
+                                    this.bot_shell.takeoff_pending_fallback_task = None;
+                                    cx.notify();
+                                }
                             });
                         }
                         crate::bot_live_pill::BotLivePillSurfaceEvent::CloseRequested(bot_id) => {
