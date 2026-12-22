@@ -335,7 +335,17 @@ impl ComputerEngine for VirtualDesktopEngine {
                 .await;
             app
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let app = self
+            .inner
+            .launch_app_in_virtual_desktop(
+                app_id,
+                self.desktop.profile_dir(),
+                VIRTUAL_DESKTOP_WIDTH,
+                VIRTUAL_DESKTOP_HEIGHT,
+            )
+            .await?;
+        #[cfg(not(any(target_os = "linux", windows)))]
         let app = self.inner.launch_app(app_id).await?;
         Ok(app)
     }
@@ -840,11 +850,12 @@ mod windows_impl {
         let height = unsafe { GetSystemMetrics(1) }.max(VIRTUAL_DESKTOP_HEIGHT as i32) as u32;
         let socket_path = state_dir.join(format!("cua-vdesk-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket_path);
+        let profile_dir = state_dir.join("profiles");
 
         Ok(Some(VirtualDesktop {
             label: DESKTOP_SHORT_NAME.to_string(),
             socket_path,
-            profile_dir: None,
+            profile_dir: Some(profile_dir),
             env_overrides: Vec::new(),
             env_removals: Vec::new(),
             windows_desktop_name: Some(DESKTOP_FULL_NAME.to_string()),

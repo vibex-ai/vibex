@@ -1061,22 +1061,111 @@ impl ComputerRuntime {
         self.driver.lock().await.clone()
     }
 
-    /// Installs the desktop driver, on an explicit user action.
+    fn driver_rollback_record_path(&self) -> PathBuf {
+        self.home_dir.join("computer-driver-rollback.json")
+    }
+
+    fn read_saved_rollback_version(&self) -> Option<String> {
+        let bytes = std::fs::read(self.driver_rollback_record_path()).ok()?;
+        let record: DriverRollbackRecord = serde_json::from_slice(&bytes).ok()?;
+        is_valid_driver_version(&record.previous_version).then_some(record.previous_version)
+    }
+
+    fn write_saved_rollback_version(&self, version: &str) {
+        if !is_valid_driver_version(version) {
+            return;
+        }
+        let path = self.driver_rollback_record_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let record = DriverRollbackRecord {
+            previous_version: version.to_string(),
+        };
+        if let Ok(encoded) = serde_json::to_vec_pretty(&record) {
+            let _ = std::fs::write(path, encoded);
+        }
+    }
+
+    /// Resolves the version a one-click rollback should install, mirroring
+    /// managed Agent rollback semantics:
+    ///
+    /// * If the currently installed `cua-driver` is newer than Vibex's verified
+    ///   pin (`PINNED_CUA_DRIVER_VERSION`), rolling back restores the verified
+    ///   pin.
+    /// * Otherwise, if a distinct pre-upgrade version was recorded on disk,
+    ///   rolling back restores that recorded previous version.
+    pub async fn driver_rollback_target(&self) -> Option<String> {
+        let current = match self.driver.lock().await.clone() {
+            DriverState::Installed {
+                version,
+                responsive: true,
+                ..
+            } => version.as_deref().and_then(format_version_triple),
+            _ => None,
+        };
+        let saved = self.read_saved_rollback_version();
+        resolve_driver_rollback_target(
+            current.as_deref(),
+            vibex_computer::PINNED_CUA_DRIVER_VERSION,
+            saved.as_deref(),
+        )
+    }
+
+    /// Installs Vibex's verified pinned desktop driver release on an explicit
+    /// user action.
     ///
     /// This is the one place the product runs a vendor installer, and it is
     /// deliberately narrow: the user pressed Install, the command is a fixed
-    /// documented script for this platform (never a model-supplied string), and
-    /// the outcome — including the installer's own output — is reported back
-    /// to the settings. Nothing installs on its own.
+    /// documented script for this platform pinned to
+    /// [`vibex_computer::PINNED_CUA_DRIVER_VERSION`] (never a model-supplied
+    /// string), and the outcome — including the installer's own output — is
+    /// reported back to the settings. Nothing installs on its own.
     pub async fn install_driver(self: &Arc<Self>) -> DriverState {
+        self.install_driver_version(vibex_computer::PINNED_CUA_DRIVER_VERSION)
+            .await
+    }
+
+    /// Installs a specific `cua-driver` release (used for fresh pinned
+    /// installs, aligning to Vibex's verified pin, and explicit rollbacks).
+    pub async fn install_driver_version(self: &Arc<Self>, version: &str) -> DriverState {
+        if !is_valid_driver_version(version) {
+            let state = DriverState::InstallFailed {
+                detail: format!("invalid cua-driver version `{version}`"),
+            };
+            *self.driver.lock().await = state.clone();
+            return state;
+        }
         if matches!(*self.driver.lock().await, DriverState::Installing) {
             return DriverState::Installing;
         }
+        let previous_version = match self.driver.lock().await.clone() {
+            DriverState::Installed {
+                version: Some(raw),
+                responsive: true,
+                ..
+            } => format_version_triple(&raw),
+            _ => None,
+        };
         *self.driver.lock().await = DriverState::Installing;
+        let endpoint_was_running = self.endpoint_url.lock().await.is_some();
+
+        self.service.shutdown_engine().await;
+        *self.helper.lock().await = None;
+
+        if let Some(existing_driver) = vibex_computer::CuaDriverCli::discover() {
+            existing_driver.stop_daemon_best_effort().await;
+        }
+
         let platform = vibex_computer::driver::detect_platform();
-        let command = match driver_install_command(platform) {
+        let command = match driver_install_pinned_command(platform, version) {
             Some(command) => command,
             None => {
+                if endpoint_was_running
+                    && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
+                {
+                    self.start_engine(inputs.sidecar_command).await;
+                }
                 let state = DriverState::InstallFailed {
                     detail: format!(
                         "there is no documented driver installer for {}",
@@ -1087,27 +1176,60 @@ impl ComputerRuntime {
                 return state;
             }
         };
+
         let state = match run_driver_command(&command).await {
-            Ok(()) => self.finalize_driver_after_install().await,
-            Err(detail) => DriverState::InstallFailed { detail },
+            Ok(()) => {
+                if let Some(prev) = previous_version.as_deref()
+                    && prev != version
+                {
+                    self.write_saved_rollback_version(prev);
+                }
+                self.finalize_driver_after_install().await
+            }
+            Err(detail) => {
+                if endpoint_was_running
+                    && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
+                {
+                    self.start_engine(inputs.sidecar_command).await;
+                }
+                DriverState::InstallFailed { detail }
+            }
         };
         *self.driver.lock().await = state.clone();
         state
+    }
+
+    /// Rolls back `cua-driver` to Vibex's verified pinned version (or the
+    /// recorded pre-upgrade version when already on the pinned release).
+    pub async fn rollback_driver(self: &Arc<Self>) -> DriverState {
+        let Some(target) = self.driver_rollback_target().await else {
+            return self.driver_state().await;
+        };
+        self.install_driver_version(&target).await
     }
 
     /// Upgrades an already-installed `cua-driver` to the latest release on an
     /// explicit user action.
     ///
     /// Stops any active helper and background daemon first so Windows binary
-    /// locks and stale Linux/macOS daemons do not survive the swap, prefers the
-    /// driver's built-in `cua-driver update --apply`, and falls back cleanly to
-    /// the canonical platform installer if `update --apply` fails or is missing.
-    /// When the computer-use endpoint is already running, restarts the helper
-    /// live so the upgraded driver takes effect without restarting Vibex.
+    /// locks and stale Linux/macOS daemons do not survive the swap, records
+    /// the prior version for rollback, prefers the driver's built-in
+    /// `cua-driver update --apply`, and falls back cleanly to the canonical
+    /// platform installer if `update --apply` fails or is missing. When the
+    /// computer-use endpoint is already running, restarts the helper live so
+    /// the upgraded driver takes effect without restarting Vibex.
     pub async fn upgrade_driver(self: &Arc<Self>) -> DriverState {
         if matches!(*self.driver.lock().await, DriverState::Installing) {
             return DriverState::Installing;
         }
+        let previous_version = match self.driver.lock().await.clone() {
+            DriverState::Installed {
+                version: Some(raw),
+                responsive: true,
+                ..
+            } => format_version_triple(&raw),
+            _ => None,
+        };
         *self.driver.lock().await = DriverState::Installing;
         let endpoint_was_running = self.endpoint_url.lock().await.is_some();
 
@@ -1144,7 +1266,22 @@ impl ComputerRuntime {
         };
 
         let state = match upgrade_outcome {
-            Ok(()) => self.finalize_driver_after_install().await,
+            Ok(()) => {
+                let detected = self.finalize_driver_after_install().await;
+                if let (
+                    Some(prev),
+                    DriverState::Installed {
+                        version: Some(new_raw),
+                        responsive: true,
+                        ..
+                    },
+                ) = (previous_version.as_deref(), &detected)
+                    && format_version_triple(new_raw).as_deref() != Some(prev)
+                {
+                    self.write_saved_rollback_version(prev);
+                }
+                detected
+            }
             Err(detail) => {
                 if endpoint_was_running
                     && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
@@ -1194,6 +1331,9 @@ async fn run_driver_command(command: &DriverInstallCommand) -> Result<(), String
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in &command.env {
+        installer.env(key, value);
+    }
     // The vendor script downloads and installs a host binary, so the mount
     // it would otherwise inherit is not part of the install: the packages
     // and the `python` it may use are the machine's own.
@@ -1236,6 +1376,7 @@ pub fn driver_upgrade_command(driver_executable: &std::path::Path) -> DriverInst
     DriverInstallCommand {
         program: driver_executable.to_string_lossy().to_string(),
         args: vec!["update".to_string(), "--apply".to_string()],
+        env: Vec::new(),
     }
 }
 
@@ -1250,6 +1391,84 @@ const DRIVER_INSTALL_TIMEOUT_SECS: u64 = 600;
 pub struct DriverInstallCommand {
     pub program: String,
     pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriverRollbackRecord {
+    previous_version: String,
+}
+
+fn format_version_triple(raw: &str) -> Option<String> {
+    let (major, minor, patch) = vibex_computer::parse_version_triple(raw)?;
+    Some(format!("{major}.{minor}.{patch}"))
+}
+
+fn is_valid_driver_version(version: &str) -> bool {
+    let trimmed = version.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+        && vibex_computer::parse_version_triple(trimmed).is_some()
+}
+
+fn resolve_driver_rollback_target(
+    current_version: Option<&str>,
+    pinned_version: &str,
+    saved_previous_version: Option<&str>,
+) -> Option<String> {
+    let current = current_version?;
+    let current_triple = vibex_computer::parse_version_triple(current)?;
+    let pinned_triple = vibex_computer::parse_version_triple(pinned_version)?;
+    if current_triple > pinned_triple {
+        return Some(pinned_version.to_string());
+    }
+    saved_previous_version
+        .filter(|prev| is_valid_driver_version(prev) && *prev != current)
+        .map(str::to_string)
+}
+
+/// Builds a pinned installer invocation for an exact `cua-driver` release via
+/// the vendor installer's documented `CUA_DRIVER_RS_VERSION` environment override.
+pub fn driver_install_pinned_command(
+    platform: ComputerPlatform,
+    version: &str,
+) -> Option<DriverInstallCommand> {
+    if !is_valid_driver_version(version) {
+        return None;
+    }
+    let version = version.trim().to_string();
+    match platform {
+        ComputerPlatform::Macos | ComputerPlatform::LinuxX11 | ComputerPlatform::LinuxWayland => {
+            Some(DriverInstallCommand {
+                program: "/bin/bash".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "curl -fsSL https://cua.ai/driver/install.sh | /bin/bash".to_string(),
+                ],
+                env: vec![
+                    ("CUA_DRIVER_RS_VERSION".to_string(), version),
+                    ("CUA_DRIVER_NO_CONNECT".to_string(), "1".to_string()),
+                    ("CUA_DRIVER_NO_TEST".to_string(), "1".to_string()),
+                ],
+            })
+        }
+        ComputerPlatform::Windows => Some(DriverInstallCommand {
+            program: "powershell".to_string(),
+            args: vec![
+                "-NoProfile".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-Command".to_string(),
+                "irm https://cua.ai/driver/install.ps1 | iex".to_string(),
+            ],
+            env: vec![("CUA_DRIVER_RS_VERSION".to_string(), version)],
+        }),
+        ComputerPlatform::Unknown => None,
+    }
 }
 
 /// The documented installer for this platform, when there is one.
@@ -1262,6 +1481,7 @@ pub fn driver_install_command(platform: ComputerPlatform) -> Option<DriverInstal
                     "-c".to_string(),
                     "curl -fsSL https://cua.ai/driver/install.sh | /bin/sh".to_string(),
                 ],
+                env: Vec::new(),
             })
         }
         ComputerPlatform::Windows => Some(DriverInstallCommand {
@@ -1282,6 +1502,7 @@ pub fn driver_install_command(platform: ComputerPlatform) -> Option<DriverInstal
                 "-Command".to_string(),
                 "irm https://cua.ai/driver/install.ps1 | iex".to_string(),
             ],
+            env: Vec::new(),
         }),
         ComputerPlatform::Unknown => None,
     }

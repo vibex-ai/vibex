@@ -411,7 +411,7 @@ impl ComputerEngine for FixtureEngine {
 
     async fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
-            driver_version: Some("0.79.3".to_string()),
+            driver_version: Some(crate::PINNED_CUA_DRIVER_VERSION.to_string()),
             persistent_transport: true,
             tree_format: true,
             diff_observation: true,

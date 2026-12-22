@@ -31,6 +31,13 @@ use crate::error::{ComputerError, ComputerResult, codes};
 /// differential `since` reads, background drag, and agent cursor badges).
 pub const MIN_LIVE_COPILOT_DRIVER_VERSION: (u64, u64, u64) = (0, 79, 3);
 
+/// Latest verified `cua-driver` release pinned by Vibex.
+///
+/// Fresh installs default to this verified version, and Settings › Computer use
+/// offers pinning and one-click rollback against it (matching managed Agent
+/// version pins).
+pub const PINNED_CUA_DRIVER_VERSION: &str = "0.84.0";
+
 /// Probed capabilities of the underlying desktop-automation engine.
 ///
 /// Populated conservatively from actual driver probes (`manifest`,

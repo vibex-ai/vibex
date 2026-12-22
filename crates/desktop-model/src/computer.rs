@@ -97,6 +97,10 @@ pub struct ComputerUiState {
     /// unsupported on the current platform).
     #[serde(default = "default_virtual_desktop")]
     pub virtual_desktop: bool,
+    /// Whether `cua-driver` is pinned to Vibex's verified version (suppressing
+    /// upgrade prompts while keeping one-click rollback available). Default `false`.
+    #[serde(default)]
+    pub driver_pinned: bool,
 }
 
 fn default_call_timeout_ms() -> u64 {
@@ -122,6 +126,7 @@ impl Default for ComputerUiState {
             call_timeout_ms: COMPUTER_CALL_TIMEOUT_DEFAULT_MS,
             wayland_opt_in: None,
             virtual_desktop: true,
+            driver_pinned: false,
         }
     }
 }
@@ -212,6 +217,7 @@ mod tests {
             call_timeout_ms: 120_000,
             wayland_opt_in: Some(false),
             virtual_desktop: false,
+            driver_pinned: true,
         };
         let encoded = serde_json::to_string(&state).unwrap();
         let decoded: ComputerUiState = serde_json::from_str(&encoded).unwrap();

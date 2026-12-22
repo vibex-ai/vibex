@@ -57,7 +57,7 @@ pub use engine::{
     EngineSetValue, EngineStateRequest, EngineTypeText, EngineVerifyElementExpectation,
     EngineVerifyElementSelector, EngineVerifyOutcome, EngineVerifyPredicate, EngineVerifyRequest,
     EngineVerifyResult, EngineVerifyWindowExpectation, EngineZoomRequest,
-    MIN_LIVE_COPILOT_DRIVER_VERSION, parse_version_triple,
+    MIN_LIVE_COPILOT_DRIVER_VERSION, PINNED_CUA_DRIVER_VERSION, parse_version_triple,
 };
 pub use error::{ComputerError, ComputerResult};
 pub use helper::{

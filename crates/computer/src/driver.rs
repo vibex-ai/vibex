@@ -1531,10 +1531,11 @@ impl CuaDriverCli {
         let _ = self.refresh_directory().await;
     }
 
-    /// Launches an application inside an isolated Linux virtual desktop, adding
-    /// profile isolation and full-display sizing arguments for browsers so they
-    /// never attach to a host browser's singleton socket on Wayland/X11.
-    #[cfg(target_os = "linux")]
+    /// Launches an application inside an isolated virtual desktop, adding
+    /// profile isolation, X11/occlusion flags, and full-display sizing arguments
+    /// for Chromium/Firefox browsers so they never attach to a host browser's
+    /// singleton socket or trip Windows Chromium occlusion refusal (0.84.0).
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) async fn launch_app_in_virtual_desktop(
         &self,
         app_id: &str,
@@ -1807,7 +1808,7 @@ fn filter_virtual_desktop_apps(
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn virtual_desktop_browser_launch_args(
     app_id: &str,
     name: &str,
@@ -1817,17 +1818,22 @@ fn virtual_desktop_browser_launch_args(
     desktop_height: u32,
 ) -> Vec<String> {
     let command_token = launch_path
-        .and_then(|raw| raw.split_whitespace().next())
+        .and_then(|raw| {
+            raw.split_whitespace()
+                .find(|token| *token != "env" && !token.contains('='))
+        })
         .and_then(|cmd| std::path::Path::new(cmd).file_name())
         .and_then(|name| name.to_str())
         .unwrap_or("")
+        .trim_end_matches(".exe")
         .to_ascii_lowercase();
     let id_lower = app_id.trim().to_ascii_lowercase();
     let name_lower = name.trim().to_ascii_lowercase();
 
     let is_chromium = matches!(
         command_token.as_str(),
-        "google-chrome"
+        "chrome"
+            | "google-chrome"
             | "google-chrome-stable"
             | "google-chrome-beta"
             | "google-chrome-unstable"
@@ -1836,6 +1842,7 @@ fn virtual_desktop_browser_launch_args(
             | "brave"
             | "brave-browser"
             | "brave-browser-stable"
+            | "msedge"
             | "microsoft-edge"
             | "microsoft-edge-stable"
             | "vivaldi"
@@ -1843,19 +1850,33 @@ fn virtual_desktop_browser_launch_args(
             | "opera"
     ) || matches!(
         id_lower.as_str(),
-        "google-chrome"
+        "chrome"
+            | "google-chrome"
             | "google-chrome-stable"
             | "chromium"
             | "chromium-browser"
             | "brave-browser"
+            | "msedge"
             | "microsoft-edge"
             | "vivaldi-stable"
     ) || name_lower == "google chrome"
-        || name_lower == "chromium";
+        || name_lower == "chromium"
+        || name_lower == "microsoft edge";
 
     if is_chromium {
+        #[cfg(target_os = "linux")]
         let mut args = vec![
             "--ozone-platform=x11".to_string(),
+            "--window-position=0,0".to_string(),
+            format!("--window-size={desktop_width},{desktop_height}"),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+        ];
+        #[cfg(windows)]
+        let mut args = vec![
+            // On cua-driver 0.84.0+, occluded Chromium windows refuse background
+            // `set_value` unless native occlusion tracking is disabled.
+            "--disable-features=CalculateNativeWinOcclusion".to_string(),
             "--window-position=0,0".to_string(),
             format!("--window-size={desktop_width},{desktop_height}"),
             "--no-first-run".to_string(),
@@ -2151,6 +2172,10 @@ impl ComputerEngine for CuaDriverCli {
             };
             let mut params = json!({
                 "scope": "desktop",
+                "target": {
+                    "kind": "desktop",
+                    "display_id": "primary",
+                },
                 "x": x,
                 "y": y,
                 "button": button,
@@ -2206,6 +2231,10 @@ impl ComputerEngine for CuaDriverCli {
                     "type_text",
                     &json!({
                         "scope": "desktop",
+                        "target": {
+                            "kind": "desktop",
+                            "display_id": "primary",
+                        },
                         "text": request.text,
                     }),
                 )
@@ -2259,12 +2288,29 @@ impl ComputerEngine for CuaDriverCli {
             let (tool, params) = if request.modifiers.is_empty() {
                 (
                     "press_key",
-                    json!({ "scope": "desktop", "key": request.key }),
+                    json!({
+                        "scope": "desktop",
+                        "target": {
+                            "kind": "desktop",
+                            "display_id": "primary",
+                        },
+                        "key": request.key,
+                    }),
                 )
             } else {
                 let mut keys = request.modifiers.clone();
                 keys.push(request.key.clone());
-                ("hotkey", json!({ "scope": "desktop", "keys": keys }))
+                (
+                    "hotkey",
+                    json!({
+                        "scope": "desktop",
+                        "target": {
+                            "kind": "desktop",
+                            "display_id": "primary",
+                        },
+                        "keys": keys,
+                    }),
+                )
             };
             let reply = self.invoke(tool, &params).await?;
             return Ok(parse_action_result(&reply));
@@ -2299,6 +2345,10 @@ impl ComputerEngine for CuaDriverCli {
         if request.app_id.trim().is_empty() {
             let mut params = json!({
                 "scope": "desktop",
+                "target": {
+                    "kind": "desktop",
+                    "display_id": "primary",
+                },
                 "direction": direction,
                 "amount": amount,
             });
@@ -2454,6 +2504,10 @@ impl ComputerEngine for CuaDriverCli {
         let mut params = if request.app_id.trim().is_empty() {
             json!({
                 "scope": "desktop",
+                "target": {
+                    "kind": "desktop",
+                    "display_id": "primary",
+                },
                 "from_x": request.from.0,
                 "from_y": request.from.1,
                 "to_x": request.to.0,
@@ -3216,6 +3270,51 @@ fn classify_refusal(
         );
     };
     let refusal_code = refusal.code.to_ascii_lowercase();
+    // cua-driver 0.84.0 (#9976): Linux polkit / keyring / OS credential prompts
+    // refuse synthetic input fail-closed so agents cannot type into auth modals.
+    let security_prompt = refusal_code.contains("security_prompt")
+        || refusal_code.contains("polkit")
+        || refusal_code.contains("credential_prompt")
+        || lowered.contains("polkit")
+        || lowered.contains("credential prompt")
+        || lowered.contains("security prompt");
+    if security_prompt {
+        let mut error = ComputerError::permission(
+            codes::CREDENTIAL_TARGET,
+            format!(
+                "the desktop driver refused `{tool}` while an OS authentication or credential \
+                 prompt is active: {}",
+                bounded_text(&refusal.message, 300)
+            ),
+        )
+        .with_diagnostic("driver_code", refusal.code.clone())
+        .with_diagnostic("driver_message", bounded_text(&refusal.message, 400));
+        error = error.with_recovery_hint(refusal.hint.unwrap_or_else(|| {
+            "A system authentication or polkit prompt is active on the desktop; ask the user \
+             to handle or dismiss it directly in the preview window before continuing."
+                .to_string()
+        }));
+        return error;
+    }
+    // cua-driver 0.84.0 (#9853) returns `background_occluded` when a covered
+    // Chromium window cannot accept background `set_value`; 0.82.0 (#9902)
+    // returns `target_occluded` when an Xvfb background drag path is covered.
+    let occluded = refusal_code.contains("background_occluded")
+        || refusal_code.contains("target_occluded");
+    if occluded {
+        let mut error = ComputerError::capability(
+            codes::BACKGROUND_UNAVAILABLE,
+            "the target window or drag path is occluded and cannot accept background input",
+        )
+        .with_diagnostic("driver_code", refusal.code.clone())
+        .with_diagnostic("driver_message", bounded_text(&refusal.message, 400));
+        error = error.with_recovery_hint(refusal.hint.unwrap_or_else(|| {
+            "The target window is covered or throttled; bring the window to the front or choose \
+             an unobstructed region before retrying."
+                .to_string()
+        }));
+        return error;
+    }
     let background_unavailable = refusal_code.contains("background_unavailable")
         || refusal_code.contains("wm_chord_unavailable")
         || lowered.contains("background unavailable");
