@@ -1017,3 +1017,35 @@ fn a_digit_answers_its_option_but_a_chord_does_not() {
         Some("exit-plan-auto")
     );
 }
+
+#[test]
+fn a_long_title_and_diff_leave_the_answers_on_the_card() {
+    use vibex_core::PermissionResponseKind::{Approve, Deny};
+    let diff = std::iter::once("--- src/lib.rs\n+++ src/lib.rs\n@@ -1,200 +1,200 @@".to_string())
+        .chain((0..200).map(|index| format!("-old line {index}\n+new line {index}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut app = approval_app(
+        permission_request(
+            &"Write a very long plan step. ".repeat(400),
+            vec![("diff", diff)],
+            &[("allow-once", "Yes", Approve), ("reject", "No", Deny)],
+        ),
+        100,
+        30,
+    );
+    let screen = frame_text(&mut app, 100, 30);
+    assert!(screen.contains("[1] Yes"), "{screen}");
+    assert!(screen.contains("[2] No"), "{screen}");
+    // The diff keeps its lines, one per row, and says how much is left.
+    let rows = screen.lines().collect::<Vec<_>>();
+    assert!(
+        rows.iter().any(|row| row.contains("-old line 0")),
+        "{screen}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("+new line 0")),
+        "{screen}"
+    );
+    assert!(screen.contains("… +"), "{screen}");
+}
