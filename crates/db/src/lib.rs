@@ -108,13 +108,14 @@ pub type DbConnection = Connection;
 
 pub mod runtime;
 pub use runtime::{
-    AgentSessionRuntimeRepository, AgentSessionRuntimeState, ContextBridgePrepareRequest,
-    ContextBridgeRecord, ContextBridgeRepository, DesiredRuntimeSwitchEnqueueRequest,
-    DesiredRuntimeSwitchEnqueueResult, MessageSubmissionPayloadRecord, MessageSubmissionRecord,
-    MessageSubmissionRepository, RequestedSwitchClaimOutcome, RuntimeBindingRepository,
-    RuntimeSwitchCommitRequest, RuntimeSwitchEventRepository, RuntimeSwitchRecord,
-    RuntimeSwitchRepository, RuntimeSwitchReserveRequest, SwitchOperationAppendRequest,
-    SwitchOperationJournalRepository, SwitchOperationRecord,
+    AgentReportedModeOutcome, AgentSessionRuntimeRepository, AgentSessionRuntimeState,
+    ContextBridgePrepareRequest, ContextBridgeRecord, ContextBridgeRepository,
+    DesiredRuntimeSwitchEnqueueRequest, DesiredRuntimeSwitchEnqueueResult,
+    MessageSubmissionPayloadRecord, MessageSubmissionRecord, MessageSubmissionRepository,
+    RequestedSwitchClaimOutcome, RuntimeBindingRepository, RuntimeSwitchCommitRequest,
+    RuntimeSwitchEventRepository, RuntimeSwitchRecord, RuntimeSwitchRepository,
+    RuntimeSwitchReserveRequest, SwitchOperationAppendRequest, SwitchOperationJournalRepository,
+    SwitchOperationRecord,
 };
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 109;

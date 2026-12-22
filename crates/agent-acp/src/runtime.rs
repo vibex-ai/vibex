@@ -10551,13 +10551,14 @@ impl AcpProcess {
                 &adoption.binding_id,
                 adoption.activation_generation,
                 &adoption.mode,
+                None,
             )
         });
         match recorded {
-            Ok(true) => {
+            Ok(vibex_db::AgentReportedModeOutcome::Recorded) => {
                 let _ = self.agent_mode_changes.send(adoption.session_id.clone());
             }
-            Ok(false) => {}
+            Ok(_) => {}
             Err(error) => tracing::warn!(
                 target: "vibex_agent_acp",
                 session_id = %adoption.session_id,
