@@ -762,7 +762,7 @@ pub use timeline::{
     CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY, CLAUDE_AGENT_TOTAL_TOKENS_META_KEY,
     CLAUDE_PARENT_TOOL_USE_ID_META_KEY, CLAUDE_SUBAGENT_MESSAGE_PREFIX,
     CLAUDE_SUBAGENT_REF_META_KEY, CLAUDE_SUBAGENT_TYPE_META_KEY, CLAUDE_TOOL_NAME_META_KEY,
-    CollaborationPayload, CommandPayload, CommandStatus, FULL_DETAIL_TEXT_LIMIT, FileOperationKind,
+    CollaborationPayload, CommandPayload, CommandStatus, FULL_DETAIL_TEXT_LIMIT, FULL_DETAIL_TOTAL_LIMIT, FileOperationKind,
     FileOperationPatch, FileOperationPatchFormat, FileOperationPayload, GitNoticePayload,
     INLINE_ATTACHMENT_URI_PREFIX, ImageGenerationPayload, MessageAttachment, PlanPayload,
     PlanStepPayload, PlanStepStatus, ReasoningPayload, RetryKind, RetryPhase,

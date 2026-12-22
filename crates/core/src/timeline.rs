@@ -897,6 +897,12 @@ impl<'de> Deserialize<'de> for AgentEventLocation {
 pub const FULL_DETAIL_TEXT_LIMIT: usize = 1024 * 1024;
 /// The most diffs one [`AgentEventFullDetail`] keeps.
 const FULL_DETAIL_DIFF_LIMIT: usize = 64;
+/// The most text one [`AgentEventFullDetail`] keeps in all.
+///
+/// Each field is bounded on its own, but 64 diffs of two sides each would
+/// still add up to more than one stored row, one detail read or one remote
+/// answer should carry. The texts come first; diffs past the budget go.
+pub const FULL_DETAIL_TOTAL_LIMIT: usize = 8 * 1024 * 1024;
 
 /// One file change an Agent reported for a tool call.
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -939,6 +945,13 @@ impl AgentEventFileDiff {
             },
             path_truncated || old_truncated || new_truncated,
         )
+    }
+}
+
+impl AgentEventFileDiff {
+    /// Bytes of text held.
+    pub fn text_bytes(&self) -> usize {
+        self.path.len() + self.old_text.as_ref().map_or(0, String::len) + self.new_text.len()
     }
 }
 
@@ -1019,12 +1032,37 @@ impl AgentEventFullDetail {
         let raw_output = bound(raw_output);
         let display_output = bound(display_output);
         let diffs = diffs.into_iter().take(FULL_DETAIL_DIFF_LIMIT).collect();
-        Self {
+        let mut detail = Self {
             raw_input,
             raw_output,
             display_output,
             diffs,
             truncated,
+        };
+        detail.keep_within_total_limit();
+        detail
+    }
+
+    /// Drops the diffs that would take the detail past
+    /// [`FULL_DETAIL_TOTAL_LIMIT`].
+    fn keep_within_total_limit(&mut self) {
+        let texts = self.raw_input.as_ref().map_or(0, String::len)
+            + self.raw_output.as_ref().map_or(0, String::len)
+            + self.display_output.as_ref().map_or(0, String::len);
+        let mut budget = FULL_DETAIL_TOTAL_LIMIT.saturating_sub(texts);
+        let kept = self
+            .diffs
+            .iter()
+            .take_while(|diff| {
+                let bytes = diff.text_bytes();
+                let fits = bytes <= budget;
+                budget = budget.saturating_sub(bytes);
+                fits
+            })
+            .count();
+        if kept < self.diffs.len() {
+            self.diffs.truncate(kept);
+            self.truncated = true;
         }
     }
 
@@ -1053,6 +1091,8 @@ impl AgentEventFullDetail {
             self.diffs = newer.diffs;
         }
         self.truncated |= newer.truncated;
+        // Each side was within the limit; their fields together may not be.
+        self.keep_within_total_limit();
     }
 
     /// Bytes of text held, for memory accounting.
@@ -1063,11 +1103,7 @@ impl AgentEventFullDetail {
             + self
                 .diffs
                 .iter()
-                .map(|diff| {
-                    diff.path.len()
-                        + diff.old_text.as_ref().map_or(0, String::len)
-                        + diff.new_text.len()
-                })
+                .map(AgentEventFileDiff::text_bytes)
                 .sum::<usize>()
     }
 }
@@ -3640,6 +3676,34 @@ mod tests {
         assert!(!legacy_json.contains("displayOutput"));
         assert!(!legacy_json.contains("fullDetail"));
         assert!(!legacy_json.contains("hasFullDetail"));
+    }
+
+    #[test]
+    fn full_detail_keeps_within_its_total_limit_and_says_it_cut() {
+        let side = "d".repeat(FULL_DETAIL_TEXT_LIMIT);
+        let diffs = |count: usize| {
+            (0..count)
+                .map(|index| AgentEventFileDiff::new(format!("/w/{index}.rs"), None, side.clone()).0)
+                .collect::<Vec<_>>()
+        };
+        let detail = AgentEventFullDetail::new(None, Some(side.clone()), None, diffs(10), false);
+        assert!(detail.truncated);
+        assert!(detail.text_bytes() <= FULL_DETAIL_TOTAL_LIMIT);
+        assert_eq!(detail.raw_output.as_deref(), Some(side.as_str()));
+        assert_eq!(detail.diffs.len(), 6, "the diffs that fit stay, in order");
+        assert_eq!(detail.diffs[0].path, "/w/0.rs");
+
+        let fits = AgentEventFullDetail::new(None, None, None, diffs(7), false);
+        assert!(!fits.truncated);
+        assert_eq!(fits.diffs.len(), 7);
+
+        // Each side fits; folded together they would not.
+        let mut merged =
+            AgentEventFullDetail::new(Some(side.clone()), Some(side.clone()), None, Vec::new(), false);
+        merged.merge(fits);
+        assert!(merged.truncated);
+        assert!(merged.text_bytes() <= FULL_DETAIL_TOTAL_LIMIT);
+        assert_eq!(merged.diffs.len(), 5);
     }
 
     #[test]
