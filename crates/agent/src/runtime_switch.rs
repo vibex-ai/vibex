@@ -792,6 +792,30 @@ impl RuntimeSwitchCoordinator {
         )
     }
 
+    /// Best-effort cancellation of all non-terminal runtime switches for
+    /// `session_id` (e.g., before deleting a hidden standby session that may
+    /// still be initializing in the background).
+    pub async fn cancel_non_terminal_switches_for_session(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<usize> {
+        let switches = {
+            let conn = self.open_connection()?;
+            RuntimeSwitchRepository::list_non_terminal_for_session(&conn, session_id)?
+        };
+        let mut cancelled = 0usize;
+        for record in switches {
+            if self
+                .cancel_switch(session_id, &record.switch_id)
+                .await
+                .is_ok()
+            {
+                cancelled += 1;
+            }
+        }
+        Ok(cancelled)
+    }
+
     pub async fn cancel_orphaned_message_fresh_switches(
         &self,
         session_id: &VibexSessionId,
@@ -1004,75 +1028,98 @@ impl RuntimeSwitchCoordinator {
         switch_id: RuntimeSwitchId,
         owner: &str,
     ) -> VibexResult<SwitchOutcome> {
-        let result = self.drive_state_machine(&switch_id, owner).await;
+        let mut last_known_record: Option<RuntimeSwitchRecord> = None;
+        let result = self
+            .drive_state_machine(&switch_id, owner, &mut last_known_record)
+            .await;
         let Err(error) = result else {
             return result;
         };
 
-        if error.code == "runtime_switch_lease_lost" {
+        let current_opt = match self.required_switch(&switch_id) {
+            Ok(record) => Some(record),
+            Err(lookup_err) if lookup_err.code == "runtime_switch_not_found" => None,
+            Err(lookup_err) => return Err(lookup_err),
+        };
+
+        // If the lease was stolen by another worker while the switch row still
+        // exists, step aside cleanly so the new lease owner drives recovery.
+        // If the switch row itself was cascade-deleted (e.g. session deleted in
+        // flight), fall through to clean up any target process/attachment using
+        // `last_known_record`.
+        if error.code == "runtime_switch_lease_lost" && current_opt.is_some() {
             return Err(error.with_diagnostic("switchId", switch_id.as_str()));
         }
 
-        let current = self.required_switch(&switch_id)?;
-        if !current.status.is_terminal() {
-            let mut conn = self.open_connection()?;
-            RuntimeSwitchRepository::fail(
-                &mut conn,
-                &current.session_id,
-                &switch_id,
-                &error.code,
-                Some(&operation_failure_detail(&error)),
-            )?;
-        }
-        let finished = self.required_switch(&switch_id)?;
-        if matches!(
-            current.status,
-            RuntimeSwitchStatus::Preparing
-                | RuntimeSwitchStatus::Prepared
-                | RuntimeSwitchStatus::Committing
-                | RuntimeSwitchStatus::Superseded
-                | RuntimeSwitchStatus::AmbiguousExternalEffect
-        ) && let Ok(intent) = SwitchIntent::from_record(&current)
-        {
-            if intent.target_binding_id != intent.source_binding_id
-                && let Some(target_binding_id) = &intent.target_binding_id
-                && self.get_binding(target_binding_id)?.is_some()
-            {
-                let conn = self.open_connection()?;
-                RuntimeBindingRepository::update_state(
-                    &conn,
-                    target_binding_id,
-                    BindingState::Failed,
-                )?;
+        let cleanup_record = match current_opt {
+            Some(current) => {
+                if !current.status.is_terminal() {
+                    let mut conn = self.open_connection()?;
+                    let _ = RuntimeSwitchRepository::fail(
+                        &mut conn,
+                        &current.session_id,
+                        &switch_id,
+                        &error.code,
+                        Some(&operation_failure_detail(&error)),
+                    );
+                }
+                Some(current)
             }
-            let _ = self.inner.executor.cleanup_target(&intent, None).await;
+            None => last_known_record,
+        };
+
+        if let Some(current) = cleanup_record.as_ref() {
+            if matches!(
+                current.status,
+                RuntimeSwitchStatus::Preparing
+                    | RuntimeSwitchStatus::Prepared
+                    | RuntimeSwitchStatus::Committing
+                    | RuntimeSwitchStatus::Superseded
+                    | RuntimeSwitchStatus::AmbiguousExternalEffect
+            ) && let Ok(intent) = SwitchIntent::from_record(current)
+            {
+                if intent.target_binding_id != intent.source_binding_id
+                    && let Some(target_binding_id) = &intent.target_binding_id
+                    && self.get_binding(target_binding_id).ok().flatten().is_some()
+                    && let Ok(conn) = self.open_connection()
+                {
+                    let _ = RuntimeBindingRepository::update_state(
+                        &conn,
+                        target_binding_id,
+                        BindingState::Failed,
+                    );
+                }
+                let _ = self.inner.executor.cleanup_target(&intent, None).await;
+            }
+            if matches!(
+                current.status,
+                RuntimeSwitchStatus::WaitingForIdle
+                    | RuntimeSwitchStatus::Preparing
+                    | RuntimeSwitchStatus::Prepared
+                    | RuntimeSwitchStatus::Committing
+                    | RuntimeSwitchStatus::Superseded
+                    | RuntimeSwitchStatus::AmbiguousExternalEffect
+            ) {
+                let _ = self
+                    .inner
+                    .active_work
+                    .set_prompt_gate(&current.session_id, false)
+                    .await;
+            }
         }
-        if matches!(
-            current.status,
-            RuntimeSwitchStatus::WaitingForIdle
-                | RuntimeSwitchStatus::Preparing
-                | RuntimeSwitchStatus::Prepared
-                | RuntimeSwitchStatus::Committing
-                | RuntimeSwitchStatus::Superseded
-                | RuntimeSwitchStatus::AmbiguousExternalEffect
-        ) {
-            let _ = self
-                .inner
-                .active_work
-                .set_prompt_gate(&current.session_id, false)
-                .await;
-        }
-        Err(error.with_diagnostic("switchId", finished.switch_id.as_str()))
+        Err(error.with_diagnostic("switchId", switch_id.as_str()))
     }
 
     async fn drive_state_machine(
         &self,
         switch_id: &RuntimeSwitchId,
         owner: &str,
+        last_known_record: &mut Option<RuntimeSwitchRecord>,
     ) -> VibexResult<SwitchOutcome> {
         loop {
             self.renew_lease(switch_id, owner)?;
             let record = self.required_switch(switch_id)?;
+            *last_known_record = Some(record.clone());
             if record.status.is_terminal() {
                 return Ok(SwitchOutcome::from(&record));
             }
@@ -4792,6 +4839,37 @@ mod tests {
         let report = env.coordinator.reconcile_on_startup().await.unwrap();
         assert!(report.errors.is_empty());
         assert_eq!(env.runtime_state().pending_switch_id, None);
+    }
+
+    #[tokio::test]
+    async fn cascading_session_delete_during_in_flight_prepare_still_runs_cleanup_target() {
+        let env = TestEnvironment::new("cascade-delete-cleanup");
+        let switch = env.seed_reserved_switch("cascade-delete");
+        env.executor.set_delay_on(OP_SPAWN_PROCESS, 40);
+
+        let coordinator = env.coordinator.clone();
+        let switch_id = switch.switch_id.clone();
+        let driver = tokio::spawn(async move { coordinator.drive_switch(&switch_id).await });
+
+        // Wait until the switch is in-flight inside `spawn_process`, then
+        // cascade-delete the session row (deleting `runtime_switches` too).
+        wait_for_executor_call(&env.executor, OP_SPAWN_PROCESS).await;
+        {
+            let conn = env.connection();
+            vibex_db::SessionRepository::delete(&conn, &env.session_id).unwrap();
+        }
+
+        let _err = driver
+            .await
+            .unwrap()
+            .expect_err("driver should fail after session cascade delete");
+        assert!(
+            env.executor
+                .calls()
+                .iter()
+                .any(|call| call == "cleanup_target"),
+            "cleanup_target must still run when runtime_switches row was cascade-deleted in flight"
+        );
     }
 
     #[tokio::test]

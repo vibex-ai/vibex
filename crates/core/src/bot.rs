@@ -919,6 +919,7 @@ pub enum BotSessionKind {
     RoutineRun,
     LookAroundRun,
     TidyUpRun,
+    StandbyTopic,
 }
 
 /// Association between a Bot and an underlying `AgentSession`.
@@ -2267,6 +2268,9 @@ pub enum RemoteBotAction {
         bot_id: BotId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+    },
+    PrepareStandbyTopic {
+        bot_id: BotId,
     },
     RenameDirectTopic {
         bot_id: BotId,

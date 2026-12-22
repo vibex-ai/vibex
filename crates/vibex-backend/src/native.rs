@@ -6563,6 +6563,18 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn prepare_standby_topic(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .prepare_standby_topic(&bot_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn rename_direct_topic(
         &self,
         bot_id: vibex_core::BotId,

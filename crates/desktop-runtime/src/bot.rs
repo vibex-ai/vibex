@@ -81,6 +81,9 @@ use crate::catalog::RuntimeOptionCatalogService;
 const BOT_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
 const BOT_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const BOT_WAIT_FORGE_TIMEOUT: Duration = Duration::from_secs(20);
+const BOT_STANDBY_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const BOT_STANDBY_IDLE_TTL_MS: i64 = 10 * 60 * 1_000;
+const BOT_STANDBY_MAX_GLOBAL_SLOTS: usize = 1;
 const BOT_WATCH_PR_INITIAL_POLL_MS: i64 = 60_000;
 const BOT_WATCH_PR_AUTOFIX_BACKOFF_MS: i64 = 180_000;
 const BOT_WATCH_PR_DEDUP_BACKOFF_MS: i64 = 60_000;
@@ -434,7 +437,8 @@ impl BotHandle {
         let wake_task = self.service.spawn_wake_coordinator();
         let wait_task = self.service.spawn_wait_timer();
         let permission_task = self.service.spawn_permission_needs_you_observer();
-        vec![wake_task, wait_task, permission_task]
+        let standby_task = self.service.spawn_standby_sweeper();
+        vec![wake_task, wait_task, permission_task, standby_task]
     }
 
     pub async fn create_bot(&self, request: CreateBotRequest) -> VibexResult<BotRecord> {
@@ -469,19 +473,26 @@ impl BotHandle {
 
     pub fn update_bot(&self, request: UpdateBotRequest) -> VibexResult<BotRecord> {
         let runtime_changed = request.default_runtime.is_some();
+        let invalidates_standby = request_invalidates_standby(&request);
         let bot = self.service.update_bot(request)?;
-        if runtime_changed
-            && let Some(desired) = bot.default_runtime.clone()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let service = Arc::clone(&self.service);
-            let bot_id = bot.id.clone();
-            let home_session_id = bot.home_session_id.clone();
-            handle.spawn(async move {
-                let _ = service
-                    .sync_direct_topic_runtimes(&bot_id, home_session_id.as_ref(), desired)
-                    .await;
-            });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if invalidates_standby {
+                let service = Arc::clone(&self.service);
+                let bot_id = bot.id.clone();
+                handle.spawn(async move {
+                    service.invalidate_standby_for_bot(&bot_id).await;
+                });
+            }
+            if runtime_changed && let Some(desired) = bot.default_runtime.clone() {
+                let service = Arc::clone(&self.service);
+                let bot_id = bot.id.clone();
+                let home_session_id = bot.home_session_id.clone();
+                handle.spawn(async move {
+                    let _ = service
+                        .sync_direct_topic_runtimes(&bot_id, home_session_id.as_ref(), desired)
+                        .await;
+                });
+            }
         }
         Ok(bot)
     }
@@ -503,7 +514,14 @@ impl BotHandle {
     }
 
     pub fn pause_all_bots(&self) -> VibexResult<usize> {
-        self.service.pause_all_bots()
+        let count = self.service.pause_all_bots()?;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let service = Arc::clone(&self.service);
+            handle.spawn(async move {
+                service.evict_all_standby().await;
+            });
+        }
+        Ok(count)
     }
 
     pub async fn resume_all_bots(&self) -> VibexResult<usize> {
@@ -528,6 +546,14 @@ impl BotHandle {
         title: Option<String>,
     ) -> VibexResult<AgentSession> {
         self.service.create_direct_topic(bot_id, title).await
+    }
+
+    pub async fn prepare_standby_topic(&self, bot_id: &BotId) -> VibexResult<bool> {
+        self.service.prepare_standby_topic(bot_id).await
+    }
+
+    pub async fn shutdown(&self) {
+        self.service.shutdown_standby().await;
     }
 
     pub async fn create_direct_topic_with_options(
@@ -831,7 +857,15 @@ impl BotHandle {
         bot_id: &BotId,
         resolution: BotSoulDriftResolution,
     ) -> VibexResult<BotRecord> {
-        self.service.resolve_soul_drift(bot_id, resolution)
+        let bot = self.service.resolve_soul_drift(bot_id, resolution)?;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let service = Arc::clone(&self.service);
+            let target_bot_id = bot.id.clone();
+            handle.spawn(async move {
+                service.invalidate_standby_for_bot(&target_bot_id).await;
+            });
+        }
+        Ok(bot)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1548,6 +1582,9 @@ impl BotHandle {
             RemoteBotAction::CreateDirectTopic { bot_id, title } => encode(serde_json::to_value(
                 self.create_direct_topic(&bot_id, title).await?,
             )),
+            RemoteBotAction::PrepareStandbyTopic { bot_id } => encode(serde_json::to_value(
+                self.prepare_standby_topic(&bot_id).await?,
+            )),
             RemoteBotAction::RenameDirectTopic {
                 bot_id,
                 session_id,
@@ -2240,8 +2277,34 @@ struct BotService {
     recent_peer_dispatches: Mutex<HashMap<PeerDispatchDedupKey, RecentPeerDispatch>>,
     peer_collab_statuses: Mutex<HashMap<(String, String), PeerCollaborationStatusEntry>>,
     in_flight_watch_pr_waits: Mutex<HashSet<BotWaitId>>,
+    standby_pool: Mutex<HashMap<BotId, StandbySlotEntry>>,
+    standby_gate: tokio::sync::Mutex<()>,
+    standby_pressure_override: Mutex<Option<vibex_agent_acp::memory_pressure::MemoryPressureLevel>>,
+    standby_started_at_ms: i64,
+    standby_shutting_down: std::sync::atomic::AtomicBool,
     forge: Mutex<Option<crate::ForgeHandle>>,
     peer_pool: Mutex<Option<crate::PeerPoolHandle>>,
+}
+
+#[derive(Debug, Clone)]
+struct StandbySlotEntry {
+    session_id: VibexSessionId,
+    agent_id: String,
+    fingerprint: String,
+    created_at_ms: i64,
+    last_touched_ms: i64,
+    registered_native_session_id: Option<String>,
+}
+
+fn request_invalidates_standby(request: &UpdateBotRequest) -> bool {
+    request.name.is_some()
+        || request.default_runtime.is_some()
+        || request.autonomy_preset.is_some()
+        || request.execution_policy.is_some()
+        || request.allowed_project_ids.is_some()
+        || request.skill_project_ids.is_some()
+        || request.soul.is_some()
+        || request.memory_config.is_some()
 }
 
 #[derive(Debug, Default)]
@@ -2370,6 +2433,11 @@ impl BotService {
             recent_peer_dispatches: Mutex::new(HashMap::new()),
             peer_collab_statuses: Mutex::new(HashMap::new()),
             in_flight_watch_pr_waits: Mutex::new(HashSet::new()),
+            standby_pool: Mutex::new(HashMap::new()),
+            standby_gate: tokio::sync::Mutex::new(()),
+            standby_pressure_override: Mutex::new(None),
+            standby_started_at_ms: unix_timestamp_ms(),
+            standby_shutting_down: std::sync::atomic::AtomicBool::new(false),
             forge: Mutex::new(None),
             peer_pool: Mutex::new(None),
         }
@@ -3423,7 +3491,11 @@ impl BotService {
 
     async fn update_bot_async(&self, request: UpdateBotRequest) -> VibexResult<BotRecord> {
         let runtime_changed = request.default_runtime.is_some();
+        let invalidates_standby = request_invalidates_standby(&request);
         let mut bot = self.update_bot(request)?;
+        if invalidates_standby {
+            self.invalidate_standby_for_bot(&bot.id).await;
+        }
         if runtime_changed
             && let Some(desired) = bot.default_runtime.clone()
             && let Some(normalized) = self
@@ -3524,6 +3596,10 @@ impl BotService {
     }
 
     async fn delete_bot(&self, bot_id: &BotId) -> VibexResult<bool> {
+        // Dispose any hidden standby topic first so its ACP subprocess and
+        // prepared-session ledger entry are released cleanly before DB deletion.
+        self.invalidate_standby_for_bot(bot_id).await;
+
         let (existing, linked_session_ids) = {
             let conn = self.open()?;
             let existing = BotRepository::get(&conn, bot_id)?;
@@ -3752,6 +3828,9 @@ impl BotService {
             let conn = self.open()?;
             BotRepository::set_paused(&conn, bot_id, paused)?
         };
+        if paused {
+            self.invalidate_standby_for_bot(bot_id).await;
+        }
         let expression = self.compute_expression(&bot)?;
         self.emit(BotEvent::BotUpdated { bot: bot.clone() });
         self.emit(BotEvent::BotExpressionChanged {
@@ -3844,7 +3923,7 @@ impl BotService {
     }
 
     async fn create_direct_topic(
-        &self,
+        self: &Arc<Self>,
         bot_id: &BotId,
         title: Option<String>,
     ) -> VibexResult<AgentSession> {
@@ -3862,6 +3941,22 @@ impl BotService {
             .and_then(vibex_core::normalize_agent_session_title);
         let has_explicit_title = explicit_title.is_some();
         let resolved_title = explicit_title.unwrap_or_else(|| format!("{} Topic", bot.name));
+        let expected_fingerprint =
+            self.compute_standby_fingerprint(&bot, &runtime, &paths.home_dir);
+
+        if let Some(session) = self
+            .try_claim_standby_topic(
+                &bot,
+                &expected_fingerprint,
+                &resolved_title,
+                has_explicit_title,
+            )
+            .await?
+        {
+            self.schedule_standby_replenish(&bot.id);
+            return Ok(session);
+        }
+
         let create_request = CreateAgentSessionRequest {
             runtime,
             workspace_root: paths.home_dir.to_string_lossy().to_string(),
@@ -3894,6 +3989,897 @@ impl BotService {
             self.emit(BotEvent::BotUpdated { bot: current });
         }
         Ok(session)
+    }
+
+    fn current_standby_memory_pressure(
+        &self,
+    ) -> vibex_agent_acp::memory_pressure::MemoryPressureLevel {
+        if let Ok(guard) = self.standby_pressure_override.lock()
+            && let Some(level) = *guard
+        {
+            return level;
+        }
+        // `vibex_agent_acp::memory_pressure::current_memory_pressure()` only
+        // returns `Plenty` when `vibex-agent-acp` itself is built under
+        // `cfg(test)`. Mirror that guard here so `vibex-desktop-runtime` tests
+        // are deterministic even when the CI host is under memory pressure.
+        if cfg!(test) {
+            return vibex_agent_acp::memory_pressure::MemoryPressureLevel::Plenty;
+        }
+        vibex_agent_acp::memory_pressure::current_memory_pressure()
+    }
+
+    fn standby_memory_pressure_blocks_prewarm(&self) -> bool {
+        matches!(
+            self.current_standby_memory_pressure(),
+            vibex_agent_acp::memory_pressure::MemoryPressureLevel::Tight
+                | vibex_agent_acp::memory_pressure::MemoryPressureLevel::Critical
+        )
+    }
+
+    fn prepared_session_ledger(&self) -> vibex_agent_acp::prepared_sessions::PreparedSessionLedger {
+        vibex_agent_acp::prepared_sessions::PreparedSessionLedger::beside_database(&self.db_path)
+    }
+
+    fn lookup_auth_source_revision(
+        &self,
+        conn: &DbConnection,
+        runtime: &SessionRuntimeSelection,
+    ) -> i64 {
+        match &runtime.auth_source {
+            vibex_core::RuntimeAuthSource::ProviderProfile {
+                provider_profile_id,
+            } => vibex_db::ProviderProfileRepository::get(conn, provider_profile_id)
+                .ok()
+                .flatten()
+                .map(|p| p.updated_at_ms)
+                .unwrap_or(0),
+            vibex_core::RuntimeAuthSource::AgentAccount { auth_context_id } => {
+                vibex_db::AgentAuthContextRepository::get_by_id(conn, auth_context_id)
+                    .ok()
+                    .flatten()
+                    .map(|ctx| ctx.revision)
+                    .unwrap_or(0)
+            }
+            vibex_core::RuntimeAuthSource::ModelRoute { model_route_id } => {
+                vibex_db::legacy_profile_for_route(conn, &runtime.agent_id, model_route_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.updated_at_ms)
+                    .unwrap_or(0)
+            }
+        }
+    }
+
+    fn compute_standby_fingerprint(
+        &self,
+        bot: &BotRecord,
+        runtime: &SessionRuntimeSelection,
+        home_dir: &std::path::Path,
+    ) -> String {
+        let legacy_provider = match runtime.agent_id.as_str() {
+            "codex" => ProviderKind::Codex,
+            "claude" => ProviderKind::Claude,
+            _ => ProviderKind::Acp,
+        };
+        let (auth_source_revision, mut mcp_servers) = match self.open() {
+            Ok(conn) => {
+                let rev = self.lookup_auth_source_revision(&conn, runtime);
+                let servers: Vec<(String, String, i64)> =
+                    vibex_db::McpServerRepository::list_enabled_for_agent(
+                        &conn,
+                        &runtime.agent_id,
+                        legacy_provider,
+                    )
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|server| {
+                        (
+                            server.id.as_str().to_string(),
+                            server.display_name,
+                            server.updated_at_ms,
+                        )
+                    })
+                    .collect();
+                (rev, servers)
+            }
+            Err(_) => (0, Vec::new()),
+        };
+        // Sort deterministically by MCP server ID so identical server sets
+        // always hash to the exact same fingerprint regardless of display_name ties.
+        mcp_servers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let payload = serde_json::json!({
+            "version": 2,
+            "botId": bot.id.as_str(),
+            "botName": &bot.name,
+            "homeWorkspaceId": bot.home_workspace_id.as_str(),
+            "homeDir": home_dir.to_string_lossy(),
+            "runtime": runtime,
+            "authSourceRevision": auth_source_revision,
+            "safety": &bot.safety,
+            "autonomyPreset": bot.autonomy_preset,
+            "tools": &bot.tools,
+            "executionPolicy": &bot.execution_policy,
+            "allowedProjectIds": &bot.allowed_project_ids,
+            "skillProjectIds": &bot.skill_project_ids,
+            "memoryConfig": &bot.memory_config,
+            "soulSha256": &bot.soul_sha256,
+            "mcpServers": mcp_servers,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        sha256_hex(&bytes)
+    }
+
+    fn lookup_session_native_id(&self, session_id: &VibexSessionId) -> Option<String> {
+        let conn = self.open().ok()?;
+        let state = vibex_db::AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)
+            .ok()??;
+        let binding_id = state.current_binding_id?;
+        let binding = vibex_db::RuntimeBindingRepository::get(&conn, &binding_id).ok()??;
+        binding.native_session_id.filter(|id| !id.trim().is_empty())
+    }
+
+    fn is_session_still_standby_in_db(&self, session_id: &VibexSessionId) -> bool {
+        self.open()
+            .ok()
+            .and_then(|conn| BotSessionRepository::get_by_session(&conn, session_id).ok())
+            .flatten()
+            .is_some_and(|link| link.kind == BotSessionKind::StandbyTopic)
+    }
+
+    fn register_standby_prepared_ledger(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        agent_id: &str,
+        created_at_ms: i64,
+    ) -> Option<String> {
+        // Never register a session that has already been claimed/promoted into a live topic.
+        if !self.is_session_still_standby_in_db(session_id) {
+            return None;
+        }
+        let native_id = self.lookup_session_native_id(session_id)?;
+        let ledger = self.prepared_session_ledger();
+        ledger.register(vibex_agent_acp::prepared_sessions::PreparedSessionEntry {
+            native_session_id: native_id.clone(),
+            agent_id: agent_id.to_string(),
+            transcript_path: None,
+            created_at_ms,
+        });
+        // Re-check after writing in case a concurrent claim raced before the gate;
+        // if no longer standby, immediately unregister so the claimed transcript is safe.
+        if !self.is_session_still_standby_in_db(session_id) {
+            let _ = ledger.unregister(&native_id);
+            return None;
+        }
+        if let Ok(mut pool) = self.standby_pool.lock()
+            && let Some(entry) = pool.get_mut(bot_id)
+            && entry.session_id == *session_id
+        {
+            entry.registered_native_session_id = Some(native_id.clone());
+        }
+        Some(native_id)
+    }
+
+    fn spawn_standby_ledger_registration_watcher(
+        self: &Arc<Self>,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        agent_id: String,
+        created_at_ms: i64,
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let service = Arc::clone(self);
+        handle.spawn(async move {
+            let mut runtime_events = service.runtime_selection.subscribe();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                {
+                    let _gate = service.standby_gate.lock().await;
+                    if !service.is_session_still_standby_in_db(&session_id) {
+                        return;
+                    }
+                    if service
+                        .register_standby_prepared_ledger(
+                            &bot_id,
+                            &session_id,
+                            &agent_id,
+                            created_at_ms,
+                        )
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                let wait = (deadline - now).min(Duration::from_millis(250));
+                match tokio::time::timeout(wait, runtime_events.recv()).await {
+                    Ok(Ok(ev)) if ev.session_id == session_id => continue,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => return,
+                    Err(_) => continue,
+                }
+            }
+        });
+    }
+
+    fn unregister_standby_prepared_ledger(
+        &self,
+        session_id: &VibexSessionId,
+        recorded_native_id: Option<&str>,
+    ) {
+        let ledger = self.prepared_session_ledger();
+        if let Some(native_id) = recorded_native_id {
+            let _ = ledger.unregister(native_id);
+        }
+        if let Some(live_native_id) = self.lookup_session_native_id(session_id)
+            && Some(live_native_id.as_str()) != recorded_native_id
+        {
+            let _ = ledger.unregister(&live_native_id);
+        }
+    }
+
+    fn finish_and_cleanup_standby_prepared_ledger(
+        &self,
+        session_id: &VibexSessionId,
+        agent_id: Option<&str>,
+        recorded_native_id: Option<&str>,
+    ) {
+        let ledger = self.prepared_session_ledger();
+        let home_dir = vibex_agent_acp::prepared_sessions::user_home_dir();
+        if let Some(native_id) = recorded_native_id {
+            let deleted = ledger.finish_and_cleanup(native_id, home_dir.as_deref());
+            if !deleted && let Some(agent) = agent_id {
+                let _ =
+                    ledger.cleanup_unregistered_transcript(agent, native_id, home_dir.as_deref());
+            }
+        }
+        if let Some(live_native_id) = self.lookup_session_native_id(session_id)
+            && Some(live_native_id.as_str()) != recorded_native_id
+        {
+            let deleted = ledger.finish_and_cleanup(&live_native_id, home_dir.as_deref());
+            if !deleted && let Some(agent) = agent_id {
+                let _ = ledger.cleanup_unregistered_transcript(
+                    agent,
+                    &live_native_id,
+                    home_dir.as_deref(),
+                );
+            }
+        }
+    }
+
+    fn is_standby_session_healthy(&self, session_id: &VibexSessionId) -> bool {
+        let Ok(conn) = self.open() else {
+            return false;
+        };
+        let Ok(Some(session)) = SessionRepository::get(&conn, session_id) else {
+            return false;
+        };
+        if session.deleted_at_ms.is_some() || session.archived_at_ms.is_some() {
+            return false;
+        }
+        if !matches!(
+            session.state,
+            AgentSessionState::Idle | AgentSessionState::Initializing
+        ) {
+            return false;
+        }
+        let Ok(selection) = self.runtime_selection.get_selection_state(session_id) else {
+            return false;
+        };
+        if !matches!(
+            selection.status,
+            vibex_core::SessionRuntimeSelectionStatus::Ready
+                | vibex_core::SessionRuntimeSelectionStatus::Preparing
+        ) {
+            return false;
+        }
+        if selection.actionable_error.is_some() {
+            return false;
+        }
+        if let Some(lifecycle) = self.manager.runtime_lifecycle() {
+            let Ok(snapshot) = lifecycle.get_session_attachment_snapshot(session_id) else {
+                return false;
+            };
+            if matches!(
+                snapshot.materialization_status,
+                vibex_core::RuntimeMaterializationStatus::Unavailable
+            ) {
+                return false;
+            }
+            if let Some(attachment) = snapshot.attachment.as_ref() {
+                if !matches!(
+                    attachment.status,
+                    vibex_core::RuntimeAttachmentStatus::Ready
+                        | vibex_core::RuntimeAttachmentStatus::Preparing
+                ) {
+                    return false;
+                }
+                let Ok(proc_snap) = lifecycle.get_process_snapshot(&attachment.process_id) else {
+                    return false;
+                };
+                if matches!(
+                    proc_snap.status,
+                    vibex_core::RuntimeProcessStatus::Crashed
+                        | vibex_core::RuntimeProcessStatus::Closing
+                        | vibex_core::RuntimeProcessStatus::Closed
+                ) {
+                    return false;
+                }
+                if matches!(
+                    proc_snap.config_status,
+                    Some(vibex_core::RuntimeProcessConfigStatus::StaleRestartRequired)
+                ) {
+                    return false;
+                }
+            } else if selection.status == vibex_core::SessionRuntimeSelectionStatus::Ready
+                && matches!(
+                    snapshot.materialization_status,
+                    vibex_core::RuntimeMaterializationStatus::NotMaterialized
+                )
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn dispose_standby_session(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        recorded_native_id: Option<&str>,
+    ) {
+        let mut fallback_agent_id: Option<String> = None;
+        if let Ok(mut pool) = self.standby_pool.lock()
+            && pool
+                .get(bot_id)
+                .is_some_and(|entry| entry.session_id == *session_id)
+            && let Some(removed) = pool.remove(bot_id)
+        {
+            fallback_agent_id = Some(removed.agent_id);
+        }
+        let (live_native_id, session_agent_id) = {
+            let native_id = self.lookup_session_native_id(session_id);
+            let agent = fallback_agent_id.or_else(|| {
+                self.open()
+                    .ok()
+                    .and_then(|conn| SessionRepository::get(&conn, session_id).ok().flatten())
+                    .map(|s| s.agent_id.as_str().to_string())
+            });
+            (native_id, agent)
+        };
+        let removed_standby_link = self
+            .open()
+            .ok()
+            .and_then(|conn| {
+                BotSessionRepository::delete_standby_link(&conn, bot_id, session_id).ok()
+            })
+            .unwrap_or(false);
+        // Only terminate the underlying session if it was still a standby row
+        // (or no longer linked in bot_sessions). If another caller already
+        // promoted it to `home`, we must NOT kill the promoted user topic —
+        // and we must unregister any prepared-session ledger entry so its
+        // native transcript is preserved.
+        let still_claimed_visible = !removed_standby_link
+            && self
+                .open()
+                .ok()
+                .and_then(|conn| BotSessionRepository::get_by_session(&conn, session_id).ok())
+                .flatten()
+                .is_some_and(|link| link.kind != BotSessionKind::StandbyTopic);
+        if still_claimed_visible {
+            self.unregister_standby_prepared_ledger(
+                session_id,
+                recorded_native_id.or(live_native_id.as_deref()),
+            );
+            return;
+        }
+        // Cancel any in-flight runtime switch before deleting the session row so
+        // the coordinator invokes `cleanup_target` on any initializing ACP process/attachment.
+        let _ = self
+            .runtime_selection
+            .cancel_non_terminal_switches_for_session(session_id)
+            .await;
+        // Re-check native_session_id right before deletion in case materialization
+        // landed just before cancellation finished.
+        let final_native_id = self.lookup_session_native_id(session_id).or(live_native_id);
+        let _ = self.manager.delete_session_silent(session_id).await;
+        let effective_native = recorded_native_id.or(final_native_id.as_deref());
+        self.finish_and_cleanup_standby_prepared_ledger(
+            session_id,
+            session_agent_id.as_deref(),
+            effective_native,
+        );
+    }
+
+    async fn try_claim_standby_topic(
+        &self,
+        bot: &BotRecord,
+        expected_fingerprint: &str,
+        resolved_title: &str,
+        lock_title: bool,
+    ) -> VibexResult<Option<AgentSession>> {
+        let _gate = self.standby_gate.lock().await;
+        let candidate = {
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.remove(&bot.id)
+        };
+        let (session_id, stored_fingerprint, recorded_native_id) = match candidate {
+            Some(entry) => (
+                entry.session_id,
+                Some(entry.fingerprint),
+                entry.registered_native_session_id,
+            ),
+            None => {
+                let conn = self.open()?;
+                let links = BotSessionRepository::list_standby_for_bot(&conn, &bot.id)?;
+                let Some(link) = links.into_iter().next() else {
+                    return Ok(None);
+                };
+                (link.session_id, link.external_ref, None)
+            }
+        };
+
+        if stored_fingerprint.as_deref() != Some(expected_fingerprint)
+            || !self.is_standby_session_healthy(&session_id)
+        {
+            self.dispose_standby_session(&bot.id, &session_id, recorded_native_id.as_deref())
+                .await;
+            return Ok(None);
+        }
+
+        let now_ms = unix_timestamp_ms();
+        let claimed = {
+            let mut conn = self.open()?;
+            BotSessionRepository::claim_standby_topic(
+                &mut conn,
+                &bot.id,
+                &session_id,
+                resolved_title,
+                lock_title,
+                now_ms,
+            )?
+        };
+        if !claimed {
+            self.dispose_standby_session(&bot.id, &session_id, recorded_native_id.as_deref())
+                .await;
+            return Ok(None);
+        }
+
+        // Unregister from PreparedSessionLedger immediately after atomic claim
+        // so the promoted session's native transcript is preserved.
+        self.unregister_standby_prepared_ledger(&session_id, recorded_native_id.as_deref());
+
+        let conn = self.open()?;
+        let session = SessionRepository::get(&conn, &session_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "standby_session_missing_after_claim",
+                "promoted standby session could not be reloaded",
+            )
+        })?;
+        self.manager.announce_created_session(&session);
+        if let Ok(Some(current)) = BotRepository::get(&conn, &bot.id) {
+            self.emit(BotEvent::BotUpdated { bot: current });
+        }
+        Ok(Some(session))
+    }
+
+    fn schedule_standby_replenish(self: &Arc<Self>, bot_id: &BotId) {
+        if cfg!(test)
+            || self
+                .standby_shutting_down
+                .load(std::sync::atomic::Ordering::Acquire)
+            || self.standby_memory_pressure_blocks_prewarm()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let service = Arc::clone(self);
+        let target_bot_id = bot_id.clone();
+        handle.spawn(async move {
+            let _ = service.prepare_standby_topic(&target_bot_id).await;
+        });
+    }
+
+    async fn prepare_standby_topic(self: &Arc<Self>, bot_id: &BotId) -> VibexResult<bool> {
+        let _gate = self.standby_gate.lock().await;
+
+        if self
+            .standby_shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+
+        if self.standby_memory_pressure_blocks_prewarm() {
+            self.evict_all_standby_locked().await;
+            return Ok(false);
+        }
+
+        let bot = match self.get_bot(bot_id) {
+            Ok(bot) => bot,
+            Err(_) => return Ok(false),
+        };
+        if bot.archived_at_ms.is_some() || bot.paused {
+            self.invalidate_standby_for_bot_locked(&bot.id).await;
+            return Ok(false);
+        }
+
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let runtime = match self.resolve_direct_topic_runtime(&bot).await {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                tracing::debug!(
+                    target: "vibex_bot",
+                    bot_id = %bot.id.as_str(),
+                    error = %err,
+                    "skipping standby topic pre-warm because runtime could not be resolved"
+                );
+                return Ok(false);
+            }
+        };
+        let fingerprint = self.compute_standby_fingerprint(&bot, &runtime, &paths.home_dir);
+        let now_ms = unix_timestamp_ms();
+
+        // Check whether this Bot already has a valid healthy standby slot.
+        let existing_for_bot = {
+            let pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.get(&bot.id).cloned()
+        };
+        if let Some(entry) = existing_for_bot {
+            if entry.fingerprint == fingerprint
+                && self.is_standby_session_healthy(&entry.session_id)
+            {
+                if let Ok(mut pool) = self.standby_pool.lock()
+                    && let Some(slot) = pool.get_mut(&bot.id)
+                {
+                    slot.last_touched_ms = now_ms;
+                }
+                if entry.registered_native_session_id.is_none() {
+                    let _ = self.register_standby_prepared_ledger(
+                        &bot.id,
+                        &entry.session_id,
+                        &entry.agent_id,
+                        entry.created_at_ms,
+                    );
+                }
+                // Enforce global slot cap in case another stale slot exists.
+                self.evict_excess_standby_slots_locked(Some(&bot.id)).await;
+                return Ok(false);
+            }
+            self.dispose_standby_session(
+                &bot.id,
+                &entry.session_id,
+                entry.registered_native_session_id.as_deref(),
+            )
+            .await;
+        }
+
+        // Enforce single-slot global standby cap via LRU eviction before creating a new standby.
+        self.evict_excess_standby_slots_locked(None).await;
+
+        let session_id = VibexSessionId::new();
+        let agent_id_str = runtime.agent_id.as_str().to_string();
+        let session = match self
+            .manager
+            .create_owned_session_with_id_unlocked_title(
+                CreateAgentSessionRequest {
+                    runtime,
+                    workspace_root: paths.home_dir.to_string_lossy().to_string(),
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    title: Some(format!("{} Topic", bot.name)),
+                    safety: Some(bot.safety.clone()),
+                    session_id: Some(session_id.clone()),
+                    defer_runtime_materialization: true,
+                    tools: bot.tools.clone(),
+                    side_chat_parent_session_id: None,
+                },
+                session_id.clone(),
+            )
+            .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                tracing::debug!(
+                    target: "vibex_bot",
+                    bot_id = %bot.id.as_str(),
+                    error = %err,
+                    "standby direct topic silent pre-warm failed"
+                );
+                return Ok(false);
+            }
+        };
+
+        let link = BotSessionLink {
+            bot_id: bot.id.clone(),
+            session_id: session.id.clone(),
+            kind: BotSessionKind::StandbyTopic,
+            external_ref: Some(fingerprint.clone()),
+            is_home: false,
+            created_at_ms: now_ms,
+        };
+        if let Err(err) = self
+            .open()
+            .and_then(|conn| BotSessionRepository::link(&conn, &link))
+        {
+            let _ = self
+                .runtime_selection
+                .cancel_non_terminal_switches_for_session(&session.id)
+                .await;
+            let _ = self.manager.delete_session_silent(&session.id).await;
+            return Err(err);
+        }
+
+        {
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.insert(
+                bot.id.clone(),
+                StandbySlotEntry {
+                    session_id: session.id.clone(),
+                    agent_id: agent_id_str.clone(),
+                    fingerprint,
+                    created_at_ms: now_ms,
+                    last_touched_ms: now_ms,
+                    registered_native_session_id: None,
+                },
+            );
+        }
+        if self
+            .register_standby_prepared_ledger(&bot.id, &session.id, &agent_id_str, now_ms)
+            .is_none()
+        {
+            self.spawn_standby_ledger_registration_watcher(
+                bot.id.clone(),
+                session.id.clone(),
+                agent_id_str,
+                now_ms,
+            );
+        }
+        Ok(true)
+    }
+
+    async fn evict_excess_standby_slots_locked(&self, keep_bot_id: Option<&BotId>) {
+        let mut to_evict: Vec<(BotId, VibexSessionId, Option<String>)> = Vec::new();
+        {
+            let pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidates: Vec<(BotId, StandbySlotEntry)> = pool
+                .iter()
+                .filter(|(bid, _)| keep_bot_id != Some(*bid))
+                .map(|(bid, entry)| (bid.clone(), entry.clone()))
+                .collect();
+            candidates.sort_by_key(|(_, entry)| (entry.last_touched_ms, entry.created_at_ms));
+            let target_free = BOT_STANDBY_MAX_GLOBAL_SLOTS.saturating_sub(1);
+            while candidates.len() > target_free {
+                let (bid, entry) = candidates.remove(0);
+                to_evict.push((bid, entry.session_id, entry.registered_native_session_id));
+            }
+        }
+        // Also evict any DB-persisted standby rows not tracked in memory that
+        // would push us over the global single-slot limit.
+        if let Ok(conn) = self.open()
+            && let Ok(db_rows) = BotSessionRepository::list_all_standby(&conn)
+        {
+            for link in db_rows {
+                if keep_bot_id == Some(&link.bot_id) {
+                    continue;
+                }
+                if !to_evict.iter().any(|(_, sid, _)| *sid == link.session_id) {
+                    to_evict.push((link.bot_id, link.session_id, None));
+                }
+            }
+        }
+        for (bid, sid, native_id) in to_evict {
+            self.dispose_standby_session(&bid, &sid, native_id.as_deref())
+                .await;
+        }
+    }
+
+    async fn invalidate_standby_for_bot(&self, bot_id: &BotId) {
+        let _gate = self.standby_gate.lock().await;
+        self.invalidate_standby_for_bot_locked(bot_id).await;
+    }
+
+    async fn invalidate_standby_for_bot_locked(&self, bot_id: &BotId) {
+        let mut victims: Vec<(VibexSessionId, Option<String>)> = Vec::new();
+        if let Ok(mut pool) = self.standby_pool.lock()
+            && let Some(entry) = pool.remove(bot_id)
+        {
+            victims.push((entry.session_id, entry.registered_native_session_id));
+        }
+        if let Ok(conn) = self.open()
+            && let Ok(links) = BotSessionRepository::list_standby_for_bot(&conn, bot_id)
+        {
+            for link in links {
+                if !victims.iter().any(|(sid, _)| *sid == link.session_id) {
+                    victims.push((link.session_id, None));
+                }
+            }
+        }
+        for (sid, native_id) in victims {
+            self.dispose_standby_session(bot_id, &sid, native_id.as_deref())
+                .await;
+        }
+    }
+
+    async fn evict_all_standby(&self) {
+        let _gate = self.standby_gate.lock().await;
+        self.evict_all_standby_locked().await;
+    }
+
+    async fn shutdown_standby(&self) {
+        self.standby_shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _gate = self.standby_gate.lock().await;
+        self.evict_all_standby_locked().await;
+    }
+
+    async fn evict_all_standby_locked(&self) {
+        let mut victims: Vec<(BotId, VibexSessionId, Option<String>)> = Vec::new();
+        if let Ok(mut pool) = self.standby_pool.lock() {
+            for (bid, entry) in pool.drain() {
+                victims.push((bid, entry.session_id, entry.registered_native_session_id));
+            }
+        }
+        if let Ok(conn) = self.open()
+            && let Ok(links) = BotSessionRepository::list_all_standby(&conn)
+        {
+            for link in links {
+                if !victims.iter().any(|(_, sid, _)| *sid == link.session_id) {
+                    victims.push((link.bot_id, link.session_id, None));
+                }
+            }
+        }
+        for (bid, sid, native_id) in victims {
+            self.dispose_standby_session(&bid, &sid, native_id.as_deref())
+                .await;
+        }
+    }
+
+    /// Startup sweep: removes leftover hidden `standby_topic` rows left behind
+    /// by a previous runtime process without disturbing any standby topic newly
+    /// warmed in the current process after startup.
+    async fn sweep_startup_standby_topics(&self) -> usize {
+        self.sweep_startup_standby_topics_before(self.standby_started_at_ms)
+            .await
+    }
+
+    async fn sweep_startup_standby_topics_before(&self, cutoff_ms: i64) -> usize {
+        let _gate = self.standby_gate.lock().await;
+        let Ok(conn) = self.open() else {
+            return 0;
+        };
+        let Ok(links) = BotSessionRepository::list_all_standby(&conn) else {
+            return 0;
+        };
+        drop(conn);
+        let tracked_in_process: HashSet<VibexSessionId> = self
+            .standby_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|entry| entry.session_id.clone())
+            .collect();
+        let mut swept = 0usize;
+        for link in links {
+            if tracked_in_process.contains(&link.session_id) || link.created_at_ms >= cutoff_ms {
+                continue;
+            }
+            self.dispose_standby_session(&link.bot_id, &link.session_id, None)
+                .await;
+            swept += 1;
+        }
+        swept
+    }
+
+    /// Periodic maintenance sweep: evicts standby topics under `Tight`/`Critical`
+    /// memory pressure, removes standby topics past their idle TTL, removes
+    /// standby topics for archived/paused/deleted Bots, and lazily registers any
+    /// newly materialized native session IDs into `PreparedSessionLedger`.
+    async fn sweep_standby_topics_at(&self, now_ms: i64, idle_ttl_ms: i64) -> usize {
+        let _gate = self.standby_gate.lock().await;
+        if self.standby_memory_pressure_blocks_prewarm() {
+            let before = self
+                .open()
+                .ok()
+                .and_then(|conn| BotSessionRepository::list_all_standby(&conn).ok())
+                .map(|v| v.len())
+                .unwrap_or(0);
+            self.evict_all_standby_locked().await;
+            return before;
+        }
+
+        let mut victims: Vec<(BotId, VibexSessionId, Option<String>)> = Vec::new();
+        let snapshot: Vec<(BotId, StandbySlotEntry)> = self
+            .standby_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(bid, entry)| (bid.clone(), entry.clone()))
+            .collect();
+
+        for (bid, entry) in snapshot {
+            if entry.registered_native_session_id.is_none() {
+                let _ = self.register_standby_prepared_ledger(
+                    &bid,
+                    &entry.session_id,
+                    &entry.agent_id,
+                    entry.created_at_ms,
+                );
+            }
+            let bot_ineligible = match self.get_bot(&bid) {
+                Ok(bot) => bot.archived_at_ms.is_some() || bot.paused,
+                Err(_) => true,
+            };
+            let expired = now_ms.saturating_sub(entry.last_touched_ms) >= idle_ttl_ms;
+            let unhealthy = !self.is_standby_session_healthy(&entry.session_id);
+            if bot_ineligible || expired || unhealthy {
+                victims.push((bid, entry.session_id, entry.registered_native_session_id));
+            }
+        }
+
+        if let Ok(conn) = self.open()
+            && let Ok(db_rows) = BotSessionRepository::list_all_standby(&conn)
+        {
+            let tracked: HashSet<VibexSessionId> = self
+                .standby_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|e| e.session_id.clone())
+                .collect();
+            for link in db_rows {
+                if tracked.contains(&link.session_id) {
+                    continue;
+                }
+                let expired = now_ms.saturating_sub(link.created_at_ms) >= idle_ttl_ms;
+                let bot_ineligible = match self.get_bot(&link.bot_id) {
+                    Ok(bot) => bot.archived_at_ms.is_some() || bot.paused,
+                    Err(_) => true,
+                };
+                if expired || bot_ineligible || !self.is_standby_session_healthy(&link.session_id) {
+                    victims.push((link.bot_id, link.session_id, None));
+                }
+            }
+        }
+
+        let evicted = victims.len();
+        for (bid, sid, native_id) in victims {
+            self.dispose_standby_session(&bid, &sid, native_id.as_deref())
+                .await;
+        }
+        evicted
+    }
+
+    fn spawn_standby_sweeper(self: &Arc<Self>) -> JoinHandle<()> {
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let swept = service.sweep_startup_standby_topics().await;
+            if swept > 0 {
+                tracing::info!(
+                    target: "vibex_bot",
+                    swept,
+                    "swept leftover Bot standby topics on startup"
+                );
+            }
+            let mut interval = tokio::time::interval(BOT_STANDBY_SWEEP_INTERVAL);
+            // Skip immediate first tick since startup sweep just ran.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let _ = service
+                    .sweep_standby_topics_at(unix_timestamp_ms(), BOT_STANDBY_IDLE_TTL_MS)
+                    .await;
+            }
+        })
     }
 
     async fn create_direct_topic_with_options(
@@ -4284,7 +5270,7 @@ impl BotService {
     }
 
     async fn fork_btw_to_topic(
-        &self,
+        self: &Arc<Self>,
         bot_id: &BotId,
         source_session_id: &VibexSessionId,
         question: String,
@@ -4475,7 +5461,10 @@ impl BotService {
 
     fn list_bot_sessions(&self, bot_id: &BotId) -> VibexResult<Vec<BotSessionLink>> {
         let conn = self.open()?;
-        BotSessionRepository::list_by_bot(&conn, bot_id)
+        Ok(BotSessionRepository::list_by_bot(&conn, bot_id)?
+            .into_iter()
+            .filter(|link| link.kind != BotSessionKind::StandbyTopic)
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4745,7 +5734,14 @@ impl BotService {
             let conn = self.open()?;
             if explicit_session && bot.home_session_id.as_ref() != Some(&target_session_id) {
                 match BotSessionRepository::get_by_session(&conn, &target_session_id)? {
-                    Some(link) if link.bot_id == bot.id => {}
+                    Some(link) if link.bot_id == bot.id => {
+                        if link.kind == BotSessionKind::StandbyTopic {
+                            return Err(VibexError::conflict(
+                                "bot_standby_session_unclaimed",
+                                "cannot send messages to an unclaimed standby topic",
+                            ));
+                        }
+                    }
                     _ => {
                         return Err(VibexError::validation(
                             "bot_session_not_owned",
@@ -5181,6 +6177,9 @@ impl BotService {
         let items = BotItemRepository::list_by_bot(conn, &bot.id, false)?;
         let mut workers = Vec::new();
         for link in links {
+            if link.kind == BotSessionKind::StandbyTopic {
+                continue;
+            }
             let delegations = AgentDelegationRepository::list_for_parent(conn, &link.session_id)?;
             for delegation in delegations {
                 if delegation.phase().is_terminal() {
@@ -5250,6 +6249,9 @@ impl BotService {
             return Ok(BotExpressionState::Working);
         }
         for link in links {
+            if link.kind == BotSessionKind::StandbyTopic {
+                continue;
+            }
             if let Some(session) = SessionRepository::get(conn, &link.session_id)?
                 && matches!(
                     session.state,
@@ -5625,6 +6627,9 @@ impl BotService {
         // 2. Pending permission requests on Bot sessions or Bot-owned child workers.
         let mut watched_sessions: Vec<(VibexSessionId, Option<VibexSessionId>)> = Vec::new();
         for link in links {
+            if link.kind == BotSessionKind::StandbyTopic {
+                continue;
+            }
             watched_sessions.push((link.session_id.clone(), None));
             for delegation in AgentDelegationRepository::list_for_parent(conn, &link.session_id)? {
                 if let Some(child_sid) = delegation.child_session_id {
@@ -7100,6 +8105,10 @@ impl BotService {
             }
         };
 
+        if link.kind == BotSessionKind::StandbyTopic {
+            return;
+        }
+
         if link.kind == BotSessionKind::LookAroundRun && session.state == AgentSessionState::Idle {
             if let Ok(mut bot) = self.get_bot(&link.bot_id)
                 && bot.look_around.consecutive_failures > 0
@@ -8122,7 +9131,7 @@ impl BotService {
                 let conn = self.open()?;
                 BotSessionRepository::list_by_bot(&conn, &bot.id)?
                     .into_iter()
-                    .next()
+                    .find(|link| link.kind != BotSessionKind::StandbyTopic)
                     .map(|link| link.session_id)
                     .ok_or_else(|| {
                         VibexError::validation(
@@ -9614,7 +10623,9 @@ impl BotService {
             }
         };
 
-        if let Some(link) = BotSessionRepository::get_by_session(conn, session_id)? {
+        if let Some(link) = BotSessionRepository::get_by_session(conn, session_id)?
+            && link.kind != BotSessionKind::StandbyTopic
+        {
             push_bot(link.bot_id);
         }
         for delegation in list_delegations_for_child(conn, session_id)? {
@@ -13057,6 +14068,9 @@ impl BotService {
             let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
             let mut out = Vec::new();
             for link in links {
+                if link.kind == BotSessionKind::StandbyTopic {
+                    continue;
+                }
                 let is_routine_or_webhook = matches!(
                     link.kind,
                     BotSessionKind::RoutineRun
@@ -16962,16 +17976,19 @@ mod tests {
         }
 
         impl TestSwitchRuntime {
-            fn attachment(&self, intent: &SwitchIntent) -> PreparedAttachment {
-                let conn = open_database(&self.db_path).expect("open db");
-                let generation = vibex_db::AgentSessionRuntimeRepository::get_runtime_state(
+            fn attachment(&self, intent: &SwitchIntent) -> VibexResult<PreparedAttachment> {
+                let conn = open_database(&self.db_path)?;
+                let Some(state) = vibex_db::AgentSessionRuntimeRepository::get_runtime_state(
                     &conn,
                     &intent.session_id,
-                )
-                .expect("read runtime state")
-                .expect("session exists before materialization")
-                .activation_generation
-                .saturating_add(1);
+                )?
+                else {
+                    return Err(VibexError::conflict(
+                        "session_deleted_before_materialization",
+                        "session was deleted before runtime materialization completed",
+                    ));
+                };
+                let generation = state.activation_generation.saturating_add(1);
                 let mut config = SessionRuntimeConfigState {
                     preferred_model: intent.target_selection.model_id().map(str::to_string),
                     effective_model: intent.target_selection.model_id().map(str::to_string),
@@ -16988,7 +18005,7 @@ mod tests {
                     .target_binding_id
                     .clone()
                     .expect("target binding reserved");
-                PreparedAttachment {
+                Ok(PreparedAttachment {
                     binding: RuntimeBinding {
                         binding_id: binding_id.clone(),
                         session_id: intent.session_id.clone(),
@@ -17017,7 +18034,7 @@ mod tests {
                     },
                     opaque_handle: "test-attachment".to_string(),
                     restore_result: None,
-                }
+                })
             }
         }
 
@@ -17087,7 +18104,7 @@ mod tests {
                 _strategy: RuntimeSwitchStrategy,
                 _operation: &JournaledOperation,
             ) -> VibexResult<PreparedAttachment> {
-                Ok(self.attachment(intent))
+                self.attachment(intent)
             }
 
             async fn recover_attachment(
@@ -17095,7 +18112,7 @@ mod tests {
                 intent: &SwitchIntent,
                 _operation: &SwitchOperationRecord,
             ) -> VibexResult<PreparedAttachment> {
-                Ok(self.attachment(intent))
+                self.attachment(intent)
             }
 
             async fn acquire_prepared(
@@ -18253,16 +19270,19 @@ mod tests {
         }
 
         impl TopicTestSwitchRuntime {
-            fn attachment(&self, intent: &SwitchIntent) -> PreparedAttachment {
-                let conn = open_database(&self.db_path).expect("open db");
-                let generation = vibex_db::AgentSessionRuntimeRepository::get_runtime_state(
+            fn attachment(&self, intent: &SwitchIntent) -> VibexResult<PreparedAttachment> {
+                let conn = open_database(&self.db_path)?;
+                let Some(state) = vibex_db::AgentSessionRuntimeRepository::get_runtime_state(
                     &conn,
                     &intent.session_id,
-                )
-                .expect("read runtime state")
-                .expect("session exists before materialization")
-                .activation_generation
-                .saturating_add(1);
+                )?
+                else {
+                    return Err(VibexError::conflict(
+                        "session_deleted_before_materialization",
+                        "session was deleted before runtime materialization completed",
+                    ));
+                };
+                let generation = state.activation_generation.saturating_add(1);
                 let mut config = SessionRuntimeConfigState {
                     preferred_model: intent.target_selection.model_id().map(str::to_string),
                     effective_model: intent.target_selection.model_id().map(str::to_string),
@@ -18279,7 +19299,7 @@ mod tests {
                     .target_binding_id
                     .clone()
                     .expect("target binding reserved");
-                PreparedAttachment {
+                Ok(PreparedAttachment {
                     binding: RuntimeBinding {
                         binding_id: binding_id.clone(),
                         session_id: intent.session_id.clone(),
@@ -18308,7 +19328,7 @@ mod tests {
                     },
                     opaque_handle: "test-attachment".to_string(),
                     restore_result: None,
-                }
+                })
             }
         }
 
@@ -18378,7 +19398,7 @@ mod tests {
                 _strategy: RuntimeSwitchStrategy,
                 _operation: &JournaledOperation,
             ) -> VibexResult<PreparedAttachment> {
-                Ok(self.attachment(intent))
+                self.attachment(intent)
             }
 
             async fn recover_attachment(
@@ -18386,7 +19406,7 @@ mod tests {
                 intent: &SwitchIntent,
                 _operation: &SwitchOperationRecord,
             ) -> VibexResult<PreparedAttachment> {
-                Ok(self.attachment(intent))
+                self.attachment(intent)
             }
 
             async fn acquire_prepared(
@@ -23569,6 +24589,756 @@ mod tests {
         assert_eq!(locked_after_rename["status"], "locked");
         assert_eq!(locked_after_rename["title"], "Pinned Topic Name");
         assert!(events_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standby_topic_prewarm_invisibility_atomic_claim_and_ledger_unregister() {
+        let MockDeliveryBotFixture {
+            _home, bots, bot, ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let mut session_events = bots.service.manager.subscribe_session_updates();
+        let created = bots
+            .prepare_standby_topic(&bot.id)
+            .await
+            .expect("prepare standby topic");
+        assert!(
+            created,
+            "first prepare_standby_topic should allocate a standby slot"
+        );
+
+        // Silent creation: no session_events broadcast should have fired.
+        assert!(
+            session_events.try_recv().is_err(),
+            "standby pre-warm must not announce the hidden session to clients"
+        );
+
+        // Hidden from list_home_sessions and list_bot_sessions.
+        let visible_home = bots
+            .list_home_sessions(&bot.id)
+            .expect("list home sessions");
+        assert_eq!(
+            visible_home.len(),
+            1,
+            "standby topic must remain hidden from topic list"
+        );
+        let visible_links = bots.list_bot_sessions(&bot.id).expect("list bot sessions");
+        assert!(
+            visible_links
+                .iter()
+                .all(|link| link.kind != BotSessionKind::StandbyTopic),
+            "list_bot_sessions must exclude StandbyTopic"
+        );
+
+        // Wait briefly for deferred runtime materialization to finish so native_session_id exists.
+        let standby_sid = {
+            let conn = bots.service.open().expect("open db");
+            let standby =
+                BotSessionRepository::list_standby_for_bot(&conn, &bot.id).expect("list standby");
+            assert_eq!(standby.len(), 1);
+            standby[0].session_id.clone()
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bots
+                    .service
+                    .lookup_session_native_id(&standby_sid)
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("standby session should materialize native_session_id");
+
+        // Trigger ledger registration (either via idempotent prepare or sweep).
+        let second_prepare = bots
+            .prepare_standby_topic(&bot.id)
+            .await
+            .expect("second prepare is idempotent");
+        assert!(
+            !second_prepare,
+            "valid existing standby should be reused without creating a new one"
+        );
+        let native_id = bots
+            .service
+            .lookup_session_native_id(&standby_sid)
+            .expect("native id");
+        let ledger = bots.service.prepared_session_ledger();
+        assert!(
+            ledger
+                .entries()
+                .iter()
+                .any(|e| e.native_session_id == native_id),
+            "standby topic should be registered in PreparedSessionLedger while un-claimed"
+        );
+
+        // Claiming via create_direct_topic atomically promotes the exact standby session!
+        let claimed = bots
+            .create_direct_topic(&bot.id, Some("Instant Standby Topic".to_string()))
+            .await
+            .expect("claim standby topic");
+        assert_eq!(
+            claimed.id, standby_sid,
+            "create_direct_topic should instantly claim the warmed standby session"
+        );
+        assert_eq!(claimed.title, "Instant Standby Topic");
+
+        // Announced on claim, visible in topic list, and unregistered from PreparedSessionLedger.
+        let announced = session_events
+            .try_recv()
+            .expect("claimed standby session must be announced to clients");
+        assert_eq!(announced.id, standby_sid);
+        assert!(
+            !ledger
+                .entries()
+                .iter()
+                .any(|e| e.native_session_id == native_id),
+            "claimed standby topic must be unregistered from PreparedSessionLedger"
+        );
+
+        let visible_after = bots
+            .list_home_sessions(&bot.id)
+            .expect("list home sessions after claim");
+        assert_eq!(visible_after.len(), 2);
+        assert!(
+            visible_after
+                .iter()
+                .any(|s| s.session_id == standby_sid && s.title == "Instant Standby Topic")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standby_topic_supports_claiming_in_flight_initializing_session() {
+        let MockDeliveryBotFixture {
+            _home, bots, bot, ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        assert!(bots.prepare_standby_topic(&bot.id).await.expect("prepare"));
+        let standby_sid = {
+            let conn = bots.service.open().expect("open db");
+            let standby = BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap();
+            assert_eq!(standby.len(), 1);
+            // Force session row to Initializing to deterministically cover the in-flight claim path.
+            conn.execute(
+                "UPDATE agent_sessions SET state = 'initializing' WHERE session_id = ?1",
+                rusqlite::params![standby[0].session_id.as_str()],
+            )
+            .expect("mark initializing");
+            standby[0].session_id.clone()
+        };
+
+        let claimed = bots
+            .create_direct_topic(&bot.id, Some("Claimed While Initializing".to_string()))
+            .await
+            .expect("claim in-flight standby");
+        assert_eq!(claimed.id, standby_sid);
+        assert_eq!(claimed.title, "Claimed While Initializing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standby_topic_single_slot_lru_eviction_and_memory_pressure_guard() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot: bot_a,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let bot_b = bots
+            .create_bot(CreateBotRequest {
+                name: "Bot B".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: bot_a.default_runtime.clone(),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot B");
+
+        assert!(bots.prepare_standby_topic(&bot_a.id).await.expect("warm A"));
+        let standby_a = {
+            let conn = bots.service.open().expect("open db");
+            let all = BotSessionRepository::list_all_standby(&conn).unwrap();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].bot_id, bot_a.id);
+            all[0].session_id.clone()
+        };
+
+        // Warming Bot B must evict Bot A's standby topic (single-slot global cap).
+        assert!(bots.prepare_standby_topic(&bot_b.id).await.expect("warm B"));
+        let standby_b = {
+            let conn = bots.service.open().expect("open db");
+            let all = BotSessionRepository::list_all_standby(&conn).unwrap();
+            assert_eq!(all.len(), 1, "global standby pool must enforce max 1 slot");
+            assert_eq!(all[0].bot_id, bot_b.id);
+            assert!(
+                SessionRepository::get(&conn, &standby_a).unwrap().is_none(),
+                "evicted Bot A standby session must be cleaned up"
+            );
+            all[0].session_id.clone()
+        };
+
+        // Under Tight memory pressure, sweep evicts existing standby and pre-warm skips.
+        {
+            let mut override_guard = bots.service.standby_pressure_override.lock().unwrap();
+            *override_guard = Some(vibex_agent_acp::memory_pressure::MemoryPressureLevel::Tight);
+        }
+        let evicted = bots
+            .service
+            .sweep_standby_topics_at(unix_timestamp_ms(), BOT_STANDBY_IDLE_TTL_MS)
+            .await;
+        assert_eq!(
+            evicted, 1,
+            "Tight memory pressure sweep must evict existing standby"
+        );
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                BotSessionRepository::list_all_standby(&conn)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(SessionRepository::get(&conn, &standby_b).unwrap().is_none());
+        }
+        let skipped = bots
+            .prepare_standby_topic(&bot_a.id)
+            .await
+            .expect("prepare under tight pressure");
+        assert!(!skipped, "pre-warm must skip under Tight memory pressure");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standby_topic_invalidated_on_fingerprint_change_config_update_ttl_startup_and_delete()
+    {
+        let MockDeliveryBotFixture {
+            _home, bots, bot, ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        // 1. Fingerprint mismatch (e.g. tools changed in DB directly) discards stale standby & falls back to cold create.
+        assert!(bots.prepare_standby_topic(&bot.id).await.expect("warm 1"));
+        let stale_sid = {
+            let conn = bots.service.open().expect("open db");
+            let links = BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap();
+            assert_eq!(links.len(), 1);
+            let mut updated = BotRepository::get(&conn, &bot.id).unwrap().unwrap();
+            updated.tools.set(
+                vibex_core::AgentBuiltinTool::Browser,
+                vibex_core::SessionToolChoice::Off,
+            );
+            BotRepository::update(&conn, &updated).unwrap();
+            links[0].session_id.clone()
+        };
+        let cold_session = bots
+            .create_direct_topic(&bot.id, Some("Fresh After Tool Change".to_string()))
+            .await
+            .expect("cold fallback");
+        assert_ne!(
+            cold_session.id, stale_sid,
+            "mismatched fingerprint must not claim stale standby"
+        );
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(SessionRepository::get(&conn, &stale_sid).unwrap().is_none());
+        }
+
+        // 2. Config update via update_bot_async invalidates standby immediately.
+        assert!(bots.prepare_standby_topic(&bot.id).await.expect("warm 2"));
+        let sid_before_update = {
+            let conn = bots.service.open().expect("open db");
+            BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap()[0]
+                .session_id
+                .clone()
+        };
+        bots.update_bot_async(UpdateBotRequest {
+            bot_id: bot.id.clone(),
+            name: None,
+            description: None,
+            avatar: None,
+            reply_style: None,
+            soul: None,
+            default_runtime: None,
+            autonomy_preset: Some(BotAutonomyPreset::HighAutonomy),
+            execution_policy: None,
+            allowed_project_ids: None,
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: None,
+        })
+        .await
+        .expect("update autonomy preset");
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                BotSessionRepository::list_standby_for_bot(&conn, &bot.id)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                SessionRepository::get(&conn, &sid_before_update)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 3. Idle TTL expiry sweep cleans expired standby.
+        assert!(bots.prepare_standby_topic(&bot.id).await.expect("warm 3"));
+        let expired_sid = {
+            let conn = bots.service.open().expect("open db");
+            BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap()[0]
+                .session_id
+                .clone()
+        };
+        let future_ms = unix_timestamp_ms() + BOT_STANDBY_IDLE_TTL_MS + 5_000;
+        let ttl_swept = bots
+            .service
+            .sweep_standby_topics_at(future_ms, BOT_STANDBY_IDLE_TTL_MS)
+            .await;
+        assert_eq!(ttl_swept, 1);
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                BotSessionRepository::list_all_standby(&conn)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                SessionRepository::get(&conn, &expired_sid)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 4. Startup sweep cleans leftover standby rows from a previous process
+        //    (created before startup) without touching newly warmed standbys.
+        assert!(bots.prepare_standby_topic(&bot.id).await.expect("warm 4"));
+        let leftover_sid = {
+            let conn = bots.service.open().expect("open db");
+            let sid = BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap()[0]
+                .session_id
+                .clone();
+            // Mark row as created before this process started.
+            conn.execute(
+                "UPDATE bot_sessions SET created_at_ms = ?2 WHERE session_id = ?1",
+                rusqlite::params![
+                    sid.as_str(),
+                    bots.service.standby_started_at_ms.saturating_sub(5_000)
+                ],
+            )
+            .expect("backdate leftover standby");
+            sid
+        };
+        bots.service.standby_pool.lock().unwrap().clear();
+        let startup_swept = bots.service.sweep_startup_standby_topics().await;
+        assert_eq!(startup_swept, 1);
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                BotSessionRepository::list_all_standby(&conn)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                SessionRepository::get(&conn, &leftover_sid)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Verify a newly warmed standby in the current process is NOT swept by startup sweep.
+        assert!(bots.prepare_standby_topic(&bot.id).await.expect("warm 4b"));
+        let fresh_sid = {
+            let conn = bots.service.open().expect("open db");
+            BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap()[0]
+                .session_id
+                .clone()
+        };
+        assert_eq!(
+            bots.service.sweep_startup_standby_topics().await,
+            0,
+            "startup sweep must not evict a standby created in the current process"
+        );
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(SessionRepository::get(&conn, &fresh_sid).unwrap().is_some());
+        }
+
+        // 5. Deleting a Bot cleans up its standby cleanly.
+        let delete_sid = fresh_sid;
+        assert!(bots.delete_bot(&bot.id).await.expect("delete bot"));
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                BotSessionRepository::list_all_standby(&conn)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                SessionRepository::get(&conn, &delete_sid)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standby_topic_single_prepare_eviction_cleans_transcript_and_guards_visibility() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot: bot_a,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let bot_b = bots
+            .create_bot(CreateBotRequest {
+                name: "Bot Evictor".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: bot_a.default_runtime.clone(),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot B");
+
+        // Call prepare_standby_topic ONLY ONCE for bot_a.
+        assert!(
+            bots.prepare_standby_topic(&bot_a.id)
+                .await
+                .expect("warm A once")
+        );
+        let standby_a = {
+            let conn = bots.service.open().expect("open db");
+            let list = BotSessionRepository::list_standby_for_bot(&conn, &bot_a.id).unwrap();
+            assert_eq!(list.len(), 1);
+            // Standby must be created with unlocked title (PR #118 alignment).
+            assert!(
+                !SessionRepository::is_title_locked(&conn, &list[0].session_id).unwrap(),
+                "standby session must be created with unlocked title"
+            );
+            // Standby must be invisible to SessionRepository::list and list_root_sessions.
+            assert!(
+                SessionRepository::list(&conn, true)
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.id != list[0].session_id),
+                "SessionRepository::list must exclude StandbyTopic"
+            );
+            assert!(
+                SessionRepository::list_root_sessions(&conn, true)
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.id != list[0].session_id),
+                "SessionRepository::list_root_sessions must exclude StandbyTopic"
+            );
+            list[0].session_id.clone()
+        };
+
+        // Sending a direct message to an unclaimed StandbyTopic must be rejected.
+        let send_err = bots
+            .send_bot_message(
+                &bot_a.id,
+                Some(standby_a.clone()),
+                "hello standby".to_string(),
+                Vec::new(),
+                "Owner",
+                "test",
+                BotInputAuthority::Owner,
+            )
+            .await
+            .expect_err("sending to unclaimed standby must fail");
+        assert_eq!(send_err.code, "bot_standby_session_unclaimed");
+
+        // Wait for deferred materialization + automatic background ledger watcher
+        // WITHOUT calling prepare_standby_topic a second time.
+        let native_id = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(nid) = bots.service.lookup_session_native_id(&standby_a) {
+                    let ledger = bots.service.prepared_session_ledger();
+                    if ledger.entries().iter().any(|e| e.native_session_id == nid) {
+                        break nid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("single prepare_standby_topic should auto-register native_session_id in ledger");
+
+        // Simulate a native transcript file on disk inside a known native agent state dir.
+        let home_dir = vibex_agent_acp::prepared_sessions::user_home_dir()
+            .expect("test environment has HOME/USERPROFILE");
+        let fake_transcript = home_dir
+            .join(".claude")
+            .join("projects")
+            .join("-vibex-standby-unit-test")
+            .join(format!("{native_id}.jsonl"));
+        std::fs::create_dir_all(fake_transcript.parent().unwrap()).expect("mkdir transcript");
+        std::fs::write(&fake_transcript, "{\"type\":\"system\"}\n").expect("write transcript");
+
+        // Evict bot_a's standby immediately by warming bot_b (no second prepare for bot_a).
+        assert!(
+            bots.prepare_standby_topic(&bot_b.id)
+                .await
+                .expect("warm B evicts A")
+        );
+        assert!(
+            !fake_transcript.exists(),
+            "evicting a standby topic must delete its native empty transcript file"
+        );
+        let ledger = bots.service.prepared_session_ledger();
+        assert!(
+            !ledger
+                .entries()
+                .iter()
+                .any(|e| e.native_session_id == native_id),
+            "evicted standby topic must be removed from PreparedSessionLedger"
+        );
+
+        // Graceful shutdown must clean up bot_b's remaining standby and block new pre-warms.
+        bots.shutdown().await;
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                BotSessionRepository::list_all_standby(&conn)
+                    .unwrap()
+                    .is_empty(),
+                "shutdown must clean up all remaining standby rows"
+            );
+        }
+        assert!(
+            !bots
+                .prepare_standby_topic(&bot_a.id)
+                .await
+                .expect("post-shutdown prepare"),
+            "prepare_standby_topic must be a no-op after shutdown"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standby_topic_health_check_rejects_stale_restart_required_and_missing_process() {
+        use async_trait::async_trait;
+        use vibex_agent::{
+            RuntimeBackendSnapshot, RuntimeLeaseTarget, RuntimeLifecycleBackend,
+            RuntimeLifecycleConfig, RuntimeLifecycleService, RuntimeSweepReport,
+        };
+        use vibex_core::{
+            RuntimeAttachmentStatus, RuntimeMaterializationStatus, RuntimeProcessConfigStatus,
+            RuntimeProcessId, RuntimeProcessSnapshot, RuntimeProcessStatus,
+        };
+
+        struct ControlledLifecycleBackend {
+            state: Mutex<Option<(RuntimeAttachmentStatus, Option<RuntimeProcessSnapshot>)>>,
+        }
+
+        #[async_trait]
+        impl RuntimeLifecycleBackend for ControlledLifecycleBackend {
+            fn snapshot(
+                &self,
+                _session_id: &VibexSessionId,
+            ) -> VibexResult<RuntimeBackendSnapshot> {
+                let guard = self.state.lock().unwrap();
+                match guard.as_ref() {
+                    Some((status, proc_opt)) => {
+                        let proc_id = proc_opt
+                            .as_ref()
+                            .map(|p| p.process_id.clone())
+                            .unwrap_or_else(RuntimeProcessId::new);
+                        Ok(RuntimeBackendSnapshot {
+                            materialization_status: RuntimeMaterializationStatus::Available,
+                            attachment: Some(vibex_core::RuntimeAttachmentSnapshot {
+                                binding_id: vibex_core::RuntimeBindingId::new(),
+                                process_id: proc_id,
+                                activation_generation: 1,
+                                status: *status,
+                                last_event_sequence: 0,
+                                current_model: None,
+                                current_mode: None,
+                                config_options: Vec::new(),
+                                active_message: None,
+                                active_tool_calls: Vec::new(),
+                                pending_permissions: Vec::new(),
+                                active_terminal_count: 0,
+                                active_background_work_count: 0,
+                                lease_counts: Default::default(),
+                                usage: None,
+                            }),
+                        })
+                    }
+                    None => Ok(RuntimeBackendSnapshot {
+                        materialization_status: RuntimeMaterializationStatus::NotMaterialized,
+                        attachment: None,
+                    }),
+                }
+            }
+
+            fn process_snapshot(
+                &self,
+                process_id: &RuntimeProcessId,
+            ) -> VibexResult<RuntimeProcessSnapshot> {
+                let guard = self.state.lock().unwrap();
+                guard
+                    .as_ref()
+                    .and_then(|(_, proc_opt)| proc_opt.clone())
+                    .filter(|p| p.process_id == *process_id)
+                    .ok_or_else(|| {
+                        VibexError::conflict(
+                            "runtime_process_not_found",
+                            "process snapshot missing",
+                        )
+                    })
+            }
+
+            async fn materialize_owner(
+                &self,
+                session_id: &VibexSessionId,
+            ) -> VibexResult<RuntimeBackendSnapshot> {
+                self.snapshot(session_id)
+            }
+
+            async fn sweep(
+                &self,
+                _now_ms: i64,
+                _protected_targets: &[RuntimeLeaseTarget],
+            ) -> VibexResult<RuntimeSweepReport> {
+                Ok(RuntimeSweepReport::default())
+            }
+        }
+
+        let MockDeliveryBotFixture {
+            _home, bots, bot, ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let backend = Arc::new(ControlledLifecycleBackend {
+            state: Mutex::new(None),
+        });
+        let lifecycle = Arc::new(
+            RuntimeLifecycleService::new(backend.clone(), RuntimeLifecycleConfig::default())
+                .expect("create lifecycle service"),
+        );
+        bots.service
+            .manager
+            .install_runtime_lifecycle(&lifecycle)
+            .expect("install lifecycle");
+
+        assert!(bots.prepare_standby_topic(&bot.id).await.expect("warm"));
+        let standby_sid = {
+            let conn = bots.service.open().expect("open db");
+            BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap()[0]
+                .session_id
+                .clone()
+        };
+
+        let proc_id = RuntimeProcessId::new();
+        let make_proc =
+            |status: RuntimeProcessStatus, config_status: Option<RuntimeProcessConfigStatus>| {
+                RuntimeProcessSnapshot {
+                    process_id: proc_id.clone(),
+                    status,
+                    config_status,
+                    protocol_version: Some(1),
+                    attached_session_count: 1,
+                    pending_request_count: 0,
+                    pending_host_callback_count: 0,
+                    lease_counts: Default::default(),
+                    spawn_fingerprint_prefix: None,
+                }
+            };
+
+        // 1. Healthy Ready process with Current config -> healthy.
+        *backend.state.lock().unwrap() = Some((
+            RuntimeAttachmentStatus::Ready,
+            Some(make_proc(
+                RuntimeProcessStatus::Ready,
+                Some(RuntimeProcessConfigStatus::Current),
+            )),
+        ));
+        assert!(bots.service.is_standby_session_healthy(&standby_sid));
+
+        // 2. StaleRestartRequired -> unhealthy.
+        *backend.state.lock().unwrap() = Some((
+            RuntimeAttachmentStatus::Ready,
+            Some(make_proc(
+                RuntimeProcessStatus::Ready,
+                Some(RuntimeProcessConfigStatus::StaleRestartRequired),
+            )),
+        ));
+        assert!(
+            !bots.service.is_standby_session_healthy(&standby_sid),
+            "StaleRestartRequired process must be treated as unhealthy"
+        );
+
+        // 3. Missing process snapshot (Err) -> unhealthy.
+        *backend.state.lock().unwrap() = Some((RuntimeAttachmentStatus::Ready, None));
+        assert!(
+            !bots.service.is_standby_session_healthy(&standby_sid),
+            "missing process snapshot must be treated as unhealthy"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standby_topic_quota_error_does_not_pause_bot() {
+        let MockDeliveryBotFixture {
+            _home, bots, bot, ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        assert!(bots.prepare_standby_topic(&bot.id).await.expect("warm"));
+        let standby_sid = {
+            let conn = bots.service.open().expect("open db");
+            BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap()[0]
+                .session_id
+                .clone()
+        };
+
+        // Append a quota error timeline item to the hidden standby session and fire update hook.
+        let mut standby_session = {
+            let mut conn = bots.service.open().expect("open db");
+            TimelineRepository::append(
+                &mut conn,
+                &standby_sid,
+                TimelineSource::System,
+                TimelinePayload::Error(TimelineErrorPayload {
+                    code: "rate_limit_exceeded".to_string(),
+                    message: "quota exceeded, try again in 5 minutes".to_string(),
+                    recoverable: true,
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .expect("append quota error");
+            SessionRepository::get(&conn, &standby_sid)
+                .unwrap()
+                .unwrap()
+        };
+        standby_session.state = AgentSessionState::Error;
+        bots.service
+            .handle_bot_own_session_update(&standby_session)
+            .await;
+
+        let reloaded = bots.get_bot(&bot.id).expect("reload bot");
+        assert!(
+            !reloaded.paused,
+            "quota error on hidden StandbyTopic must never pause the owning Bot"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

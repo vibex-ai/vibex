@@ -10229,6 +10229,10 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::CreateDirectTopic { bot_id, title })
     }
 
+    fn prepare_standby_topic(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::PrepareStandbyTopic { bot_id })
+    }
+
     fn rename_direct_topic(
         &self,
         bot_id: vibex_core::BotId,

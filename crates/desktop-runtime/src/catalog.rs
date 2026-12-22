@@ -370,6 +370,11 @@ impl RuntimeOptionCatalogService {
             "SELECT current_agent_id, COUNT(*) \
              FROM agent_sessions \
              WHERE deleted_at_ms IS NULL \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM bot_sessions bs \
+                   WHERE bs.session_id = agent_sessions.session_id \
+                     AND bs.kind = 'standby_topic' \
+               ) \
              GROUP BY current_agent_id",
         ) else {
             return BTreeMap::new();
