@@ -941,6 +941,10 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
     turns
 }
 
+/// How deep subagent cards nest: a subagent's subagent is one level more. A
+/// row whose chain of launches runs deeper stays among the turn's own rows.
+pub const SUBAGENT_NESTING_LIMIT: usize = 8;
+
 /// Moves each subagent's rows under the row that launched it.
 ///
 /// A row whose [`TimelineRow::subagent_parent_ref`] names a launching row of
@@ -948,28 +952,58 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
 /// and the activity groups are recomputed over what stays. A subagent's own
 /// subagents nest the same way, one level per launch. A row whose launcher is
 /// not in the turn (a resumed subagent, a window cut above the launch) stays
-/// where it is, so nothing the timeline holds is ever hidden.
+/// where it is, so nothing the timeline holds is ever hidden. The same holds
+/// for a launch that names itself or its own descendant as its parent: such a
+/// chain never reaches a card the turn draws, so its rows stay in place.
 pub fn nest_subagent_rows(turn: &mut TimelineConversationTurn) {
-    let launchers = turn
+    // Each launch's reference and the subagent that launched it, if any.
+    let mut launchers = BTreeMap::<String, Option<String>>::new();
+    for row in turn
         .process_rows
         .iter()
         .chain(turn.conclusion_row.iter())
         .chain(turn.subagent_rows.values().flatten())
-        .filter_map(|row| row.subagent_ref.clone())
-        .collect::<BTreeSet<_>>();
+    {
+        if let Some(subagent_ref) = row.subagent_ref.as_ref() {
+            launchers
+                .entry(subagent_ref.clone())
+                .or_insert_with(|| row.subagent_parent_ref.clone());
+        }
+    }
+    // A launch is drawn when its chain of parents ends at the main
+    // conversation without a loop and within the nesting the desktop draws.
+    let drawn = |subagent_ref: &str| {
+        let mut current = subagent_ref;
+        let mut seen = BTreeSet::new();
+        loop {
+            if !seen.insert(current) || seen.len() > SUBAGENT_NESTING_LIMIT {
+                return false;
+            }
+            match launchers.get(current) {
+                Some(Some(parent)) if launchers.contains_key(parent) => current = parent,
+                Some(_) => return true,
+                None => return false,
+            }
+        }
+    };
+    let nests_under = |row: &TimelineRow| {
+        row.subagent_parent_ref
+            .as_deref()
+            .filter(|parent| drawn(parent))
+            .map(str::to_string)
+    };
     if launchers.is_empty()
-        || !turn.process_rows.iter().any(|row| {
-            row.subagent_parent_ref
-                .as_ref()
-                .is_some_and(|parent| launchers.contains(parent))
-        })
+        || !turn
+            .process_rows
+            .iter()
+            .any(|row| nests_under(row).is_some())
     {
         return;
     }
     let rows = std::mem::take(&mut turn.process_rows);
     for row in rows {
-        match row.subagent_parent_ref.clone() {
-            Some(parent) if launchers.contains(&parent) => {
+        match nests_under(&row) {
+            Some(parent) => {
                 turn.subagent_rows.entry(parent).or_default().push(row);
             }
             _ => turn.process_rows.push(row),
@@ -4063,6 +4097,52 @@ mod tests {
         let facts = subagent_card_facts(launch, &items, nested);
         assert_eq!(facts.subagent_type.as_deref(), Some("Explore"));
         assert_eq!(facts.description.as_deref(), Some("Explore the protocol"));
+    }
+
+    /// A launch that names itself, or its own descendant, as its parent never
+    /// reaches a card the turn draws, so its rows stay among the turn's own.
+    #[test]
+    fn nesting_leaves_a_launch_loop_where_it_is() {
+        let launch = |sequence: i64, call: &str, subagent_ref: &str, parent: &str| {
+            claude_tool_item(
+                sequence,
+                call,
+                call,
+                ToolCallStatus::Completed,
+                None,
+                &[
+                    (vibex_core::CLAUDE_SUBAGENT_REF_META_KEY, subagent_ref),
+                    (vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, parent),
+                ],
+            )
+        };
+        let items = vec![
+            item(
+                1,
+                None,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Go".into(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+            ),
+            launch(2, "self", "ref_self", "ref_self"),
+            launch(3, "ping", "ref_ping", "ref_pong"),
+            launch(4, "pong", "ref_pong", "ref_ping"),
+            claude_tool_item(
+                5,
+                "read",
+                "Read",
+                ToolCallStatus::Completed,
+                None,
+                &[(vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, "ref_ping")],
+            ),
+        ];
+        let mut turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        let before = turns[0].process_rows.clone();
+        nest_subagent_rows(&mut turns[0]);
+        assert_eq!(turns[0].process_rows, before, "every row stays in view");
+        assert!(turns[0].subagent_rows.is_empty());
     }
 
     #[test]
