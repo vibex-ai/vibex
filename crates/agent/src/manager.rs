@@ -12461,6 +12461,364 @@ mod tests {
         let _ = fs::remove_dir_all(workspace_root);
     }
 
+    /// A seeded session whose committed runtime switch left a pending
+    /// context bridge, with a provider whose catalog advertises `/review`.
+    fn typed_command_fixture_with_pending_bridge(
+        name: &str,
+    ) -> (
+        AgentManager,
+        Arc<CommandProvider>,
+        AgentSession,
+        SessionRuntimeSelection,
+        PathBuf,
+        PathBuf,
+    ) {
+        let db_path = temp_db_path(name);
+        let workspace_root = temp_workspace_path(name);
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("typed-bridge-test-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("typed-bridge-test-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let default_title = format!("{agent_id} session");
+        let session = insert_session(
+            &conn,
+            &default_title,
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        // Prior conversation content so the prepared bridge window has turns.
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "earlier user context".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "earlier assistant context".into(),
+                is_final: true,
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+
+        let source_selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id.clone(),
+            "typed-bridge-test-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: source_selection.model_id().map(str::to_string),
+            effective_model: source_selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let source_binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: source_selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "typed-bridge-test-acp@1".to_string(),
+            native_session_id: Some("native-typed-bridge-source".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "typed-bridge-test-source".to_string(),
+            session_runtime_config_state: runtime_config.clone(),
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn,
+            &source_binding,
+            &source_selection,
+        )
+        .unwrap();
+
+        // Enqueue and commit a runtime switch whose target binding carries a
+        // pending context bridge, exactly like a completed agent switch.
+        let target_selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id.clone(),
+            "typed-bridge-test-model-2",
+        );
+        let target_binding_id = RuntimeBindingId::new();
+        let switch_id = RuntimeSwitchId::new();
+        let DesiredRuntimeSwitchEnqueueResult::Enqueued(switch_record) =
+            AgentSessionRuntimeRepository::enqueue_desired_switch(
+                &mut conn,
+                switch_id.clone(),
+                &DesiredRuntimeSwitchEnqueueRequest {
+                    session_id: session.id.clone(),
+                    idempotency_key: "typed-bridge-switch".to_string(),
+                    expected_revision: 0,
+                    expected_selection_revision: 0,
+                    target_binding_id: target_binding_id.clone(),
+                    target_adapter_id: adapter_id.clone(),
+                    target_auth_source_revision: 1,
+                    desired: target_selection.clone(),
+                    requested_policy: RuntimeSwitchPolicy::Automatic,
+                    active_work_policy: RuntimeSwitchActiveWorkPolicy::default(),
+                    requested_session_config: RuntimeSwitchCoordinator::encode_requested_config(
+                        &target_selection,
+                        None,
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("changed desired selection must enqueue a switch");
+        };
+        assert_eq!(
+            RuntimeSwitchRepository::claim_requested(&mut conn, &switch_id).unwrap(),
+            RequestedSwitchClaimOutcome::Claimed
+        );
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id,
+            RuntimeSwitchStatus::Reserved,
+            RuntimeSwitchStatus::Preparing,
+        )
+        .unwrap();
+        let mut target_binding = RuntimeBinding {
+            binding_id: target_binding_id.clone(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: target_selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "typed-bridge-test-acp@1".to_string(),
+            native_session_id: Some("native-typed-bridge-target".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "typed-bridge-test-target".to_string(),
+            session_runtime_config_state: {
+                let mut config = SessionRuntimeConfigState {
+                    preferred_model: target_selection.model_id().map(str::to_string),
+                    effective_model: target_selection.model_id().map(str::to_string),
+                    ..SessionRuntimeConfigState::default()
+                };
+                config.mark_generation_if_converged(0);
+                config
+            },
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: CONTEXT_BRIDGE_VERSION,
+            activation_generation: 1,
+            binding_state: BindingState::Preparing,
+            created_by_switch_id: Some(switch_id.clone()),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        RuntimeBindingRepository::insert(&conn, &target_binding).unwrap();
+        let built = manager
+            .context_bridge
+            .build_window(&conn, &session.id, 0, 0, 2)
+            .unwrap();
+        ContextBridgeRepository::prepare(
+            &conn,
+            &ContextBridgePrepareRequest {
+                switch_id: switch_id.clone(),
+                session_id: session.id.clone(),
+                target_binding_id: target_binding_id.clone(),
+                from_context_sequence: 0,
+                from_summary_sequence: 0,
+                prepare_sequence: 2,
+                summary_sequence: built.summary_sequence,
+                bridge_version: CONTEXT_BRIDGE_VERSION,
+                content_fingerprint: built.fingerprint,
+            },
+        )
+        .unwrap();
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id,
+            RuntimeSwitchStatus::Preparing,
+            RuntimeSwitchStatus::Prepared,
+        )
+        .unwrap();
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id,
+            RuntimeSwitchStatus::Prepared,
+            RuntimeSwitchStatus::Committing,
+        )
+        .unwrap();
+        RuntimeSwitchRepository::commit(
+            &mut conn,
+            &RuntimeSwitchCommitRequest {
+                switch_id: switch_id.clone(),
+                session_id: session.id.clone(),
+                source_revision: switch_record.source_revision,
+                desired_selection_revision: switch_record.desired_selection_revision,
+                source_binding_id: Some(source_binding.binding_id.clone()),
+                target_binding_id: target_binding_id.clone(),
+                target_agent_id: agent_id.clone(),
+                effective_selection: target_selection.clone(),
+            },
+        )
+        .unwrap();
+        target_binding.binding_state = BindingState::Current;
+        drop(conn);
+        let provider = Arc::new(CommandProvider {
+            identity: ProviderTurnExecutionIdentity {
+                binding_id: target_binding_id,
+                activation_generation: target_binding.activation_generation,
+                model_id: target_selection.model_id().map(str::to_string),
+            },
+            discoveries: Mutex::new(Vec::new()),
+            executed_turns: Mutex::new(Vec::new()),
+            sent_turns: Mutex::new(Vec::new()),
+            catalog_source: Mutex::new(None),
+            remembered_catalogs: Mutex::new(Vec::new()),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+        (
+            manager,
+            provider,
+            session,
+            target_selection,
+            db_path,
+            workspace_root,
+        )
+    }
+
+    /// A pending context bridge would open the prompt and hide a typed
+    /// command, so the command turn leaves it pending, as a menu command
+    /// does. The next ordinary message carries it.
+    #[tokio::test]
+    async fn a_typed_slash_command_leaves_the_pending_context_bridge_for_the_next_message() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture_with_pending_bridge("typed-command-pending-bridge");
+        let pending = |manager: &AgentManager| {
+            let identity = provider.identity.clone();
+            manager
+                .context_bridge
+                .pending_for_turn(
+                    &session.id,
+                    &identity.binding_id,
+                    identity.activation_generation,
+                )
+                .unwrap()
+        };
+        assert!(pending(&manager).is_some());
+
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "/review"))
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().as_slice(),
+            &["/review"]
+        );
+        assert!(pending(&manager).is_some(), "the command left the bridge");
+
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "and now"))
+            .await
+            .unwrap();
+        let sent = provider.sent_turns.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("VIBEX_CONTEXT_BRIDGE_BEGIN"));
+        assert!(sent[0].contains("VIBEX_CURRENT_USER_MESSAGE_BEGIN\nand now\n"));
+        assert!(pending(&manager).is_none(), "the next message carried it");
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// Only a person's own prompt can be a typed command. A steer joins a
+    /// turn that is already running, and a message the person did not write
+    /// (a continuation, a delegated task) is never read as one. Neither even
+    /// asks the provider for its catalog.
+    #[tokio::test]
+    async fn a_steer_or_a_message_nobody_typed_is_never_a_typed_command() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-command-steer-provenance");
+
+        let mut steer = typed_message(&session, &selection, "/review");
+        steer.delivery = UserMessageDelivery::Steer;
+        assert_eq!(manager.typed_provider_command(&steer).await, None);
+
+        let mut continuation = typed_message(&session, &selection, "/review");
+        continuation.provenance = vibex_core::MessageProvenance::SystemContinuation {
+            policy_id: "auto-continue".to_string(),
+            trigger_event_id: "event-1".to_string(),
+        };
+        assert_eq!(manager.typed_provider_command(&continuation).await, None);
+        assert!(provider.discoveries.lock().unwrap().is_empty());
+
+        manager
+            .dispatch_message_direct(None, continuation)
+            .await
+            .unwrap();
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        assert_eq!(provider.sent_turns.lock().unwrap().len(), 1);
+        assert!(provider.sent_turns.lock().unwrap()[0].ends_with("/review"));
+
+        // The same text from the person is the command.
+        assert_eq!(
+            manager
+                .typed_provider_command(&typed_message(&session, &selection, "/review"))
+                .await
+                .as_deref(),
+            Some("review")
+        );
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
     /// Every turn hands the provider the session's Agent, Profile and
     /// Workspace, so a catalog the Agent announced during the turn is
     /// remembered for the next new session, even when nobody opened the
