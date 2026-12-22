@@ -404,6 +404,13 @@ impl ClaudeBackgroundWorkHolds {
         self.hold_task(task_id, now)
     }
 
+    /// Lets go of everything but the tasks named in `keep`.
+    pub fn retain_tasks<'a>(&mut self, keep: impl IntoIterator<Item = &'a str>) {
+        let keep = keep.into_iter().collect::<std::collections::BTreeSet<_>>();
+        self.work
+            .retain(|id, held| held.task && keep.contains(id.as_str()));
+    }
+
     fn hold_task(&mut self, task_id: &str, now: Instant) -> bool {
         self.insert(
             task_id.to_string(),
@@ -535,11 +542,13 @@ impl ClaudeBackgroundTaskBoard {
                     return Vec::new();
                 }
                 let shown = runs_in_background(task);
+                let mut rows = self.make_room(&task.task_id);
                 let entry = self.entry(&task.task_id, now);
                 entry.description = task.description.clone().or(entry.description.take());
                 entry.task_type = task.task_type.clone().or(entry.task_type.take());
                 entry.subagent_type = task.subagent_type.clone().or(entry.subagent_type.take());
-                self.show(&task.task_id, shown, now)
+                rows.extend(self.show(&task.task_id, shown, now));
+                rows
             }
             ClaudeSdkSystemMessage::TaskProgress(task) => {
                 if task.ambient {
@@ -556,14 +565,18 @@ impl ClaudeBackgroundTaskBoard {
                 if task.description.is_some() {
                     entry.description = task.description.clone();
                 }
-                if !entry.shown || progress.is_none() || progress == entry.progress {
-                    return Vec::new();
-                }
-                entry.progress = progress;
-                if now.saturating_duration_since(entry.last_row_at) < CLAUDE_TASK_PROGRESS_INTERVAL
+                // `progress` is what the list last showed: a report held back
+                // by the pacing is not shown, so a later report with the same
+                // text still is.
+                if !entry.shown
+                    || progress.is_none()
+                    || progress == entry.progress
+                    || now.saturating_duration_since(entry.last_row_at)
+                        < CLAUDE_TASK_PROGRESS_INTERVAL
                 {
                     return Vec::new();
                 }
+                entry.progress = progress;
                 entry.last_row_at = now;
                 vec![ClaudeTaskRowUpdate {
                     task_id: task.task_id.clone(),
@@ -625,6 +638,7 @@ impl ClaudeBackgroundTaskBoard {
                     rows.extend(self.end(&id, ClaudeTaskRowPhase::Completed, None));
                 }
                 for task in tasks.iter().filter(|task| !task.ambient) {
+                    rows.extend(self.make_room(&task.task_id));
                     let entry = self.entry(&task.task_id, now);
                     if entry.description.is_none() {
                         entry.description = task.description.clone();
@@ -641,6 +655,14 @@ impl ClaudeBackgroundTaskBoard {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The tasks the list shows running.
+    pub fn shown_task_ids(&self) -> impl Iterator<Item = &str> {
+        self.tasks
+            .iter()
+            .filter(|(_, entry)| entry.shown)
+            .map(|(id, _)| id.as_str())
     }
 
     /// How many rows the task list shows running.
@@ -664,18 +686,38 @@ impl ClaudeBackgroundTaskBoard {
             .collect()
     }
 
-    fn entry(&mut self, task_id: &str, now: Instant) -> &mut ClaudeTaskEntry {
-        if !self.tasks.contains_key(task_id) && self.tasks.len() >= CLAUDE_BACKGROUND_WORK_LIMIT {
-            // Make room by forgetting the entry that reported longest ago.
-            if let Some(oldest) = self
-                .tasks
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_row_at)
-                .map(|(id, _)| id.clone())
-            {
-                self.tasks.remove(&oldest);
-            }
+    /// Makes room for `task_id` when the board is full.
+    ///
+    /// A task the list does not show goes first, the one that reported longest
+    /// ago; only when every entry is shown does a shown one go, and its row is
+    /// ended as stopped rather than left running with nothing to end it.
+    fn make_room(&mut self, task_id: &str) -> Vec<ClaudeTaskRowUpdate> {
+        if self.tasks.contains_key(task_id) || self.tasks.len() < CLAUDE_BACKGROUND_WORK_LIMIT {
+            return Vec::new();
         }
+        let Some((oldest, shown)) = self
+            .tasks
+            .iter()
+            .min_by_key(|(_, entry)| (entry.shown, entry.last_row_at))
+            .map(|(id, entry)| (id.clone(), entry.shown))
+        else {
+            return Vec::new();
+        };
+        let Some(entry) = self.tasks.remove(&oldest) else {
+            return Vec::new();
+        };
+        if !shown {
+            return Vec::new();
+        }
+        vec![ClaudeTaskRowUpdate {
+            phase: ClaudeTaskRowPhase::Failed,
+            label: entry.label(),
+            summary: entry.summary(&oldest, Some("stopped")),
+            task_id: oldest,
+        }]
+    }
+
+    fn entry(&mut self, task_id: &str, now: Instant) -> &mut ClaudeTaskEntry {
         self.tasks
             .entry(task_id.to_string())
             .or_insert_with(|| ClaudeTaskEntry {
@@ -1080,7 +1122,12 @@ mod tests {
             board.apply(&progress("3 errors"), now).is_empty(),
             "too soon"
         );
+        // The report held back was never shown, so it is still news.
         let later = now + CLAUDE_TASK_PROGRESS_INTERVAL;
+        let rows = board.apply(&progress("3 errors"), later);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].summary, "watch logs · 3 errors");
+        let later = later + CLAUDE_TASK_PROGRESS_INTERVAL;
         assert!(
             board.apply(&progress("3 errors"), later).is_empty(),
             "the text did not change"
@@ -1089,6 +1136,74 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].phase, ClaudeTaskRowPhase::Progress);
         assert_eq!(rows[0].summary, "watch logs · 4 errors");
+    }
+
+    /// A full board forgets a task it does not show before one it does, and a
+    /// shown task it must forget ends as stopped.
+    #[test]
+    fn a_full_board_forgets_unlisted_tasks_first_and_ends_a_listed_one() {
+        let now = Instant::now();
+        let mut board = ClaudeBackgroundTaskBoard::default();
+        let start = |board: &mut ClaudeBackgroundTaskBoard, id: &str, background: bool| {
+            board.apply(
+                &decode(json!({
+                    "type": "system", "subtype": "task_started", "task_id": id,
+                    "description": id, "task_type": "local_agent",
+                    "is_backgrounded": background
+                })),
+                now,
+            )
+        };
+        assert_eq!(start(&mut board, "hidden", false).len(), 0);
+        for index in 1..CLAUDE_BACKGROUND_WORK_LIMIT {
+            assert_eq!(
+                start(&mut board, &format!("shown-{index:02}"), true).len(),
+                1
+            );
+        }
+        let rows = start(&mut board, "newest", true);
+        assert_eq!(
+            row_phases(&rows),
+            vec![("newest".to_string(), ClaudeTaskRowPhase::Started)],
+            "the unlisted task made room without a row"
+        );
+        assert_eq!(board.running_count(), CLAUDE_BACKGROUND_WORK_LIMIT);
+
+        let rows = start(&mut board, "one-more", true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].phase, ClaudeTaskRowPhase::Failed);
+        assert!(
+            rows[0].summary.ends_with("stopped"),
+            "{:?}",
+            rows[0].summary
+        );
+        assert_eq!(
+            (rows[1].task_id.as_str(), rows[1].phase),
+            ("one-more", ClaudeTaskRowPhase::Started)
+        );
+        assert_eq!(board.running_count(), CLAUDE_BACKGROUND_WORK_LIMIT);
+    }
+
+    /// An interrupted turn keeps the hold on each task the list still shows
+    /// and lets go of the rest.
+    #[test]
+    fn holds_can_keep_only_the_listed_tasks() {
+        let now = Instant::now();
+        let mut holds = ClaudeBackgroundWorkHolds::default();
+        for id in ["listed", "foreground"] {
+            holds.apply(
+                &decode(json!({
+                    "type": "system", "subtype": "task_started", "task_id": id,
+                    "description": id, "task_type": "local_bash"
+                })),
+                now,
+            );
+        }
+        holds.hold_wakeup("loop", Duration::from_secs(60), now);
+        holds.retain_tasks(["listed"]);
+        assert_eq!(holds.task_count(now), 1);
+        holds.retain_tasks(std::iter::empty());
+        assert!(!holds.holds(now));
     }
 
     #[test]

@@ -7285,15 +7285,23 @@ impl AcpSessionAttachment {
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
-            state.claude_sdk_holds.clear();
+            // The background task list is left alone: an interrupted turn does
+            // not stop a backgrounded command, and Claude Code reports each
+            // task's own end. The hold on each task the list still shows stays
+            // with it, so the list and the process's life agree.
+            let listed = state
+                .claude_task_board
+                .shown_task_ids()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            state
+                .claude_sdk_holds
+                .retain_tasks(listed.iter().map(String::as_str));
             state.active_terminal_ids.clear();
             agent_turn
         } else {
             None
         };
-        // The background task list is left alone: an interrupted turn does not
-        // stop a backgrounded command, and Claude Code reports each task's
-        // own end.
         if let Some(agent_turn) = agent_turn {
             agent_turn.close(false);
         }
@@ -7865,12 +7873,16 @@ impl AcpSessionAttachment {
         }
     }
 
-    /// Ends every row the background task list still shows as stopped.
+    /// Ends every row the background task list still shows as stopped, and
+    /// lets go of the holds that kept the process for them.
     fn stop_claude_task_rows(&self) {
         let rows = self
             .state
             .lock()
-            .map(|mut state| state.claude_task_board.drain_stopped())
+            .map(|mut state| {
+                state.claude_sdk_holds.clear();
+                state.claude_task_board.drain_stopped()
+            })
             .unwrap_or_default();
         self.emit_claude_task_rows(rows);
     }
