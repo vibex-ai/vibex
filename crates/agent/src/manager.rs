@@ -58,11 +58,11 @@ use vibex_db::{
 };
 
 use crate::adapter::{
-    AgentProvider, AgentUsageTelemetryEvent, LIVE_SESSION_COMMAND_CATALOG_SOURCE, ProviderElicitationResolution, ProviderEvent,
-    ProviderPermissionResolution, ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport,
-    ProviderRuntimeResources, ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle,
-    ProviderSteerOutcome, ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest,
-    ProviderTurnResult,
+    AgentProvider, AgentUsageTelemetryEvent, LIVE_SESSION_COMMAND_CATALOG_SOURCE,
+    ProviderElicitationResolution, ProviderEvent, ProviderPermissionResolution,
+    ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
+    ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle, ProviderSteerOutcome,
+    ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest, ProviderTurnResult,
 };
 use crate::context_bridge::{ContextBridgeService, PreparedContextBridge};
 use crate::delegation::AGENT_DELEGATION_MCP_SERVER_ID;
