@@ -18639,8 +18639,18 @@ impl VibexWorkbench {
         let mut initial_route = workbench_route(&ui_state, selected_session_id.as_ref());
         initial_route.runtime_id = Some(runtime_registry.active_runtime_id().to_string());
         let navigation_history = NavigationHistory::new(initial_route, WORKBENCH_NAVIGATION_LIMIT);
-        let agent_streaming_surface_visible =
-            Arc::new(AtomicBool::new(ui_state.workbench.active_tab == "agent"));
+        let initial_bot_mode = ui_state
+            .workbench
+            .sidebar_mode_tab_order
+            .default_bot_mode(ui_state.bot_sidebar.enabled);
+        let mut initial_bot_shell = bot_wiring::BotShellState::default();
+        if initial_bot_mode {
+            initial_bot_shell.bot_mode = true;
+            initial_bot_shell.last_non_bot_session_id = selected_session_id.clone();
+        }
+        let agent_streaming_surface_visible = Arc::new(AtomicBool::new(
+            initial_bot_mode || ui_state.workbench.active_tab == "agent",
+        ));
         // The view store is built from the persisted content width before
         // `ui_state` moves into the workbench.
         let initial_content_width = ui_state.session.content_width;
@@ -19293,7 +19303,7 @@ impl VibexWorkbench {
             window_activation_subscription: None,
             quit_subscription: None,
             _agent_subscriptions: agent_subscriptions,
-            bot_shell: bot_wiring::BotShellState::default(),
+            bot_shell: initial_bot_shell,
         };
         this.schedule_startup_loading_indicator(cx);
         this.start_sidebar_auto_archive_schedule(cx);
@@ -25633,6 +25643,19 @@ impl VibexWorkbench {
             state.workbench.active_tab = "agent".to_string();
         }
         self.ui_state = state;
+        if !self.ui_state.bot_sidebar.enabled {
+            self.bot_shell.bot_mode = false;
+        } else if !self.bot_shell.mode_manually_chosen {
+            let default_bot_mode = self
+                .ui_state
+                .workbench
+                .sidebar_mode_tab_order
+                .default_bot_mode(true);
+            self.bot_shell.bot_mode = default_bot_mode;
+            if default_bot_mode && self.bot_shell.last_non_bot_session_id.is_none() {
+                self.bot_shell.last_non_bot_session_id = selected_session_id.clone();
+            }
+        }
         self.evict_side_chat_sessions_from_sidebar();
         if !self.onboarding.reentry {
             if !self.ui_state.onboarding.should_show_on_launch() {
@@ -39995,6 +40018,19 @@ impl VibexWorkbench {
                                     this.invalidate_timeline_render_caches();
                                     this.runtime_selection = None;
                                     this.token_usage = None;
+                                }
+                                this.agent_loading = false;
+                                this.finish_startup_loading(cx);
+                            } else if this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode {
+                                // When the workbench is already showing Bots (for example on launch
+                                // with Bots placed first), keep the Bot stage active and avoid
+                                // marking a Projects session read from the background overview pass.
+                                if this.bot_shell.last_non_bot_session_id.is_none()
+                                    && let Some(session_id) = preferred.as_ref()
+                                    && !this.is_bot_session(session_id)
+                                {
+                                    this.bot_shell.last_non_bot_session_id =
+                                        Some(session_id.clone());
                                 }
                                 this.agent_loading = false;
                                 this.finish_startup_loading(cx);
@@ -75642,6 +75678,7 @@ impl VibexWorkbench {
     }
 
     fn open_management(&mut self, cx: &mut Context<Self>) {
+        self.bot_shell.mode_manually_chosen = true;
         let exited_bot_mode = self.bot_shell.bot_mode;
         if exited_bot_mode {
             self.bot_shell.bot_mode = false;
@@ -75687,6 +75724,7 @@ impl VibexWorkbench {
     }
 
     fn open_usage(&mut self, session_filter: Option<VibexSessionId>, cx: &mut Context<Self>) {
+        self.bot_shell.mode_manually_chosen = true;
         let exited_bot_mode = self.bot_shell.bot_mode;
         if exited_bot_mode {
             self.bot_shell.bot_mode = false;
@@ -75755,6 +75793,7 @@ impl VibexWorkbench {
         open_create_pr: bool,
         cx: &mut Context<Self>,
     ) {
+        self.bot_shell.mode_manually_chosen = true;
         let exited_bot_mode = self.bot_shell.bot_mode;
         if exited_bot_mode {
             self.bot_shell.bot_mode = false;

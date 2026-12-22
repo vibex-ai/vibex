@@ -1958,15 +1958,15 @@ pub fn render_workbench_page(
     );
     let mode_tab_order_desc = if bot_enabled {
         locale.tr(
-            "Choose the display order of Projects and Bots in the left sidebar switcher when Bot is enabled.",
-            "开启 Bot 时，调整左侧栏「项目」与「Bots」切换栏的显示顺序。",
-            "啟用 Bot 時，調整左側邊欄「專案」與「Bots」切換列的顯示順序。",
+            "Choose the display order of Projects and Bots in the left sidebar switcher when Bot is enabled. The first tab is shown by default.",
+            "开启 Bot 时，调整左侧栏「项目」与「Bots」切换栏的显示顺序，排在前面的页面将默认显示。",
+            "啟用 Bot 時，調整左側邊欄「專案」與「Bots」切換列的顯示順序，排在前面的頁面將預設顯示。",
         )
     } else {
         locale.tr(
-            "Enable Bot in Workspace → Bot to show and reorder the Projects and Bots sidebar switcher.",
-            "在「工作区 → Bot」中启用 Bot 后，可调整左侧栏「项目」与「Bots」切换栏的显示顺序。",
-            "在「工作區 → Bot」中啟用 Bot 後，可調整左側邊欄「專案」與「Bots」切換列的顯示順序。",
+            "Enable Bot in Workspace → Bot to show and reorder the Projects and Bots sidebar switcher. The first tab is shown by default.",
+            "在「工作区 → Bot」中启用 Bot 后，可调整左侧栏「项目」与「Bots」切换栏的显示顺序，排在前面的页面将默认显示。",
+            "在「工作區 → Bot」中啟用 Bot 後，可調整左側邊欄「專案」與「Bots」切換列的顯示順序，排在前面的頁面將預設顯示。",
         )
     };
     let mode_tab_order_row = setting_row(

@@ -959,6 +959,12 @@ impl SidebarModeTabOrder {
             _ => None,
         }
     }
+
+    /// Whether the left sidebar opens on the Bots tab by default when Bot is
+    /// enabled — whichever tab is placed first is displayed by default.
+    pub const fn default_bot_mode(self, bot_enabled: bool) -> bool {
+        bot_enabled && matches!(self, Self::BotsFirst)
+    }
 }
 
 /// Default landing tab when opening Repo Hub without a specific target.
@@ -6996,6 +7002,11 @@ mod tests {
             Some(false)
         );
         assert_eq!(SidebarModeTabOrder::BotsFirst.bot_mode_for_index(2), None);
+
+        assert!(!SidebarModeTabOrder::ProjectsFirst.default_bot_mode(true));
+        assert!(!SidebarModeTabOrder::ProjectsFirst.default_bot_mode(false));
+        assert!(SidebarModeTabOrder::BotsFirst.default_bot_mode(true));
+        assert!(!SidebarModeTabOrder::BotsFirst.default_bot_mode(false));
 
         let default_json = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         assert!(

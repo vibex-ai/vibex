@@ -321,6 +321,10 @@ pub(super) struct BotShellState {
     /// Whether the desktop workbench is currently showing the `Bots` tab
     /// (`true`) or the `Projects` tab (`false`).
     pub bot_mode: bool,
+    /// Whether the user has explicitly navigated between `Projects` and `Bots`
+    /// (or another top-level destination) during this launch, so a deferred
+    /// startup `apply_loaded_ui_state` reload does not override their choice.
+    pub mode_manually_chosen: bool,
     pub space_target: Option<BotSpaceTarget>,
     /// Last non-Bot Projects session remembered before entering `Bots` mode so
     /// switching back to `Projects` never lands on a Bot home session.
@@ -4235,6 +4239,7 @@ impl VibexWorkbench {
             }
         }
         self.bot_shell.bot_mode = true;
+        self.bot_shell.mode_manually_chosen = true;
         self.settings_open = false;
         self.new_session_open = false;
         self.sync_agent_streaming_surface_visibility();
@@ -4297,6 +4302,7 @@ impl VibexWorkbench {
             None
         };
         self.bot_shell.bot_mode = false;
+        self.bot_shell.mode_manually_chosen = true;
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
@@ -4315,12 +4321,20 @@ impl VibexWorkbench {
             .is_some_and(|sid| self.is_bot_session(sid));
         if active_is_bot {
             self.restore_non_bot_session_for_projects(cx);
-        } else if self.ui_state.workbench.active_tab == "agent"
-            && !self.new_session_open
-            && let Some(session_id) = self.selected_session_id.clone()
-            && self.mark_project_session_read(&session_id)
-        {
-            self.publish_sidebar_invalidation();
+        } else if self.ui_state.workbench.active_tab == "agent" && !self.new_session_open {
+            if let Some(session_id) = self.selected_session_id.clone() {
+                if self.timeline.session_id.as_ref() != Some(&session_id) {
+                    if self.sessions.iter().any(|s| s.id == session_id) {
+                        self.select_session_with_history(session_id, false, cx);
+                    } else {
+                        self.restore_non_bot_session_for_projects(cx);
+                    }
+                } else if self.mark_project_session_read(&session_id) {
+                    self.publish_sidebar_invalidation();
+                }
+            } else if !self.sessions.is_empty() {
+                self.restore_non_bot_session_for_projects(cx);
+            }
         }
         if let Some(tab_id) = preserved_non_focal_tab {
             self.sidebar_multi_instance_selected_tab_id = Some(tab_id);
@@ -4456,6 +4470,7 @@ impl VibexWorkbench {
             return;
         }
         self.bot_shell.bot_mode = true;
+        self.bot_shell.mode_manually_chosen = true;
         self.settings_open = false;
         self.new_session_open = false;
         self.bot_shell.pending_scoped_target = Some((runtime_id.clone(), target));
