@@ -47,7 +47,7 @@ use vibex_core::{
     TimelineLiveEvent, TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId,
     WorkspaceMode, WorkspaceRecord,
 };
-use vibex_desktop_model::should_hide_bot_worktree;
+use vibex_desktop_model::{SidebarModeTabOrder, should_hide_bot_worktree};
 use vibex_remote_client::RemoteConnectionState;
 
 use crate::locale::text;
@@ -4126,7 +4126,8 @@ impl VibexWorkbench {
         let projects_label = text("Projects", "项目", "專案");
         let bots_label = bot_text("Bots", "Bots", "Bots");
         let bot_mode = self.bot_shell.bot_mode;
-        let selected_index = usize::from(bot_mode);
+        let tab_order = self.ui_state.workbench.sidebar_mode_tab_order;
+        let selected_index = tab_order.selected_index(bot_mode);
         let projects_unread = self.projects_unread_count();
         let bots_unread = self.bots_mode_tab_unread_count();
         let theme = cx.theme();
@@ -4175,6 +4176,21 @@ impl VibexWorkbench {
             .child(bots_label)
             .children(bots_unread_badge);
 
+        let projects_tab = Tab::new()
+            .flex_1()
+            .aria_label(projects_label)
+            .debug_selector(|| "sidebar-mode-tab-projects".into())
+            .child(projects_content);
+        let bots_tab = Tab::new()
+            .flex_1()
+            .aria_label(bots_label)
+            .debug_selector(|| "sidebar-mode-tab-bots".into())
+            .child(bots_content);
+        let (first_tab, second_tab) = match tab_order {
+            SidebarModeTabOrder::ProjectsFirst => (projects_tab, bots_tab),
+            SidebarModeTabOrder::BotsFirst => (bots_tab, projects_tab),
+        };
+
         // The kit's "Filling Space" recipe: a full-width segmented `TabBar`
         // whose `flex_1()` tabs split the track evenly and inherit the spring
         // sliding indicator painted by `TabBar::render_indicator`. Keeping the
@@ -4184,24 +4200,19 @@ impl VibexWorkbench {
             .w_full()
             .segmented()
             .selected_index(selected_index)
-            .child(
-                Tab::new()
-                    .flex_1()
-                    .aria_label(projects_label)
-                    .debug_selector(|| "sidebar-mode-tab-projects".into())
-                    .child(projects_content),
-            )
-            .child(
-                Tab::new()
-                    .flex_1()
-                    .aria_label(bots_label)
-                    .debug_selector(|| "sidebar-mode-tab-bots".into())
-                    .child(bots_content),
-            )
-            .on_click(cx.listener(|this, index: &usize, _, cx| match *index {
-                0 => this.exit_bot_mode(cx),
-                1 => this.enter_bot_mode(cx),
-                _ => {}
+            .child(first_tab)
+            .child(second_tab)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                match this
+                    .ui_state
+                    .workbench
+                    .sidebar_mode_tab_order
+                    .bot_mode_for_index(*index)
+                {
+                    Some(false) => this.exit_bot_mode(cx),
+                    Some(true) => this.enter_bot_mode(cx),
+                    None => {}
+                }
             }))
             .into_any_element()
     }
@@ -7286,6 +7297,9 @@ mod tests {
         assert!(tabs.contains(".w_full()"));
         assert!(tabs.contains(".segmented()"));
         assert!(tabs.contains(".selected_index(selected_index)"));
+        assert!(tabs.contains("tab_order.selected_index(bot_mode)"));
+        assert!(tabs.contains("SidebarModeTabOrder::BotsFirst"));
+        assert!(tabs.contains(".bot_mode_for_index(*index)"));
         assert!(tabs.contains(".flex_1()"));
         assert!(tabs.contains("this.exit_bot_mode(cx)"));
         assert!(tabs.contains("this.enter_bot_mode(cx)"));

@@ -371,6 +371,23 @@ pub fn settings_search_candidates_with_visibility(
         SettingsSearchCandidate {
             section: SettingsSection::Workbench,
             title: t(
+                "Projects & Bots tab order",
+                "项目与 Bots 切换栏顺序",
+                "專案與 Bots 切換列順序",
+            ),
+            description: t(
+                "Choose whether Projects or Bots appears first in the sidebar switcher",
+                "调整开启 Bot 时左侧栏「项目」与「Bots」切换栏的显示顺序",
+                "調整啟用 Bot 時左側邊欄「專案」與「Bots」切換列的顯示順序",
+            ),
+            keywords: &[
+                "sidebar", "projects", "bots", "tab", "order", "switcher", "项目", "切换", "顺序",
+                "排序",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
+            title: t(
                 "Show Git change count",
                 "显示 Git 变更计数",
                 "顯示 Git 變更計數",

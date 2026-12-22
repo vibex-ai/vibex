@@ -918,6 +918,47 @@ pub struct WorkbenchUiState {
     /// Default landing tab when opening Repo Hub from the sidebar.
     #[serde(default, skip_serializing_if = "RepoHubDefaultTab::is_default")]
     pub repo_hub_default_tab: RepoHubDefaultTab,
+    /// Display order of the `Projects | Bots` switcher at the top of the left
+    /// sidebar when Bot mode is enabled.
+    #[serde(default, skip_serializing_if = "SidebarModeTabOrder::is_default")]
+    pub sidebar_mode_tab_order: SidebarModeTabOrder,
+}
+
+/// Display order of the `Projects | Bots` tab switcher at the top of the left
+/// sidebar when Bot mode is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarModeTabOrder {
+    /// Show Projects on the left and Bots on the right (default).
+    #[default]
+    ProjectsFirst,
+    /// Show Bots on the left and Projects on the right.
+    BotsFirst,
+}
+
+impl SidebarModeTabOrder {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::ProjectsFirst)
+    }
+
+    /// Returns the active tab index in the 2-item segmented switcher for the
+    /// current `bot_mode` flag.
+    pub const fn selected_index(self, bot_mode: bool) -> usize {
+        match (self, bot_mode) {
+            (Self::ProjectsFirst, false) | (Self::BotsFirst, true) => 0,
+            (Self::ProjectsFirst, true) | (Self::BotsFirst, false) => 1,
+        }
+    }
+
+    /// Maps a clicked tab index (`0` = left, `1` = right) to whether the click
+    /// targets Bots mode (`Some(true)`) or Projects mode (`Some(false)`).
+    pub const fn bot_mode_for_index(self, index: usize) -> Option<bool> {
+        match (self, index) {
+            (Self::ProjectsFirst, 0) | (Self::BotsFirst, 1) => Some(false),
+            (Self::ProjectsFirst, 1) | (Self::BotsFirst, 0) => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// Default landing tab when opening Repo Hub without a specific target.
@@ -962,6 +1003,7 @@ impl Default for WorkbenchUiState {
             repo_hub_composer_references: true,
             repo_hub_git_branch_card: true,
             repo_hub_default_tab: RepoHubDefaultTab::default(),
+            sidebar_mode_tab_order: SidebarModeTabOrder::default(),
         }
     }
 }
@@ -6916,6 +6958,65 @@ mod tests {
         assert_eq!(
             reloaded.workbench.repo_hub_default_tab,
             RepoHubDefaultTab::Issues
+        );
+    }
+
+    #[test]
+    fn sidebar_mode_tab_order_defaults_maps_indices_and_round_trips() {
+        assert_eq!(
+            WorkbenchUiState::default().sidebar_mode_tab_order,
+            SidebarModeTabOrder::ProjectsFirst
+        );
+        assert!(SidebarModeTabOrder::ProjectsFirst.is_default());
+        assert!(!SidebarModeTabOrder::BotsFirst.is_default());
+
+        assert_eq!(SidebarModeTabOrder::ProjectsFirst.selected_index(false), 0);
+        assert_eq!(SidebarModeTabOrder::ProjectsFirst.selected_index(true), 1);
+        assert_eq!(SidebarModeTabOrder::BotsFirst.selected_index(false), 1);
+        assert_eq!(SidebarModeTabOrder::BotsFirst.selected_index(true), 0);
+
+        assert_eq!(
+            SidebarModeTabOrder::ProjectsFirst.bot_mode_for_index(0),
+            Some(false)
+        );
+        assert_eq!(
+            SidebarModeTabOrder::ProjectsFirst.bot_mode_for_index(1),
+            Some(true)
+        );
+        assert_eq!(
+            SidebarModeTabOrder::ProjectsFirst.bot_mode_for_index(2),
+            None
+        );
+        assert_eq!(
+            SidebarModeTabOrder::BotsFirst.bot_mode_for_index(0),
+            Some(true)
+        );
+        assert_eq!(
+            SidebarModeTabOrder::BotsFirst.bot_mode_for_index(1),
+            Some(false)
+        );
+        assert_eq!(SidebarModeTabOrder::BotsFirst.bot_mode_for_index(2), None);
+
+        let default_json = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
+        assert!(
+            default_json["workbench"]
+                .as_object()
+                .is_some_and(|wb| !wb.contains_key("sidebarModeTabOrder"))
+        );
+
+        let legacy_decoded =
+            decode_and_migrate(&serde_json::to_vec(&default_json).unwrap()).unwrap();
+        assert_eq!(
+            legacy_decoded.workbench.sidebar_mode_tab_order,
+            SidebarModeTabOrder::ProjectsFirst
+        );
+
+        let mut custom = DesktopUiStateV1::default();
+        custom.workbench.sidebar_mode_tab_order = SidebarModeTabOrder::BotsFirst;
+        let round_trip = decode_and_migrate(&serde_json::to_vec(&custom).unwrap()).unwrap();
+        assert_eq!(
+            round_trip.workbench.sidebar_mode_tab_order,
+            SidebarModeTabOrder::BotsFirst
         );
     }
 

@@ -8,7 +8,8 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_desktop_model::{
     BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit, CloseBehavior, EditorAutosaveMode,
     LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode, NewSessionLocation,
-    PreviewWindowMode, SidebarHierarchyMode, StartupDestination, ThemeMode, WorkspaceStateScope,
+    PreviewWindowMode, SidebarHierarchyMode, SidebarModeTabOrder, StartupDestination, ThemeMode,
+    WorkspaceStateScope,
 };
 
 use crate::{
@@ -1944,6 +1945,60 @@ pub fn render_workbench_page(
         theme,
     );
 
+    let bot_enabled = snap.bot_workspace_enabled;
+    let mode_tab_order_idx = match wb.sidebar_mode_tab_order {
+        SidebarModeTabOrder::ProjectsFirst => 0,
+        SidebarModeTabOrder::BotsFirst => 1,
+    };
+    let b_mode_tab_order = bridge.clone();
+    let mode_tab_order_title = locale.tr(
+        "Projects & Bots tab order",
+        "项目与 Bots 切换栏顺序",
+        "專案與 Bots 切換列順序",
+    );
+    let mode_tab_order_desc = if bot_enabled {
+        locale.tr(
+            "Choose the display order of Projects and Bots in the left sidebar switcher when Bot is enabled.",
+            "开启 Bot 时，调整左侧栏「项目」与「Bots」切换栏的显示顺序。",
+            "啟用 Bot 時，調整左側邊欄「專案」與「Bots」切換列的顯示順序。",
+        )
+    } else {
+        locale.tr(
+            "Enable Bot in Workspace → Bot to show and reorder the Projects and Bots sidebar switcher.",
+            "在「工作区 → Bot」中启用 Bot 后，可调整左侧栏「项目」与「Bots」切换栏的显示顺序。",
+            "在「工作區 → Bot」中啟用 Bot 後，可調整左側邊欄「專案」與「Bots」切換列的顯示順序。",
+        )
+    };
+    let mode_tab_order_row = setting_row(
+        mode_tab_order_title,
+        Some(mode_tab_order_desc.to_string()),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Projects / Bots", "项目 / Bots", "專案 / Bots")),
+                SegmentItem::text(locale.tr("Bots / Projects", "Bots / 项目", "Bots / 專案")),
+            ],
+            mode_tab_order_idx,
+            true,
+            30.0,
+            !bot_enabled,
+            theme,
+            move |idx| {
+                if !bot_enabled {
+                    return;
+                }
+                let order = if idx == 0 {
+                    SidebarModeTabOrder::ProjectsFirst
+                } else {
+                    SidebarModeTabOrder::BotsFirst
+                };
+                b_mode_tab_order.send(SettingsCommand::SetSidebarModeTabOrder(order));
+            },
+        ),
+        stacked,
+        is_highlighted(signals, mode_tab_order_title),
+        theme,
+    );
+
     let sidebar_card = settings_card(
         Some(locale.tr(
             "Sidebar & sessions",
@@ -1952,7 +2007,14 @@ pub fn render_workbench_page(
         )),
         None,
         None,
-        vec![hier_row, top_nav_row, git_row, loc_row, ov_row],
+        vec![
+            hier_row,
+            top_nav_row,
+            mode_tab_order_row,
+            git_row,
+            loc_row,
+            ov_row,
+        ],
         theme,
     );
 

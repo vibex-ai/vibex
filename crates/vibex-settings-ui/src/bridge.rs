@@ -19,9 +19,9 @@ use vibex_desktop_model::{
     LocaleMode, MessageSendKey, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
     PhoneLivePreviewRoute, PhoneUiState, PreviewWindowMode, ReasoningDisplayMode,
     ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode, SessionUiState,
-    SidebarHierarchyMode, SpeechAcceleration, SpeechSttSource, SpeechUiState, StartupDestination,
-    TerminalOpenMode, TerminalPreferencesUiState, TerminalWorkingDirectory, ThemeMode,
-    UpdateChannelPreference, WorkbenchUiState, WorkspaceStateScope,
+    SidebarHierarchyMode, SidebarModeTabOrder, SpeechAcceleration, SpeechSttSource, SpeechUiState,
+    StartupDestination, TerminalOpenMode, TerminalPreferencesUiState, TerminalWorkingDirectory,
+    ThemeMode, UpdateChannelPreference, WorkbenchUiState, WorkspaceStateScope,
 };
 
 use crate::theme::{SettingsThemePalette, ThemeRgba};
@@ -1314,6 +1314,7 @@ pub enum SettingsCommand {
     // Workbench
     SetSidebarHierarchy(SidebarHierarchyMode),
     ResetSidebarTopNavOrder,
+    SetSidebarModeTabOrder(SidebarModeTabOrder),
     SetShowGitChangeCount(bool),
     SetDefaultNewSessionLocation(NewSessionLocation),
     ClearProjectLocationOverrides,

@@ -225,7 +225,7 @@ use vibex_desktop_model::{
     ReasoningExpansionMode, RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection,
     RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
     SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
-    SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
+    SidebarHierarchyMode, SidebarModeTabOrder, SidebarMutationOutcome, SidebarMutationRejection,
     SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
     SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
@@ -133471,6 +133471,18 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    fn set_sidebar_mode_tab_order(&mut self, order: SidebarModeTabOrder, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            if this.ui_state.workbench.sidebar_mode_tab_order == order {
+                return;
+            }
+            this.ui_state.workbench.sidebar_mode_tab_order = order;
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn set_preview_window_mode(&mut self, mode: PreviewWindowMode, cx: &mut Context<Self>) {
         let _ = self
             .workbench
@@ -136777,6 +136789,9 @@ impl FoundationSettings {
                     wb.reset_sidebar_top_nav_order(cx);
                 });
                 cx.notify();
+            }
+            SettingsCommand::SetSidebarModeTabOrder(order) => {
+                self.set_sidebar_mode_tab_order(order, cx);
             }
             SettingsCommand::SetShowGitChangeCount(enabled) => {
                 self.set_show_git_change_count(enabled, cx);
