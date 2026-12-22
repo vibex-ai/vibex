@@ -20232,6 +20232,35 @@ impl AcpRuntimeClient {
         Ok(confirmation)
     }
 
+    /// Puts the session's own runtime config back on a live attachment that
+    /// runs something else, before a turn uses it.
+    ///
+    /// The Agent can change its mode on its own, such as Claude Code leaving
+    /// plan mode for the mode a plan was approved with. When the session does
+    /// not adopt that change (an escalation above its ceiling, a pending user
+    /// change, or a failed write), the attachment keeps running the Agent's
+    /// mode. Only a rebuilt attachment replays the preference, so without this
+    /// a fenced turn is refused for good and an unfenced turn runs in the
+    /// refused mode. The caller holds the session's operation lock.
+    async fn reconcile_attachment_to_preference(
+        &self,
+        attachment: &AcpAttachmentHandle,
+    ) -> VibexResult<()> {
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        if payload
+            .runtime_config_state()
+            .is_applied_to_generation(generation)
+        {
+            return Ok(());
+        }
+        let replay = self
+            .replay_attachment_preferred_state(attachment, AttachmentMutationMode::Current)
+            .await?;
+        payload.set_last_config_replay_failure(first_non_applied_config_outcome(&replay.outcomes));
+        Ok(())
+    }
+
     async fn replay_attachment_preferred_state(
         &self,
         attachment: &AcpAttachmentHandle,
@@ -20484,6 +20513,7 @@ impl AcpRuntimeClient {
                     selected_model_from_binding(binding).as_deref(),
                 )
                 .await?;
+                self.reconcile_attachment_to_preference(&current).await?;
                 return Ok(current);
             }
             self.detach_attachment(current.fence()).await;
@@ -25611,6 +25641,7 @@ impl AcpClient for AcpRuntimeClient {
                         "fenced ACP turn has no current committed attachment",
                     )
                 })?;
+            self.reconcile_attachment_to_preference(&attachment).await?;
             self.validate_fenced_turn_attachment(
                 &attachment,
                 required_runtime,
@@ -46391,6 +46422,87 @@ for line in sys.stdin:
         assert_eq!(replay.state.effective_mode.as_deref(), Some("build"));
         assert!(replay.state.is_applied_to_generation(generation));
         assert!(turn_fence_passes(&fixture, &attachment));
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// Nothing but a rebuild used to replay the preference, so a live session
+    /// whose Agent took a refused escalation failed every later turn. The next
+    /// turn now puts the session's own mode back first, on both the fenced and
+    /// the unfenced path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_next_turn_puts_a_refused_escalation_back_first() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-next-turn").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let selection = {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                .unwrap()
+                .unwrap()
+                .effective_runtime_selection
+                .unwrap()
+        };
+        let binding = test_binding_for(
+            &fixture.session.id,
+            &fixture.fixture.profile_id,
+            &payload.acp_session(),
+        );
+        let request = AcpSendTurnRequest {
+            session_id: fixture.session.id.clone(),
+            message_submission_id: None,
+            required_runtime: Some(selection),
+            text: "next turn".to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.fixture.workspace.display().to_string(),
+            binding: binding.clone(),
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: Some(ProviderTurnExecutionIdentity {
+                binding_id: attachment.binding_id().clone(),
+                activation_generation: generation,
+                model_id: payload.runtime_config_state().effective_model,
+            }),
+            event_sender: None,
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        };
+
+        agent_switches_mode(&attachment, "auto").await;
+        assert!(!turn_fence_passes(&fixture, &attachment));
+        fixture
+            .client
+            .prepare_turn_execution(&request)
+            .await
+            .expect("the fenced turn reconciles before it checks the fence");
+        let state = payload.runtime_config_state();
+        assert_eq!(state.effective_mode.as_deref(), Some("build"));
+        assert!(state.is_applied_to_generation(generation));
+        assert!(turn_fence_passes(&fixture, &attachment));
+
+        agent_switches_mode(&attachment, "bypassPermissions").await;
+        let unfenced = AcpSendTurnRequest {
+            required_runtime: None,
+            execution_identity: None,
+            ..request
+        };
+        fixture
+            .client
+            .prepare_turn_execution(&unfenced)
+            .await
+            .expect("an unfenced turn reuses the attachment");
+        assert_eq!(
+            payload.runtime_config_state().effective_mode.as_deref(),
+            Some("build"),
+            "an unfenced turn must not run in the refused mode"
+        );
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
 
         release_runtime_switch_fixture(fixture);
     }
