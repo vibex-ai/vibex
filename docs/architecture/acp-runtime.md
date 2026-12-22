@@ -152,11 +152,15 @@ Rules:
   cuts a tool's input and output to `AgentEventRawExtension::ROW_TEXT_LIMIT`
   (4 KB) so pages, live events and remote snapshots stay small. When a settled
   tool said more, the event carries an `AgentEventFullDetail` (each text up to
-  `FULL_DETAIL_TEXT_LIMIT`, 1 MB, plus the Agent's diffs); storage moves it to
+  `FULL_DETAIL_TEXT_LIMIT`, 1 MB, plus the Agent's diffs, 8 MB in all, with
+  `truncated` set when anything was cut); storage moves it to
   `agent_timeline_item_details`, marks the row `hasFullDetail`, and deletes it
-  with the row or session. A reader that opens the activity sends
-  `FetchTimelineItemRequest.includeFullDetail`; older readers and servers keep
-  the bounded row.
+  with the row or session. Such a row leaves storage, live or paged, at
+  `Summary` depth; a reader that opens the activity sends
+  `FetchTimelineItemRequest.includeFullDetail` and gets it back at `Detail`
+  depth. Older readers and servers keep the bounded row. A local fork copies
+  the details with its rows; a session cloned from another instance drops the
+  marker.
 - **Readers see the Agent's display rendering.** For Claude Code, whose ACP
   `content` is a cleaned rendering of the result, the row carries it as
   `displayOutput` and readers prefer it to the model-facing `rawOutput`
