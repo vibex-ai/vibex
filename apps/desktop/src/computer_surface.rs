@@ -954,7 +954,7 @@ impl ComputerSurface {
                         }
                     }))
                     .when_some(image, |this, image| {
-                        this.child(img(image).size_full().object_fit(ObjectFit::Contain))
+                        this.child(img(image).size_full().object_fit(ObjectFit::Fill))
                     })
                     .when(phase != SurfacePhase::Live, |this| {
                         this.child(

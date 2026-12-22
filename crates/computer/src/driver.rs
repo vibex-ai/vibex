@@ -1427,6 +1427,74 @@ impl CuaDriverCli {
             .unwrap_or_default())
     }
 
+    /// Best-effort resize of a launched application's main top-level window so
+    /// it fills the isolated virtual desktop when no window manager maximizes
+    /// it automatically.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn fit_window_to_desktop(
+        &self,
+        pid: Option<i32>,
+        desktop_width: u32,
+        desktop_height: u32,
+    ) {
+        let Some(target_pid) = pid.filter(|&p| p > 0) else {
+            return;
+        };
+        let Ok(reply) = self
+            .invoke_routed("list_windows", &json!({}), DRIVER_PROBE_TIMEOUT_MS, false)
+            .await
+        else {
+            return;
+        };
+        let Some(windows) = reply.get("windows").and_then(Value::as_array) else {
+            return;
+        };
+        let candidate = windows
+            .iter()
+            .filter_map(|window| {
+                let win_pid = integer_at(window, &["pid"])?;
+                if win_pid != i64::from(target_pid) {
+                    return None;
+                }
+                let window_id = integer_at(window, &["window_id", "id", "handle"])?;
+                let bounds = rect_at(window, &["bounds", "frame"])?;
+                // Skip tiny utility/splash windows and windows already filling the display.
+                if bounds.width < 300.0 || bounds.height < 200.0 {
+                    return None;
+                }
+                let area = bounds.width * bounds.height;
+                Some((window_id, bounds, area))
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((window_id, bounds, _)) = candidate else {
+            return;
+        };
+        let target_w = f64::from(desktop_width);
+        let target_h = f64::from(desktop_height);
+        if bounds.x.abs() <= 1.0
+            && bounds.y.abs() <= 1.0
+            && (bounds.width - target_w).abs() <= 4.0
+            && (bounds.height - target_h).abs() <= 4.0
+        {
+            return;
+        }
+        let _ = self
+            .invoke_routed(
+                "set_window_frame",
+                &json!({
+                    "pid": target_pid,
+                    "window_id": window_id,
+                    "x": 0,
+                    "y": 0,
+                    "width": desktop_width,
+                    "height": desktop_height,
+                }),
+                DRIVER_PROBE_TIMEOUT_MS,
+                false,
+            )
+            .await;
+    }
+
     /// Whether the compositor advertises what the Wayland backend needs.
     async fn wayland_backend_available(&self) -> ComputerResult<bool> {
         let reply = self.invoke("health_report", &json!({})).await?;

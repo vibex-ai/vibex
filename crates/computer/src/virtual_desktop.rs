@@ -313,7 +313,12 @@ impl ComputerEngine for VirtualDesktopEngine {
     }
 
     async fn launch_app(&self, app_id: &str) -> ComputerResult<ComputerApplication> {
-        self.inner.launch_app(app_id).await
+        let app = self.inner.launch_app(app_id).await?;
+        #[cfg(target_os = "linux")]
+        self.inner
+            .fit_window_to_desktop(app.pid, VIRTUAL_DESKTOP_WIDTH, VIRTUAL_DESKTOP_HEIGHT)
+            .await;
+        Ok(app)
     }
 
     async fn kill_app(&self, app_id: &str) -> ComputerResult<()> {
