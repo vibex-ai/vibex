@@ -7503,13 +7503,17 @@ fn build_agent_manager(
         terminal_host,
         observability,
     ));
+    // A saved Profile may launch another adapter, so the command catalogs
+    // remembered for it go with the save.
+    let command_catalogs = vibex_agent_acp::CommandCatalogCache::default();
     let acp_config_service = ProviderConfigService::new(db_path.clone())
         .with_profile_change_listener(acp_runtime.clone())
+        .with_profile_change_listener(Arc::new(command_catalogs.clone()))
         .with_profile_change_listener(profile_change_listener);
-    let acp_provider = Arc::new(AcpAgentProvider::with_config_service(
-        acp_runtime.clone(),
-        acp_config_service.clone(),
-    ));
+    let acp_provider = Arc::new(
+        AcpAgentProvider::with_config_service(acp_runtime.clone(), acp_config_service.clone())
+            .with_command_catalogs(command_catalogs),
+    );
     for definition in vibex_core::builtin_agent_definitions() {
         if definition.runtime_kind == AgentRuntimeKind::Acp {
             manager.register_runtime(

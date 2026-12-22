@@ -21,14 +21,17 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use vibex_agent::{
-    AgentProvider, AgentUsageTelemetryEvent, ProviderCreateRequest, ProviderElicitationResolution,
+    AgentProvider, AgentUsageTelemetryEvent, CACHED_SESSION_COMMAND_CATALOG_SOURCE,
+    LIVE_SESSION_COMMAND_CATALOG_SOURCE, ProviderCreateRequest, ProviderElicitationResolution,
     ProviderEvent, ProviderGoalControlResult, ProviderPermissionResolution,
     ProviderRuntimeResources, ProviderSessionEvent, ProviderSessionHandle, ProviderSteerOutcome,
     ProviderSteerRequest, ProviderTurnAttachment, ProviderTurnExecutionIdentity,
     ProviderTurnRequest, ProviderTurnResult, materialize_provider_attachments,
     reject_forbidden_agent_smoke_workspace, resolve_agent_smoke_workspace,
 };
-use vibex_config_switch::{ProviderConfigService, acp_capabilities_from_config};
+use vibex_config_switch::{
+    ProviderConfigService, ProviderProfileChangeListener, acp_capabilities_from_config,
+};
 use vibex_core::{
     AcpProviderConfig, AcpProviderEnvSource, AcpProviderProfileCreateRequest, AgentAuthCatalog,
     AgentAuthenticateRequest, AgentAuthenticateResult, AgentAuthenticationCancelRequest,
@@ -2184,44 +2187,78 @@ pub struct AcpAgentProvider {
 /// The Workspace is part of the key because Claude Code reads project
 /// commands from the project's own `.claude/commands`; another project's list
 /// would offer commands this one does not have.
-type CommandCatalogKey = (Option<String>, Option<String>, Option<String>);
+type CommandCatalogKey = (Option<String>, Option<String>, String);
 
-/// Last live command catalog per [`CommandCatalogKey`].
+/// Last live command catalog per Agent, Profile and Workspace.
 ///
 /// An Agent announces its commands only after a session is live, so a new
 /// session, or one restored after a restart, has no catalog until then. The
 /// list the same Agent advertised for the same Workspace a moment ago is the
 /// best answer meanwhile: it fills the composer menu and lets a typed `/name`
-/// run on the first prompt. A live list always wins over it.
+/// run on the first prompt. A live list always wins over it, and a cached one
+/// is tagged [`CACHED_SESSION_COMMAND_CATALOG_SOURCE`] so nothing mistakes it
+/// for what a session itself accepts.
+///
+/// Saving or deleting a Provider Profile drops its entries: the Profile may
+/// now launch another adapter with other commands. Register the cache with
+/// [`ProviderConfigService::with_profile_change_listener`] for that.
 #[derive(Clone, Default)]
-struct CommandCatalogCache(Arc<Mutex<BTreeMap<CommandCatalogKey, Vec<AcpRuntimeCommand>>>>);
+pub struct CommandCatalogCache(Arc<Mutex<BTreeMap<CommandCatalogKey, Vec<AcpRuntimeCommand>>>>);
 
 impl CommandCatalogCache {
-    fn key(request: &AgentCommandDiscoverRequest) -> CommandCatalogKey {
-        (
+    /// `None` without a Workspace: a list without one would leak project
+    /// commands into every other project.
+    fn key(request: &AgentCommandDiscoverRequest) -> Option<CommandCatalogKey> {
+        Some((
             request.agent_id.as_ref().map(|id| id.as_str().to_string()),
             request
                 .provider_profile_id
                 .as_ref()
                 .map(|id| id.as_str().to_string()),
-            request
-                .workspace_id
-                .as_ref()
-                .map(|id| id.as_str().to_string()),
-        )
+            request.workspace_id.as_ref()?.as_str().to_string(),
+        ))
     }
 
+    /// Stores the catalog a live session just announced. An empty one is the
+    /// Agent saying it has no commands now, so the older list goes.
     fn remember(&self, request: &AgentCommandDiscoverRequest, commands: &[AcpRuntimeCommand]) {
-        if commands.is_empty() {
+        let Some(key) = Self::key(request) else {
             return;
-        }
+        };
         if let Ok(mut catalogs) = self.0.lock() {
-            catalogs.insert(Self::key(request), commands.to_vec());
+            if commands.is_empty() {
+                catalogs.remove(&key);
+            } else {
+                catalogs.insert(key, commands.to_vec());
+            }
         }
     }
 
     fn recall(&self, request: &AgentCommandDiscoverRequest) -> Option<Vec<AcpRuntimeCommand>> {
-        self.0.lock().ok()?.get(&Self::key(request)).cloned()
+        let key = Self::key(request)?;
+        self.0.lock().ok()?.get(&key).cloned()
+    }
+
+    fn forget_profile(&self, provider_profile_id: &ProviderProfileId) {
+        if let Ok(mut catalogs) = self.0.lock() {
+            catalogs.retain(|(_, profile_id, _), _| {
+                profile_id.as_deref() != Some(provider_profile_id.as_str())
+            });
+        }
+    }
+}
+
+impl ProviderProfileChangeListener for CommandCatalogCache {
+    fn on_provider_profile_saved(
+        &self,
+        provider_profile_id: &ProviderProfileId,
+        _profile_updated_at_ms: i64,
+    ) {
+        self.forget_profile(provider_profile_id);
+    }
+
+    fn on_provider_profile_deleted(&self, provider_profile_id: &ProviderProfileId) {
+        self.forget_profile(provider_profile_id);
     }
 }
 
@@ -2243,6 +2280,14 @@ impl AcpAgentProvider {
             config_service: Some(config_service),
             command_catalogs: CommandCatalogCache::default(),
         }
+    }
+
+    /// Shares `command_catalogs` with this provider, so the cache that a
+    /// [`ProviderConfigService`] notifies about Profile changes is the one
+    /// discovery reads.
+    pub fn with_command_catalogs(mut self, command_catalogs: CommandCatalogCache) -> Self {
+        self.command_catalogs = command_catalogs;
+        self
     }
 
     /// What every conforming ACP Agent can be assumed to do.
@@ -2752,7 +2797,7 @@ impl AgentProvider for AcpAgentProvider {
                     .collect(),
                 diagnostics: vec![ProviderBindingMetadata {
                     key: "catalogSource".to_string(),
-                    value: "acp-session-runtime".to_string(),
+                    value: LIVE_SESSION_COMMAND_CATALOG_SOURCE.to_string(),
                 }],
             });
         }
@@ -2764,11 +2809,19 @@ impl AgentProvider for AcpAgentProvider {
             return Ok(AgentCommandDiscoverResponse {
                 entries: commands
                     .iter()
-                    .map(|command| acp_runtime_command_entry(command, ProviderKind::Acp))
+                    .map(|command| {
+                        let mut entry = acp_runtime_command_entry(command, ProviderKind::Acp);
+                        for metadata in &mut entry.metadata {
+                            if metadata.key == "catalogSource" {
+                                metadata.value = CACHED_SESSION_COMMAND_CATALOG_SOURCE.to_string();
+                            }
+                        }
+                        entry
+                    })
                     .collect(),
                 diagnostics: vec![ProviderBindingMetadata {
                     key: "catalogSource".to_string(),
-                    value: "acp-session-runtime-cached".to_string(),
+                    value: CACHED_SESSION_COMMAND_CATALOG_SOURCE.to_string(),
                 }],
             });
         }
@@ -2829,6 +2882,15 @@ impl AgentProvider for AcpAgentProvider {
                 .collect(),
             diagnostics: Vec::new(),
         })
+    }
+
+    async fn remember_live_command_catalog(&self, request: &AgentCommandDiscoverRequest) {
+        // Reads what the attachment was told; never starts a session.
+        if let Some(session_id) = request.session_id.as_ref()
+            && let Ok(Some(commands)) = self.client.list_session_commands(session_id).await
+        {
+            self.command_catalogs.remember(request, &commands);
+        }
     }
 
     async fn execute_command(
@@ -3139,7 +3201,7 @@ fn acp_runtime_command_entry(
         destructive: false,
         metadata: vec![ProviderBindingMetadata {
             key: "catalogSource".to_string(),
-            value: "acp-session-runtime".to_string(),
+            value: LIVE_SESSION_COMMAND_CATALOG_SOURCE.to_string(),
         }],
     }
 }
@@ -3944,7 +4006,7 @@ mod tests {
     struct FixtureAcpClient {
         session: AcpSession,
         turn: Mutex<Option<VibexResult<AcpTurn>>>,
-        commands: Option<Vec<AcpRuntimeCommand>>,
+        commands: std::sync::Mutex<Option<Vec<AcpRuntimeCommand>>>,
         /// Cleared to model a session that has not (re)announced its catalog.
         commands_live: std::sync::atomic::AtomicBool,
     }
@@ -3954,13 +4016,13 @@ mod tests {
             Self {
                 session,
                 turn: Mutex::new(Some(turn)),
-                commands: None,
+                commands: std::sync::Mutex::new(None),
                 commands_live: std::sync::atomic::AtomicBool::new(true),
             }
         }
 
         fn with_commands(mut self, commands: Vec<AcpRuntimeCommand>) -> Self {
-            self.commands = Some(commands);
+            self.commands = std::sync::Mutex::new(Some(commands));
             self
         }
     }
@@ -3993,7 +4055,7 @@ mod tests {
             if !self.commands_live.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(None);
             }
-            Ok(self.commands.clone())
+            Ok(self.commands.lock().unwrap().clone())
         }
     }
 
@@ -4072,6 +4134,149 @@ mod tests {
                 .iter()
                 .any(|entry| entry.command_name.as_deref() == Some("release-notes"))
         );
+    }
+
+    fn release_notes_client() -> Arc<FixtureAcpClient> {
+        Arc::new(
+            FixtureAcpClient::new(
+                AcpSession::default(),
+                Ok(AcpTurn {
+                    stop_reason: None,
+                    events: Vec::new(),
+                    binding_update: None,
+                    completed: true,
+                }),
+            )
+            .with_commands(vec![AcpRuntimeCommand {
+                name: "release-notes".to_string(),
+                description: Some("A project command from .claude/commands".to_string()),
+            }]),
+        )
+    }
+
+    fn is_cached(response: &AgentCommandDiscoverResponse) -> bool {
+        response.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource"
+                && diagnostic.value == CACHED_SESSION_COMMAND_CATALOG_SOURCE
+        })
+    }
+
+    /// A session announces its commands during its first turn. The manager
+    /// hands the provider that catalog after every turn, so the next new
+    /// session of the Agent and Workspace has it, even if nobody opened the
+    /// command menu in the first one. Cached entries say they are cached.
+    #[tokio::test]
+    async fn a_catalog_announced_during_a_turn_is_remembered_and_tagged_cached() {
+        let client = release_notes_client();
+        let provider = AcpAgentProvider::new(client.clone());
+        let workspace = vibex_core::WorkspaceId::new();
+
+        provider
+            .remember_live_command_catalog(&claude_discover_request(Some(workspace.clone())))
+            .await;
+
+        client
+            .commands_live
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let cached = provider
+            .discover_commands(claude_discover_request(Some(workspace)))
+            .await
+            .unwrap();
+        assert!(is_cached(&cached));
+        assert_eq!(cached.entries.len(), 1);
+        assert!(cached.entries[0].metadata.iter().any(|metadata| {
+            metadata.key == "catalogSource"
+                && metadata.value == CACHED_SESSION_COMMAND_CATALOG_SOURCE
+        }));
+        assert!(!cached.entries[0].metadata.iter().any(|metadata| {
+            metadata.key == "catalogSource" && metadata.value == LIVE_SESSION_COMMAND_CATALOG_SOURCE
+        }));
+    }
+
+    /// A live session that now announces no commands replaces the older list:
+    /// the next session must not be offered commands the Agent dropped.
+    #[tokio::test]
+    async fn an_empty_live_catalog_drops_the_cached_one() {
+        let client = release_notes_client();
+        let provider = AcpAgentProvider::new(client.clone());
+        let workspace = vibex_core::WorkspaceId::new();
+        provider
+            .remember_live_command_catalog(&claude_discover_request(Some(workspace.clone())))
+            .await;
+
+        *client.commands.lock().unwrap() = Some(Vec::new());
+        provider
+            .remember_live_command_catalog(&claude_discover_request(Some(workspace.clone())))
+            .await;
+
+        client
+            .commands_live
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let after = provider
+            .discover_commands(claude_discover_request(Some(workspace)))
+            .await
+            .unwrap();
+        assert!(!is_cached(&after));
+    }
+
+    /// Without a Workspace there is nothing to key project commands by, so
+    /// nothing is cached or served from the cache.
+    #[tokio::test]
+    async fn a_request_without_a_workspace_neither_fills_nor_reads_the_cache() {
+        let client = release_notes_client();
+        let provider = AcpAgentProvider::new(client.clone());
+        provider
+            .discover_commands(claude_discover_request(None))
+            .await
+            .unwrap();
+        provider
+            .remember_live_command_catalog(&claude_discover_request(None))
+            .await;
+
+        client
+            .commands_live
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let after = provider
+            .discover_commands(claude_discover_request(None))
+            .await
+            .unwrap();
+        assert!(!is_cached(&after));
+        assert!(
+            !after
+                .entries
+                .iter()
+                .any(|entry| entry.command_name.as_deref() == Some("release-notes"))
+        );
+    }
+
+    /// Saving or deleting a Provider Profile drops the catalogs remembered
+    /// for it: the Profile may launch another adapter now. Other Profiles keep
+    /// theirs.
+    #[tokio::test]
+    async fn a_profile_change_drops_the_catalogs_cached_for_that_profile() {
+        let client = release_notes_client();
+        let catalogs = CommandCatalogCache::default();
+        let provider =
+            AcpAgentProvider::new(client.clone()).with_command_catalogs(catalogs.clone());
+        let workspace = vibex_core::WorkspaceId::new();
+        let edited = vibex_core::ProviderProfileId::parse("provider_acp_edited").unwrap();
+        let untouched = vibex_core::ProviderProfileId::parse("provider_acp_untouched").unwrap();
+        let request = |profile: &vibex_core::ProviderProfileId| AgentCommandDiscoverRequest {
+            provider_profile_id: Some(profile.clone()),
+            ..claude_discover_request(Some(workspace.clone()))
+        };
+        for profile in [&edited, &untouched] {
+            provider
+                .remember_live_command_catalog(&request(profile))
+                .await;
+        }
+
+        catalogs.on_provider_profile_saved(&edited, 1);
+        assert!(catalogs.recall(&request(&edited)).is_none());
+        assert!(catalogs.recall(&request(&untouched)).is_some());
+
+        catalogs.on_provider_profile_deleted(&untouched);
+        assert!(catalogs.recall(&request(&untouched)).is_none());
     }
 
     /// The static floor describes the ACP protocol, not the emptiest set.

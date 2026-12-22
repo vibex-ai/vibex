@@ -718,6 +718,15 @@ pub trait AgentProvider: Send + Sync {
         })
     }
 
+    /// Lets a provider that keeps command catalogs pick up the one the
+    /// session in `request` has announced by now.
+    ///
+    /// Called after every turn, because an Agent announces its commands once
+    /// the session is live, which is usually during its first turn. It must be
+    /// cheap and must never start or wake a session. Providers without a cache
+    /// ignore it.
+    async fn remember_live_command_catalog(&self, _request: &AgentCommandDiscoverRequest) {}
+
     async fn execute_command(
         &self,
         _handle: ProviderSessionHandle,

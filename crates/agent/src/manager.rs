@@ -5956,6 +5956,21 @@ impl AgentManager {
         // ends reaches the session through this sink.
         self.ensure_session_event_pump(&pump_provider, &pump_binding)
             .await;
+        // The Agent announces its commands once the session is live, usually
+        // during this first turn. Remembering them now gives the next new
+        // session of this Agent and Workspace a catalog, even if nobody opened
+        // the command menu here.
+        pump_provider
+            .remember_live_command_catalog(&AgentCommandDiscoverRequest {
+                agent_id: Some(required_runtime.agent_id.clone()),
+                provider_profile_id: required_runtime.provider_profile_id().cloned(),
+                session_id: Some(session.id.clone()),
+                workspace_id: Some(session.workspace_id.clone()),
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            })
+            .await;
         let (turn_result, mut needs_input, execution_attribution) = match attempt {
             ProviderTurnAttemptOutcome::Success(success) => {
                 for item in success.appended {
@@ -11478,6 +11493,8 @@ mod tests {
         sent_turns: Mutex<Vec<String>>,
         /// `catalogSource` discovery reports; `None` reports none.
         catalog_source: Mutex<Option<&'static str>>,
+        /// Every request the manager asked to remember a live catalog for.
+        remembered_catalogs: Mutex<Vec<AgentCommandDiscoverRequest>>,
     }
 
     /// A provider whose turn stays in flight until the test releases it, so a
@@ -11832,6 +11849,13 @@ mod tests {
             })
         }
 
+        async fn remember_live_command_catalog(&self, request: &AgentCommandDiscoverRequest) {
+            self.remembered_catalogs
+                .lock()
+                .unwrap()
+                .push(request.clone());
+        }
+
         async fn execute_command(
             &self,
             _handle: ProviderSessionHandle,
@@ -12022,6 +12046,7 @@ mod tests {
             executed_turns: Mutex::new(Vec::new()),
             sent_turns: Mutex::new(Vec::new()),
             catalog_source: Mutex::new(None),
+            remembered_catalogs: Mutex::new(Vec::new()),
         });
         manager
             .register_runtime(
@@ -12196,6 +12221,7 @@ mod tests {
             executed_turns: Mutex::new(Vec::new()),
             sent_turns: Mutex::new(Vec::new()),
             catalog_source: Mutex::new(None),
+            remembered_catalogs: Mutex::new(Vec::new()),
         });
         manager
             .register_runtime(
@@ -12377,6 +12403,40 @@ mod tests {
         let sent = provider.sent_turns.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].ends_with("/review the latest change"));
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// Every turn hands the provider the session's Agent, Profile and
+    /// Workspace, so a catalog the Agent announced during the turn is
+    /// remembered for the next new session, even when nobody opened the
+    /// command menu.
+    #[tokio::test]
+    async fn every_turn_offers_the_provider_the_sessions_live_catalog() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("turn-remembers-command-catalog");
+
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "hello"))
+            .await
+            .unwrap();
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "/review"))
+            .await
+            .unwrap();
+
+        let remembered = provider.remembered_catalogs.lock().unwrap().clone();
+        assert_eq!(remembered.len(), 2);
+        for request in remembered {
+            assert_eq!(request.session_id.as_ref(), Some(&session.id));
+            assert_eq!(request.workspace_id.as_ref(), Some(&session.workspace_id));
+            assert_eq!(request.agent_id.as_ref(), Some(&selection.agent_id));
+            assert_eq!(
+                request.provider_profile_id.as_ref(),
+                selection.provider_profile_id()
+            );
+        }
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
