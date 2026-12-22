@@ -7806,7 +7806,22 @@ impl AcpSessionAttachment {
     ///
     /// A `/loop` wakeup is no task, so the task lifecycle never names it; the
     /// tool call is the only sign. The call's `delaySeconds` says when it fires.
+    /// A call that fails (including one the user denied) or is cancelled
+    /// schedules nothing, so its hold is released.
     fn observe_claude_scheduled_wakeup(&self, update: &Value, tool_call_id: &str) {
+        if self.process().agent_id.as_str() != CLAUDE_AGENT_ID {
+            return;
+        }
+        if matches!(
+            update.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled" | "canceled")
+        ) {
+            // A later update may not restate the tool name; the id is enough.
+            if let Ok(mut state) = self.state.lock() {
+                state.claude_sdk_holds.release_wakeup(tool_call_id);
+            }
+            return;
+        }
         let is_wakeup = update
             .pointer("/_meta/claudeCode/toolName")
             .and_then(Value::as_str)
@@ -7817,16 +7832,14 @@ impl AcpSessionAttachment {
         }
         let Some(delay) = update
             .pointer("/rawInput/delaySeconds")
-            .and_then(|value| value.as_u64().or_else(|| value.as_f64().map(|v| v as u64)))
+            .and_then(claude_wakeup_delay)
         else {
             return;
         };
         if let Ok(mut state) = self.state.lock() {
-            state.claude_sdk_holds.hold_wakeup(
-                tool_call_id,
-                Duration::from_secs(delay),
-                Instant::now(),
-            );
+            state
+                .claude_sdk_holds
+                .hold_wakeup(tool_call_id, delay, Instant::now());
         }
     }
 
@@ -27937,6 +27950,18 @@ fn decode_prompt_response_usage(response: &Value) -> AcpUsageDecode {
     }
 }
 
+/// A `ScheduleWakeup` call's `delaySeconds`: a whole or fractional number of
+/// seconds that is finite and not negative, rounded up. Anything else is no
+/// delay at all rather than one that fires at once.
+fn claude_wakeup_delay(value: &Value) -> Option<Duration> {
+    if let Some(seconds) = value.as_u64() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let seconds = value.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+    // Too large for a `Duration` is still a wakeup; the hold caps it.
+    Some(Duration::try_from_secs_f64(seconds.ceil()).unwrap_or(Duration::MAX))
+}
+
 /// Most `_meta.quota.model_usage` rows read from one prompt response.
 const QUOTA_MODEL_USAGE_ROW_LIMIT: usize = 32;
 
@@ -29587,6 +29612,16 @@ mod tests {
             payload.has_background_command_hold(),
             "the scheduled wakeup still holds"
         );
+        // A wakeup call that fails (or is denied) schedules nothing; the
+        // update that says so need not restate the tool name.
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "wake-1",
+                "status": "failed"
+            }
+        }));
+        assert!(!payload.has_background_command_hold());
 
         // A foreground subagent is the turn's own work: it neither holds the
         // process nor counts as background work, even while it reports
@@ -32186,6 +32221,22 @@ mod tests {
         .expect("a sum at the bound is kept");
         assert_eq!(at_bound.total_tokens, Some(MAX_AGENT_USAGE_TOKEN_VALUE));
         assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn claude_wakeup_delay_rejects_negative_and_non_numeric_values() {
+        assert_eq!(
+            claude_wakeup_delay(&json!(1_200)),
+            Some(Duration::from_secs(1_200))
+        );
+        assert_eq!(
+            claude_wakeup_delay(&json!(0.4)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(claude_wakeup_delay(&json!(1e300)), Some(Duration::MAX));
+        assert_eq!(claude_wakeup_delay(&json!(-5)), None);
+        assert_eq!(claude_wakeup_delay(&json!(-0.5)), None);
+        assert_eq!(claude_wakeup_delay(&json!("60")), None);
     }
 
     #[test]

@@ -341,6 +341,11 @@ impl ClaudeBackgroundWorkHolds {
         );
     }
 
+    /// Releases a scheduled wakeup whose call failed or was cancelled.
+    pub fn release_wakeup(&mut self, id: &str) -> bool {
+        self.work.remove(&format!("wakeup:{id}")).is_some()
+    }
+
     /// Whether any work still holds the process. Expired work is released here.
     pub fn holds(&mut self, now: Instant) -> bool {
         self.work.retain(|_, held| held.until > now);
