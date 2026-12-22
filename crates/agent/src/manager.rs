@@ -4386,12 +4386,22 @@ impl AgentManager {
     /// path, a typo, a smiley) stays ordinary chat. A steer joins a turn that is
     /// already running and is never a command.
     ///
+    /// A command turn carries nothing but what was typed, so a message that
+    /// brings more stays an ordinary prompt rather than lose it: caller
+    /// context (a side chat's parent conversation, the route notes and
+    /// digests of `@`-mentioned sessions) or mentions.
+    ///
     /// Bot sessions never take this path: every owner turn carries the Bot's
     /// persona, memory and seed context, which a command turn would drop, and
     /// the clients do not offer provider commands there either.
     async fn typed_provider_command(&self, request: &SendAgentMessageRequest) -> Option<String> {
         if request.provenance != vibex_core::MessageProvenance::HumanInput
             || request.delivery == UserMessageDelivery::Steer
+            || !request.mentions.is_empty()
+            || request
+                .prompt_context
+                .as_deref()
+                .is_some_and(|context| !context.trim().is_empty())
         {
             return None;
         }
@@ -4454,12 +4464,14 @@ impl AgentManager {
             required_runtime: Some(request.desired_runtime),
             text: request.text,
             attachments: request.attachments,
-            // Mentions are recorded on the user item; they never open the text.
+            // Empty: a message with mentions stays an ordinary prompt.
             mentions: request.mentions,
             reasoning_effort: request.reasoning_effort,
             correlation_id: request.correlation_id,
             delivery: request.delivery,
-            // Authority context would open the prompt and hide the command.
+            // Empty too: a message with caller context stays an ordinary
+            // prompt, because context here would open the prompt and hide
+            // the command.
             prompt_context: None,
             provenance: request.provenance,
             provider_command: true,
@@ -12169,7 +12181,7 @@ mod tests {
             reasoning_effort: None,
             correlation_id: None,
             delivery: UserMessageDelivery::Prompt,
-            prompt_context: Some("caller context".to_string()),
+            prompt_context: None,
             provenance: vibex_core::MessageProvenance::HumanInput,
         }
     }
@@ -12253,7 +12265,6 @@ mod tests {
                 provider_text.starts_with(VIBEX_USE_REACTION_PROMPT),
                 "an ordinary human prompt keeps its instructions: {provider_text:?}"
             );
-            assert!(provider_text.contains("caller context"));
         }
 
         cleanup_db(&db_path);
@@ -12303,10 +12314,11 @@ mod tests {
         assert!(vibex_db::BotSessionRepository::is_bot_session(&conn, &session.id).unwrap());
         drop(conn);
 
-        let mut message = typed_message(&session, &selection, "/review the latest change");
-        message.prompt_context = None;
         manager
-            .dispatch_message_direct(None, message)
+            .dispatch_message_direct(
+                None,
+                typed_message(&session, &selection, "/review the latest change"),
+            )
             .await
             .unwrap();
 
@@ -12314,6 +12326,55 @@ mod tests {
         let sent = provider.sent_turns.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].ends_with("/review the latest change"));
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A command turn carries only what was typed. A message that brings
+    /// caller context (a side chat's parent, the route note and digests of an
+    /// `@`-mentioned session) or mentions stays an ordinary prompt, so none of
+    /// that is lost.
+    #[tokio::test]
+    async fn a_typed_slash_command_with_context_or_mentions_stays_an_ordinary_prompt() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-command-with-context");
+
+        let mut with_context = typed_message(&session, &selection, "/review the side chat");
+        with_context.prompt_context = Some("side chat parent context".to_string());
+        manager
+            .dispatch_message_direct(None, with_context)
+            .await
+            .unwrap();
+
+        let mut with_mention = typed_message(&session, &selection, "/review @other session");
+        with_mention.mentions = vec![vibex_core::VibexUseMention::session(
+            &VibexSessionId::new(),
+            Some("other session"),
+        )];
+        manager
+            .dispatch_message_direct(None, with_mention)
+            .await
+            .unwrap();
+
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        let sent = provider.sent_turns.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].contains("side chat parent context"));
+        assert!(sent[0].ends_with("/review the side chat"));
+        assert!(sent[1].ends_with("/review @other session"));
+
+        // Blank context adds nothing, so the command still runs.
+        let mut blank_context = typed_message(&session, &selection, "/review");
+        blank_context.prompt_context = Some("  ".to_string());
+        manager
+            .dispatch_message_direct(None, blank_context)
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().as_slice(),
+            &["/review"]
+        );
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
