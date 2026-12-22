@@ -1323,7 +1323,6 @@ impl ManagementCenter {
         } else if let Some(progress) = live_progress {
             Some(progress)
         } else if let Some(tracker) = self.agent_install_trackers.get(&id) {
-            let now_ms = unix_timestamp_ms();
             let (stage, activity) = if tracker.post_install_probing.load(Ordering::Acquire) {
                 (
                     AgentManagedInstallStage::ProbingRuntime,
@@ -1342,18 +1341,18 @@ impl ManagementCenter {
                 downloaded_bytes: None,
                 total_bytes: None,
                 started_at_ms: tracker.started_at_ms,
-                updated_at_ms: now_ms,
+                updated_at_ms: tracker.started_at_ms,
             })
         } else {
-            let now_ms = unix_timestamp_ms();
+            let started_at_ms = state.updated_at_ms.unwrap_or_else(unix_timestamp_ms);
             Some(AgentManagedInstallProgress {
                 stage: AgentManagedInstallStage::ResolvingRelease,
                 activity: Some(AgentManagedInstallActivity::ResolvingRelease),
                 percent: None,
                 downloaded_bytes: None,
                 total_bytes: None,
-                started_at_ms: state.updated_at_ms.unwrap_or(now_ms),
-                updated_at_ms: now_ms,
+                started_at_ms,
+                updated_at_ms: started_at_ms,
             })
         };
 

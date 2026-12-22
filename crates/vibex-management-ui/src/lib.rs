@@ -1519,6 +1519,20 @@ mod tests {
         assert_eq!(d3.percent, None);
         assert_eq!(d3.primary_label, "Probing");
         assert_eq!(d3.secondary_label, "1m 05s");
+
+        // Native animation-graph geometry: determinate fill translates cleanly without
+        // distorting rounded caps, and indeterminate sweep loops seamlessly off-edge to off-edge.
+        assert_eq!(agents::determinate_fill_translate_x(0, 600.0), -600.0);
+        assert_eq!(agents::determinate_fill_translate_x(50, 600.0), -300.0);
+        assert_eq!(agents::determinate_fill_translate_x(100, 600.0), 0.0);
+
+        let seg_w = agents::indeterminate_bar_segment_width(600.0);
+        assert!((seg_w - 160.0).abs() < 0.01);
+        let spec = agents::indeterminate_bar_motion_spec(600.0);
+        assert_eq!(
+            spec.start_values().collect::<Vec<_>>(),
+            vec![(nsh_core::animation::MotionChannel::TranslateX, -seg_w)]
+        );
     }
 
     #[test]

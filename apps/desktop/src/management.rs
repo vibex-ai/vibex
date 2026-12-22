@@ -439,6 +439,7 @@ enum ManagementRefreshStage {
 struct AgentInstallTracker {
     started_at_ms: i64,
     post_install_probing: Arc<AtomicBool>,
+    last_notified_probing: bool,
 }
 
 pub struct ManagementCenter {
@@ -4199,11 +4200,13 @@ impl ManagementCenter {
             let _ = entity.update(cx, |this, cx| {
                 this.agent_install_refresh_task = None;
                 if let Ok(Ok(agents)) = outcome {
-                    this.snapshot.agents = agents
+                    let next_agents: Vec<_> = agents
                         .agents
                         .into_iter()
                         .filter(AgentSnapshotEntry::is_user_visible)
                         .collect();
+                    let mut changed = this.snapshot.agents != next_agents;
+                    this.snapshot.agents = next_agents;
                     for agent in &this.snapshot.agents {
                         if let Some(progress) = agent.managed_install.progress.as_ref()
                             && let Some(tracker) =
@@ -4212,7 +4215,16 @@ impl ManagementCenter {
                             tracker.started_at_ms = progress.started_at_ms;
                         }
                     }
-                    cx.notify();
+                    for tracker in this.agent_install_trackers.values_mut() {
+                        let probing_now = tracker.post_install_probing.load(Ordering::Acquire);
+                        if probing_now != tracker.last_notified_probing {
+                            tracker.last_notified_probing = probing_now;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 }
                 if this.selected_agent_installation_pending() {
                     this.schedule_agent_install_refresh(cx);
@@ -4637,6 +4649,7 @@ impl ManagementCenter {
                 AgentInstallTracker {
                     started_at_ms: unix_timestamp_ms(),
                     post_install_probing: post_install_probing.clone(),
+                    last_notified_probing: false,
                 },
             );
         }
@@ -4708,6 +4721,7 @@ impl ManagementCenter {
                 AgentInstallTracker {
                     started_at_ms: unix_timestamp_ms(),
                     post_install_probing: post_install_probing.clone(),
+                    last_notified_probing: false,
                 },
             );
         }
