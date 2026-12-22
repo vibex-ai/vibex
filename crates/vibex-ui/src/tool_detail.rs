@@ -434,42 +434,71 @@ pub fn file_operation(tool: &ToolCallPayload) -> Option<FileOperationPayload> {
 /// The change as the Agent reported it, once the activity's full detail is
 /// loaded: Claude Code's final patch, one diff per changed region with its
 /// context, rather than the replaced and replacing strings of the request.
+///
+/// The operation names the first file changed. A tool that changed more than
+/// one gets one section per file, each under a header naming its path, so no
+/// reported change is left out.
 fn reported_file_operation(tool: &ToolCallPayload) -> Option<FileOperationPayload> {
     let extension = tool.raw_extension.as_ref()?;
     let diffs = extension.full_diffs();
-    let first = diffs.first()?;
-    let path = first.path.clone();
+    let path = diffs.first()?.path.clone();
+    let mut paths: Vec<&str> = Vec::new();
+    for diff in diffs {
+        if !paths.contains(&diff.path.as_str()) {
+            paths.push(diff.path.as_str());
+        }
+    }
     let mut patch = String::new();
-    let mut operation = FileOperationKind::Edit;
-    for diff in diffs.iter().filter(|diff| diff.path == path) {
-        let region = FileOperationPayload {
-            operation: FileOperationKind::Edit,
-            path: path.clone(),
-            summary: String::new(),
-            old_text: diff.old_text.clone(),
-            new_text: Some(diff.new_text.clone()),
-            patch: None,
-            raw_extension: None,
-        };
-        if diff.old_text.is_none() && diffs.len() == 1 {
-            operation = FileOperationKind::Write;
-        }
-        let Some(region_patch) = region.canonical_patch() else {
-            continue;
-        };
-        if patch.is_empty() {
-            patch.push_str(&region_patch.text);
-        } else if let Some(hunks) = region_patch.text.find("@@") {
-            // One file header is enough; each region adds its hunks.
-            if !patch.ends_with('\n') {
-                patch.push('\n');
+    for (index, file) in paths.iter().enumerate() {
+        let mut section = String::new();
+        for diff in diffs.iter().filter(|diff| diff.path == *file) {
+            let region = FileOperationPayload {
+                operation: FileOperationKind::Edit,
+                path: diff.path.clone(),
+                summary: String::new(),
+                old_text: diff.old_text.clone(),
+                new_text: Some(diff.new_text.clone()),
+                patch: None,
+                raw_extension: None,
+            };
+            let Some(region_patch) = region.canonical_patch() else {
+                continue;
+            };
+            let text = if section.is_empty() {
+                region_patch.text.as_str()
+            } else if let Some(hunks) = region_patch.text.find("@@") {
+                // One file header is enough; each region adds its hunks.
+                &region_patch.text[hunks..]
+            } else {
+                continue;
+            };
+            if !section.is_empty() && !section.ends_with('\n') {
+                section.push('\n');
             }
-            patch.push_str(&region_patch.text[hunks..]);
+            section.push_str(text);
         }
+        if section.is_empty() {
+            continue;
+        }
+        if index > 0 {
+            // Every file after the first names itself in its header.
+            if let Some(hunks) = section.find("@@") {
+                section = format!("--- {file}\n+++ {file}\n{}", &section[hunks..]);
+            }
+        }
+        if !patch.is_empty() && !patch.ends_with('\n') {
+            patch.push('\n');
+        }
+        patch.push_str(&section);
     }
     if patch.is_empty() {
         return None;
     }
+    let operation = if diffs.len() == 1 && diffs[0].old_text.is_none() {
+        FileOperationKind::Write
+    } else {
+        FileOperationKind::Edit
+    };
     Some(FileOperationPayload {
         operation,
         path,
@@ -1001,6 +1030,46 @@ mod tests {
                 "{line}: {patch}"
             );
         }
+    }
+
+    #[test]
+    fn a_reported_patch_keeps_the_changes_to_every_file() {
+        let diffs = vec![
+            vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("a".into()), "A").0,
+            vibex_core::AgentEventFileDiff::new("/w/b.rs", Some("b".into()), "B").0,
+            vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("x\ny".into()), "x\nY").0,
+        ];
+        let extension = AgentEventRawExtension::new(
+            Vec::new(),
+            Some(r#"{"file_path":"/w/a.rs"}"#.to_string()),
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+        )
+        .with_full_detail(Some(vibex_core::AgentEventFullDetail::new(
+            None, None, None, diffs, false,
+        )));
+        let tool = ToolCallPayload {
+            tool_call_id: "edit-1".to_string(),
+            tool_name: "edit".to_string(),
+            status: vibex_core::ToolCallStatus::Completed,
+            summary: "Edit /w/a.rs".to_string(),
+            input_summary: None,
+            output_summary: None,
+            raw_extension: Some(extension),
+        };
+        let file = file_operation(&tool).expect("an edit");
+        assert_eq!(file.path, "/w/a.rs");
+        let patch = file.canonical_patch().unwrap().text;
+        for line in ["-a", "+A", "-y", "+Y", "--- /w/b.rs", "+++ /w/b.rs", "-b", "+B"] {
+            assert!(
+                patch.lines().any(|patch_line| patch_line == line),
+                "{line}: {patch}"
+            );
+        }
+        // The first file's regions come first, the other file after them.
+        assert!(patch.find("+Y").unwrap() < patch.find("--- /w/b.rs").unwrap());
     }
 
     fn row_for(payload: &TimelinePayload) -> TimelineRow {
