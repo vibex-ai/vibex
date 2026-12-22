@@ -73448,7 +73448,7 @@ impl VibexWorkbench {
         let Some((turn_index, turn)) = turns
             .iter()
             .enumerate()
-            .find(|(_, turn)| turn.id == target.turn_id || turn.rows().any(|row| row_matches(row)))
+            .find(|(_, turn)| turn.id == target.turn_id || turn.rows().any(&row_matches))
         else {
             return false;
         };
