@@ -307,6 +307,11 @@ pub(super) enum PendingScopedBotTarget {
     NewGroup,
 }
 
+/// Shared `(main_stage_bounds, main_window_bounds)` cell captured during GPUI
+/// layout of `render_bot_nsh_main` for SayGo avatar flight anchoring.
+pub(super) type BotStageGeometryCell =
+    Rc<std::cell::Cell<Option<(gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>)>>>;
+
 /// All Bot-layer state owned by [`VibexWorkbench`].
 #[derive(Default)]
 pub(super) struct BotShellState {
@@ -367,6 +372,18 @@ pub(super) struct BotShellState {
     pub room_unreachable_members: HashMap<String, Vec<vibex_core::QualifiedBotRef>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (synced from `BackendFacade`).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
+    /// Latest measured `(main_stage_bounds, main_window_bounds)` captured from
+    /// `render_bot_nsh_main` (excluding any open Bot Canvas Side Panel) so SayGo
+    /// takeoff & return animations anchor directly to the Bot chat avatar slot.
+    pub nsh_main_stage_geometry: BotStageGeometryCell,
+    /// Bot whose SayGo Companion Pill is currently flying back to its direct
+    /// chat header (keeps the chat avatar hidden until touchdown).
+    pub returning_live_bot_id: Option<BotId>,
+    /// Monotonic sequence counter incremented when a SayGo return flight lands
+    /// back in a Bot's direct chat header.
+    pub live_avatar_landed_seq: u64,
+    /// Latest one-shot `(seq, bot_id)` SayGo return landing forwarded to `vibex-bot-ui`.
+    pub live_avatar_landed: Option<(u64, BotId)>,
     /// Latest host capability probe shown in Bot Inspector -> This computer.
     pub live_platform_capabilities: Option<vibex_core::BotLivePlatformCapabilities>,
     /// True while a host capability probe is in flight (prevents duplicate startup probes).
@@ -1072,6 +1089,8 @@ impl BotShellState {
         self.pending_queue_steer_after_interrupt.clear();
         self.queue_steer_tasks.clear();
         self.home_session_tasks.clear();
+        self.returning_live_bot_id = None;
+        self.live_avatar_landed = None;
         self.home_sessions_refresh_task = None;
         self.btw_tasks.clear();
         self.topic_mutation_task = None;

@@ -283,6 +283,16 @@ pub struct BotLivePillSnapshot {
     /// Normalized pointer gaze vector (`-1.0..=1.0`, `-1.0..=1.0`) derived from
     /// `DeicticPointerContext` so the 3D Bot avatar tracks where the owner points.
     pub pointer_gaze: Option<(f32, f32)>,
+    /// True while the Companion Pill is animating a takeoff or return flight
+    /// between the Bot chat header and its floating screen position.
+    pub in_flight: bool,
+    /// Visual scale multiplier applied during takeoff/return flight (`1.0` at rest).
+    pub flight_scale: f32,
+    /// Visual opacity applied during takeoff fade-in and return touchdown (`1.0` at rest).
+    pub flight_opacity: f32,
+    /// Local vertical offset (logical px) applied during flight on platforms
+    /// whose floating window does not translate globally (`0.0` at rest).
+    pub flight_offset_y: f32,
 }
 
 impl Default for BotLivePillSnapshot {
@@ -303,6 +313,10 @@ impl Default for BotLivePillSnapshot {
             dragging: false,
             status_error: None,
             pointer_gaze: None,
+            in_flight: false,
+            flight_scale: 1.0,
+            flight_opacity: 1.0,
+            flight_offset_y: 0.0,
         }
     }
 }
@@ -783,10 +797,13 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .map(|ptr| pointer_to_gaze(ptr.point, (1920.0, 1080.0)))
                 });
 
-            let show_quick_bar = (snap.hovered || snap.expanded) && !snap.dragging;
-            let show_more_drawer = snap.expanded && !snap.dragging;
-            let is_tucked =
-                snap.docked_edge != BotLiveDockEdge::None && !show_quick_bar && !snap.dragging;
+            let show_quick_bar =
+                (snap.hovered || snap.expanded) && !snap.dragging && !snap.in_flight;
+            let show_more_drawer = snap.expanded && !snap.dragging && !snap.in_flight;
+            let is_tucked = snap.docked_edge != BotLiveDockEdge::None
+                && !show_quick_bar
+                && !snap.dragging
+                && !snap.in_flight;
 
             // -----------------------------------------------------------------
             // 0. Edge-Docked Collapsed Silhouettes (Left / Right / Top)
@@ -1011,11 +1028,21 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 root_col.px(px(14.0)).items_center()
             };
 
+            if snap.in_flight {
+                root_col = root_col
+                    .opacity(snap.flight_opacity)
+                    .scale(snap.flight_scale)
+                    .translate_y(px(snap.flight_offset_y))
+                    .pointer_events(PointerEvents::None);
+            }
+
             // -----------------------------------------------------------------
             // 1. Floating 68 px 3D Bot Mascot + Tucked Dynamic Status Nameplate
             //    (Matches Bot Chat's top floating Bot mascot silhouette)
             // -----------------------------------------------------------------
-            let mascot_scale = if snap.dragging {
+            let mascot_scale = if snap.in_flight {
+                1.0_f32
+            } else if snap.dragging {
                 1.06_f32
             } else if snap.hovered {
                 1.04_f32

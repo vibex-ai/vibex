@@ -696,6 +696,13 @@ pub struct BotSpaceSnapshot {
     pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
+    /// Bot whose top-center chat avatar stays hidden while its SayGo Companion
+    /// Pill is flying back into the Bot chat header (prevents duplicate avatars
+    /// mid-flight).
+    pub returning_live_bot_id: Option<BotId>,
+    /// Monotonic one-shot landing signal `(seq, bot_id)` emitted when a SayGo
+    /// Companion Pill completes its return flight to the Bot chat header.
+    pub live_avatar_landed: Option<(u64, BotId)>,
     /// Persisted per-Bot Live Co-Pilot preferences keyed by `BotId`.
     pub bot_live_configs: HashMap<BotId, vibex_core::BotLiveCoPilotConfig>,
     /// Latest conservative host capability probe for Live Co-Pilot readiness.
@@ -1021,6 +1028,8 @@ impl BotSpaceSnapshot {
             remote_peer_workspaces: self.remote_peer_workspaces.clone(),
             room_unreachable_members: self.room_unreachable_members.clone(),
             active_live_copilot: self.active_live_copilot.clone(),
+            returning_live_bot_id: self.returning_live_bot_id.clone(),
+            live_avatar_landed: self.live_avatar_landed.clone(),
             bot_live_configs: self.bot_live_configs.clone(),
             live_platform_capabilities: self.live_platform_capabilities.clone(),
             live_provider_profiles: self.live_provider_profiles.clone(),

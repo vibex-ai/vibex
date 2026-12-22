@@ -5335,6 +5335,49 @@ pub fn render_direct_chat_stage(
         })
     };
 
+    let live_detached_here_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            snapshot.with(|snap| {
+                snap.active_live_copilot
+                    .as_ref()
+                    .is_some_and(|live| live.bot_id == bot_id)
+                    || snap
+                        .returning_live_bot_id
+                        .as_ref()
+                        .is_some_and(|id| id == &bot_id)
+            })
+        })
+    };
+
+    // Acknowledge SayGo return landings with a subtle happy expression settle
+    // once the floating Companion Pill touches back down in this Bot's chat.
+    {
+        let bot_id = bot_id.clone();
+        let last_landed_seq = stored(snapshot.with_untracked(|snap| {
+            snap.live_avatar_landed
+                .as_ref()
+                .map(|(s, _)| *s)
+                .unwrap_or(0)
+        }));
+        effect(move || {
+            let landed = snapshot.with(|snap| snap.live_avatar_landed.clone());
+            if let Some((seq, landed_bot_id)) = landed {
+                let is_new_for_this_bot = last_landed_seq.with(|seen| {
+                    if seq > *seen {
+                        *seen = seq;
+                        landed_bot_id == bot_id
+                    } else {
+                        false
+                    }
+                });
+                if is_new_for_this_bot && !crate::effective_reduce_motion() {
+                    avatar_clock.trigger_happy();
+                }
+            }
+        });
+    }
+
     let floating_capsule = view()
         .absolute()
         .top(px(8.0))
@@ -5345,28 +5388,33 @@ pub fn render_direct_chat_stage(
         .justify_center()
         .pointer_events(PointerEvents::None)
         .opacity(move || {
-            if inspector_open.get() || is_initial_empty_memo.get() {
+            if inspector_open.get() || is_initial_empty_memo.get() || live_detached_here_memo.get()
+            {
                 0.0_f32
             } else {
                 1.0_f32
             }
         })
         .scale(move || {
-            if inspector_open.get() || is_initial_empty_memo.get() {
+            if live_detached_here_memo.get() {
+                0.92_f32
+            } else if inspector_open.get() || is_initial_empty_memo.get() {
                 0.88_f32
             } else {
                 1.0_f32
             }
         })
         .translate_y(move || {
-            if inspector_open.get() || is_initial_empty_memo.get() {
+            if live_detached_here_memo.get() {
+                px(-28.0)
+            } else if inspector_open.get() || is_initial_empty_memo.get() {
                 px(-10.0)
             } else {
                 px(0.0)
             }
         })
         .transition_all()
-        .duration(180.0)
+        .duration(160.0)
         .ease_out()
         .child(dynamic(move || {
             if is_initial_empty_memo.get() {
@@ -5382,13 +5430,19 @@ pub fn render_direct_chat_stage(
             let has_soul_drift = hdr.has_soul_drift;
             button()
                 .on_press(move || {
-                    if !inspector_open.get() && !is_initial_empty_memo.get() {
+                    if !inspector_open.get()
+                        && !is_initial_empty_memo.get()
+                        && !live_detached_here_memo.get()
+                    {
                         avatar_clock.trigger_happy();
                         inspector_open.set(true);
                     }
                 })
                 .pointer_events(move || {
-                    if inspector_open.get() || is_initial_empty_memo.get() {
+                    if inspector_open.get()
+                        || is_initial_empty_memo.get()
+                        || live_detached_here_memo.get()
+                    {
                         PointerEvents::None
                     } else {
                         PointerEvents::Auto
@@ -5919,6 +5973,58 @@ pub fn render_direct_chat_stage(
                             .text_color(history_fg),
                     );
                     row = row.child(history_btn);
+                }
+
+                // While the top-center Bot avatar is detached into the SayGo
+                // Companion Pill, keep a compact Inspector toggle accessible in
+                // the top-right bar so Bot details & controls remain 1 click away.
+                if hdr.live_active_here {
+                    let is_open = inspector_open.get();
+                    let insp_bg = if is_open {
+                        pal.soft_tint
+                    } else {
+                        with_alpha(theme.surface_elevated, 0.94)
+                    };
+                    let insp_border = if is_open {
+                        with_alpha(pal.accent, 0.34)
+                    } else {
+                        theme.border_subtle
+                    };
+                    let insp_fg = if is_open {
+                        pal.accent
+                    } else {
+                        theme.fg_secondary
+                    };
+                    row = row.child(
+                        button()
+                            .pointer_events(PointerEvents::Auto)
+                            .on_press(move || {
+                                history_menu_open.set(false);
+                                quick_menu_open.set(false);
+                                runtime_menu_open.set(false);
+                                inspector_open.set(!inspector_open.get());
+                            })
+                            .size(px(28.0))
+                            .rounded_full()
+                            .bg(insp_bg)
+                            .border_1()
+                            .border_color(insp_border)
+                            .shadow_sm()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(130.0)
+                            .hover(move |s| {
+                                s.bg(if is_open {
+                                    pal.soft_tint
+                                } else {
+                                    theme.surface_hover
+                                })
+                            })
+                            .active(|s| s.scale(0.95))
+                            .child(svg(icons::panel_right()).size(px(13.0)).text_color(insp_fg)),
+                    );
                 }
 
                 row.into_element()
@@ -7525,17 +7631,48 @@ pub fn render_direct_chat_stage(
                         .child(
                             button()
                                 .on_press(move || {
+                                    if live_detached_here_memo.get() {
+                                        return;
+                                    }
                                     let next = !inspector_open.get();
                                     if next {
                                         avatar_clock.trigger_happy();
                                     }
                                     inspector_open.set(next);
                                 })
+                                .pointer_events(move || {
+                                    if live_detached_here_memo.get() {
+                                        PointerEvents::None
+                                    } else {
+                                        PointerEvents::Auto
+                                    }
+                                })
+                                .opacity(move || {
+                                    if live_detached_here_memo.get() {
+                                        0.0_f32
+                                    } else {
+                                        1.0_f32
+                                    }
+                                })
+                                .scale(move || {
+                                    if live_detached_here_memo.get() {
+                                        0.88_f32
+                                    } else {
+                                        1.0_f32
+                                    }
+                                })
+                                .translate_y(move || {
+                                    if live_detached_here_memo.get() {
+                                        px(-28.0)
+                                    } else {
+                                        px(0.0)
+                                    }
+                                })
                                 .p(px(4.0))
                                 .rounded_full()
                                 .cursor_pointer()
                                 .transition_all()
-                                .duration(150.0)
+                                .duration(160.0)
                                 .ease_out()
                                 .hover(|s| s.scale(1.06))
                                 .active(|s| s.scale(0.96))
@@ -17817,6 +17954,275 @@ mod tests {
         // in the top floating capsule; once messages exist, the top capsule renders it once.
         assert_eq!(count_bot_name_nodes(Root::new::<EmptyStage>(|| ())), 1);
         assert_eq!(count_bot_name_nodes(Root::new::<ActiveStage>(|| ())), 1);
+    }
+
+    #[test]
+    fn direct_chat_detaches_top_floating_capsule_during_saygo_and_return_flight() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLiveCapabilitySupport, BotLiveCaptureScope,
+            BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveCoPilotSnapshot, BotLiveExpressionHint,
+            BotLivePlatformCapabilities, BotLiveSessionId, BotLookAroundConfig, BotMemoryConfig,
+            BotRecord, BotReplyStyle, BotStatusSnapshot, ComputerPlatform, SessionToolSettings,
+            WorkspaceId,
+        };
+
+        fn sample_live_snapshot(bot_id: BotId, bot_name: &str) -> BotLiveCoPilotSnapshot {
+            BotLiveCoPilotSnapshot {
+                seq: 1,
+                session_id: BotLiveSessionId::new(),
+                bot_id,
+                bot_name: bot_name.into(),
+                mode: BotLiveCoPilotMode::CoOp,
+                capture_scope: BotLiveCaptureScope::ActiveWindow,
+                phase: BotLiveCoPilotPhase::Listening,
+                expression_hint: BotLiveExpressionHint::Listening,
+                speaking: false,
+                muted: false,
+                speak_replies: false,
+                scene_generation: 1,
+                latest_pointer: None,
+                pending_confirm: None,
+                overlay_shapes: Vec::new(),
+                demo_recording: None,
+                linked_worker_sessions: Vec::new(),
+                capabilities: BotLivePlatformCapabilities {
+                    display_server: ComputerPlatform::LinuxWayland,
+                    audio_capture: BotLiveCapabilitySupport::Full,
+                    audio_playback: BotLiveCapabilitySupport::Full,
+                    cua_driver_version: None,
+                    cua_driver_meets_floor: true,
+                    cua_persistent_transport: true,
+                    cua_agent_cursor: false,
+                    cua_diff_observation: true,
+                    physical_input_monitor: BotLiveCapabilitySupport::Degraded,
+                    click_through_overlay: BotLiveCapabilitySupport::Full,
+                    capture_hud_exclusion: BotLiveCapabilitySupport::Degraded,
+                    virtual_desktop_fallback: BotLiveCapabilitySupport::Full,
+                    notes: Vec::new(),
+                },
+                started_at_ms: 1_000,
+                last_activity_at_ms: 1_000,
+            }
+        }
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum SayGoCase {
+            Inactive,
+            ActiveHere,
+            ReturningHere,
+            ActiveOtherBot,
+        }
+
+        fn build_stage(case: SayGoCase) -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-saygo".into(),
+                name: "SayGoCapsuleBot".into(),
+                description: "Helper".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let mut snap = BotSpaceSnapshot::default();
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            snap.direct_timeline.push(make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "hello".into(),
+                    ..Default::default()
+                }),
+            ));
+            match case {
+                SayGoCase::Inactive => {}
+                SayGoCase::ActiveHere => {
+                    snap.active_live_copilot =
+                        Some(sample_live_snapshot(bot_id.clone(), "SayGoCapsuleBot"));
+                }
+                SayGoCase::ReturningHere => {
+                    snap.returning_live_bot_id = Some(bot_id.clone());
+                }
+                SayGoCase::ActiveOtherBot => {
+                    snap.active_live_copilot = Some(sample_live_snapshot(BotId::new(), "OtherBot"));
+                }
+            }
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[component]
+        fn InactiveStage() -> impl IntoElement {
+            build_stage(SayGoCase::Inactive)
+        }
+        #[component]
+        fn ActiveHereStage() -> impl IntoElement {
+            build_stage(SayGoCase::ActiveHere)
+        }
+        #[component]
+        fn ReturningHereStage() -> impl IntoElement {
+            build_stage(SayGoCase::ReturningHere)
+        }
+        #[component]
+        fn ActiveOtherStage() -> impl IntoElement {
+            build_stage(SayGoCase::ActiveOtherBot)
+        }
+
+        let inspect_capsule_opacity = |root: Root| -> f32 {
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(960.0),
+                    height: Points(680.0),
+                },
+            );
+            core.mount_root(&root);
+            let batch = core.commit().expect("commit stage");
+            let mut parent_by_id = std::collections::HashMap::new();
+            let mut opacity_by_id = std::collections::HashMap::new();
+            let mut name_node = None;
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parent_by_id.insert(child, parent);
+                    }
+                    MountItem::ViewStyle { id, style } => {
+                        opacity_by_id.insert(id, style.opacity);
+                    }
+                    MountItem::Text { id, text, .. } if text.text == "SayGoCapsuleBot" => {
+                        name_node = Some(id);
+                    }
+                    _ => {}
+                }
+            }
+            let mut cur = name_node.expect("capsule bot name mounted");
+            let mut min_opacity = 1.0_f32;
+            while let Some(&parent) = parent_by_id.get(&cur) {
+                if parent == cur {
+                    break;
+                }
+                if let Some(&opacity) = opacity_by_id.get(&parent) {
+                    min_opacity = min_opacity.min(opacity);
+                }
+                cur = parent;
+            }
+            min_opacity
+        };
+
+        assert_eq!(
+            inspect_capsule_opacity(Root::new::<InactiveStage>(|| ())),
+            1.0
+        );
+        assert_eq!(
+            inspect_capsule_opacity(Root::new::<ActiveHereStage>(|| ())),
+            0.0
+        );
+        assert_eq!(
+            inspect_capsule_opacity(Root::new::<ReturningHereStage>(|| ())),
+            0.0
+        );
+        assert_eq!(
+            inspect_capsule_opacity(Root::new::<ActiveOtherStage>(|| ())),
+            1.0
+        );
     }
 
     #[test]

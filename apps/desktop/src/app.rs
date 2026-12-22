@@ -15796,7 +15796,8 @@ pub struct VibexWorkbench {
     /// Whether the right rail is currently showing the embedded phone preview.
     phone_panel_active: bool,
     /// Frameless always-on-top Floating Bot Companion Pill window.
-    pub(super) bot_live_pill_window: Option<AnyWindowHandle>,
+    pub(super) bot_live_pill_window:
+        Option<gpui::WindowHandle<crate::bot_live_pill::BotLivePillSurface>>,
     /// In-flight async window creation for the Floating Bot Companion Pill.
     pub(super) bot_live_pill_open_task: Option<Task<()>>,
     /// Click-through desktop annotation & Target-Anchored Confirm Pill overlay window.
@@ -19842,6 +19843,7 @@ impl VibexWorkbench {
         }
         if self.bot_live_pill_window.map(|handle| handle.window_id()) == Some(window_id) {
             self.bot_live_pill_window = None;
+            self.bot_shell.returning_live_bot_id = None;
             cx.notify();
         }
         if self
@@ -32263,6 +32265,7 @@ impl VibexWorkbench {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.bot_shell.active_live_copilot = None;
+        self.bot_shell.returning_live_bot_id = None;
         if let Some(handle) = self.computer_panel_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
