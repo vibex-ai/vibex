@@ -10,12 +10,16 @@ use vibex_bot::build_smart_snooze_presets;
 use vibex_core::{
     BotHomeSessionSummary, BotItemId, BotManagedSessionOrigin, BotManagedSessionState,
     BotRemoteDelegationKind, BotRemoteDelegationStatus, BotStatusSnapshot, BotSuggestionStatus,
-    BotTodayDigest, BotWait, BotWaitId, BotWaitKind, ScheduledTaskStatus, VibexSessionId,
-    WorkspaceMode, unix_timestamp_ms,
+    BotTodayDigest, BotWait, BotWaitId, BotWaitKind, ScheduledTask, ScheduledTaskBotRoutineMode,
+    ScheduledTaskRun, ScheduledTaskRunStatus, ScheduledTaskStatus, ScheduledTaskTarget,
+    VibexSessionId, WorkspaceMode, unix_timestamp_ms,
 };
 
 use crate::{
-    bridge::{BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
+    bridge::{
+        BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+        PrefillComposerRequest,
+    },
     controls::{
         badge_pill, choice_pill, direct_topic_display_title, format_message_count,
         format_schedule_label, format_session_timestamp, gradient_button,
@@ -49,8 +53,6 @@ pub(crate) fn render_bot_activity_tab(
     let active_session_id = snap.active_session_id_for(&bot.id);
     let home_sessions = snap.topics_for_bot(&bot.id);
 
-    let waits_expanded = sig.waits_expanded.get();
-
     let items_section = super::items::render_bot_items_section(
         snap,
         status,
@@ -66,24 +68,6 @@ pub(crate) fn render_bot_activity_tab(
 
     let active_work_section =
         render_active_work_section(snap, status, pal, theme, bridge.clone(), sig);
-
-    let waits_section = render_bot_waits_card_with_limit(
-        status,
-        active_session_id.as_ref(),
-        home_sessions,
-        snap.direct_today_digest.as_ref(),
-        &code_family,
-        pal,
-        theme,
-        &bridge,
-        locale,
-        now_ms,
-        local_tz_offset_minutes,
-        if waits_expanded { None } else { Some(3) },
-        Some(Rc::new(move || {
-            sig.waits_expanded.set(!sig.waits_expanded.get())
-        })),
-    );
 
     let listed_suggestions: Vec<_> = snap
         .direct_suggestions
@@ -103,9 +87,23 @@ pub(crate) fn render_bot_activity_tab(
         sections.push(work_view.into_element());
     }
 
-    if let Some(waits_view) = waits_section {
-        sections.push(waits_view.into_element());
-    }
+    // Unified Automation & Watches section (Look Around + Routines + Pending Watches)
+    sections.push(
+        render_automation_and_watches_section(
+            snap,
+            status,
+            active_session_id.as_ref(),
+            home_sessions,
+            &code_family,
+            pal,
+            now_ms,
+            local_tz_offset_minutes,
+            theme,
+            bridge.clone(),
+            sig,
+        )
+        .into_element(),
+    );
 
     if !listed_suggestions.is_empty() {
         let mut sugg_sec = flat_section_box().child(flat_section_static_header(
@@ -185,8 +183,13 @@ pub(crate) fn render_bot_activity_tab(
         sections.push(sugg_sec.into_element());
     }
 
-    if sections.is_empty() && snap.direct_routines.is_empty() {
-        sections.push(
+    if sections.len() <= 1
+        && snap.direct_routines.is_empty()
+        && status.pending_waits.is_empty()
+        && !bot.look_around.enabled
+    {
+        sections.insert(
+            0,
             view()
                 .w_full()
                 .px(px(6.0))
@@ -203,10 +206,14 @@ pub(crate) fn render_bot_activity_tab(
                                 .text_color(theme.fg_muted),
                         )
                         .child(
-                            text(locale.tr("All clear", "当前暂无待处理事项", "目前暫無待處理事項"))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg),
+                            text(locale.tr(
+                                "All clear",
+                                "当前暂无待处理事项",
+                                "目前暫無待處理事項",
+                            ))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
                         ),
                 )
                 .child(
@@ -221,11 +228,6 @@ pub(crate) fn render_bot_activity_tab(
                 .into_element(),
         );
     }
-
-    // Routines & Look Around quick section
-    sections.push(
-        render_routines_quick_section(snap, status, theme, bridge.clone(), sig).into_element(),
-    );
 
     // Topics quick section (collapsible)
     sections.push(
@@ -717,47 +719,146 @@ fn render_active_work_section(
     Some(section)
 }
 
-/// Flat collapsible Routines & Look Around section in Activity tab.
-fn render_routines_quick_section(
+/// Display priority for unified `Automation & Watches` rows:
+/// Failed/Error > Running > Active / Due Soon > Paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AutomationRowPriority {
+    Failed = 0,
+    Running = 1,
+    DueSoon = 2,
+    Paused = 3,
+}
+
+/// Classifies a scheduled routine into its display priority bucket using its
+/// latest run status and active/paused state.
+pub(crate) fn classify_routine_priority(
+    task: &ScheduledTask,
+    latest_run: Option<&ScheduledTaskRun>,
+) -> AutomationRowPriority {
+    if let Some(run) = latest_run {
+        match run.status {
+            ScheduledTaskRunStatus::Failed => return AutomationRowPriority::Failed,
+            ScheduledTaskRunStatus::Running => return AutomationRowPriority::Running,
+            _ => {}
+        }
+    }
+    if task.status == ScheduledTaskStatus::Active {
+        AutomationRowPriority::DueSoon
+    } else {
+        AutomationRowPriority::Paused
+    }
+}
+
+/// Returns true when a `ScheduledTask` is the system-managed Look Around routine.
+pub(crate) fn is_look_around_task(task: &ScheduledTask) -> bool {
+    matches!(
+        task.target,
+        ScheduledTaskTarget::BotRoutine {
+            mode: ScheduledTaskBotRoutineMode::LookAround,
+            ..
+        }
+    )
+}
+
+/// Sorts routines by `Failed > Running > Due soonest > Paused`.
+pub(crate) fn sort_routines_for_display<'a>(
+    routines: &'a [ScheduledTask],
+    runs: &HashMap<vibex_core::ScheduledTaskId, ScheduledTaskRun>,
+) -> Vec<&'a ScheduledTask> {
+    let mut ordered: Vec<&'a ScheduledTask> = routines.iter().collect();
+    ordered.sort_by(|a, b| {
+        let pa = classify_routine_priority(a, runs.get(&a.id));
+        let pb = classify_routine_priority(b, runs.get(&b.id));
+        pa.cmp(&pb)
+            .then_with(|| {
+                a.next_run_at_ms
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.next_run_at_ms.unwrap_or(i64::MAX))
+            })
+            .then_with(|| {
+                a.title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+    ordered
+}
+
+/// Unified flat collapsible `Automation & Watches` section merging Look Around,
+/// scheduled Routines (with Run now & 2-step delete), and Pending Watches.
+/// Failing routines stay visible even when the section is collapsed.
+#[allow(clippy::too_many_arguments)]
+fn render_automation_and_watches_section(
     snap: &BotSpaceSnapshot,
     status: &BotStatusSnapshot,
+    active_session_id: Option<&VibexSessionId>,
+    home_sessions: &[BotHomeSessionSummary],
+    code_family: &SharedString,
+    pal: BotPalette,
+    now_ms: i64,
+    tz_offset_minutes: i32,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
+    let is_narrow = sig.is_narrow();
     let look_enabled = bot.look_around.enabled;
     let form_open = sig.routine_form_open.get();
-    let active_routine_count = snap
-        .direct_routines
+    let add_menu_open = sig.routine_add_menu_open.get();
+
+    let sorted_routines =
+        sort_routines_for_display(&snap.direct_routines, &snap.direct_routine_runs);
+    let has_look_around_task = sorted_routines.iter().any(|t| is_look_around_task(t));
+
+    let failed_routines: Vec<&ScheduledTask> = sorted_routines
+        .iter()
+        .copied()
+        .filter(|r| {
+            classify_routine_priority(r, snap.direct_routine_runs.get(&r.id))
+                == AutomationRowPriority::Failed
+        })
+        .collect();
+    let active_routine_count = sorted_routines
         .iter()
         .filter(|r| r.status == ScheduledTaskStatus::Active)
         .count();
-    let total_routines = snap.direct_routines.len();
-    let collapsed = sig.section_collapsed.get().contains("activity_routines");
-    let open = !collapsed || form_open;
+    let wait_count = status.pending_waits.len();
+    let active_total =
+        active_routine_count + wait_count + usize::from(look_enabled && !has_look_around_task);
 
-    let summary = if active_routine_count > 0 {
-        Some(active_routine_count.to_string())
-    } else if look_enabled {
-        Some(
-            locale
-                .tr("Look Around on", "巡检已开启", "巡檢已開啟")
-                .to_string(),
-        )
+    let collapsed = sig.section_collapsed.get().contains("activity_routines");
+    let open = !collapsed || form_open || add_menu_open;
+
+    let summary = if !failed_routines.is_empty() {
+        Some(locale.tr_fmt(
+            "{failed} failed · {active} active",
+            "{failed} 异常 · {active} 运行中",
+            "{failed} 異常 · {active} 啟用",
+            &[
+                ("failed", failed_routines.len().to_string()),
+                ("active", active_total.to_string()),
+            ],
+        ))
+    } else if active_total > 0 {
+        Some(active_total.to_string())
     } else {
         None
     };
 
     let mut section = flat_section_box().child(flat_section_header(
-        locale.tr("Routines", "例行任务", "例行任務"),
+        locale.tr("Automation & Watches", "自动化与监听", "自動化與監聽"),
         summary,
         open,
-        move || sig.toggle_section_collapsed("activity_routines"),
+        move || {
+            sig.routine_add_menu_open.set(false);
+            sig.toggle_section_collapsed("activity_routines");
+        },
         Some(
             icon_btn(
-                if form_open {
+                if form_open || add_menu_open {
                     icons::x_mark()
                 } else {
                     icons::plus()
@@ -768,10 +869,15 @@ fn render_routines_quick_section(
                 theme.surface_hover,
                 None,
                 move || {
-                    let next = !sig.routine_form_open.get_untracked();
-                    sig.routine_form_open.set(next);
-                    if next {
-                        sig.set_section_expanded("activity_routines");
+                    if sig.routine_form_open.get_untracked() {
+                        sig.routine_form_open.set(false);
+                        sig.routine_add_menu_open.set(false);
+                    } else {
+                        let next = !sig.routine_add_menu_open.get_untracked();
+                        sig.routine_add_menu_open.set(next);
+                        if next {
+                            sig.set_section_expanded("activity_routines");
+                        }
                     }
                 },
             )
@@ -780,63 +886,78 @@ fn render_routines_quick_section(
         theme,
     ));
 
+    // Even when collapsed, surface failed routines so broken automation never goes unnoticed.
     if !open {
+        for failed_task in failed_routines {
+            section = section.child(render_automation_routine_row(
+                failed_task,
+                snap.direct_routine_runs.get(&failed_task.id),
+                &bot.id,
+                now_ms,
+                tz_offset_minutes,
+                is_narrow,
+                pal,
+                locale,
+                theme,
+                bridge.clone(),
+                sig,
+            ));
+        }
         return section;
     }
 
-    // Compact Look Around row
-    let b_look = bridge.clone();
-    let bid_look = bot.id.clone();
-    section = section.child(
-        view()
-            .w_full()
-            .px(px(6.0))
-            .py(px(5.0))
-            .rounded(px(8.0))
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .hover(move |s| s.bg(theme.surface_hover))
-            .child(
-                button()
-                    .on_press(move || {
-                        sig.route.set(BotInspectorRoute::SettingsSubpage(
-                            BotSettingsPage::Automation,
-                        ));
-                    })
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.0))
-                    .cursor_pointer()
-                    .child(
-                        svg(icons::eye())
-                            .size(px(13.0))
-                            .flex_shrink_0()
-                            .text_color(theme.fg_muted),
-                    )
-                    .child(
-                        text(locale.tr("Look Around", "主动巡检", "主動巡檢"))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg)
-                            .truncate(),
-                    ),
+    // Dual-path `+` strip: Schedule in chat vs Quick add form
+    if add_menu_open && !form_open {
+        let b_chat = bridge.clone();
+        let bid_chat = bot.id.clone();
+        let starter_draft = locale
+            .tr(
+                "Help me set up a recurring task: ",
+                "帮我设置一个定时任务：",
+                "幫我設定一個定時任務：",
             )
-            .child(toggle_switch(
-                look_enabled,
-                theme.primary,
-                theme,
-                move || {
-                    b_look.send(BotSpaceCommand::SetLookAround {
-                        bot_id: bid_look.clone(),
-                        enabled: !look_enabled,
-                    })
-                },
-            )),
-    );
+            .to_string();
+        section = section.child(
+            view()
+                .w_full()
+                .p(px(6.0))
+                .rounded(px(9.0))
+                .bg(theme.surface_subtle)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(pill_button(
+                    locale.tr("Schedule in chat", "在对话中安排", "在對話中安排"),
+                    Some(icons::message_circle()),
+                    theme.surface_card,
+                    theme.surface_hover,
+                    theme.primary,
+                    Some(with_alpha(theme.primary, 0.25)),
+                    move || {
+                        sig.routine_add_menu_open.set(false);
+                        b_chat.prefill_composer(PrefillComposerRequest {
+                            bot_id: bid_chat.clone(),
+                            draft: starter_draft.clone(),
+                        });
+                    },
+                ))
+                .child(pill_button(
+                    locale.tr("Quick add form", "快速添加表单", "快速新增表單"),
+                    Some(icons::plus()),
+                    theme.surface_card,
+                    theme.surface_hover,
+                    theme.fg_secondary,
+                    Some(theme.border_subtle),
+                    move || {
+                        sig.routine_add_menu_open.set(false);
+                        sig.routine_form_open.set(true);
+                    },
+                )),
+        );
+    }
 
     if form_open {
         let cur_title = sig.routine_title.get();
@@ -923,113 +1044,677 @@ fn render_routines_quick_section(
         );
     }
 
-    if total_routines == 0 && !form_open {
-        section = section.child(
-            view().px(px(6.0)).py(px(3.0)).child(
-                text(locale.tr(
-                    "No scheduled routines yet — add one here or ask in chat.",
-                    "暂无定时任务，点右上角添加，或直接在对话里让 Bot 安排。",
-                    "尚無定時任務，點右上角新增，或直接在對話裡讓 Bot 安排。",
-                ))
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted),
-            ),
-        );
-    } else {
-        for r in &snap.direct_routines {
-            let is_active = r.status == ScheduledTaskStatus::Active;
-            let b_tog = bridge.clone();
-            let b_del = bridge.clone();
-            let bid_t = bot.id.clone();
-            let bid_d = bot.id.clone();
-            let tid_t = r.id.clone();
-            let tid_d = r.id.clone();
+    // 1. Failed & Running routines first (strictly highest priority)
+    for task in sorted_routines.iter().copied().filter(|t| {
+        matches!(
+            classify_routine_priority(t, snap.direct_routine_runs.get(&t.id)),
+            AutomationRowPriority::Failed | AutomationRowPriority::Running
+        )
+    }) {
+        section = section.child(render_automation_routine_row(
+            task,
+            snap.direct_routine_runs.get(&task.id),
+            &bot.id,
+            now_ms,
+            tz_offset_minutes,
+            is_narrow,
+            pal,
+            locale,
+            theme,
+            bridge.clone(),
+            sig,
+        ));
+    }
 
-            section = section.child(
-                view()
-                    .w_full()
-                    .px(px(6.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                svg(icons::clock())
-                                    .size(px(13.0))
-                                    .flex_shrink_0()
-                                    .text_color(if is_active {
-                                        theme.fg_muted
-                                    } else {
-                                        with_alpha(theme.fg_muted, 0.5)
-                                    }),
-                            )
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(1.5))
-                                    .child(
-                                        text(r.title.clone())
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if is_active {
-                                                theme.fg
-                                            } else {
-                                                theme.fg_muted
-                                            })
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        text(format_schedule_label(&r.schedule, locale))
-                                            .text_size(px(10.5))
-                                            .text_color(theme.fg_muted)
-                                            .truncate(),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(toggle_switch(is_active, theme.primary, theme, move || {
-                                b_tog.send(BotSpaceCommand::SetRoutinePaused {
-                                    bot_id: bid_t.clone(),
-                                    task_id: tid_t.clone(),
-                                    paused: is_active,
-                                })
-                            }))
-                            .child(icon_btn(
-                                icons::trash(),
-                                22.0,
-                                12.0,
-                                theme.fg_muted,
-                                with_alpha(theme.danger, 0.14),
-                                None,
-                                move || {
-                                    b_del.send(BotSpaceCommand::DeleteRoutine {
-                                        bot_id: bid_d.clone(),
-                                        task_id: tid_d.clone(),
-                                    })
-                                },
-                            )),
-                    ),
-            );
+    // 2. Pending Watches (PR watch / Check back / Quota resume)
+    if !status.pending_waits.is_empty() {
+        let item_numbers = build_item_number_index(status, snap.direct_today_digest.as_ref());
+        let wait_rows = build_wait_display_rows(
+            &status.pending_waits,
+            active_session_id,
+            bot.home_session_id.as_ref(),
+            home_sessions,
+            &bot.name,
+            &item_numbers,
+            now_ms,
+            tz_offset_minutes,
+            locale,
+        );
+        let waits_expanded = sig.waits_expanded.get();
+        let max_waits = if waits_expanded {
+            wait_rows.len()
+        } else {
+            3.min(wait_rows.len())
+        };
+        for row in wait_rows.iter().take(max_waits) {
+            section = section.child(render_compact_wait_row(
+                row,
+                &bot.id,
+                code_family,
+                pal,
+                is_narrow,
+                locale,
+                theme,
+                bridge.clone(),
+            ));
+        }
+        if wait_rows.len() > 3 {
+            let total_w = wait_rows.len();
+            let toggle_label = if waits_expanded {
+                locale.tr("Show less", "收起", "收合").to_string()
+            } else {
+                locale.tr_fmt(
+                    "Show all watches ({count})",
+                    "展开全部监听（{count}）",
+                    "展開全部監聽（{count}）",
+                    &[("count", total_w.to_string())],
+                )
+            };
+            section = section.child(expand_list_toggle_btn(toggle_label, theme, move || {
+                sig.waits_expanded.set(!sig.waits_expanded.get())
+            }));
         }
     }
 
+    // 3. Active (DueSoon) & Paused routines
+    for task in sorted_routines.iter().copied().filter(|t| {
+        matches!(
+            classify_routine_priority(t, snap.direct_routine_runs.get(&t.id)),
+            AutomationRowPriority::DueSoon | AutomationRowPriority::Paused
+        )
+    }) {
+        section = section.child(render_automation_routine_row(
+            task,
+            snap.direct_routine_runs.get(&task.id),
+            &bot.id,
+            now_ms,
+            tz_offset_minutes,
+            is_narrow,
+            pal,
+            locale,
+            theme,
+            bridge.clone(),
+            sig,
+        ));
+    }
+
+    // 4. Standalone Look Around toggle row if no LookAround ScheduledTask row exists yet
+    if !has_look_around_task {
+        let b_look = bridge;
+        let bid_look = bot.id.clone();
+        section = section.child(
+            view()
+                .w_full()
+                .h(px(30.0))
+                .px(px(6.0))
+                .rounded(px(7.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(
+                    button()
+                        .on_press(move || {
+                            sig.route.set(BotInspectorRoute::SettingsSubpage(
+                                BotSettingsPage::Automation,
+                            ));
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .cursor_pointer()
+                        .child(svg(icons::eye()).size(px(12.5)).flex_shrink_0().text_color(
+                            if look_enabled {
+                                pal.accent
+                            } else {
+                                theme.fg_muted
+                            },
+                        ))
+                        .child(
+                            text(locale.tr("Look Around", "主动巡检", "主動巡檢"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if look_enabled {
+                                    theme.fg
+                                } else {
+                                    theme.fg_muted
+                                })
+                                .truncate(),
+                        ),
+                )
+                .child(toggle_switch(
+                    look_enabled,
+                    theme.primary,
+                    theme,
+                    move || {
+                        b_look.send(BotSpaceCommand::SetLookAround {
+                            bot_id: bid_look.clone(),
+                            enabled: !look_enabled,
+                        })
+                    },
+                )),
+        );
+    }
+
     section
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_automation_routine_row(
+    task: &ScheduledTask,
+    latest_run: Option<&ScheduledTaskRun>,
+    bot_id: &vibex_core::BotId,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    is_narrow: bool,
+    pal: BotPalette,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
+) -> impl IntoElement {
+    let priority = classify_routine_priority(task, latest_run);
+    let is_look = is_look_around_task(task);
+    let is_active = task.status == ScheduledTaskStatus::Active;
+    let menu_open = sig.routine_menu_open.get().as_ref() == Some(&task.id);
+    let delete_armed = sig.routine_delete_armed.get().as_ref() == Some(&task.id);
+    let hovered = signal(false);
+
+    let (lead_icon, lead_color, pulse) = match priority {
+        AutomationRowPriority::Failed => (icons::alert_triangle(), theme.danger, false),
+        AutomationRowPriority::Running => (
+            if is_look { icons::eye() } else { icons::zap() },
+            pal.accent,
+            true,
+        ),
+        AutomationRowPriority::DueSoon => (
+            if is_look {
+                icons::eye()
+            } else {
+                icons::clock()
+            },
+            theme.fg_muted,
+            false,
+        ),
+        AutomationRowPriority::Paused => (
+            if is_look {
+                icons::eye()
+            } else {
+                icons::pause()
+            },
+            with_alpha(theme.fg_muted, 0.55),
+            false,
+        ),
+    };
+
+    let display_title = if is_look {
+        locale.tr("Look Around", "主动巡检", "主動巡檢").to_string()
+    } else {
+        task.title.clone()
+    };
+
+    let trailing_label = match priority {
+        AutomationRowPriority::Failed => locale.tr("Failed", "失败", "失敗").to_string(),
+        AutomationRowPriority::Running => locale.tr("Running", "运行中", "執行中").to_string(),
+        AutomationRowPriority::Paused => locale.tr("Paused", "已暂停", "已暫停").to_string(),
+        AutomationRowPriority::DueSoon => task
+            .next_run_at_ms
+            .map(|due| format_wait_due_label_with_offset(due, now_ms, tz_offset_minutes, locale))
+            .unwrap_or_else(|| format_schedule_label(&task.schedule, locale)),
+    };
+    let trailing_color = match priority {
+        AutomationRowPriority::Failed => theme.danger,
+        AutomationRowPriority::Running => pal.accent,
+        AutomationRowPriority::DueSoon | AutomationRowPriority::Paused => theme.fg_muted,
+    };
+
+    let mut icon_el = svg(lead_icon)
+        .size(px(12.5))
+        .flex_shrink_0()
+        .text_color(lead_color);
+    if pulse && !crate::effective_reduce_motion() {
+        icon_el = icon_el.animate_pulse();
+    }
+
+    let b_tog = bridge.clone();
+    let bid_tog = bot_id.clone();
+    let tid_tog = task.id.clone();
+    let tid_more = task.id.clone();
+    let tid_more_check = task.id.clone();
+
+    let mut main_row = view()
+        .w_full()
+        .min_h(px(30.0))
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .bg(if priority == AutomationRowPriority::Failed {
+            with_alpha(theme.danger, if theme.dark { 0.11 } else { 0.07 })
+        } else if menu_open {
+            theme.surface_hover
+        } else {
+            Hsla::transparent_black()
+        })
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
+        .hover(move |s| {
+            s.bg(if priority == AutomationRowPriority::Failed {
+                with_alpha(theme.danger, if theme.dark { 0.16 } else { 0.11 })
+            } else {
+                theme.surface_hover
+            })
+        })
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(icon_el)
+                .child(
+                    text(display_title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(if is_active || priority == AutomationRowPriority::Failed {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if priority == AutomationRowPriority::Failed {
+                            theme.danger
+                        } else if is_active {
+                            theme.fg
+                        } else {
+                            theme.fg_muted
+                        })
+                        .truncate(),
+                ),
+        );
+
+    let show_hover_actions = computed(move || hovered.get() || menu_open);
+    main_row = main_row.child(dynamic(move || {
+        if show_hover_actions.get() {
+            let b_p = b_tog.clone();
+            let bid_p = bid_tog.clone();
+            let tid_p = tid_tog.clone();
+            let tid_m = tid_more.clone();
+            let tid_mc = tid_more_check.clone();
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(icon_btn(
+                    if is_active {
+                        icons::pause()
+                    } else {
+                        icons::play()
+                    },
+                    22.0,
+                    11.5,
+                    theme.fg_secondary,
+                    theme.surface_active,
+                    None,
+                    move || {
+                        if is_look {
+                            b_p.send(BotSpaceCommand::SetLookAround {
+                                bot_id: bid_p.clone(),
+                                enabled: !is_active,
+                            });
+                        } else {
+                            b_p.send(BotSpaceCommand::SetRoutinePaused {
+                                bot_id: bid_p.clone(),
+                                task_id: tid_p.clone(),
+                                paused: is_active,
+                            });
+                        }
+                    },
+                ))
+                .child(icon_btn(
+                    icons::more_horizontal(),
+                    22.0,
+                    12.0,
+                    theme.fg_secondary,
+                    theme.surface_active,
+                    None,
+                    move || {
+                        let currently_open =
+                            sig.routine_menu_open.get_untracked().as_ref() == Some(&tid_mc);
+                        sig.routine_delete_armed.set(None);
+                        if currently_open {
+                            sig.routine_menu_open.set(None);
+                        } else {
+                            sig.routine_menu_open.set(Some(tid_m.clone()));
+                        }
+                    },
+                ))
+                .into_element()
+        } else if !is_narrow {
+            text(trailing_label.clone())
+                .flex_shrink_0()
+                .max_w(px(110.0))
+                .text_size(px(10.5))
+                .font_weight(if priority == AutomationRowPriority::Failed {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(trailing_color)
+                .truncate()
+                .into_element()
+        } else {
+            view().into_element()
+        }
+    }));
+
+    let mut wrapper = view().w_full().gap(px(3.0)).child(main_row);
+
+    // Inline error detail for failed runs
+    if priority == AutomationRowPriority::Failed
+        && let Some(err_msg) = latest_run
+            .and_then(|r| r.error_message.as_deref().or(r.error_code.as_deref()))
+            .filter(|s| !s.trim().is_empty())
+    {
+        wrapper = wrapper.child(
+            text(err_msg.to_string())
+                .pl(px(25.0))
+                .pr(px(6.0))
+                .text_size(px(10.5))
+                .text_color(theme.danger)
+                .truncate(),
+        );
+    }
+
+    // Inline `⋯` action bar: Run now + (Configure for LookAround | 2-step Delete routine)
+    if menu_open {
+        let b_run = bridge.clone();
+        let bid_run = bot_id.clone();
+        let tid_run = task.id.clone();
+
+        let mut bar = view()
+            .w_full()
+            .pl(px(22.0))
+            .pr(px(4.0))
+            .py(px(3.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(pill_button(
+                locale.tr("Run now", "立即运行", "立即執行"),
+                Some(icons::play()),
+                pal.soft_tint,
+                theme.surface_hover,
+                pal.accent,
+                None,
+                move || {
+                    sig.routine_menu_open.set(None);
+                    sig.routine_delete_armed.set(None);
+                    b_run.send(BotSpaceCommand::RunRoutineNow {
+                        bot_id: bid_run.clone(),
+                        task_id: tid_run.clone(),
+                    });
+                },
+            ));
+
+        if is_look {
+            bar = bar.child(pill_button(
+                locale.tr("Configure", "配置规则", "設定規則"),
+                Some(icons::settings()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg_secondary,
+                None,
+                move || {
+                    sig.routine_menu_open.set(None);
+                    sig.route.set(BotInspectorRoute::SettingsSubpage(
+                        BotSettingsPage::Automation,
+                    ));
+                },
+            ));
+        } else if delete_armed {
+            let b_del = bridge;
+            let bid_del = bot_id.clone();
+            let tid_del = task.id.clone();
+            bar = bar
+                .child(pill_button(
+                    locale.tr(
+                        "Confirm delete routine",
+                        "确认删除例行任务",
+                        "確認刪除例行任務",
+                    ),
+                    Some(icons::trash()),
+                    theme.danger,
+                    theme.danger,
+                    theme.danger_fg,
+                    None,
+                    move || {
+                        sig.routine_menu_open.set(None);
+                        sig.routine_delete_armed.set(None);
+                        b_del.send(BotSpaceCommand::DeleteRoutine {
+                            bot_id: bid_del.clone(),
+                            task_id: tid_del.clone(),
+                        });
+                    },
+                ))
+                .child(pill_button(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    theme.fg_secondary,
+                    None,
+                    move || sig.routine_delete_armed.set(None),
+                ));
+        } else {
+            let tid_arm = task.id.clone();
+            bar = bar.child(pill_button(
+                locale.tr("Delete routine", "删除例行任务", "刪除例行任務"),
+                Some(icons::trash()),
+                with_alpha(theme.danger, 0.08),
+                with_alpha(theme.danger, 0.16),
+                theme.danger,
+                None,
+                move || sig.routine_delete_armed.set(Some(tid_arm.clone())),
+            ));
+        }
+
+        wrapper = wrapper.child(bar);
+    }
+
+    wrapper
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_wait_row(
+    row: &BotWaitDisplayRow,
+    bot_id: &vibex_core::BotId,
+    code_family: &SharedString,
+    pal: BotPalette,
+    is_narrow: bool,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let hovered = signal(false);
+    let kind_icon = match row.kind {
+        BotWaitKind::WatchPr => icons::git_branch(),
+        BotWaitKind::CheckBack => icons::clock(),
+        BotWaitKind::QuotaResume => icons::zap(),
+    };
+    let icon_color = if row.is_due_now {
+        theme.warning
+    } else {
+        theme.primary
+    };
+    let due_color = if row.is_due_now {
+        theme.warning
+    } else {
+        theme.fg_muted
+    };
+    let due_label = row.due_label.clone();
+
+    let b_cancel = bridge.clone();
+    let bid_cancel = bot_id.clone();
+    let wid_cancel = row.wait_id.clone();
+
+    let top_line = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    svg(kind_icon)
+                        .size(px(12.5))
+                        .flex_shrink_0()
+                        .text_color(icon_color),
+                )
+                .child(
+                    text(row.prompt.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                ),
+        )
+        .child(dynamic(move || {
+            if hovered.get() {
+                let b_c = b_cancel.clone();
+                let bid_c = bid_cancel.clone();
+                let wid_c = wid_cancel.clone();
+                button()
+                    .on_press(move || {
+                        b_c.send(BotSpaceCommand::CancelWait {
+                            bot_id: bid_c.clone(),
+                            wait_id: wid_c.clone(),
+                        })
+                    })
+                    .h(px(21.0))
+                    .px(px(6.5))
+                    .rounded(px(5.0))
+                    .bg(with_alpha(theme.danger, 0.10))
+                    .hover(move |s| s.bg(with_alpha(theme.danger, 0.18)))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(
+                        text(locale.tr("Cancel watch", "取消监听", "取消監聽"))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger),
+                    )
+                    .into_element()
+            } else if !is_narrow {
+                text(due_label.clone())
+                    .flex_shrink_0()
+                    .max_w(px(110.0))
+                    .text_size(px(10.5))
+                    .text_color(due_color)
+                    .truncate()
+                    .into_element()
+            } else {
+                view().into_element()
+            }
+        }));
+
+    let mut sub_chips = view()
+        .w_full()
+        .pl(px(19.5))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.0));
+    let mut has_sub_chip = false;
+    if let Some(item_num) = row.linked_item_number.and_then(format_item_number_badge) {
+        has_sub_chip = true;
+        sub_chips = sub_chips.child(item_number_chip(item_num, code_family.clone(), theme));
+    }
+    if row.can_jump_to_topic {
+        has_sub_chip = true;
+        let b_topic = bridge;
+        let bid_topic = bot_id.clone();
+        let sid_topic = row.session_id.clone();
+        sub_chips = sub_chips.child(
+            button()
+                .on_press(move || {
+                    b_topic.send(BotSpaceCommand::SelectBotTopic {
+                        bot_id: bid_topic.clone(),
+                        session_id: sid_topic.clone(),
+                    });
+                })
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(theme.surface_subtle)
+                .hover(move |s| s.bg(theme.surface_hover))
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .cursor_pointer()
+                .child(
+                    svg(icons::message_circle())
+                        .size(px(9.5))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(row.topic_label.clone())
+                        .text_size(px(10.0))
+                        .text_color(theme.fg_secondary)
+                        .truncate(),
+                ),
+        );
+    } else if row.is_current_topic {
+        has_sub_chip = true;
+        sub_chips = sub_chips.child(
+            view()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(pal.soft_tint)
+                .child(
+                    text(row.topic_label.clone())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.accent)
+                        .truncate(),
+                ),
+        );
+    }
+
+    let mut row_box = view()
+        .w_full()
+        .px(px(6.0))
+        .py(px(4.5))
+        .rounded(px(7.0))
+        .gap(px(3.0))
+        .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
+        .hover(move |s| s.bg(theme.surface_hover))
+        .child(top_line);
+    if has_sub_chip && !is_narrow {
+        row_box = row_box.child(sub_chips);
+    }
+    row_box
 }
 
 /// Flat collapsible Topics section in Activity tab.
@@ -1661,6 +2346,7 @@ pub(crate) fn render_bot_waits_card(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_bot_waits_card_with_limit(
     status: &BotStatusSnapshot,

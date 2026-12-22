@@ -157,6 +157,59 @@ impl<'a> ScheduledTaskRunner<'a> {
         Ok(result)
     }
 
+    /// Manually triggers an immediate single run of `task_id` without waiting
+    /// for the periodic scheduler tick. Preserves paused tasks' paused status
+    /// after completion via [`apply_task_state_after_run`].
+    pub async fn run_task_now(
+        &self,
+        task_id: &ScheduledTaskId,
+        now_ms: i64,
+    ) -> VibexResult<ScheduledTaskRunOutcome> {
+        let conn = self.manager.open_migrated()?;
+        let task = ScheduledTaskRepository::get(&conn, task_id)?.ok_or_else(|| {
+            VibexError::validation("scheduler/task_not_found", "scheduled task does not exist")
+        })?;
+        if task.status == ScheduledTaskStatus::Deleted {
+            return Err(VibexError::validation(
+                "scheduler/task_deleted",
+                "deleted scheduled task cannot be run",
+            ));
+        }
+        let active_runs = ScheduledTaskRepository::list_runs(
+            &conn,
+            vibex_core::ScheduledTaskRunListRequest {
+                task_id: Some(task.id.clone()),
+                session_id: None,
+                status: Some(ScheduledTaskRunStatus::Running),
+                limit: Some(1),
+            },
+        )?;
+        if !active_runs.is_empty() {
+            return Err(VibexError::validation(
+                "scheduler/task_already_running",
+                "scheduled task is already running",
+            ));
+        }
+        let run = ScheduledTaskRepository::create_run(
+            &conn,
+            vibex_core::ScheduledTaskRunCreateRequest {
+                task_id: task.id.clone(),
+                status: ScheduledTaskRunStatus::Running,
+                trigger: vibex_core::ScheduledTaskRunTrigger::Manual,
+                session_id: None,
+                due_at_ms: now_ms,
+                started_at_ms: Some(now_ms),
+                ended_at_ms: None,
+                attempt: 1,
+                error_code: None,
+                error_message: None,
+                redacted_diagnostics: Vec::new(),
+            },
+        )?;
+        drop(conn);
+        self.execute_claimed_task(task, run, now_ms).await
+    }
+
     pub fn recover_stale_runs(&self, now_ms: i64) -> VibexResult<Vec<ScheduledTaskRun>> {
         let before_ms = now_ms.saturating_sub(self.stale_after_ms);
         let conn = self.manager.open_migrated()?;
@@ -3233,6 +3286,68 @@ mod tests {
             )),
             "home session must be notified when scheduler auto-pauses a routine"
         );
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn run_task_now_executes_manual_run_and_preserves_paused_status() {
+        let db_path = temp_db_path("run-task-now-manual");
+        let harness = test_manager(&db_path);
+        let schedule = ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+            every_seconds: 3600,
+            start_at_ms: 10_000,
+            end_at_ms: None,
+        });
+        let task = insert_task(
+            &db_path,
+            "Manual Check",
+            "Run quick check",
+            schedule,
+            Some(999_999_999),
+        );
+        {
+            let conn = harness.open_migrated().unwrap();
+            ScheduledTaskRepository::pause(&conn, &task.id).unwrap();
+        }
+
+        let outcome = ScheduledTaskRunner::new(&harness)
+            .run_task_now(&task.id, 20_000)
+            .await
+            .unwrap();
+        assert_eq!(outcome.task_id, task.id);
+        assert_eq!(outcome.status, ScheduledTaskRunStatus::Succeeded);
+
+        let conn = harness.open_migrated().unwrap();
+        let reloaded = ScheduledTaskRepository::get(&conn, &task.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded.status,
+            ScheduledTaskStatus::Paused,
+            "manual run on a paused routine must preserve its paused state"
+        );
+        let runs = ScheduledTaskRepository::list_runs(
+            &conn,
+            vibex_core::ScheduledTaskRunListRequest {
+                task_id: Some(task.id.clone()),
+                session_id: None,
+                status: None,
+                limit: Some(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].trigger, vibex_core::ScheduledTaskRunTrigger::Manual);
+
+        // Soft-deleted tasks are excluded by `get` and must be rejected cleanly
+        ScheduledTaskRepository::soft_delete(&conn, &task.id).unwrap();
+        drop(conn);
+        let err = ScheduledTaskRunner::new(&harness)
+            .run_task_now(&task.id, 30_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "scheduler/task_not_found");
 
         cleanup_db(db_path);
     }

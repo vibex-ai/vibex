@@ -372,6 +372,7 @@ pub(super) struct BotShellState {
     pub selected_memory: Option<BotMemorySnapshot>,
     pub selected_dream_report: Option<BotDreamReport>,
     pub selected_routines: Vec<ScheduledTask>,
+    pub selected_routine_runs: HashMap<ScheduledTaskId, vibex_core::ScheduledTaskRun>,
     pub selected_suggestions: Vec<BotUpNextSuggestion>,
     pub selected_today_digest: Option<BotTodayDigest>,
     pub selected_closed_items_bot_id: Option<BotId>,
@@ -2526,6 +2527,23 @@ impl VibexWorkbench {
                 bot_api.list_remote_grants(bot_id.clone()),
                 bot_api.list_remote_delegations(Some(bot_id), true),
             );
+            let routines = routines.unwrap_or_default();
+            let mgmt_api = backend.management();
+            let mut routine_runs = HashMap::new();
+            for routine in &routines {
+                if let Ok(runs) = mgmt_api
+                    .scheduled_task_runs(vibex_core::ScheduledTaskRunListRequest {
+                        task_id: Some(routine.id.clone()),
+                        session_id: None,
+                        status: None,
+                        limit: Some(1),
+                    })
+                    .await
+                    && let Some(latest) = runs.into_iter().next()
+                {
+                    routine_runs.insert(routine.id.clone(), latest);
+                }
+            }
             let peer_instances = peer_instances.unwrap_or_default();
             let mut remote_peer_bots = HashMap::new();
             let mut remote_peer_workspaces = HashMap::new();
@@ -2547,7 +2565,8 @@ impl VibexWorkbench {
                 memory.ok(),
                 sessions.unwrap_or_default(),
                 home_sessions.unwrap_or_default(),
-                routines.unwrap_or_default(),
+                routines,
+                routine_runs,
                 suggestions.unwrap_or_default(),
                 today_digest.ok(),
                 peer_instances,
@@ -2563,6 +2582,7 @@ impl VibexWorkbench {
                 sessions,
                 home_sessions,
                 routines,
+                routine_runs,
                 suggestions,
                 today_digest,
                 peer_instances,
@@ -2597,6 +2617,7 @@ impl VibexWorkbench {
                     this.bot_shell.linked_sessions = sessions;
                     this.bot_shell.selected_home_sessions = home_sessions;
                     this.bot_shell.selected_routines = routines;
+                    this.bot_shell.selected_routine_runs = routine_runs;
                     this.bot_shell.selected_suggestions = suggestions;
                     this.bot_shell.selected_today_digest = today_digest;
                     this.bot_shell.selected_remote_grants = remote_grants;
@@ -5010,6 +5031,80 @@ impl VibexWorkbench {
                     this.bot_shell.action_error = Some(err.message);
                 }
                 this.refresh_bot_detail(bid, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn run_bot_routine_now_from_ui(
+        &mut self,
+        bot_id: BotId,
+        task_id: ScheduledTaskId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let local_runtime = self
+            .remote_client
+            .is_none()
+            .then(|| self.runtime.clone())
+            .flatten();
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            if let Some(runtime) = local_runtime {
+                runtime
+                    .bots()
+                    .run_bot_routine_now(&bot_id, &task_id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.message)
+            } else {
+                // Remote fallback: mark task due immediately for the remote scheduler tick.
+                let now_ms = vibex_core::unix_timestamp_ms();
+                backend
+                    .management()
+                    .update_scheduled_task(vibex_backend::MutationRequest::new(
+                        vibex_core::ScheduledTaskUpdateRequest {
+                            id: task_id,
+                            title: None,
+                            prompt: None,
+                            project_id: None,
+                            clear_project_id: false,
+                            workspace_id: None,
+                            clear_workspace_id: false,
+                            workspace_root: None,
+                            workspace_mode: None,
+                            provider_kind: None,
+                            provider_profile_id: None,
+                            clear_provider_profile_id: false,
+                            schedule: None,
+                            safety: None,
+                            next_run_at_ms: Some(now_ms),
+                            clear_next_run_at_ms: false,
+                        },
+                    ))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.message)
+            }
+        });
+        self.bot_shell.routine_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(())) => {
+                        this.bot_shell.action_error = None;
+                    }
+                    Ok(Err(msg)) => {
+                        this.bot_shell.action_error = Some(msg);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                this.refresh_bot_detail(bid, cx);
+                this.refresh_bots_snapshot(cx);
                 cx.notify();
             });
         }));

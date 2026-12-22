@@ -38,9 +38,9 @@ pub use crate::bridge::{
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotStageModality, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState, BotWorkspaceChoice,
     BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
-    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, RevealInspectorRequest,
-    RevealInspectorTarget, SidebarHoverPreview, SidebarHoverTarget, ThemeRgba,
-    clamp_bot_inspector_width,
+    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, PrefillComposerRequest,
+    RevealInspectorRequest, RevealInspectorTarget, SidebarHoverPreview, SidebarHoverTarget,
+    ThemeRgba, clamp_bot_inspector_width,
 };
 pub use crate::live_pill::{
     BotLiveDockEdge, BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
@@ -142,6 +142,78 @@ pub fn BotSidebarRoot() -> impl IntoElement {
             bridge_overlays,
             sidebar_signals,
         ))
+}
+
+/// Input snapshot evaluated by the 4-tier global `Esc` unwind chain inside
+/// [`BotMainRoot`]. Strictly respects higher-priority modals and composer
+/// popovers, and never cancels an active streaming Bot generation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BotSpaceEscapeState {
+    pub has_idle_modal: bool,
+    pub has_chat_composer_overlay: bool,
+    pub has_floating_overlay: bool,
+    pub has_doc_editor: bool,
+    pub has_file_preview: bool,
+    pub inspector_open: bool,
+    pub inspector_route: BotInspectorRoute,
+    pub room_settings_open: bool,
+}
+
+/// Deterministic action chosen by [`resolve_bot_space_escape_action`]:
+/// 1. `CloseFloatingOverlay`
+/// 2. `CloseDocEditor` / `CloseFilePreview` / `ExitSettingsSubpage` / `ExitItemDetail`
+/// 3. `ExitSettingsRoot` (or `ExitRoomSettings`)
+/// 4. `CloseInspector`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotSpaceEscapeAction {
+    CloseFloatingOverlay,
+    CloseDocEditor,
+    CloseFilePreview,
+    ExitSettingsSubpage,
+    ExitItemDetail,
+    ExitSettingsRoot,
+    CloseInspector,
+}
+
+/// Evaluates the 4-tier global `Esc` priority chain for `BotMainRoot`.
+pub fn resolve_bot_space_escape_action(
+    state: &BotSpaceEscapeState,
+) -> Option<BotSpaceEscapeAction> {
+    if state.has_idle_modal || state.has_chat_composer_overlay {
+        return None;
+    }
+    // Tier 1: floating overlays, menus, pickers, inline editors
+    if state.has_floating_overlay {
+        return Some(BotSpaceEscapeAction::CloseFloatingOverlay);
+    }
+    if !state.inspector_open {
+        return None;
+    }
+    // Tier 2: subpages & inspector document/file overlays
+    if state.has_doc_editor {
+        return Some(BotSpaceEscapeAction::CloseDocEditor);
+    }
+    if state.has_file_preview {
+        return Some(BotSpaceEscapeAction::CloseFilePreview);
+    }
+    match state.inspector_route {
+        BotInspectorRoute::SettingsSubpage(_) => {
+            return Some(BotSpaceEscapeAction::ExitSettingsSubpage);
+        }
+        BotInspectorRoute::ItemDetail(_) => {
+            return Some(BotSpaceEscapeAction::ExitItemDetail);
+        }
+        BotInspectorRoute::SettingsRoot => {
+            // Tier 3: settings root -> WorkTabs
+            return Some(BotSpaceEscapeAction::ExitSettingsRoot);
+        }
+        BotInspectorRoute::WorkTabs => {}
+    }
+    if state.room_settings_open {
+        return Some(BotSpaceEscapeAction::ExitSettingsRoot);
+    }
+    // Tier 4: collapse Right Inspector drawer
+    Some(BotSpaceEscapeAction::CloseInspector)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -330,6 +402,11 @@ pub fn BotMainRoot() -> impl IntoElement {
     let stage_key = computed(move || snapshot.with(resolve_main_stage_key));
     let draft_scope_key = computed(move || snapshot.with(resolve_active_draft_scope_key));
     let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+
+    // Keep Right Inspector's narrow-width signal (`< 300px`) synced with live width.
+    effect(move || {
+        inspector_signals.panel_width.set(inspector_width.get());
+    });
 
     // Sync persisted inspector width from host snapshots when not actively dragging.
     effect(move || {
@@ -576,6 +653,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let bridge_stage = bridge.clone();
     let bridge_inspector_rt = bridge.clone();
     let bridge_hover = bridge.clone();
+    let bridge_escape = bridge.clone();
     let bridge_toast = bridge.clone();
     let bridge_idle = bridge.clone();
     let bridge_bubble_menu = bridge.clone();
@@ -845,9 +923,104 @@ pub fn BotMainRoot() -> impl IntoElement {
         }));
 
     let bridge_dismiss_up = bridge_dismiss_press.clone();
+    let escape_action_memo = computed(move || {
+        let (has_doc_editor, has_file_preview) =
+            snapshot.with(|snap| (snap.doc_editor.is_some(), snap.file_preview.is_some()));
+        let has_floating_overlay = bubble_context_menu.with(|m| m.is_some())
+            || history_menu_open.get()
+            || renaming_topic.get()
+            || inspector_signals.more_menu_open.get()
+            || inspector_signals.runtime_edit_open.get()
+            || inspector_signals.items_snooze_picker.with(|p| p.is_some())
+            || inspector_signals.item_detail_status_menu_open.get()
+            || inspector_signals.item_detail_snooze_menu_open.get()
+            || inspector_signals.routine_add_menu_open.get()
+            || inspector_signals.routine_menu_open.with(|m| m.is_some())
+            || inspector_signals.routine_delete_armed.with(|m| m.is_some())
+            || inspector_signals.items_cancel_stale_armed.get()
+            || inspector_signals.hero_name_editing.get()
+            || inspector_signals.room_name_editing.get()
+            || inspector_signals.room_member_dropdown_open.get()
+            || inspector_signals.items_search_open.get();
+        resolve_bot_space_escape_action(&BotSpaceEscapeState {
+            has_idle_modal: has_idle_modal.get(),
+            has_chat_composer_overlay: runtime_menu_open.get() || quick_menu_open.get(),
+            has_floating_overlay,
+            has_doc_editor,
+            has_file_preview,
+            inspector_open: inspector_open.get(),
+            inspector_route: inspector_signals.route.get(),
+            room_settings_open: inspector_signals.room_settings_open.get(),
+        })
+    });
+
+    let global_escape_binding = when(
+        move || escape_action_memo.get().is_some(),
+        move || {
+            let b_esc = bridge_escape.clone();
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    let Some(action) = escape_action_memo.get_untracked() else {
+                        return;
+                    };
+                    match action {
+                        BotSpaceEscapeAction::CloseFloatingOverlay => {
+                            if bubble_context_menu.get_untracked().is_some() {
+                                bubble_context_menu.set(None);
+                            }
+                            history_menu_open.set(false);
+                            renaming_topic.set(false);
+                            inspector_signals.more_menu_open.set(false);
+                            inspector_signals.runtime_edit_open.set(false);
+                            inspector_signals.items_snooze_picker.set(None);
+                            inspector_signals.item_detail_status_menu_open.set(false);
+                            inspector_signals.item_detail_snooze_menu_open.set(false);
+                            inspector_signals.routine_add_menu_open.set(false);
+                            inspector_signals.routine_menu_open.set(None);
+                            inspector_signals.routine_delete_armed.set(None);
+                            inspector_signals.items_cancel_stale_armed.set(false);
+                            inspector_signals.hero_name_editing.set(false);
+                            inspector_signals.room_name_editing.set(false);
+                            inspector_signals.room_member_dropdown_open.set(false);
+                            inspector_signals.items_search_open.set(false);
+                            inspector_signals.items_search_query.set(String::new());
+                        }
+                        BotSpaceEscapeAction::CloseDocEditor => {
+                            b_esc.send(BotSpaceCommand::CloseDocEditor);
+                        }
+                        BotSpaceEscapeAction::CloseFilePreview => {
+                            b_esc.send(BotSpaceCommand::CloseFilePreview);
+                        }
+                        BotSpaceEscapeAction::ExitSettingsSubpage => {
+                            inspector_signals.restore_settings_scroll.set(true);
+                            inspector_signals.route.set(BotInspectorRoute::SettingsRoot);
+                        }
+                        BotSpaceEscapeAction::ExitItemDetail => {
+                            inspector_signals.route.set(BotInspectorRoute::WorkTabs);
+                        }
+                        BotSpaceEscapeAction::ExitSettingsRoot => {
+                            inspector_signals.route.set(BotInspectorRoute::WorkTabs);
+                            inspector_signals.room_settings_open.set(false);
+                        }
+                        BotSpaceEscapeAction::CloseInspector => {
+                            inspector_open.set(false);
+                        }
+                    }
+                },
+            );
+            view()
+        },
+    );
+
     view()
         .size_full()
         .relative()
+        .child(global_escape_binding)
         .on_layout(move |bounds: &Bounds<Points>| {
             main_stage_size.set((bounds.size.width.0, bounds.size.height.0));
         })
@@ -1399,5 +1572,80 @@ mod tests {
             !open_mirror.load(Ordering::SeqCst),
             "clicking the persistent inspector close button mid-stream must close the right sidebar"
         );
+    }
+
+    #[test]
+    fn escape_unwind_follows_four_tier_priority_and_respects_modals() {
+        let mut state = BotSpaceEscapeState {
+            has_idle_modal: true,
+            has_floating_overlay: true,
+            inspector_open: true,
+            inspector_route: BotInspectorRoute::SettingsSubpage(
+                inspector::BotSettingsPage::Automation,
+            ),
+            ..Default::default()
+        };
+        // Higher-priority idle modal / chat composer overlays own Escape
+        assert_eq!(resolve_bot_space_escape_action(&state), None);
+
+        state.has_idle_modal = false;
+        state.has_chat_composer_overlay = true;
+        assert_eq!(resolve_bot_space_escape_action(&state), None);
+
+        // Tier 1: floating overlays first
+        state.has_chat_composer_overlay = false;
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::CloseFloatingOverlay)
+        );
+
+        // Tier 2: subpages & doc/file previews
+        state.has_floating_overlay = false;
+        state.has_doc_editor = true;
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::CloseDocEditor)
+        );
+        state.has_doc_editor = false;
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::ExitSettingsSubpage)
+        );
+        state.inspector_route =
+            BotInspectorRoute::ItemDetail(vibex_core::BotItemId::parse("bot_item_1").unwrap());
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::ExitItemDetail)
+        );
+
+        // Tier 3: settings root -> WorkTabs
+        state.inspector_route = BotInspectorRoute::SettingsRoot;
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::ExitSettingsRoot)
+        );
+        state.inspector_route = BotInspectorRoute::WorkTabs;
+        state.room_settings_open = true;
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::ExitSettingsRoot)
+        );
+
+        // Tier 4: collapse Right Inspector drawer
+        state.room_settings_open = false;
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::CloseInspector)
+        );
+        state.inspector_open = false;
+        assert_eq!(resolve_bot_space_escape_action(&state), None);
+    }
+
+    #[test]
+    fn narrow_chat_stage_compacts_top_bar_only_when_inspector_closed_under_780px() {
+        assert!(!chat::should_compact_chat_top_actions(false, 0.0));
+        assert!(chat::should_compact_chat_top_actions(false, 720.0));
+        assert!(!chat::should_compact_chat_top_actions(false, 780.0));
+        assert!(!chat::should_compact_chat_top_actions(true, 620.0));
     }
 }

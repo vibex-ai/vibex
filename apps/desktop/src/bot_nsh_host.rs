@@ -950,6 +950,13 @@ impl VibexWorkbench {
                 Vec::new()
             };
 
+        let direct_routine_runs =
+            if active_bot_id.is_some() && self.bot_shell.selected_bot_id == active_bot_id {
+                self.bot_shell.selected_routine_runs.clone()
+            } else {
+                HashMap::new()
+            };
+
         let direct_dream_report = self
             .bot_shell
             .selected_dream_report
@@ -1322,6 +1329,7 @@ impl VibexWorkbench {
             direct_offers,
             direct_memory,
             direct_routines,
+            direct_routine_runs,
             direct_dream_report,
             direct_suggestions,
             direct_today_digest,
@@ -2323,6 +2331,9 @@ impl VibexWorkbench {
                 paused,
             } => {
                 self.set_bot_routine_paused_from_ui(bot_id, task_id, paused, cx);
+            }
+            BotSpaceCommand::RunRoutineNow { bot_id, task_id } => {
+                self.run_bot_routine_now_from_ui(bot_id, task_id, cx);
             }
             BotSpaceCommand::DeleteRoutine { bot_id, task_id } => {
                 self.delete_bot_routine_from_ui(bot_id, task_id, cx);

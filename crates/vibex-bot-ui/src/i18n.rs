@@ -4689,6 +4689,116 @@ const ROWS: &[TranslationRow] = &[
         "{run} em execução · {members} membros",
         "В работе: {run} · Участников: {members}"
     ),
+    row!(
+        "Automation & Watches",
+        "自動化とウォッチ",
+        "자동화 및 모니터링",
+        "Automation & Überwachung",
+        "Automatisation et suivis",
+        "Automatización y seguimientos",
+        "Automação e acompanhamentos",
+        "Автоматизация и отслеживание"
+    ),
+    row!(
+        "Cancel watch",
+        "ウォッチを解除",
+        "모니터링 취소",
+        "Überwachung abbrechen",
+        "Annuler le suivi",
+        "Cancelar seguimiento",
+        "Cancelar acompanhamento",
+        "Отменить отслеживание"
+    ),
+    row!(
+        "Confirm delete routine",
+        "ルーチン削除を確定",
+        "루틴 삭제 확인",
+        "Routine löschen bestätigen",
+        "Confirmer la suppression",
+        "Confirmar eliminación",
+        "Confirmar exclusão",
+        "Подтвердить удаление задачи"
+    ),
+    row!(
+        "Delete routine",
+        "ルーチンを削除",
+        "루틴 삭제",
+        "Routine löschen",
+        "Supprimer la routine",
+        "Eliminar rutina",
+        "Excluir rotina",
+        "Удалить регулярную задачу"
+    ),
+    row!(
+        "Failed",
+        "失敗",
+        "실패",
+        "Fehlgeschlagen",
+        "Échec",
+        "Error",
+        "Falhou",
+        "Ошибка"
+    ),
+    row!(
+        "Help me set up a recurring task: ",
+        "定期タスクを設定してください：",
+        "반복 작업을 설정해 주세요: ",
+        "Hilf mir, eine wiederkehrende Aufgabe einzurichten: ",
+        "Aide-moi à configurer une tâche récurrente : ",
+        "Ayúdame a configurar una tarea recurrente: ",
+        "Ajude-me a configurar uma tarefa recorrente: ",
+        "Помоги настроить регулярную задачу: "
+    ),
+    row!(
+        "Quick add form",
+        "クイック追加フォーム",
+        "빠른 추가 양식",
+        "Schnellformular",
+        "Formulaire rapide",
+        "Formulario rápido",
+        "Formulário rápido",
+        "Быстрая форма"
+    ),
+    row!(
+        "Run now",
+        "今すぐ実行",
+        "지금 실행",
+        "Jetzt ausführen",
+        "Exécuter maintenant",
+        "Ejecutar ahora",
+        "Executar agora",
+        "Запустить сейчас"
+    ),
+    row!(
+        "Schedule in chat",
+        "チャットで予定を作成",
+        "채팅에서 예약",
+        "Im Chat planen",
+        "Planifier dans le chat",
+        "Programar en el chat",
+        "Agendar no chat",
+        "Настроить в чате"
+    ),
+    row!(
+        "Show all watches ({count})",
+        "すべてのウォッチを表示（{count}）",
+        "모든 모니터링 표시 ({count})",
+        "Alle Überwachungen anzeigen ({count})",
+        "Afficher tous les suivis ({count})",
+        "Mostrar todos los seguimientos ({count})",
+        "Mostrar todos os acompanhamentos ({count})",
+        "Показать все отслеживания ({count})"
+    ),
+    row!(
+        "{failed} failed · {active} active",
+        "{failed} 件失敗 · {active} 件有効",
+        "실패 {failed}건 · 활성 {active}건",
+        "{failed} fehlgeschlagen · {active} aktiv",
+        "{failed} en échec · {active} actifs",
+        "{failed} con error · {active} activos",
+        "{failed} com falha · {active} ativos",
+        "Ошибок: {failed} · Активных: {active}"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

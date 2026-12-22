@@ -257,6 +257,7 @@ fn render_settings_root(
         }
     };
 
+    let is_narrow = sig.is_narrow();
     let is_paused = bot.paused;
     let b_pause = bridge.clone();
     let bid_pause = bot.id.clone();
@@ -269,7 +270,7 @@ fn render_settings_root(
             Some(icons::cpu()),
             locale.tr("Agent & Model", "Agent 与模型", "Agent 與模型"),
             None,
-            Some(runtime_summary.provider_model_label),
+            (!is_narrow).then_some(runtime_summary.provider_model_label),
             None,
             theme,
             move || {
@@ -283,7 +284,7 @@ fn render_settings_root(
             Some(icons::sliders()),
             locale.tr("Identity & Behavior", "形象与行为", "形象與行為"),
             None,
-            Some(identity_value),
+            (!is_narrow).then_some(identity_value),
             None,
             theme,
             move || {
@@ -297,7 +298,7 @@ fn render_settings_root(
             Some(icons::tag()),
             locale.tr("Tag & Group", "标签与分组", "標籤與分組"),
             None,
-            Some(tag_group_value),
+            (!is_narrow).then_some(tag_group_value),
             None,
             theme,
             move || {
@@ -334,7 +335,7 @@ fn render_settings_root(
                 "主動巡檢與例行任務",
             ),
             None,
-            automation_value,
+            if is_narrow { None } else { automation_value },
             look_enabled,
             theme.primary,
             theme,
@@ -355,7 +356,7 @@ fn render_settings_root(
             Some(icons::brain()),
             locale.tr("Memory & Persona", "记忆整理与性格", "記憶整理與性格"),
             None,
-            mem_value,
+            if is_narrow { None } else { mem_value },
             has_soul_drift.then_some(theme.warning),
             theme,
             move || {
@@ -370,7 +371,7 @@ fn render_settings_root(
         Some(icons::mic()),
         locale.tr("SayGo & Host", "SayGo 与本机环境", "SayGo 與本機環境"),
         None,
-        Some(saygo_value),
+        (!is_narrow).then_some(saygo_value),
         None,
         theme,
         move || {
@@ -716,6 +717,35 @@ fn render_identity_behavior_subpage(
     let cur_autonomy = sig.profile_autonomy.get();
     let cur_delegate = sig.profile_delegate.get();
 
+    // Instant-apply helper for color, preset, reply style, autonomy & delegate switches
+    let dispatch_instant = {
+        let b_inst = bridge.clone();
+        let bid_inst = bot.id.clone();
+        let fallback_name = bot.name.clone();
+        move |tile_color: BotAvatarColor,
+              custom_silhouette: Option<vibex_core::BotSilhouetteSpec>,
+              reply_style: BotReplyStyle,
+              autonomy_preset: BotAutonomyPreset,
+              delegate_code_work: bool| {
+            let trimmed_name = sig.profile_name.get_untracked().trim().to_string();
+            let effective_name = if trimmed_name.is_empty() {
+                fallback_name.clone()
+            } else {
+                trimmed_name
+            };
+            b_inst.send(BotSpaceCommand::UpdateBotProfile {
+                bot_id: bid_inst.clone(),
+                name: effective_name,
+                description: sig.profile_desc.get_untracked().trim().to_string(),
+                custom_silhouette,
+                tile_color,
+                reply_style,
+                autonomy_preset,
+                delegate_code_work,
+            });
+        }
+    };
+
     let mut color_row = view()
         .w_full()
         .flex_row()
@@ -725,9 +755,19 @@ fn render_identity_behavior_subpage(
     for c in ALL_AVATAR_COLORS {
         let p = bot_palette(c, theme.dark);
         let is_sel = cur_color == c;
+        let apply_col = dispatch_instant.clone();
         color_row = color_row.child(
             button()
-                .on_press(move || sig.profile_color.set(c))
+                .on_press(move || {
+                    sig.profile_color.set(c);
+                    apply_col(
+                        c,
+                        sig.profile_custom_silhouette.get_untracked(),
+                        sig.profile_reply.get_untracked(),
+                        sig.profile_autonomy.get_untracked(),
+                        sig.profile_delegate.get_untracked(),
+                    );
+                })
                 .size(px(24.0))
                 .rounded_full()
                 .bg_linear_to_br()
@@ -762,17 +802,28 @@ fn render_identity_behavior_subpage(
 
     let mut color_section = view().w_full().gap(px(8.0)).child(color_row);
     if cur_color_picker_open {
+        let apply_picked = dispatch_instant.clone();
         color_section = color_section.child(render_color_picker_panel(
             cur_color,
             sig.color_picker,
             locale,
             theme,
-            move |picked| sig.profile_color.set(picked),
+            move |picked| {
+                sig.profile_color.set(picked);
+                apply_picked(
+                    picked,
+                    sig.profile_custom_silhouette.get_untracked(),
+                    sig.profile_reply.get_untracked(),
+                    sig.profile_autonomy.get_untracked(),
+                    sig.profile_delegate.get_untracked(),
+                );
+            },
             move || sig.profile_color_picker_open.set(false),
         ));
     }
 
     let selected_preset_id = cur_custom.as_ref().map(|c| c.id.clone());
+    let apply_preset = dispatch_instant.clone();
     let preset_carousel = avatar_preset_carousel(
         selected_preset_id,
         cur_color,
@@ -788,6 +839,13 @@ fn render_identity_behavior_subpage(
             if sig.profile_json_open.with_untracked(|v| *v) {
                 sig.profile_json_text.set(to_silhouette_json(&preset.spec));
             }
+            apply_preset(
+                preset.default_color,
+                Some(preset.spec.clone()),
+                sig.profile_reply.get_untracked(),
+                sig.profile_autonomy.get_untracked(),
+                sig.profile_delegate.get_untracked(),
+            );
         },
     );
 
@@ -875,13 +933,23 @@ fn render_identity_behavior_subpage(
         BotReplyStyle::BulletPoints,
         BotReplyStyle::ChattyBurst,
     ] {
+        let apply_rs = dispatch_instant.clone();
         reply_row = reply_row.child(choice_pill(
             reply_style_label(rs, locale),
             cur_reply == rs,
             theme.fg,
             theme.surface_active,
             theme,
-            move || sig.profile_reply.set(rs),
+            move || {
+                sig.profile_reply.set(rs);
+                apply_rs(
+                    sig.profile_color.get_untracked(),
+                    sig.profile_custom_silhouette.get_untracked(),
+                    rs,
+                    sig.profile_autonomy.get_untracked(),
+                    sig.profile_delegate.get_untracked(),
+                );
+            },
         ));
     }
 
@@ -891,21 +959,35 @@ fn render_identity_behavior_subpage(
         BotAutonomyPreset::StandardEngineering,
         BotAutonomyPreset::HighAutonomy,
     ] {
+        let apply_au = dispatch_instant.clone();
         autonomy_row = autonomy_row.child(choice_pill(
             autonomy_label(au, locale),
             cur_autonomy == au,
             theme.fg,
             theme.surface_active,
             theme,
-            move || sig.profile_autonomy.set(au),
+            move || {
+                sig.profile_autonomy.set(au);
+                apply_au(
+                    sig.profile_color.get_untracked(),
+                    sig.profile_custom_silhouette.get_untracked(),
+                    sig.profile_reply.get_untracked(),
+                    au,
+                    sig.profile_delegate.get_untracked(),
+                );
+            },
         ));
     }
 
+    let apply_delegate = dispatch_instant;
     let b_save = bridge;
     let bid_save = bot.id.clone();
     let save_name = cur_name.clone();
     let save_desc = cur_desc.clone();
     let save_custom = cur_custom;
+    let text_dirty = save_name.trim() != bot.name.trim()
+        || save_desc.trim() != bot.description.trim()
+        || cur_json_open;
 
     let profile_group = inset_group(
         Some(locale.tr("Profile", "基本资料", "基本資料")),
@@ -983,18 +1065,29 @@ fn render_identity_behavior_subpage(
                 theme.primary,
                 theme,
                 None,
-                move || sig.profile_delegate.set(!cur_delegate),
+                move || {
+                    let next = !cur_delegate;
+                    sig.profile_delegate.set(next);
+                    apply_delegate(
+                        sig.profile_color.get_untracked(),
+                        sig.profile_custom_silhouette.get_untracked(),
+                        sig.profile_reply.get_untracked(),
+                        sig.profile_autonomy.get_untracked(),
+                        next,
+                    );
+                },
             )),
         theme,
     );
 
-    view()
+    let mut out = view()
         .w_full()
         .gap(px(14.0))
         .child(profile_group)
         .child(appearance_group)
-        .child(behavior_group)
-        .child(
+        .child(behavior_group);
+    if text_dirty {
+        out = out.child(
             view()
                 .w_full()
                 .flex_row()
@@ -1020,7 +1113,9 @@ fn render_identity_behavior_subpage(
                         sig.profile_color_picker_open.set(false);
                     },
                 )),
-        )
+        );
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

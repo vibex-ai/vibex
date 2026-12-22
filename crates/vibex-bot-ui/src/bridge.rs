@@ -685,6 +685,7 @@ pub struct BotSpaceSnapshot {
     pub direct_offers: Vec<BotOfferCard>,
     pub direct_memory: Option<BotMemorySnapshot>,
     pub direct_routines: Vec<ScheduledTask>,
+    pub direct_routine_runs: HashMap<ScheduledTaskId, vibex_core::ScheduledTaskRun>,
     pub direct_dream_report: Option<BotDreamReport>,
     pub direct_suggestions: Vec<BotUpNextSuggestion>,
     pub direct_today_digest: Option<BotTodayDigest>,
@@ -1069,6 +1070,7 @@ impl BotSpaceSnapshot {
             direct_home_sessions: self.direct_home_sessions.clone(),
             direct_memory: self.direct_memory.clone(),
             direct_routines: self.direct_routines.clone(),
+            direct_routine_runs: self.direct_routine_runs.clone(),
             direct_dream_report: self.direct_dream_report.clone(),
             direct_suggestions: self.direct_suggestions.clone(),
             direct_today_digest: self.direct_today_digest.clone(),
@@ -1552,6 +1554,10 @@ pub enum BotSpaceCommand {
         task_id: ScheduledTaskId,
         paused: bool,
     },
+    RunRoutineNow {
+        bot_id: BotId,
+        task_id: ScheduledTaskId,
+    },
     DeleteRoutine {
         bot_id: BotId,
         task_id: ScheduledTaskId,
@@ -1697,6 +1703,14 @@ pub struct RevealInspectorRequest {
     pub target: RevealInspectorTarget,
 }
 
+/// Request instructing `BotMainRoot` to prefill (and focus) the Direct Chat
+/// composer with a starter prompt (e.g. "Schedule in chat").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefillComposerRequest {
+    pub bot_id: BotId,
+    pub draft: String,
+}
+
 /// Shared handle placed into `nsh_engine::EngineContext` so [`crate::BotSidebarRoot`]
 /// and [`crate::BotMainRoot`] can both stream live snapshots from the GPUI host
 /// and dispatch typed commands back.
@@ -1706,6 +1720,7 @@ pub struct BotSpaceBridge {
     dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
     sidebar_hover_subs: Mutex<Vec<UnboundedSender<Option<SidebarHoverPreview>>>>,
     reveal_inspector_subs: Mutex<Vec<UnboundedSender<RevealInspectorRequest>>>,
+    prefill_composer_subs: Mutex<Vec<UnboundedSender<PrefillComposerRequest>>>,
     animation_pause_subs: Mutex<Vec<UnboundedSender<bool>>>,
     active_bubble_selection: Mutex<Option<(String, String)>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
@@ -1724,6 +1739,7 @@ impl BotSpaceBridge {
             dismiss_subs: Mutex::new(Vec::new()),
             sidebar_hover_subs: Mutex::new(Vec::new()),
             reveal_inspector_subs: Mutex::new(Vec::new()),
+            prefill_composer_subs: Mutex::new(Vec::new()),
             animation_pause_subs: Mutex::new(Vec::new()),
             active_bubble_selection: Mutex::new(None),
             command_tx,
@@ -1897,6 +1913,22 @@ impl BotSpaceBridge {
     pub fn subscribe_reveal_inspector(&self) -> UnboundedReceiver<RevealInspectorRequest> {
         let (tx, rx) = mpsc::unbounded();
         if let Ok(mut subs) = self.reveal_inspector_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    /// Requests `BotMainRoot` to prefill the active Direct Chat composer draft.
+    pub fn prefill_composer(&self, req: PrefillComposerRequest) {
+        if let Ok(mut subs) = self.prefill_composer_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(req.clone()).is_ok());
+        }
+    }
+
+    /// Subscribes `BotMainRoot` to composer draft prefill requests.
+    pub fn subscribe_prefill_composer(&self) -> UnboundedReceiver<PrefillComposerRequest> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.prefill_composer_subs.lock() {
             subs.push(tx);
         }
         rx

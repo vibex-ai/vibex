@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use nsh_base::button;
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    BotAvatar, BotAvatarKind, BotExpressionState, BotItemStatus, BotManagedSessionState,
-    BotStatusSnapshot, ScheduledTaskStatus,
+    BotAvatar, BotAvatarKind, BotExecutionPolicy, BotExpressionState, BotItemStatus,
+    BotManagedSessionState, BotStatusSnapshot, ScheduledTaskStatus,
 };
 
 use crate::{
@@ -215,50 +215,181 @@ pub(crate) fn render_scrollable_bot_hero(
     status_line: &BotHeroStatusLine,
     active_tab: usize,
     theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
     avatar_clock: AvatarLiveClock,
     scroll_ref: ElementRef,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
+    let is_narrow = sig.is_narrow();
     let current_tag = snap
         .bot_tags
         .get(&bot.id)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
 
-    let mut name_row = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .child(
-            text(bot.name.clone())
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .text_size(px(16.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.fg)
-                .truncate(),
-        );
-    if let Some(tag_txt) = current_tag {
-        name_row = name_row.child(
-            view()
-                .flex_shrink_0()
-                .px(px(6.0))
-                .py(px(1.5))
-                .rounded(px(5.0))
-                .bg(theme.surface_subtle)
-                .child(
-                    text(tag_txt.to_string())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_muted)
-                        .truncate(),
-                ),
-        );
-    }
+    let name_editing = sig.hero_name_editing.get();
+    let name_row: AnyElement = if name_editing {
+        let bid_submit = bot.id.clone();
+        let bid_save = bot.id.clone();
+        let desc_submit = bot.description.clone();
+        let desc_save = bot.description.clone();
+        let tile_color = bot.avatar.tile_color;
+        let reply_style = bot.reply_style;
+        let autonomy_preset = bot.autonomy_preset;
+        let delegate_code_work =
+            matches!(bot.execution_policy, BotExecutionPolicy::DelegateCodeWork);
+        let b_submit = bridge.clone();
+        let b_save = bridge;
+
+        view()
+            .w_full()
+            .max_w(px(230.0))
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_subtle)
+            .border_1()
+            .border_color(theme.primary)
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                input()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .value(move || sig.hero_name_draft.get())
+                    .placeholder(locale.tr("Bot name", "Bot 名称", "Bot 名稱"))
+                    .placeholder_color(theme.fg_muted)
+                    .caret_color(theme.primary)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .on_change(move |v: &str| sig.hero_name_draft.set(v.to_string()))
+                    .on_key_press(move |key: &str| {
+                        if key == "Escape" {
+                            sig.hero_name_editing.set(false);
+                        }
+                    })
+                    .on_submit(move |v: &str| {
+                        let next_name = v.trim().to_string();
+                        if !next_name.is_empty() {
+                            sig.profile_name.set(next_name.clone());
+                            b_submit.send(BotSpaceCommand::UpdateBotProfile {
+                                bot_id: bid_submit.clone(),
+                                name: next_name,
+                                description: desc_submit.clone(),
+                                custom_silhouette: None,
+                                tile_color,
+                                reply_style,
+                                autonomy_preset,
+                                delegate_code_work,
+                            });
+                        }
+                        sig.hero_name_editing.set(false);
+                    }),
+            )
+            .child(icon_btn(
+                icons::check(),
+                20.0,
+                11.5,
+                theme.primary,
+                theme.surface_hover,
+                None,
+                move || {
+                    let next_name = sig.hero_name_draft.get_untracked().trim().to_string();
+                    if !next_name.is_empty() {
+                        sig.profile_name.set(next_name.clone());
+                        b_save.send(BotSpaceCommand::UpdateBotProfile {
+                            bot_id: bid_save.clone(),
+                            name: next_name,
+                            description: desc_save.clone(),
+                            custom_silhouette: None,
+                            tile_color,
+                            reply_style,
+                            autonomy_preset,
+                            delegate_code_work,
+                        });
+                    }
+                    sig.hero_name_editing.set(false);
+                },
+            ))
+            .child(icon_btn(
+                icons::x_mark(),
+                20.0,
+                11.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || sig.hero_name_editing.set(false),
+            ))
+            .into_element()
+    } else {
+        let initial_name = bot.name.clone();
+        let name_hovered = signal(false);
+        let mut row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .child(
+                button()
+                    .on_press(move || {
+                        sig.hero_name_draft.set(initial_name.clone());
+                        sig.hero_name_editing.set(true);
+                    })
+                    .on_mouse_enter(move |_ev: &MouseEvent| name_hovered.set(true))
+                    .on_mouse_leave(move |_ev: &MouseEvent| name_hovered.set(false))
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(7.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.5))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        text(bot.name.clone())
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    )
+                    .child(when(
+                        move || name_hovered.get(),
+                        move || {
+                            svg(icons::edit_pencil())
+                                .size(px(11.0))
+                                .flex_shrink_0()
+                                .text_color(theme.fg_muted)
+                        },
+                    )),
+            );
+        if !is_narrow && let Some(tag_txt) = current_tag {
+            row = row.child(
+                view()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(5.0))
+                    .bg(theme.surface_subtle)
+                    .child(
+                        text(tag_txt.to_string())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+        row.into_element()
+    };
 
     let mut status_dot = view()
         .size(px(6.0))

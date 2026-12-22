@@ -1426,7 +1426,9 @@ fn render_dense_item_row(
             .is_some_and(|s| !s.trim().is_empty())
         || item.title.chars().count() > 28;
 
-    let time_label = if let Some(until_ms) = item.snoozed_until_ms.filter(|&u| u > now_ms) {
+    let time_label = if sig.is_narrow() {
+        String::new()
+    } else if let Some(until_ms) = item.snoozed_until_ms.filter(|&u| u > now_ms) {
         format_wait_due_label_with_offset(until_ms, now_ms, tz_offset_minutes, locale)
     } else {
         format_short_relative_time(item.updated_at_ms, now_ms, locale)

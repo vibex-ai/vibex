@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::StreamExt as _;
 use nsh_base::{button, input};
 use nsh_core::{LineHeight, prelude::*};
 use vibex_bot::{
@@ -4709,6 +4710,13 @@ fn room_composer_top_memo(
     })
 }
 
+/// Returns true when the Direct Chat stage is narrow enough (`< 780px` while
+/// the Right Inspector is closed) that top-right floating pills should compact
+/// to icon-only badges so the centered 3D Bot floating capsule never collides.
+pub fn should_compact_chat_top_actions(inspector_open: bool, stage_width_px: f32) -> bool {
+    !inspector_open && stage_width_px > 0.0 && stage_width_px < 780.0
+}
+
 /// Renders the Direct Bot IM conversation stage with a persistent `scroll()`
 /// container and composer `input()` that stay mounted across snapshot updates.
 #[allow(clippy::too_many_arguments)]
@@ -4730,6 +4738,7 @@ pub fn render_direct_chat_stage(
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     let scroll_ref = element_ref();
+    let stage_width_px = signal(0.0_f32);
     let auto_scroll = bind_chat_autoscroll(scroll_ref);
     let pending_outgoing = signal(PendingOutgoingState::default());
     let hovered_msg_key = signal(Option::<String>::None);
@@ -4762,6 +4771,18 @@ pub fn render_direct_chat_stage(
     let composer_input_scroll_y = signal(0.0f32);
     let composer_input_viewport = signal((0.0f32, 0.0f32));
     let composer_input_ref = element_ref();
+    {
+        let mut prefill_rx = bridge.subscribe_prefill_composer();
+        let bid_prefill = bot_id.clone();
+        spawn(async move {
+            while let Some(req) = prefill_rx.next().await {
+                if req.bot_id == bid_prefill {
+                    composer_text.set(req.draft);
+                    composer_input_ref.focus();
+                }
+            }
+        });
+    }
     watch_scroll(
         move || composer_input_ref.node(),
         move |ev: &ScrollEvent| {
@@ -5609,10 +5630,12 @@ pub fn render_direct_chat_stage(
                         .into_element();
                 }
 
+                let compact_top =
+                    should_compact_chat_top_actions(inspector_open.get(), stage_width_px.get());
                 let mut pill = view()
                     .pointer_events(PointerEvents::Auto)
                     .h(px(28.0))
-                    .max_w(px(260.0))
+                    .max_w(px(if compact_top { 156.0 } else { 260.0 }))
                     .px(px(10.0))
                     .rounded_full()
                     .bg(with_alpha(theme.surface_elevated, 0.94))
@@ -5641,7 +5664,7 @@ pub fn render_direct_chat_stage(
                             .truncate(),
                     );
 
-                if hdr.active_topic_is_home {
+                if hdr.active_topic_is_home && !compact_top {
                     pill = pill.child(badge_pill(
                         hdr.locale.tr("Main", "主话题", "主話題"),
                         theme.surface_subtle,
@@ -5692,6 +5715,8 @@ pub fn render_direct_chat_stage(
                 };
                 let theme = hdr.theme;
                 let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
+                let compact_top =
+                    should_compact_chat_top_actions(inspector_open.get(), stage_width_px.get());
                 let mut row = view()
                     .flex_row()
                     .items_center()
@@ -5705,7 +5730,9 @@ pub fn render_direct_chat_stage(
                     } else {
                         theme.warning
                     };
-                    let label = if hdr.managed_count == 1 {
+                    let label = if compact_top {
+                        hdr.managed_count.to_string()
+                    } else if hdr.managed_count == 1 {
                         hdr.locale.tr_fmt(
                             "{count} managed session",
                             "{count} 个托管会话",
@@ -5752,7 +5779,7 @@ pub fn render_direct_chat_stage(
                                 }
                             })
                             .h(px(28.0))
-                            .px(px(11.0))
+                            .px(px(if compact_top { 8.0 } else { 11.0 }))
                             .rounded_full()
                             .bg(pill_bg)
                             .border_1()
@@ -5760,7 +5787,7 @@ pub fn render_direct_chat_stage(
                             .shadow_sm()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .cursor_pointer()
                             .transition_all()
                             .duration(130.0)
@@ -5820,7 +5847,7 @@ pub fn render_direct_chat_stage(
                         });
                     })
                     .h(px(28.0))
-                    .px(px(10.0))
+                    .px(px(if compact_top { 8.0 } else { 10.0 }))
                     .rounded_full()
                     .bg(live_pill_bg)
                     .border_1()
@@ -5828,6 +5855,7 @@ pub fn render_direct_chat_stage(
                     .shadow_sm()
                     .flex_row()
                     .items_center()
+                    .justify_center()
                     .gap(px(5.0))
                     .cursor_pointer()
                     .transition_all()
@@ -5847,58 +5875,61 @@ pub fn render_direct_chat_stage(
                     }
                     live_btn = live_btn.child(live_dot);
                 }
-                row = row.child(
-                    live_btn
-                        .child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg))
-                        .child(
-                            text(live_label)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(live_pill_fg),
-                        ),
-                );
+                live_btn =
+                    live_btn.child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg));
+                if !compact_top {
+                    live_btn = live_btn.child(
+                        text(live_label)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(live_pill_fg),
+                    );
+                }
+                row = row.child(live_btn);
 
                 let bridge_new_topic = bridge_top_right.clone();
                 let bid_new_topic = bid_top_right.clone();
-                row = row.child(
-                    button()
-                        .pointer_events(PointerEvents::Auto)
-                        .on_press(move || {
-                            history_menu_open.set(false);
-                            quick_menu_open.set(false);
-                            runtime_menu_open.set(false);
-                            bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
-                                bot_id: bid_new_topic.clone(),
-                                title: None,
-                            });
-                        })
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded_full()
-                        .bg(with_alpha(theme.surface_elevated, 0.94))
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .shadow_sm()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.5))
-                        .cursor_pointer()
-                        .transition_all()
-                        .duration(130.0)
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .active(|s| s.scale(0.97))
-                        .child(
-                            svg(icons::plus())
-                                .size(px(12.0))
-                                .text_color(theme.fg_secondary),
-                        )
-                        .child(
-                            text(hdr.locale.tr("New topic", "新话题", "新話題"))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg_secondary),
-                        ),
-                );
+                let mut new_topic_btn = button()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || {
+                        history_menu_open.set(false);
+                        quick_menu_open.set(false);
+                        runtime_menu_open.set(false);
+                        bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
+                            bot_id: bid_new_topic.clone(),
+                            title: None,
+                        });
+                    })
+                    .h(px(28.0))
+                    .px(px(if compact_top { 8.0 } else { 10.0 }))
+                    .rounded_full()
+                    .bg(with_alpha(theme.surface_elevated, 0.94))
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.5))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .active(|s| s.scale(0.97))
+                    .child(
+                        svg(icons::plus())
+                            .size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                    );
+                if !compact_top {
+                    new_topic_btn = new_topic_btn.child(
+                        text(hdr.locale.tr("New topic", "新话题", "新話題"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary),
+                    );
+                }
+                row = row.child(new_topic_btn);
 
                 if !hdr.left_sidebar_visible {
                     let is_history_open = history_menu_open.get();
@@ -11561,6 +11592,9 @@ pub fn render_direct_chat_stage(
         .min_w(px(0.0))
         .h_full()
         .bg(move || theme_memo.get().canvas_bg)
+        .on_layout(move |bounds: &Bounds<Points>| {
+            stage_width_px.set(bounds.size.width.0);
+        })
         .child(
             scroll()
                 .element_ref(&scroll_ref)

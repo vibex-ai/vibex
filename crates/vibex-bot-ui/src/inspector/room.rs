@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-use nsh_base::button;
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     AgentSessionState, BotAvatar, BotExpressionState, BotId, BotItem, BotItemId, BotItemStatus,
@@ -28,8 +28,7 @@ use crate::{
         RevealInspectorTarget,
     },
     controls::{
-        badge_pill, choice_pill, format_short_relative_time, gradient_button, icon_btn,
-        pill_button, segmented_tabs,
+        badge_pill, choice_pill, format_short_relative_time, icon_btn, pill_button, segmented_tabs,
     },
     icons,
     theme::{SpaceTheme, bot_palette, room_reply_mode_label, with_alpha},
@@ -301,6 +300,131 @@ pub fn render_room_inspector(
     let is_pinned = snap.pinned_keys.iter().any(|k| k == &pin_key);
     let b_pin = bridge.clone();
     let dropdown_open = sig.room_member_dropdown_open.get();
+    let name_editing = sig.room_name_editing.get();
+
+    let title_node: AnyElement = if name_editing {
+        let rid_submit = room.id.clone();
+        let rid_save = room.id.clone();
+        let b_submit = bridge.clone();
+        let b_save = bridge.clone();
+        view()
+            .w_full()
+            .max_w(px(230.0))
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_subtle)
+            .border_1()
+            .border_color(theme.primary)
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                input()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .value(move || sig.room_title.get())
+                    .placeholder(locale.tr("Group name", "群聊名称", "群聊名稱"))
+                    .placeholder_color(theme.fg_muted)
+                    .caret_color(theme.primary)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .on_change(move |v: &str| sig.room_title.set(v.to_string()))
+                    .on_key_press(move |key: &str| {
+                        if key == "Escape" {
+                            sig.room_name_editing.set(false);
+                        }
+                    })
+                    .on_submit(move |v: &str| {
+                        let next_title = v.trim().to_string();
+                        if !next_title.is_empty() {
+                            b_submit.send(BotSpaceCommand::UpdateRoom {
+                                room_id: rid_submit.clone(),
+                                title: Some(next_title),
+                                lead_bot_id: None,
+                                sticky_bot_id: None,
+                                member_bot_ids: None,
+                                member_refs: None,
+                                reply_mode: None,
+                            });
+                        }
+                        sig.room_name_editing.set(false);
+                    }),
+            )
+            .child(icon_btn(
+                icons::check(),
+                20.0,
+                11.5,
+                theme.primary,
+                theme.surface_hover,
+                None,
+                move || {
+                    let next_title = sig.room_title.get_untracked().trim().to_string();
+                    if !next_title.is_empty() {
+                        b_save.send(BotSpaceCommand::UpdateRoom {
+                            room_id: rid_save.clone(),
+                            title: Some(next_title),
+                            lead_bot_id: None,
+                            sticky_bot_id: None,
+                            member_bot_ids: None,
+                            member_refs: None,
+                            reply_mode: None,
+                        });
+                    }
+                    sig.room_name_editing.set(false);
+                },
+            ))
+            .child(icon_btn(
+                icons::x_mark(),
+                20.0,
+                11.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || sig.room_name_editing.set(false),
+            ))
+            .into_element()
+    } else {
+        let initial_title = room.title.clone();
+        let title_hovered = signal(false);
+        button()
+            .on_press(move || {
+                sig.room_title.set(initial_title.clone());
+                sig.room_name_editing.set(true);
+            })
+            .on_mouse_enter(move |_ev: &MouseEvent| title_hovered.set(true))
+            .on_mouse_leave(move |_ev: &MouseEvent| title_hovered.set(false))
+            .max_w(relative(1.0))
+            .px(px(6.0))
+            .py(px(1.5))
+            .rounded(px(7.0))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(4.5))
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .child(
+                text(room.title.clone())
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .text_size(px(15.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .truncate(),
+            )
+            .child(when(
+                move || title_hovered.get(),
+                move || {
+                    svg(icons::edit_pencil())
+                        .size(px(11.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_muted)
+                },
+            ))
+            .into_element()
+    };
 
     let mut hero = view()
         .w_full()
@@ -343,6 +467,7 @@ pub fn render_room_inspector(
                     None,
                     move || {
                         sig.room_member_dropdown_open.set(false);
+                        sig.room_name_editing.set(false);
                         sig.room_settings_open.set(true);
                     },
                 )),
@@ -396,13 +521,7 @@ pub fn render_room_inspector(
                 .w_full()
                 .items_center()
                 .gap(px(2.5))
-                .child(
-                    text(room.title.clone())
-                        .text_size(px(15.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.fg)
-                        .truncate(),
-                )
+                .child(title_node)
                 .child(
                     text(status_line_text)
                         .text_size(px(11.5))
@@ -1016,7 +1135,7 @@ fn render_room_activity_tab(
                         .text_color(theme.fg)
                         .truncate(),
                 );
-            if !ts.is_empty() {
+            if !sig.is_narrow() && !ts.is_empty() {
                 w_btn = w_btn.child(
                     text(ts)
                         .flex_shrink_0()
@@ -1082,7 +1201,7 @@ fn render_room_activity_tab(
                         .text_color(theme.fg)
                         .truncate(),
                 );
-            if !ts.is_empty() {
+            if !sig.is_narrow() && !ts.is_empty() {
                 m_btn = m_btn.child(
                     text(ts)
                         .flex_shrink_0()
@@ -1173,7 +1292,7 @@ fn render_room_activity_tab(
                     .text_color(theme.fg)
                     .truncate(),
             );
-            if !ts.is_empty() {
+            if !sig.is_narrow() && !ts.is_empty() {
                 f_btn = f_btn.child(
                     text(ts)
                         .flex_shrink_0()
@@ -1375,54 +1494,13 @@ fn render_room_settings_view(
         || {},
     );
 
-    // 1. Group Name
+    // 1. Routing (plus compact inline Group Name row — no bulky separate Save Name card)
     let cur_title = sig.room_title.get();
+    let title_dirty = !cur_title.trim().is_empty() && cur_title.trim() != room.title.trim();
     let save_title = cur_title.clone();
     let b_save = bridge.clone();
     let rid_save = room.id.clone();
-    let name_group = inset_group(
-        Some(locale.tr("Group Settings", "群聊设置", "群聊設定")),
-        None,
-        view()
-            .p(px(12.0))
-            .gap(px(8.0))
-            .child(styled_input(
-                cur_title,
-                locale.tr("Group name", "群聊名称", "群聊名稱"),
-                theme.primary,
-                theme,
-                false,
-                move |v| sig.room_title.set(v),
-            ))
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .justify_end()
-                    .child(gradient_button(
-                        locale.tr("Save name", "保存名称", "儲存名稱"),
-                        Some(icons::check()),
-                        theme.primary,
-                        theme.primary_hover,
-                        theme.primary_fg,
-                        save_title.trim().is_empty(),
-                        move || {
-                            b_save.send(BotSpaceCommand::UpdateRoom {
-                                room_id: rid_save.clone(),
-                                title: Some(save_title.trim().to_string()),
-                                lead_bot_id: None,
-                                sticky_bot_id: None,
-                                member_bot_ids: None,
-                                member_refs: None,
-                                reply_mode: None,
-                            })
-                        },
-                    )),
-            ),
-        theme,
-    );
 
-    // 2. Routing
     let lead_name = status_by_id
         .get(&room.lead_bot_id)
         .map(|s| s.bot.name.clone())
@@ -1471,7 +1549,7 @@ fn render_room_settings_view(
         BotRoomReplyMode::All => locale.tr(
             "Unaddressed messages notify all members; Bots with nothing to add stay quiet automatically.",
             "未 @提及时全员收到消息，无须发言的 Bot 会自动保持静默；支持 @成员 接力。",
-            "未 @提及時全員收到訊息，無須發言的 Bot 會自動保持靜默；支援 @成員 接力。",
+            "未 @提及時全員收到訊息，無須發言的 Bot 會自動保持静默；支援 @成員 接力。",
         ),
         BotRoomReplyMode::MentionsOnly => locale.tr(
             "Only explicit @Bot or @everyone mentions wake members; unaddressed messages stay quiet.",
@@ -1480,10 +1558,48 @@ fn render_room_settings_view(
         ),
     };
 
+    let mut name_row = view()
+        .w_full()
+        .p(px(12.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(view().flex_1().min_w(px(0.0)).child(styled_input(
+            cur_title,
+            locale.tr("Group name", "群聊名称", "群聊名稱"),
+            theme.primary,
+            theme,
+            false,
+            move |v| sig.room_title.set(v),
+        )));
+    if title_dirty {
+        name_row = name_row.child(icon_btn(
+            icons::check(),
+            26.0,
+            13.0,
+            theme.primary,
+            theme.surface_hover,
+            None,
+            move || {
+                b_save.send(BotSpaceCommand::UpdateRoom {
+                    room_id: rid_save.clone(),
+                    title: Some(save_title.trim().to_string()),
+                    lead_bot_id: None,
+                    sticky_bot_id: None,
+                    member_bot_ids: None,
+                    member_refs: None,
+                    reply_mode: None,
+                })
+            },
+        ));
+    }
+
     let routing_group = inset_group(
         Some(locale.tr("Routing", "消息路由", "訊息路由")),
         Some(mode_hint),
         view()
+            .child(name_row)
+            .child(inset_divider(false, theme))
             .child(
                 view()
                     .w_full()
@@ -1975,7 +2091,6 @@ fn render_room_settings_view(
         .w_full()
         .p(px(14.0))
         .gap(px(14.0))
-        .child(name_group)
         .child(routing_group)
         .child(members_group)
         .child(add_group)

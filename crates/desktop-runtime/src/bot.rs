@@ -1442,6 +1442,22 @@ impl BotHandle {
         self.service.delete_bot_routine(task_id)
     }
 
+    pub async fn run_bot_routine_now(
+        &self,
+        bot_id: &BotId,
+        task_id: &ScheduledTaskId,
+    ) -> VibexResult<vibex_agent::ScheduledTaskRunOutcome> {
+        let _owned = self.service.get_owned_bot_routine(bot_id, task_id)?;
+        let now_ms = unix_timestamp_ms();
+        let outcome = vibex_agent::ScheduledTaskRunner::new(&self.service.manager)
+            .run_task_now(task_id, now_ms)
+            .await?;
+        if let Ok(bot) = self.service.get_bot(bot_id) {
+            self.service.emit(BotEvent::BotUpdated { bot });
+        }
+        Ok(outcome)
+    }
+
     pub(crate) fn delete_bot_routine_for_bot(
         &self,
         bot_id: &BotId,
