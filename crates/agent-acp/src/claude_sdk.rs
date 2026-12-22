@@ -599,7 +599,9 @@ impl ClaudeBackgroundTaskBoard {
                 }
                 match status.as_deref() {
                     Some("completed") => self.end(task_id, ClaudeTaskRowPhase::Completed, None),
-                    Some("failed" | "killed") => {
+                    // Every other end state the holds recognise ends the row too,
+                    // so a stopped or cancelled task never stays listed as running.
+                    Some(status) if task_status_is_terminal(status) => {
                         self.end(task_id, ClaudeTaskRowPhase::Failed, error.as_deref())
                     }
                     _ if *backgrounded == Some(true) && self.tasks.contains_key(task_id) => {
@@ -614,7 +616,9 @@ impl ClaudeBackgroundTaskBoard {
                 summary,
             } => {
                 let phase = match status.as_deref() {
-                    Some("failed" | "stopped" | "killed") => ClaudeTaskRowPhase::Failed,
+                    Some(status) if status != "completed" && task_status_is_terminal(status) => {
+                        ClaudeTaskRowPhase::Failed
+                    }
                     _ => ClaudeTaskRowPhase::Completed,
                 };
                 self.end(task_id, phase, summary.as_deref())
@@ -1136,6 +1140,32 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].phase, ClaudeTaskRowPhase::Progress);
         assert_eq!(rows[0].summary, "watch logs · 4 errors");
+    }
+
+    /// A task the adapter reports as stopped or cancelled leaves the list, the
+    /// same statuses that release the process hold.
+    #[test]
+    fn a_stopped_or_cancelled_task_ends_its_row() {
+        for status in ["stopped", "cancelled", "canceled", "killed", "failed"] {
+            let now = Instant::now();
+            let mut board = ClaudeBackgroundTaskBoard::default();
+            board.apply(
+                &decode(json!({
+                    "type": "system", "subtype": "task_started", "task_id": "t1",
+                    "description": "build", "task_type": "local_bash", "is_backgrounded": true
+                })),
+                now,
+            );
+            let rows = board.apply(
+                &decode(json!({
+                    "type": "system", "subtype": "task_updated", "task_id": "t1",
+                    "patch": { "status": status }
+                })),
+                now,
+            );
+            assert_eq!(rows.len(), 1, "{status} ends the row");
+            assert_eq!(rows[0].phase, ClaudeTaskRowPhase::Failed, "{status}");
+        }
     }
 
     /// A full board forgets a task it does not show before one it does, and a
