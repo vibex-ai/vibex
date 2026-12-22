@@ -58,7 +58,7 @@ use vibex_db::{
 };
 
 use crate::adapter::{
-    AgentProvider, AgentUsageTelemetryEvent, ProviderElicitationResolution, ProviderEvent,
+    AgentProvider, AgentUsageTelemetryEvent, LIVE_SESSION_COMMAND_CATALOG_SOURCE, ProviderElicitationResolution, ProviderEvent,
     ProviderPermissionResolution, ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport,
     ProviderRuntimeResources, ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle,
     ProviderSteerOutcome, ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest,
@@ -5212,6 +5212,7 @@ impl AgentManager {
                 self.execute_provider_command(
                     request,
                     AgentTurnDisplayPolicy::USER_AUTHORED,
+                    ProviderCommandCatalog::Advertised,
                     on_turn_dispatched,
                 )
                 .await
@@ -5237,6 +5238,7 @@ impl AgentManager {
         &self,
         request: AgentCommandExecuteRequest,
         display: AgentTurnDisplayPolicy,
+        catalog: ProviderCommandCatalog,
         on_turn_dispatched: Option<tokio::sync::oneshot::Sender<AgentCommandExecuteResult>>,
     ) -> VibexResult<AgentCommandExecuteResult> {
         if request.trigger != AgentCommandTrigger::Slash {
@@ -5287,6 +5289,17 @@ impl AgentManager {
         drop(conn);
 
         let available = provider.discover_commands(discover_request).await?;
+        if catalog == ProviderCommandCatalog::Live
+            && !available.diagnostics.iter().any(|diagnostic| {
+                diagnostic.key == "catalogSource"
+                    && diagnostic.value == LIVE_SESSION_COMMAND_CATALOG_SOURCE
+            })
+        {
+            return Err(VibexError::capability(
+                "provider_command_catalog_not_live",
+                "the session has no live command catalog of its own",
+            ));
+        }
         if !provider_catalog_advertises(&available.entries, command_name) {
             return Err(VibexError::capability(
                 "acp_slash_command_not_available",
@@ -7655,9 +7668,13 @@ impl AgentManager {
     }
 
     /// Forwards a local session rename to the provider as a `/rename`
-    /// internal turn. Only sessions whose provider advertises the `rename`
-    /// slash command accept it; everything else returns an error that the
-    /// caller treats as a no-op.
+    /// internal turn. Only a session whose own live catalog advertises the
+    /// `rename` slash command accepts it; everything else returns an error
+    /// that the caller treats as a no-op.
+    ///
+    /// A cached or static catalog is not enough: a rename must never start or
+    /// resume a dormant session, and a turn would also supersede the
+    /// permission or question a waiting session is showing.
     async fn forward_provider_session_rename(
         self: &Arc<Self>,
         session_id: &VibexSessionId,
@@ -7684,8 +7701,13 @@ impl AgentManager {
             reasoning_effort: None,
             correlation_id: None,
         };
-        self.execute_provider_command(request, AgentTurnDisplayPolicy::INTERNAL, None)
-            .await?;
+        self.execute_provider_command(
+            request,
+            AgentTurnDisplayPolicy::INTERNAL,
+            ProviderCommandCatalog::Live,
+            None,
+        )
+        .await?;
         Ok(())
     }
 
@@ -10444,6 +10466,17 @@ fn typed_slash_command_name(text: &str) -> Option<&str> {
     slash_command_name(text)
 }
 
+/// Which catalog a provider command must be advertised in before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderCommandCatalog {
+    /// Any catalog discovery answers with, cached or static included. A
+    /// person asked for the command, so it may start the session.
+    Advertised,
+    /// Only the catalog the session's own live runtime announced. For turns
+    /// nobody asked for, which must never wake a dormant session.
+    Live,
+}
+
 /// Whether a discovered catalog advertises `name` as a provider slash command.
 fn provider_catalog_advertises(entries: &[AgentCommandEntry], name: &str) -> bool {
     entries.iter().any(|entry| {
@@ -10910,7 +10943,8 @@ mod tests {
     use super::*;
     use crate::CONTEXT_BRIDGE_VERSION;
     use crate::adapter::{
-        ProviderCreateRequest, ProviderSessionHandle, ProviderTurnRequest, ProviderTurnResult,
+        CACHED_SESSION_COMMAND_CATALOG_SOURCE, ProviderCreateRequest, ProviderSessionHandle,
+        ProviderTurnRequest, ProviderTurnResult,
     };
     use crate::runtime_lifecycle::{
         RuntimeBackendSnapshot, RuntimeLeaseTarget, RuntimeLifecycleBackend,
@@ -11442,6 +11476,8 @@ mod tests {
         executed_turns: Mutex<Vec<String>>,
         /// Provider text of every ordinary chat turn.
         sent_turns: Mutex<Vec<String>>,
+        /// `catalogSource` discovery reports; `None` reports none.
+        catalog_source: Mutex<Option<&'static str>>,
     }
 
     /// A provider whose turn stays in flight until the test releases it, so a
@@ -11761,25 +11797,38 @@ mod tests {
             request: AgentCommandDiscoverRequest,
         ) -> VibexResult<AgentCommandDiscoverResponse> {
             self.discoveries.lock().unwrap().push(request);
+            let entry = |name: &str, description: &str| AgentCommandEntry {
+                id: format!("provider:test:{name}"),
+                trigger: AgentCommandTrigger::Slash,
+                source_kind: AgentCommandSourceKind::Provider,
+                label: format!("/{name}"),
+                description: Some(description.to_string()),
+                insertion_text: format!("/{name} "),
+                command_name: Some(name.to_string()),
+                provider_kind: Some(ProviderKind::Acp),
+                prompt_id: None,
+                skill_id: None,
+                reference_path: None,
+                selection_behavior: AgentCommandSelectionBehavior::Insert,
+                execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
+                destructive: false,
+                metadata: Vec::new(),
+            };
             Ok(AgentCommandDiscoverResponse {
-                entries: vec![AgentCommandEntry {
-                    id: "provider:test:review".to_string(),
-                    trigger: AgentCommandTrigger::Slash,
-                    source_kind: AgentCommandSourceKind::Provider,
-                    label: "/review".to_string(),
-                    description: Some("Review the current changes".to_string()),
-                    insertion_text: "/review ".to_string(),
-                    command_name: Some("review".to_string()),
-                    provider_kind: Some(ProviderKind::Acp),
-                    prompt_id: None,
-                    skill_id: None,
-                    reference_path: None,
-                    selection_behavior: AgentCommandSelectionBehavior::Insert,
-                    execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
-                    destructive: false,
-                    metadata: Vec::new(),
-                }],
-                diagnostics: Vec::new(),
+                entries: vec![
+                    entry("review", "Review the current changes"),
+                    entry("rename", "Rename the session"),
+                ],
+                diagnostics: self
+                    .catalog_source
+                    .lock()
+                    .unwrap()
+                    .map(|source| ProviderBindingMetadata {
+                        key: "catalogSource".to_string(),
+                        value: source.to_string(),
+                    })
+                    .into_iter()
+                    .collect(),
             })
         }
 
@@ -11972,6 +12021,7 @@ mod tests {
             discoveries: Mutex::new(Vec::new()),
             executed_turns: Mutex::new(Vec::new()),
             sent_turns: Mutex::new(Vec::new()),
+            catalog_source: Mutex::new(None),
         });
         manager
             .register_runtime(
@@ -12145,6 +12195,7 @@ mod tests {
             discoveries: Mutex::new(Vec::new()),
             executed_turns: Mutex::new(Vec::new()),
             sent_turns: Mutex::new(Vec::new()),
+            catalog_source: Mutex::new(None),
         });
         manager
             .register_runtime(
@@ -12326,6 +12377,41 @@ mod tests {
         let sent = provider.sent_turns.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].ends_with("/review the latest change"));
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// Renaming forwards `/rename` only to a session whose own live catalog
+    /// advertises it. A cached list from another session of the same Agent
+    /// and Workspace, or no catalog source at all, must not start or resume a
+    /// dormant session just to rename it.
+    #[tokio::test]
+    async fn rename_forwarding_needs_the_sessions_own_live_catalog() {
+        let (manager, provider, session, _selection, db_path, workspace_root) =
+            typed_command_fixture("rename-forwarding-live-catalog");
+        let manager = Arc::new(manager);
+
+        for source in [Some(CACHED_SESSION_COMMAND_CATALOG_SOURCE), None] {
+            *provider.catalog_source.lock().unwrap() = source;
+            let error = manager
+                .forward_provider_session_rename(&session.id, "/rename Dormant".to_string())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "provider_command_catalog_not_live");
+        }
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        assert!(provider.sent_turns.lock().unwrap().is_empty());
+
+        *provider.catalog_source.lock().unwrap() = Some(LIVE_SESSION_COMMAND_CATALOG_SOURCE);
+        manager
+            .forward_provider_session_rename(&session.id, "/rename Live".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().as_slice(),
+            &["/rename Live"]
+        );
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);

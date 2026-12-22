@@ -20,6 +20,14 @@ use vibex_core::{
     TimelineRedactionState, TimelineSource, VibexError, VibexResult, VibexSessionId,
 };
 
+/// `catalogSource` of a command catalog that the session's own live runtime
+/// announced. Only this one says what the session itself accepts right now.
+pub const LIVE_SESSION_COMMAND_CATALOG_SOURCE: &str = "acp-session-runtime";
+
+/// `catalogSource` of a catalog that another live session of the same Agent,
+/// Profile and Workspace announced, served while this session has none.
+pub const CACHED_SESSION_COMMAND_CATALOG_SOURCE: &str = "acp-session-runtime-cached";
+
 #[derive(Debug, Clone)]
 pub struct ProviderCreateRequest {
     pub session_id: VibexSessionId,
