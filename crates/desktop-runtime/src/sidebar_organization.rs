@@ -719,6 +719,8 @@ async fn handle_headless_send_now(
                     text: entry.text.clone(),
                     attachments: entry.attachments.clone(),
                     correlation_id: None,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 })
                 .await;
             if matches!(steered, Ok(result) if result.outcome == SteerMessageOutcome::Injected) {

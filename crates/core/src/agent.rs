@@ -853,6 +853,16 @@ pub struct SteerAgentMessageRequest {
     #[serde(default)]
     pub attachments: Vec<MessageAttachment>,
     pub correlation_id: Option<CorrelationId>,
+    /// Authority-composed instructions that open the steered provider prompt
+    /// without becoming the visible timeline message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_context: Option<String>,
+    /// Who the authority considers the author of this steered message.
+    ///
+    /// Defaults to [`crate::MessageProvenance::HumanInput`] for user-facing
+    /// callers; delegated callers supply their real provenance explicitly.
+    #[serde(default = "crate::MessageProvenance::human_input")]
+    pub provenance: crate::MessageProvenance,
 }
 
 impl fmt::Debug for SteerAgentMessageRequest {
@@ -863,6 +873,8 @@ impl fmt::Debug for SteerAgentMessageRequest {
             .field("has_text", &!self.text.is_empty())
             .field("attachment_count", &self.attachments.len())
             .field("correlation_id", &self.correlation_id)
+            .field("has_prompt_context", &self.prompt_context.is_some())
+            .field("provenance", &self.provenance)
             .finish()
     }
 }
@@ -879,7 +891,7 @@ pub enum SteerMessageOutcome {
 }
 
 /// Product-safe projection of a native steering attempt.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SteerAgentMessageResult {
     pub outcome: SteerMessageOutcome,

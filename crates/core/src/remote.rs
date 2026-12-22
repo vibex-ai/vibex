@@ -8,7 +8,7 @@ use crate::agent::{
     CreateAgentSessionRequest, FetchTimelineRequest, ForkAgentSessionRequest,
     GetMessageSubmissionRequest, MessageSubmissionState, RenameAgentSessionRequest,
     ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
-    SendAgentMessageRequest,
+    SendAgentMessageRequest, SteerAgentMessageRequest, SteerAgentMessageResult,
 };
 use crate::agent_auth::{
     AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
@@ -618,6 +618,8 @@ pub enum RemoteAgentOperationKind {
     LogoutAgent,
     ReplaceUserMessage,
     SendMessage,
+    NativeSteeringSupported,
+    SteerMessage,
     ContinueTurn,
     Interrupt,
     ResolvePermission,
@@ -1536,6 +1538,32 @@ pub struct RemoteAgentSendMessageResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteAgentNativeSteeringSupportedRequest {
+    pub auth: RemoteAuthProof,
+    pub session_id: VibexSessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentNativeSteeringSupportedResponse {
+    pub supported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSteerMessageRequest {
+    pub auth: RemoteAuthProof,
+    pub request: SteerAgentMessageRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSteerMessageResponse {
+    pub result: SteerAgentMessageResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteAgentContinueTurnRequest {
     pub auth: RemoteAuthProof,
     pub request: ContinueAgentTurnRequest,
@@ -1814,6 +1842,8 @@ pub enum RemoteAgentRequest {
     LogoutAgent(RemoteAgentLogoutRequest),
     ReplaceUserMessage(RemoteAgentReplaceUserMessageRequest),
     SendMessage(RemoteAgentSendMessageRequest),
+    NativeSteeringSupported(RemoteAgentNativeSteeringSupportedRequest),
+    SteerMessage(RemoteAgentSteerMessageRequest),
     ContinueTurn(RemoteAgentContinueTurnRequest),
     Interrupt(RemoteAgentInterruptRequest),
     ResolvePermission(RemoteAgentResolvePermissionRequest),
@@ -1870,6 +1900,7 @@ impl RemoteAgentRequest {
             | Self::PreviewAuthLogout(_)
             | Self::GetRuntimeSelection(_)
             | Self::GetMessageSubmission(_)
+            | Self::NativeSteeringSupported(_)
             | Self::DiscoverCommands(_)
             | Self::ReadUiSurfaceHtml(_)
             | Self::ReadUiSurfaceSnapshot(_)
@@ -1917,6 +1948,7 @@ impl RemoteAgentRequest {
             | Self::LogoutAgent(_)
             | Self::ReplaceUserMessage(_)
             | Self::SendMessage(_)
+            | Self::SteerMessage(_)
             | Self::ContinueTurn(_)
             | Self::Interrupt(_)
             | Self::ResolvePermission(_)
@@ -1997,6 +2029,8 @@ impl RemoteAgentRequest {
             Self::LogoutAgent(_) => RemoteAgentOperationKind::LogoutAgent,
             Self::ReplaceUserMessage(_) => RemoteAgentOperationKind::ReplaceUserMessage,
             Self::SendMessage(_) => RemoteAgentOperationKind::SendMessage,
+            Self::NativeSteeringSupported(_) => RemoteAgentOperationKind::NativeSteeringSupported,
+            Self::SteerMessage(_) => RemoteAgentOperationKind::SteerMessage,
             Self::ContinueTurn(_) => RemoteAgentOperationKind::ContinueTurn,
             Self::Interrupt(_) => RemoteAgentOperationKind::Interrupt,
             Self::ResolvePermission(_) => RemoteAgentOperationKind::ResolvePermission,

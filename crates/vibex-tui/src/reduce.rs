@@ -9388,6 +9388,8 @@ pub mod payloads {
             text,
             attachments,
             correlation_id: None,
+            prompt_context: None,
+            provenance: vibex_core::MessageProvenance::HumanInput,
         })
     }
 
@@ -13854,6 +13856,8 @@ mod tests {
                 worker_session_id: None,
                 title: "Run deploy.yml on main".to_string(),
                 detail: "[Run Workflow] Workflow dispatch requires owner approval".to_string(),
+                question_detail: None,
+                linked_pr_url: None,
                 options: Vec::new(),
                 approval_request_id: None,
                 source_instance_id: None,
@@ -13871,6 +13875,8 @@ mod tests {
                 worker_session_id: None,
                 title: "Create release draft v0.2.0".to_string(),
                 detail: "[Approve GitHub Action] Vibex v0.2.0".to_string(),
+                question_detail: None,
+                linked_pr_url: None,
                 options: Vec::new(),
                 approval_request_id: None,
                 source_instance_id: None,

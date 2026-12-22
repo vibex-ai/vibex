@@ -1707,7 +1707,7 @@ fn render_paired_phone_row(
 // ---------------------------------------------------------------------------
 
 fn format_speech_size_mb(bytes: u64) -> String {
-    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    let mb = (bytes as f64) / 1_000_000.0;
     if mb >= 100.0 {
         format!("{:.0} MB", mb)
     } else {

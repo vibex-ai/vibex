@@ -3991,6 +3991,7 @@ impl MessageSubmissionRepository {
             request,
             RuntimeSwitchPolicy::Automatic,
             None,
+            false,
         )
     }
 
@@ -4003,7 +4004,32 @@ impl MessageSubmissionRepository {
         request: &SendAgentMessageRequest,
         required_runtime_policy: RuntimeSwitchPolicy,
     ) -> VibexResult<MessageSubmissionRecord> {
-        Self::enqueue_inner(conn, submission_id, request, required_runtime_policy, None)
+        Self::enqueue_inner(
+            conn,
+            submission_id,
+            request,
+            required_runtime_policy,
+            None,
+            false,
+        )
+    }
+
+    /// Persists a prioritized submission that sorts ahead of any currently
+    /// queued non-terminal submissions for the same session.
+    pub fn enqueue_prioritized_with_policy(
+        conn: &mut Connection,
+        submission_id: MessageSubmissionId,
+        request: &SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
+    ) -> VibexResult<MessageSubmissionRecord> {
+        Self::enqueue_inner(
+            conn,
+            submission_id,
+            request,
+            required_runtime_policy,
+            None,
+            true,
+        )
     }
 
     /// Returns `true` when the session currently has any non-terminal durable
@@ -4046,6 +4072,7 @@ impl MessageSubmissionRepository {
             request,
             RuntimeSwitchPolicy::Automatic,
             Some(granted_by),
+            false,
         )
     }
 
@@ -4055,6 +4082,7 @@ impl MessageSubmissionRepository {
         request: &SendAgentMessageRequest,
         required_runtime_policy: RuntimeSwitchPolicy,
         granted_by: Option<&str>,
+        prioritized: bool,
     ) -> VibexResult<MessageSubmissionRecord> {
         Self::validate_idempotency_key(&request.message_idempotency_key)?;
         let tx = conn
@@ -4063,8 +4091,13 @@ impl MessageSubmissionRepository {
                 "message_submission_transaction_failed",
                 "failed to start message submission transaction",
             ))?;
-        let record =
-            Self::enqueue_conn(&tx, submission_id.clone(), request, required_runtime_policy)?;
+        let record = Self::enqueue_conn_with_priority(
+            &tx,
+            submission_id.clone(),
+            request,
+            required_runtime_policy,
+            prioritized,
+        )?;
         // The original payload comparison occurs inside enqueue_conn. A retry
         // must return that record without restoring a grant the human revoked.
         if record.submission_id == submission_id
@@ -4417,6 +4450,22 @@ impl MessageSubmissionRepository {
         request: &SendAgentMessageRequest,
         required_runtime_policy: RuntimeSwitchPolicy,
     ) -> VibexResult<MessageSubmissionRecord> {
+        Self::enqueue_conn_with_priority(
+            conn,
+            submission_id,
+            request,
+            required_runtime_policy,
+            false,
+        )
+    }
+
+    fn enqueue_conn_with_priority(
+        conn: &Connection,
+        submission_id: MessageSubmissionId,
+        request: &SendAgentMessageRequest,
+        required_runtime_policy: RuntimeSwitchPolicy,
+        prioritized: bool,
+    ) -> VibexResult<MessageSubmissionRecord> {
         if let Some(existing) =
             Self::get_by_key_conn(conn, &request.session_id, &request.message_idempotency_key)?
         {
@@ -4424,18 +4473,42 @@ impl MessageSubmissionRepository {
             return Ok(existing);
         }
         crate::authorize_vibex_use_submission(conn, request, false)?;
-        let submission_sequence = conn
-            .query_row(
+        let submission_sequence = if prioritized {
+            conn.query_row(
+                "SELECT CASE
+                     WHEN EXISTS(
+                         SELECT 1
+                         FROM agent_message_submissions s
+                         WHERE s.session_id = ?1
+                           AND s.status NOT IN (?2, ?3, ?4, ?5)
+                     )
+                     THEN COALESCE(MIN(submission_sequence), 1) - 1
+                     ELSE COALESCE(MAX(submission_sequence), 0) + 1
+                 END
+                 FROM agent_message_submission_payloads
+                 WHERE session_id = ?1",
+                params![
+                    request.session_id.as_str(),
+                    enum_to_db(&MessageSubmissionStatus::Completed)?,
+                    enum_to_db(&MessageSubmissionStatus::Failed)?,
+                    enum_to_db(&MessageSubmissionStatus::Cancelled)?,
+                    enum_to_db(&MessageSubmissionStatus::AmbiguousPromptDispatch)?,
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+        } else {
+            conn.query_row(
                 "SELECT COALESCE(MAX(submission_sequence), 0) + 1
                  FROM agent_message_submission_payloads
                  WHERE session_id = ?1",
                 params![request.session_id.as_str()],
                 |row| row.get::<_, i64>(0),
             )
-            .map_err(storage_err(
-                "message_submission_sequence_failed",
-                "failed to allocate message submission sequence",
-            ))?;
+        }
+        .map_err(storage_err(
+            "message_submission_sequence_failed",
+            "failed to allocate message submission sequence",
+        ))?;
         let now = unix_timestamp_ms();
         let message_payload_reference = format!("message_payload_{}", submission_id.as_str());
         conn.execute(
@@ -5336,7 +5409,8 @@ impl MessageSubmissionRepository {
                  JOIN agent_message_submission_payloads p
                    ON p.payload_reference = s.message_payload_reference
                  WHERE s.session_id = ?1 AND s.status NOT IN (?2, ?3, ?4, ?5)
-                 ORDER BY p.submission_sequence ASC LIMIT 1",
+                 ORDER BY CASE WHEN s.status IN (?6, ?7) THEN 0 ELSE 1 END,
+                          p.submission_sequence ASC LIMIT 1",
                 Self::COLUMNS
             ),
             params![
@@ -5345,6 +5419,8 @@ impl MessageSubmissionRepository {
                 enum_to_db(&MessageSubmissionStatus::Failed)?,
                 enum_to_db(&MessageSubmissionStatus::Cancelled)?,
                 enum_to_db(&MessageSubmissionStatus::AmbiguousPromptDispatch)?,
+                enum_to_db(&MessageSubmissionStatus::AboutToPrompt)?,
+                enum_to_db(&MessageSubmissionStatus::Dispatched)?,
             ],
             Self::read_row,
         )
@@ -5364,7 +5440,9 @@ impl MessageSubmissionRepository {
                  JOIN agent_message_submission_payloads p
                    ON p.payload_reference = s.message_payload_reference
                  WHERE s.status NOT IN (?1, ?2, ?3, ?4)
-                 ORDER BY s.session_id ASC, p.submission_sequence ASC",
+                 ORDER BY s.session_id ASC,
+                          CASE WHEN s.status IN (?5, ?6) THEN 0 ELSE 1 END,
+                          p.submission_sequence ASC",
                 Self::COLUMNS
             ))
             .map_err(storage_err(
@@ -5378,6 +5456,8 @@ impl MessageSubmissionRepository {
                     enum_to_db(&MessageSubmissionStatus::Failed)?,
                     enum_to_db(&MessageSubmissionStatus::Cancelled)?,
                     enum_to_db(&MessageSubmissionStatus::AmbiguousPromptDispatch)?,
+                    enum_to_db(&MessageSubmissionStatus::AboutToPrompt)?,
+                    enum_to_db(&MessageSubmissionStatus::Dispatched)?,
                 ],
                 Self::read_row,
             )
@@ -9633,10 +9713,86 @@ mod tests {
             second.submission_id
         );
 
+        // Prioritized submission must jump ahead of already queued submissions
+        // without altering or cancelling them.
+        let urgent = MessageSubmissionRepository::enqueue_prioritized_with_policy(
+            &mut conn,
+            MessageSubmissionId::new(),
+            &message_request(&session_id, "msg-order-urgent", "urgent"),
+            RuntimeSwitchPolicy::Automatic,
+        )
+        .unwrap();
+        assert!(urgent.submission_sequence < second.submission_sequence);
+        assert_eq!(
+            MessageSubmissionRepository::get_head_non_terminal(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .submission_id,
+            urgent.submission_id
+        );
         MessageSubmissionRepository::fail(
+            &conn,
+            &urgent.submission_id,
+            MessageSubmissionStatus::AwaitingRuntime,
+            "message_submission_test_failed",
+            Some("advance past urgent"),
+        )
+        .unwrap();
+        assert_eq!(
+            MessageSubmissionRepository::get_head_non_terminal(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .submission_id,
+            second.submission_id
+        );
+
+        // Active (`about_to_prompt` / `dispatched`) submissions must always sort
+        // ahead of pre-dispatch prioritized submissions with lower/negative
+        // `submission_sequence` in both `get_head_non_terminal` and `list_non_terminal`.
+        MessageSubmissionRepository::advance_status(
             &conn,
             &second.submission_id,
             MessageSubmissionStatus::AwaitingRuntime,
+            MessageSubmissionStatus::ReadyToDispatch,
+        )
+        .unwrap();
+        MessageSubmissionRepository::mark_about_to_prompt(&conn, &second.submission_id).unwrap();
+        let active_urgent = MessageSubmissionRepository::enqueue_prioritized_with_policy(
+            &mut conn,
+            MessageSubmissionId::new(),
+            &message_request(&session_id, "msg-order-urgent-while-active", "urgent2"),
+            RuntimeSwitchPolicy::Automatic,
+        )
+        .unwrap();
+        assert!(active_urgent.submission_sequence < second.submission_sequence);
+        assert_eq!(
+            MessageSubmissionRepository::get_head_non_terminal(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .submission_id,
+            second.submission_id,
+            "active AboutToPrompt submission must remain head ahead of negative-sequence queued submission"
+        );
+        let listed_ids: Vec<_> = MessageSubmissionRepository::list_non_terminal(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.session_id == session_id)
+            .map(|r| r.submission_id)
+            .collect();
+        assert_eq!(listed_ids[0], second.submission_id);
+        assert_eq!(listed_ids[1], active_urgent.submission_id);
+        MessageSubmissionRepository::fail(
+            &conn,
+            &active_urgent.submission_id,
+            MessageSubmissionStatus::AwaitingRuntime,
+            "message_submission_test_failed",
+            Some("clean up urgent2"),
+        )
+        .unwrap();
+        MessageSubmissionRepository::fail(
+            &conn,
+            &second.submission_id,
+            MessageSubmissionStatus::AboutToPrompt,
             "message_submission_test_failed",
             Some("bounded failure"),
         )

@@ -1255,6 +1255,10 @@ pub struct BotNeedsYouEntry {
     pub worker_session_id: Option<VibexSessionId>,
     pub title: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_pr_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     pub approval_request_id: Option<String>,
@@ -1740,6 +1744,18 @@ pub struct BotPrWatchTrigger {
     pub head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_bot_logins: Vec<String>,
+    /// Head commit SHA of the most recent CI failure already handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_head_sha: Option<String>,
+    /// Forge CI run ID of the most recent CI failure already handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_run_id: Option<u64>,
+    /// Stable fallback fingerprint of the most recent CI failure already handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_fingerprint: Option<String>,
+    /// Absolute watch deadline (epoch ms) after which a still-pending watch times out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 /// Event signal delivered to a `watch_pr` wait (`P2-T04`).
@@ -3193,5 +3209,54 @@ mod tests {
             sanitize_bot_preview_text("First line[[NEXT]]Second\nline"),
             Some("First line Second line".to_string())
         );
+    }
+
+    #[test]
+    fn bot_pr_watch_trigger_and_needs_you_entry_serde_backward_compat() {
+        // Legacy BotPrWatchTrigger JSON without dedup/deadline fields deserializes cleanly.
+        let legacy_trigger = serde_json::json!({
+            "repo": "vibex-ai/vibex",
+            "prNumber": 34,
+            "ownerLogin": "owner"
+        });
+        let trigger: BotPrWatchTrigger =
+            serde_json::from_value(legacy_trigger).expect("deserialize legacy trigger");
+        assert_eq!(trigger.last_failed_head_sha, None);
+        assert_eq!(trigger.last_failed_run_id, None);
+        assert_eq!(trigger.last_failed_fingerprint, None);
+        assert_eq!(trigger.expires_at_ms, None);
+
+        // None optional fields are omitted when serialized.
+        let serialized = serde_json::to_value(&trigger).expect("serialize trigger");
+        assert!(serialized.get("lastFailedHeadSha").is_none());
+        assert!(serialized.get("lastFailedRunId").is_none());
+        assert!(serialized.get("lastFailedFingerprint").is_none());
+        assert!(serialized.get("expiresAtMs").is_none());
+
+        // Legacy BotNeedsYouEntry JSON without questionDetail/linkedPrUrl deserializes cleanly.
+        let bot_id = BotId::new();
+        let session_id = VibexSessionId::new();
+        let legacy_entry = serde_json::json!({
+            "id": "item:1",
+            "botId": bot_id.as_str(),
+            "botName": "Bot",
+            "itemId": null,
+            "itemNumber": 34,
+            "sessionId": session_id.as_str(),
+            "workerSessionId": null,
+            "title": "#34 Original title",
+            "detail": "PR CI failed",
+            "approvalRequestId": null,
+            "unread": true,
+            "createdAtMs": 12345
+        });
+        let entry: BotNeedsYouEntry =
+            serde_json::from_value(legacy_entry).expect("deserialize legacy needs_you entry");
+        assert_eq!(entry.question_detail, None);
+        assert_eq!(entry.linked_pr_url, None);
+
+        let entry_json = serde_json::to_value(&entry).expect("serialize needs_you entry");
+        assert!(entry_json.get("questionDetail").is_none());
+        assert!(entry_json.get("linkedPrUrl").is_none());
     }
 }

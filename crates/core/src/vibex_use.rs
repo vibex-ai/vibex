@@ -1501,8 +1501,9 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              top-level list and parent_session_ref for the delegated children of one session."
         }
         VibexUseTool::GetSession => {
-            "Read the status, desired/effective runtime configuration, current execution and \
-             pending attention of one session."
+            "Read the status, desired/effective runtime configuration, current execution, \
+             native steering capability (supportsNativeSteering) and pending attention of one \
+             session."
         }
         VibexUseTool::ReadSession => {
             "Read bounded, ordered content of one session. Pick exactly one of latest, after or \
@@ -1532,8 +1533,9 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              execution_ref come back immediately."
         }
         VibexUseTool::SendMessage => {
-            "Queue one more message to a task's session. This is a durable enqueue: the response \
-             reports the submission/execution reference and the queue position, not the reply."
+            "Deliver a message to a task's session. Defaults to durable queueing (delivery=queue); \
+             supports native mid-turn steering (steer), two-layer steer-or-interrupt \
+             (steer_or_interrupt), and atomic interrupt-and-send (interrupt_and_send)."
         }
         VibexUseTool::GetOperation => {
             "Read the durable outcome of a write request by operation_ref or by its original \
@@ -2051,6 +2053,12 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "sessionRef": string("vibex://session/..."),
                 "taskRef": string("vibex://task/... when the message belongs to a task."),
                 "text": string("The message text."),
+                "delivery": {
+                    "type": "string",
+                    "enum": ["queue", "steer", "steer_or_interrupt", "interrupt_and_send"],
+                    "default": "queue",
+                    "description": "Delivery mode: queue (default durable enqueue), steer (native mid-turn steering only), steer_or_interrupt (prefer native steering when supported and active, else atomically interrupt and dispatch ahead of queue), or interrupt_and_send (atomically interrupt active turn and dispatch ahead of queue)."
+                },
                 "expectedControllerRevision": { "type": "integer" },
                 "expectedExecutionRef": string("Reject the send when another execution started."),
                 "context": { "type": "array", "items": { "type": "object" } },
@@ -4220,23 +4228,75 @@ impl DelegationAccepted {
     pub const ACCEPTED: &'static str = "accepted";
 }
 
+/// How `vibex_send_message` delivers a message to the target session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VibexUseSendDelivery {
+    /// Durable enqueue behind any active turn or queued submissions (default).
+    #[default]
+    Queue,
+    /// Attempt native mid-turn steering only; fail cleanly if the session's
+    /// active runtime does not support native steering or is not steerable.
+    Steer,
+    /// Two-layer delivery aligned with desktop `send_queued_message_now`:
+    /// prefer native mid-turn steering when supported and active, otherwise
+    /// atomically interrupt the active turn and dispatch ahead of normal queue
+    /// order without emitting a spurious `worker_wake`.
+    SteerOrInterrupt,
+    /// Atomically interrupt any active execution and immediately dispatch the
+    /// message ahead of normal queue order without emitting a spurious
+    /// `worker_wake`.
+    InterruptAndSend,
+}
+
+impl VibexUseSendDelivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+            Self::SteerOrInterrupt => "steer_or_interrupt",
+            Self::InterruptAndSend => "interrupt_and_send",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "queue" => Some(Self::Queue),
+            "steer" => Some(Self::Steer),
+            "steer_or_interrupt" => Some(Self::SteerOrInterrupt),
+            "interrupt_and_send" => Some(Self::InterruptAndSend),
+            _ => None,
+        }
+    }
+}
+
 /// Acceptance response of `vibex_send_message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageAccepted {
     pub status: &'static str,
     pub session_ref: VibexUseRef,
-    pub submission_id: MessageSubmissionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<MessageSubmissionId>,
     pub operation_ref: VibexUseRef,
-    pub execution_ref: VibexUseRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ref: Option<VibexUseRef>,
     /// Where the message sits in this session's durable queue.
     pub queued: bool,
     pub queue_position: usize,
     pub provenance: MessageProvenance,
+    /// Effective delivery mechanism used (`queue`, `steer`, or `interrupt_and_send`).
+    #[serde(default)]
+    pub delivery: VibexUseSendDelivery,
+    /// Whether an active execution or session turn was interrupted before
+    /// dispatching this message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 
 impl MessageAccepted {
     pub const ENQUEUED: &'static str = "enqueued";
+    pub const STEERED: &'static str = "steered";
 }
 
 // ---------------------------------------------------------------------------
@@ -4258,6 +4318,8 @@ pub mod codes {
     pub const TARGET_MISMATCH: &str = "target_mismatch";
     /// This runtime cannot offer the requested capability.
     pub const CAPABILITY_UNAVAILABLE: &str = "capability_unavailable";
+    /// The target session is not in an actively running steerable state.
+    pub const SESSION_NOT_STEERABLE: &str = "session_not_steerable";
     /// The caller may not act on this resource.
     pub const SCOPE_DENIED: &str = "scope_denied";
     /// The resource is invisible, so its existence is not disclosed.
@@ -4855,6 +4917,44 @@ mod tests {
         assert_eq!(title_schema["properties"]["title"]["type"], "string");
         assert_eq!(title_schema["properties"]["sessionRef"]["type"], "string");
         assert_eq!(title_schema["required"], json!(["title"]));
+    }
+
+    #[test]
+    fn send_message_delivery_schema_and_serde_defaults() {
+        let schema = tool_input_schema(VibexUseTool::SendMessage);
+        assert_eq!(schema["properties"]["delivery"]["type"], "string");
+        assert_eq!(schema["properties"]["delivery"]["default"], "queue");
+        assert_eq!(
+            schema["properties"]["delivery"]["enum"],
+            json!(["queue", "steer", "steer_or_interrupt", "interrupt_and_send"])
+        );
+        assert_eq!(VibexUseSendDelivery::default(), VibexUseSendDelivery::Queue);
+        for (wire, expected) in [
+            ("queue", VibexUseSendDelivery::Queue),
+            ("steer", VibexUseSendDelivery::Steer),
+            ("steer_or_interrupt", VibexUseSendDelivery::SteerOrInterrupt),
+            ("interrupt_and_send", VibexUseSendDelivery::InterruptAndSend),
+        ] {
+            assert_eq!(VibexUseSendDelivery::parse(wire), Some(expected));
+            assert_eq!(expected.as_str(), wire);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: VibexUseSendDelivery = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, expected);
+        }
+        assert_eq!(VibexUseSendDelivery::parse("invalid"), None);
+
+        // SteerAgentMessageRequest defaults provenance to HumanInput and prompt_context to None
+        // when deserialized from older payloads without those fields.
+        let legacy_steer = json!({
+            "sessionId": VibexSessionId::new().as_str(),
+            "text": "focus on unit tests",
+            "attachments": [],
+            "correlationId": null
+        });
+        let parsed: crate::SteerAgentMessageRequest = serde_json::from_value(legacy_steer).unwrap();
+        assert_eq!(parsed.provenance, MessageProvenance::HumanInput);
+        assert_eq!(parsed.prompt_context, None);
     }
 
     #[test]

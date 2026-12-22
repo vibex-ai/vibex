@@ -191,6 +191,10 @@ mod tests {
             delegation_id: None,
             head_sha: Some("abc123".to_string()),
             trusted_bot_logins: vec!["coderabbitai[bot]".to_string()],
+            last_failed_head_sha: None,
+            last_failed_run_id: None,
+            last_failed_fingerprint: None,
+            expires_at_ms: None,
         };
         let wait = BotWait {
             id: BotWaitId::new(),

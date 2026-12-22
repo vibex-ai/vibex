@@ -3322,6 +3322,20 @@ impl vibex_remote::RemoteBotService for DesktopRemoteBotService {
             other => self.bots.execute_remote_action(other, sender_label).await,
         }
     }
+
+    fn is_bot_session(&self, session_id: &VibexSessionId) -> VibexResult<bool> {
+        Ok(self.bots.get_bot_session_link(session_id)?.is_some())
+    }
+
+    async fn steer_bot_message(
+        &self,
+        request: vibex_core::SteerAgentMessageRequest,
+        sender_label: String,
+    ) -> VibexResult<vibex_core::SteerAgentMessageResult> {
+        self.bots
+            .steer_bot_message(request, &sender_label, "remote_chat")
+            .await
+    }
 }
 
 pub struct DesktopRuntime {

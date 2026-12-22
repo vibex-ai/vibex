@@ -2707,7 +2707,9 @@ fn split_mention_suggestions(
 /// Config Center holds the unabridged text.
 /// Extracts `(side_chat_tag, optional_parent_title)` when a composer `@`
 /// session suggestion entry represents a side chat.
-fn composer_suggestion_side_chat_display(entry: &AgentCommandEntry) -> Option<(String, Option<String>)> {
+fn composer_suggestion_side_chat_display(
+    entry: &AgentCommandEntry,
+) -> Option<(String, Option<String>)> {
     if !composer_suggestion_is_session(entry) || composer_suggestion_is_agent(entry) {
         return None;
     }
@@ -2781,7 +2783,9 @@ fn composer_suggestion_row(
     let source_label = if agent_row {
         "Agent".to_string()
     } else if side_chat_display.is_some() {
-        description.clone().unwrap_or_else(|| "Side Chat".to_string())
+        description
+            .clone()
+            .unwrap_or_else(|| "Side Chat".to_string())
     } else {
         command_source_label(entry.source_kind).to_string()
     };
@@ -2862,22 +2866,25 @@ fn composer_suggestion_row(
             .into_any_element()
     };
 
-    let description = (!is_side_chat_row).then_some(description).flatten().map(|description| {
-        div()
-            .debug_selector(|| "composer-suggestion-description".to_string())
-            .min_w_0()
-            .flex_1()
-            .pl_2()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .when(phrase_layout, |this| {
-                // Wrapping is what buys the room: two short lines hold more of
-                // the phrase than one long line that has to truncate.
-                this.whitespace_normal().line_clamp(2)
-            })
-            .when(!phrase_layout, |this| this.truncate())
-            .child(description)
-    });
+    let description = (!is_side_chat_row)
+        .then_some(description)
+        .flatten()
+        .map(|description| {
+            div()
+                .debug_selector(|| "composer-suggestion-description".to_string())
+                .min_w_0()
+                .flex_1()
+                .pl_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .when(phrase_layout, |this| {
+                    // Wrapping is what buys the room: two short lines hold more of
+                    // the phrase than one long line that has to truncate.
+                    this.whitespace_normal().line_clamp(2)
+                })
+                .when(!phrase_layout, |this| this.truncate())
+                .child(description)
+        });
 
     h_flex()
         .id(format!("composer-suggestion:{}:{}", target.id(), entry.id))
@@ -62196,12 +62203,9 @@ impl VibexWorkbench {
             && mention.kind == vibex_core::VibexUseMentionKind::Session
             && let Some(session_id) = mention.reference.session_id()
         {
-            let label_is_side_chat = mention
-                .label
-                .as_deref()
-                .is_some_and(|label| {
-                    vibex_ui::inline_token::split_side_chat_mention_label(label).is_some()
-                });
+            let label_is_side_chat = mention.label.as_deref().is_some_and(|label| {
+                vibex_ui::inline_token::split_side_chat_mention_label(label).is_some()
+            });
             let unknown_outside_sidebar = self.sessions.iter().all(|s| s.id != session_id)
                 && !self.delegated_sessions.contains_key(session_id.as_str());
             if self.is_side_chat_session_id(session_id.as_str())
@@ -63996,6 +64000,8 @@ impl VibexWorkbench {
             text: message.text.clone(),
             attachments: message.attachments.clone(),
             correlation_id: None,
+            prompt_context: None,
+            provenance: vibex_core::MessageProvenance::HumanInput,
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -131507,6 +131513,12 @@ impl FoundationSettings {
             let settings = cx.entity();
             cx.defer(move |cx| {
                 settings.update(cx, ImChannelsController::ensure_loaded);
+            });
+        }
+        if section == SettingsSection::Speech {
+            let workbench = self.workbench.clone();
+            cx.defer(move |cx| {
+                let _ = workbench.update(cx, |wb, cx| wb.refresh_speech_status(cx));
             });
         }
         cx.notify();

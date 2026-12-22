@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use vibex_core::unix_timestamp_ms;
@@ -25,7 +25,7 @@ use vibex_realtime::{
     transcribe_utterance,
 };
 
-use crate::capture::{CpalCaptureHandle, probe_cpal_input};
+use crate::capture::{CpalCaptureHandle, CpalInputProbe, probe_cpal_input};
 use crate::catalog::{
     DEFAULT_MODEL_ID, SILERO_VAD_ARTIFACT, SpeechModelCatalogEntry, TRANSCRIBE_ENGINE_VERSION,
     curated_speech_models, current_host_runtime_artifact, find_speech_model,
@@ -182,8 +182,10 @@ struct SpeechServiceInner {
     mic_lease: Option<MicLeaseOwner>,
     active_recording: Option<ActiveDictationRecording>,
     dictation_phase: SpeechDictationPhase,
+    download_gen: u64,
     download_progress: Option<SpeechDownloadProgress>,
     active_download: Option<ActiveDownloadJob>,
+    cached_cpal_probe: Option<CpalInputProbe>,
     idle_unload_task: Option<JoinHandle<()>>,
     last_error: Option<String>,
 }
@@ -208,8 +210,10 @@ impl SpeechService {
                 mic_lease: None,
                 active_recording: None,
                 dictation_phase: SpeechDictationPhase::Idle,
+                download_gen: 0,
                 download_progress: None,
                 active_download: None,
+                cached_cpal_probe: None,
                 idle_unload_task: None,
                 last_error: None,
             })),
@@ -228,10 +232,29 @@ impl SpeechService {
     /// Computes a fresh authoritative status snapshot of models, runtime, worker,
     /// microphone availability, and dictation state.
     pub async fn status_snapshot(&self) -> SpeechStatusSnapshot {
+        self.status_snapshot_inner(true).await
+    }
+
+    async fn status_snapshot_inner(&self, refresh_audio_probe: bool) -> SpeechStatusSnapshot {
         let runtime_installed = self.store.resolve_installed_runtime().is_some();
         let runtime_supported = current_host_runtime_artifact().is_some();
         let vad_installed = self.store.resolve_installed_vad().is_some();
-        let cpal_probe = probe_cpal_input();
+
+        let cached_probe = if refresh_audio_probe {
+            None
+        } else {
+            self.inner.lock().await.cached_cpal_probe.clone()
+        };
+        let cpal_probe = match cached_probe {
+            Some(probe) => probe,
+            None => {
+                let probe = tokio::task::spawn_blocking(probe_cpal_input)
+                    .await
+                    .unwrap_or_default();
+                self.inner.lock().await.cached_cpal_probe = Some(probe.clone());
+                probe
+            }
+        };
 
         let (loaded_model_id, loaded_backend, loaded_vad) = {
             let guard = self.worker.lock().await;
@@ -296,7 +319,12 @@ impl SpeechService {
     }
 
     async fn broadcast_status(&self) {
-        let snap = self.status_snapshot().await;
+        let snap = self.status_snapshot_inner(true).await;
+        let _ = self.events.send(SpeechEvent::StatusChanged(Box::new(snap)));
+    }
+
+    async fn broadcast_status_fast(&self) {
+        let snap = self.status_snapshot_inner(false).await;
         let _ = self.events.send(SpeechEvent::StatusChanged(Box::new(snap)));
     }
 
@@ -311,18 +339,20 @@ impl SpeechService {
             SpeechError::InvalidConfig(format!("unknown speech model `{model_id}`"))
         })?;
 
-        {
+        let job_gen = {
             let mut inner = self.inner.lock().await;
             if let Some(active) = inner.active_download.as_ref() {
-                if active.model_id == entry.id {
+                if active.model_id == entry.id && !active.task.is_finished() {
                     drop(inner);
-                    return Ok(self.status_snapshot().await);
+                    return Ok(self.status_snapshot_inner(false).await);
                 }
                 active.cancel.store(true, Ordering::Release);
             }
             if let Some(prev) = inner.active_download.take() {
                 prev.task.abort();
             }
+            inner.download_gen = inner.download_gen.wrapping_add(1);
+            let job_gen = inner.download_gen;
             inner.last_error = None;
             inner.download_progress = Some(SpeechDownloadProgress {
                 model_id: entry.id.clone(),
@@ -330,8 +360,9 @@ impl SpeechService {
                 downloaded_bytes: 0,
                 total_bytes: entry.size_bytes,
             });
-        }
-        self.broadcast_status().await;
+            job_gen
+        };
+        self.broadcast_status_fast().await;
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_task = Arc::clone(&cancel);
@@ -339,33 +370,71 @@ impl SpeechService {
         let entry_id = entry.id.clone();
 
         let task = tokio::spawn(async move {
-            let outcome = svc.run_download_pipeline(&entry, &cancel_task).await;
+            let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<SpeechDownloadProgress>();
+            let svc_emit = Arc::clone(&svc);
+            let emitter = tokio::spawn(async move {
+                while let Some(mut progress) = prog_rx.recv().await {
+                    // Coalesce bursty chunk notifications so status snapshots never pile up.
+                    while let Ok(newer) = prog_rx.try_recv() {
+                        progress = newer;
+                    }
+                    {
+                        let mut inner = svc_emit.inner.lock().await;
+                        if inner.download_gen != job_gen {
+                            break;
+                        }
+                        inner.download_progress = Some(progress);
+                    }
+                    svc_emit.broadcast_status_fast().await;
+                }
+            });
+
+            let outcome = svc
+                .run_download_pipeline(&entry, &cancel_task, &prog_tx)
+                .await;
+            // Drain the ordered progress emitter completely before clearing
+            // `download_progress`, so a trailing 100% progress event can never
+            // resurrect `download_progress` after completion.
+            drop(prog_tx);
+            let _ = emitter.await;
+
             {
                 let mut inner = svc.inner.lock().await;
-                inner.download_progress = None;
-                inner.active_download = None;
-                match outcome {
-                    Ok(()) => inner.last_error = None,
-                    Err(SpeechError::Cancelled) => {}
-                    Err(err) => inner.last_error = Some(err.to_string()),
+                if inner.download_gen == job_gen {
+                    inner.download_progress = None;
+                    inner.active_download = None;
+                    match outcome {
+                        Ok(()) => inner.last_error = None,
+                        Err(SpeechError::Cancelled) => {}
+                        Err(err) => inner.last_error = Some(err.to_string()),
+                    }
                 }
             }
             svc.broadcast_status().await;
         });
 
-        self.inner.lock().await.active_download = Some(ActiveDownloadJob {
-            model_id: entry_id,
-            cancel,
-            task,
-        });
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.download_gen == job_gen && inner.download_progress.is_some() {
+                inner.active_download = Some(ActiveDownloadJob {
+                    model_id: entry_id,
+                    cancel,
+                    task,
+                });
+            } else if inner.download_gen != job_gen {
+                cancel.store(true, Ordering::Release);
+                task.abort();
+            }
+        }
 
-        Ok(self.status_snapshot().await)
+        Ok(self.status_snapshot_inner(false).await)
     }
 
     async fn run_download_pipeline(
         self: &Arc<Self>,
         entry: &SpeechModelCatalogEntry,
         cancel: &AtomicBool,
+        prog_tx: &mpsc::UnboundedSender<SpeechDownloadProgress>,
     ) -> SpeechResult<()> {
         let mut last_emit = Instant::now() - Duration::from_secs(1);
 
@@ -389,23 +458,16 @@ impl SpeechService {
         let mut base_done = 0u64;
 
         if need_rt {
-            let svc = Arc::clone(self);
             let mid = entry.id.clone();
-            let handle = tokio::runtime::Handle::current();
             self.store
                 .ensure_runtime(cancel, |done, _total| {
                     if last_emit.elapsed() >= Duration::from_millis(120) {
                         last_emit = Instant::now();
-                        let progress = SpeechDownloadProgress {
+                        let _ = prog_tx.send(SpeechDownloadProgress {
                             model_id: mid.clone(),
                             stage: "runtime".to_string(),
                             downloaded_bytes: base_done.saturating_add(done),
                             total_bytes: grand_total.max(1),
-                        };
-                        let svc_emit = Arc::clone(&svc);
-                        handle.spawn(async move {
-                            svc_emit.inner.lock().await.download_progress = Some(progress);
-                            svc_emit.broadcast_status().await;
                         });
                     }
                 })
@@ -415,23 +477,16 @@ impl SpeechService {
 
         // 2. Ensure Silero VAD v6.2 (1.24 MB).
         if need_vad {
-            let svc = Arc::clone(self);
             let mid = entry.id.clone();
-            let handle = tokio::runtime::Handle::current();
             self.store
                 .ensure_vad_model(cancel, |done, _total| {
                     if last_emit.elapsed() >= Duration::from_millis(120) {
                         last_emit = Instant::now();
-                        let progress = SpeechDownloadProgress {
+                        let _ = prog_tx.send(SpeechDownloadProgress {
                             model_id: mid.clone(),
                             stage: "vad".to_string(),
                             downloaded_bytes: base_done.saturating_add(done),
                             total_bytes: grand_total.max(1),
-                        };
-                        let svc_emit = Arc::clone(&svc);
-                        handle.spawn(async move {
-                            svc_emit.inner.lock().await.download_progress = Some(progress);
-                            svc_emit.broadcast_status().await;
                         });
                     }
                 })
@@ -441,23 +496,16 @@ impl SpeechService {
 
         // 3. Ensure selected GGUF ASR model.
         if need_model {
-            let svc = Arc::clone(self);
             let mid = entry.id.clone();
-            let handle = tokio::runtime::Handle::current();
             self.store
                 .ensure_model(entry, cancel, |done, _total| {
                     if last_emit.elapsed() >= Duration::from_millis(120) {
                         last_emit = Instant::now();
-                        let progress = SpeechDownloadProgress {
+                        let _ = prog_tx.send(SpeechDownloadProgress {
                             model_id: mid.clone(),
                             stage: "model".to_string(),
                             downloaded_bytes: base_done.saturating_add(done),
                             total_bytes: grand_total.max(1),
-                        };
-                        let svc_emit = Arc::clone(&svc);
-                        handle.spawn(async move {
-                            svc_emit.inner.lock().await.download_progress = Some(progress);
-                            svc_emit.broadcast_status().await;
                         });
                     }
                 })
@@ -469,6 +517,7 @@ impl SpeechService {
     pub async fn cancel_download(&self) -> SpeechStatusSnapshot {
         let prev = {
             let mut inner = self.inner.lock().await;
+            inner.download_gen = inner.download_gen.wrapping_add(1);
             inner.download_progress = None;
             inner.active_download.take()
         };
@@ -476,8 +525,8 @@ impl SpeechService {
             job.cancel.store(true, Ordering::Release);
             job.task.abort();
         }
-        self.broadcast_status().await;
-        self.status_snapshot().await
+        self.broadcast_status_fast().await;
+        self.status_snapshot_inner(false).await
     }
 
     pub async fn link_local_model(
@@ -1062,6 +1111,26 @@ mod tests {
         assert!(matches!(err, SpeechError::Busy(_)));
 
         svc.release_live_mic_lease().await;
+        svc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn download_completion_and_cancel_never_resurrect_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = SpeechService::new(tmp.path());
+
+        // Start a download and cancel immediately; generation guard must keep
+        // `download_progress` cleared even if progress events were queued.
+        let _ = svc
+            .start_model_download(DEFAULT_MODEL_ID.to_string())
+            .await
+            .unwrap();
+        let after_cancel = svc.cancel_download().await;
+        assert!(after_cancel.download.is_none());
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let settled = svc.status_snapshot().await;
+        assert!(settled.download.is_none());
         svc.shutdown().await;
     }
 }

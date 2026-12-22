@@ -32,23 +32,24 @@ use vibex_core::{
     SendAgentMessageRequest, SessionGroupId, SessionGroupLayoutIntent, SessionGroupLayoutPreset,
     SessionGroupScope, SessionListPage, SessionReadAnchor, SessionReadCursor, SessionReadEntry,
     SessionReadPage, SessionReadView, SessionRuntimeOption, SessionRuntimeSelection,
-    SessionTreeNode, SystemNoticeLevel, SystemNoticePayload, TaskListPage, TimelineItem,
-    TimelineItemKind, TimelinePayload, TimelineRedactionState, TimelineSource, UiInteractionMode,
-    UiResolutionKind, UiSurfaceId, UiSurfaceStatus, UserMessageDelivery,
-    VIBEX_USE_APPROVAL_READ_CHARS, VIBEX_USE_APPROVAL_UNTRUSTED_NOTICE,
-    VIBEX_USE_DEFAULT_READ_CHARS, VIBEX_USE_DEFAULT_READ_ITEMS, VIBEX_USE_IDEMPOTENCY_KEY_CHARS,
-    VIBEX_USE_MAX_BATCH_REFS, VIBEX_USE_MAX_CONTEXT_REFS, VIBEX_USE_MAX_GROUP_MEMBERS,
-    VIBEX_USE_MAX_LIVE_PANES, VIBEX_USE_MAX_READ_CHARS, VIBEX_USE_MAX_READ_ITEMS,
-    VIBEX_USE_MAX_WAIT_MS, VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, VIBEX_USE_REACTION_MAX_CHARS, VIBEX_USE_SUMMARY_CHARS,
-    VIBEX_USE_TITLE_CHARS, VibexError, VibexExecutionId, VibexOperationId, VibexResult,
-    VibexSessionId, VibexUseActor, VibexUseCapabilitySnapshot, VibexUseDelivery,
-    VibexUseGroupSummary, VibexUseMention, VibexUseMentionKind, VibexUseOperation,
-    VibexUseOperationResource, VibexUseOperationState, VibexUsePresentationCapability, VibexUseRef,
-    VibexUseResourceKind, VibexUseRuntimeOption, VibexUseScope, VibexUseSessionSummary,
-    VibexUseTool, VibexUseToolDefinition, VibexUseToolFuture, VibexUseToolHost,
-    VibexUseUnavailableReason, VibexUseWorkspaceOption, WaitOutcome, WaitResponse, WorkspaceRecord,
-    bounded_chars, unix_timestamp_ms, vibex_use_codes as use_codes,
+    SessionTreeNode, SteerAgentMessageRequest, SteerMessageOutcome, SystemNoticeLevel,
+    SystemNoticePayload, TaskListPage, TimelineItem, TimelineItemKind, TimelinePayload,
+    TimelineRedactionState, TimelineSource, UiInteractionMode, UiResolutionKind, UiSurfaceId,
+    UiSurfaceStatus, UserMessageDelivery, VIBEX_USE_APPROVAL_READ_CHARS,
+    VIBEX_USE_APPROVAL_UNTRUSTED_NOTICE, VIBEX_USE_DEFAULT_READ_CHARS,
+    VIBEX_USE_DEFAULT_READ_ITEMS, VIBEX_USE_IDEMPOTENCY_KEY_CHARS, VIBEX_USE_MAX_BATCH_REFS,
+    VIBEX_USE_MAX_CONTEXT_REFS, VIBEX_USE_MAX_GROUP_MEMBERS, VIBEX_USE_MAX_LIVE_PANES,
+    VIBEX_USE_MAX_READ_CHARS, VIBEX_USE_MAX_READ_ITEMS, VIBEX_USE_MAX_WAIT_MS,
+    VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX, VIBEX_USE_REACTION_CORRELATION_PREFIX,
+    VIBEX_USE_REACTION_MAX_CHARS, VIBEX_USE_SUMMARY_CHARS, VIBEX_USE_TITLE_CHARS, VibexError,
+    VibexExecutionId, VibexOperationId, VibexResult, VibexSessionId, VibexUseActor,
+    VibexUseCapabilitySnapshot, VibexUseDelivery, VibexUseGroupSummary, VibexUseMention,
+    VibexUseMentionKind, VibexUseOperation, VibexUseOperationResource, VibexUseOperationState,
+    VibexUsePresentationCapability, VibexUseRef, VibexUseResourceKind, VibexUseRuntimeOption,
+    VibexUseScope, VibexUseSendDelivery, VibexUseSessionSummary, VibexUseTool,
+    VibexUseToolDefinition, VibexUseToolFuture, VibexUseToolHost, VibexUseUnavailableReason,
+    VibexUseWorkspaceOption, WaitOutcome, WaitResponse, WorkspaceRecord, bounded_chars,
+    unix_timestamp_ms, vibex_use_codes as use_codes,
 };
 use vibex_db::{
     AgentDelegationRepository, AgentSessionRuntimeRepository, DbConnection, ElicitationRepository,
@@ -896,10 +897,20 @@ impl VibexUseService {
                 .map(|task| self.task_view(&conn, task))
                 .collect();
         let runtime_state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session_id)?;
+        drop(conn);
+        let supports_native_steering = self
+            .manager
+            .native_steering_supported(&session_id)
+            .await
+            .unwrap_or(false);
         if let Some(object) = value.as_object_mut() {
             object.insert(
                 "tasks".to_string(),
                 serde_json::to_value(tasks?).map_err(internal_encode_error)?,
+            );
+            object.insert(
+                "supportsNativeSteering".to_string(),
+                serde_json::Value::Bool(supports_native_steering),
             );
             object.insert(
                 "desiredRuntime".to_string(),
@@ -4465,10 +4476,11 @@ impl VibexUseService {
     ) -> VibexResult<serde_json::Value> {
         let caller_key =
             required_string(arguments, "idempotencyKey", VIBEX_USE_IDEMPOTENCY_KEY_CHARS)?;
+        let delivery = parse_send_delivery(arguments)?;
         let session_ref = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
         if let Some(instance_id) = session_ref.instance_id.clone() {
             return self
-                .remote_send_message(actor, session_ref, instance_id, arguments)
+                .remote_send_message(actor, session_ref, instance_id, delivery, arguments)
                 .await;
         }
         let session_id = session_reference(&session_ref)?;
@@ -4679,30 +4691,59 @@ impl VibexUseService {
         }
         // The controller is what keeps two writers from interleaving in one
         // session. A user takeover is respected rather than overridden.
+        // For `delivery=steer`, check controller eligibility read-only before
+        // steering and only claim once steering succeeds (or when falling back
+        // to queued/prioritized dispatch), so a failed `delivery=steer` never
+        // mutates session controller state.
+        let expected_controller_revision = optional_u64(arguments, "expectedControllerRevision");
         if let Some(task) = task.as_ref() {
-            let expected = optional_u64(arguments, "expectedControllerRevision");
-            let claim = SessionControllerRepository::claim(
-                &conn,
-                &session_id,
-                &task.id,
-                &task.parent_session_id,
-                expected,
-            )?;
-            let conflict = match claim {
-                SessionControllerClaim::Claimed(_) => None,
-                SessionControllerClaim::Denied(controller) => Some((
-                    "another task currently owns this session's message queue",
-                    controller.revision,
-                )),
-                SessionControllerClaim::HumanControlled(controller) => {
-                    Some(("the user took this session over", controller.revision))
+            let check_conflict = if delivery == VibexUseSendDelivery::Steer {
+                SessionControllerRepository::get(&conn, &session_id)?.and_then(|controller| {
+                    if controller.human_controlled {
+                        Some(("the user took this session over", controller.revision))
+                    } else if controller
+                        .owner_task_id
+                        .as_ref()
+                        .is_some_and(|owner| owner != &task.id)
+                    {
+                        Some((
+                            "another task currently owns this session's message queue",
+                            controller.revision,
+                        ))
+                    } else if expected_controller_revision
+                        .is_some_and(|expected| expected != controller.revision)
+                    {
+                        Some((
+                            "the session controller changed since it was read",
+                            controller.revision,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                match SessionControllerRepository::claim(
+                    &conn,
+                    &session_id,
+                    &task.id,
+                    &task.parent_session_id,
+                    expected_controller_revision,
+                )? {
+                    SessionControllerClaim::Claimed(_) => None,
+                    SessionControllerClaim::Denied(controller) => Some((
+                        "another task currently owns this session's message queue",
+                        controller.revision,
+                    )),
+                    SessionControllerClaim::HumanControlled(controller) => {
+                        Some(("the user took this session over", controller.revision))
+                    }
+                    SessionControllerClaim::StaleRevision(controller) => Some((
+                        "the session controller changed since it was read",
+                        controller.revision,
+                    )),
                 }
-                SessionControllerClaim::StaleRevision(controller) => Some((
-                    "the session controller changed since it was read",
-                    controller.revision,
-                )),
             };
-            if let Some((message, revision)) = conflict {
+            if let Some((message, revision)) = check_conflict {
                 let error = VibexError::conflict(use_codes::CONTROLLER_CHANGED, message)
                     .with_diagnostic("controllerRevision", revision.to_string());
                 self.settle_operation(
@@ -4737,25 +4778,100 @@ impl VibexUseService {
             actor_bot_id,
             actor_bot_name,
         };
-        let message_key = format!("vibex-use:{}", operation.id.as_str());
-        let submission_id =
-            match self
-                .require_coordinator()?
-                .prepare_submission(SendAgentMessageRequest {
-                    mentions: Vec::new(),
+        let current_execution =
+            vibex_db::VibexUseInterruptRepository::active_running_execution(&conn, &session_id)?;
+        let current_operation = VibexUseOperationRepository::get(&conn, &operation.id)?
+            .unwrap_or_else(|| operation.clone());
+        let saved_delivery = current_operation
+            .checkpoint
+            .get("send_delivery_mode")
+            .and_then(|raw| VibexUseSendDelivery::parse(raw));
+        drop(conn);
+
+        // Layer 1: Native mid-turn steering (`steer`, or first layer of `steer_or_interrupt`).
+        let should_try_steer = match (saved_delivery, delivery) {
+            (Some(VibexUseSendDelivery::Steer), _) => true,
+            (Some(_), _) => false,
+            (None, VibexUseSendDelivery::Steer | VibexUseSendDelivery::SteerOrInterrupt) => true,
+            (None, VibexUseSendDelivery::Queue | VibexUseSendDelivery::InterruptAndSend) => false,
+        };
+        if should_try_steer {
+            let steer_result = self
+                .manager
+                .steer_message(SteerAgentMessageRequest {
                     session_id: session_id.clone(),
-                    message_idempotency_key: message_key.clone(),
-                    reasoning_effort: desired_runtime.reasoning_effort.clone(),
-                    desired_runtime,
-                    text,
+                    text: text.clone(),
                     attachments: Vec::new(),
                     correlation_id: None,
-                    delivery: UserMessageDelivery::Prompt,
-                    prompt_context,
+                    prompt_context: prompt_context.clone(),
                     provenance: execution_provenance.clone(),
-                }) {
-                Ok(submission_id) => submission_id,
-                Err(error) => {
+                })
+                .await;
+            match steer_result {
+                Ok(result) if result.outcome == SteerMessageOutcome::Injected => {
+                    let conn = self.open()?;
+                    if let Some(task) = task.as_ref()
+                        && delivery == VibexUseSendDelivery::Steer
+                    {
+                        let _ = SessionControllerRepository::claim(
+                            &conn,
+                            &session_id,
+                            &task.id,
+                            &task.parent_session_id,
+                            expected_controller_revision,
+                        )?;
+                    }
+                    VibexUseOperationRepository::set_checkpoint_once(
+                        &conn,
+                        &operation.id,
+                        "send_delivery_mode",
+                        VibexUseSendDelivery::Steer.as_str(),
+                    )?;
+                    let execution_ref = current_execution
+                        .as_ref()
+                        .map(|exec| exec.execution_ref.clone())
+                        .or_else(|| {
+                            task.as_ref()
+                                .and_then(|t| t.current_execution_id.as_ref())
+                                .map(VibexUseRef::execution)
+                        });
+                    self.record_operation_resource(
+                        &conn,
+                        &operation,
+                        "session",
+                        VibexUseRef::session(&session_id),
+                    )?;
+                    if let Some(exec_ref) = execution_ref.clone() {
+                        self.record_operation_resource(&conn, &operation, "execution", exec_ref)?;
+                    }
+                    self.settle_operation(
+                        &conn,
+                        &operation,
+                        VibexUseOperationState::Succeeded,
+                        None,
+                    )?;
+                    self.notify_progress();
+                    return serde_json::to_value(MessageAccepted {
+                        status: MessageAccepted::STEERED,
+                        session_ref: VibexUseRef::session(&session_id),
+                        submission_id: None,
+                        operation_ref: operation.operation_ref.clone(),
+                        execution_ref,
+                        queued: false,
+                        queue_position: 0,
+                        provenance: execution_provenance,
+                        delivery: VibexUseSendDelivery::Steer,
+                        interrupted: false,
+                    })
+                    .map_err(internal_encode_error);
+                }
+                Ok(_) if delivery == VibexUseSendDelivery::Steer => {
+                    let conn = self.open()?;
+                    let error = VibexError::conflict(
+                        use_codes::SESSION_NOT_STEERABLE,
+                        "target session is not actively running and cannot be steered mid-turn; \
+                         use delivery=queue or delivery=steer_or_interrupt instead",
+                    );
                     self.settle_operation(
                         &conn,
                         &operation,
@@ -4764,7 +4880,270 @@ impl VibexUseService {
                     )?;
                     return Err(error);
                 }
+                Err(error) => {
+                    let mapped = map_steer_error(error);
+                    let can_fallback = delivery == VibexUseSendDelivery::SteerOrInterrupt
+                        && is_steer_fallback_eligible(&mapped);
+                    if !can_fallback {
+                        let conn = self.open()?;
+                        self.settle_operation(
+                            &conn,
+                            &operation,
+                            VibexUseOperationState::Failed,
+                            Some(&mapped),
+                        )?;
+                        return Err(mapped);
+                    }
+                    // `steer_or_interrupt`: fall through cleanly to Layer 2 (atomic
+                    // interrupt + prioritized dispatch).
+                }
+                Ok(_) => {
+                    // `steer_or_interrupt` received `PromptRequired`: fall through
+                    // cleanly to Layer 2.
+                }
+            }
+        }
+
+        // Layer 2: Atomic interrupt + prioritized dispatch (`interrupt_and_send`, or
+        // fallback of `steer_or_interrupt`) vs durable `queue`.
+        let prioritized = matches!(
+            delivery,
+            VibexUseSendDelivery::SteerOrInterrupt | VibexUseSendDelivery::InterruptAndSend
+        );
+        let effective_delivery = if prioritized {
+            VibexUseSendDelivery::InterruptAndSend
+        } else {
+            VibexUseSendDelivery::Queue
+        };
+        let mut interrupted = false;
+        let wake_suppression = prioritized
+            .then(|| {
+                self.bots
+                    .get()
+                    .map(|bots| bots.begin_worker_wake_suppression(session_id.clone()))
+            })
+            .flatten();
+
+        let message_key = format!("vibex-use:{}", operation.id.as_str());
+        let coordinator = self.require_coordinator()?;
+        let submission_id = if prioritized {
+            // Keep the per-session dispatch pause guard held across the entire
+            // interrupt -> prioritized enqueue -> wake-suppression binding
+            // sequence so:
+            // 1. No older queued submission can slip in between the interrupt
+            //    and this message.
+            // 2. If the interrupt fails, we fail cleanly without leaving an
+            //    orphaned replacement submission or leaking wake suppression.
+            // 3. `ActiveSessionTurn` interrupts cannot accidentally interrupt
+            //    this newly enqueued message.
+            let dispatch_guard = coordinator.pause_session_dispatch(&session_id).await?;
+
+            enum InterruptBeforeSend {
+                Execution(VibexExecutionId),
+                ActiveSessionTurn,
+                None,
+            }
+
+            let target = {
+                let mut conn = self.open()?;
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|_| {
+                        VibexError::storage(
+                            "vibex_use_send_interrupt_failed",
+                            "failed to reserve interrupt-and-send transition",
+                        )
+                    })?;
+                let op = VibexUseOperationRepository::get(&tx, &operation.id)?
+                    .unwrap_or_else(|| operation.clone());
+                let target = if op.checkpoint.contains_key("send_interrupt_completed") {
+                    interrupted = op
+                        .checkpoint
+                        .get("send_interrupted")
+                        .is_some_and(|v| v == "true");
+                    InterruptBeforeSend::None
+                } else if let Some(saved) = op.checkpoint.get("send_interrupt_execution_id") {
+                    InterruptBeforeSend::Execution(VibexExecutionId::parse(saved)?)
+                } else if op.checkpoint.contains_key("send_interrupt_session_turn") {
+                    InterruptBeforeSend::ActiveSessionTurn
+                } else if let Some(exec) =
+                    vibex_db::VibexUseInterruptRepository::active_running_execution(
+                        &tx,
+                        &session_id,
+                    )?
+                {
+                    let _ = vibex_db::VibexUseInterruptRepository::request(&tx, &exec.id)?;
+                    VibexUseOperationRepository::set_checkpoint_once(
+                        &tx,
+                        &operation.id,
+                        "send_interrupt_execution_id",
+                        exec.id.as_str(),
+                    )?;
+                    InterruptBeforeSend::Execution(exec.id)
+                } else {
+                    let active_turn = self.manager.session_turn_in_flight(&session_id)
+                        || SessionRepository::get(&tx, &session_id)?.is_some_and(|s| {
+                            matches!(
+                                s.state,
+                                AgentSessionState::Running | AgentSessionState::NeedsInput
+                            )
+                        });
+                    if active_turn {
+                        VibexUseOperationRepository::set_checkpoint_once(
+                            &tx,
+                            &operation.id,
+                            "send_interrupt_session_turn",
+                            "true",
+                        )?;
+                        InterruptBeforeSend::ActiveSessionTurn
+                    } else {
+                        VibexUseOperationRepository::set_checkpoint_once(
+                            &tx,
+                            &operation.id,
+                            "send_interrupted",
+                            "false",
+                        )?;
+                        VibexUseOperationRepository::set_checkpoint_once(
+                            &tx,
+                            &operation.id,
+                            "send_interrupt_completed",
+                            "true",
+                        )?;
+                        InterruptBeforeSend::None
+                    }
+                };
+                VibexUseOperationRepository::set_checkpoint_once(
+                    &tx,
+                    &operation.id,
+                    "send_delivery_mode",
+                    effective_delivery.as_str(),
+                )?;
+                tx.commit().map_err(|_| {
+                    VibexError::storage(
+                        "vibex_use_send_interrupt_failed",
+                        "failed to commit interrupt-and-send transition",
+                    )
+                })?;
+                target
             };
+
+            let interrupt_outcome = match &target {
+                InterruptBeforeSend::Execution(id) => {
+                    self.manager
+                        .interrupt_execution_while_dispatch_paused(id)
+                        .await
+                }
+                InterruptBeforeSend::ActiveSessionTurn => {
+                    self.manager
+                        .interrupt_active_session_turn_while_dispatch_paused(&session_id)
+                        .await
+                }
+                InterruptBeforeSend::None => Ok(()),
+            };
+            if let Err(error) = interrupt_outcome {
+                drop(dispatch_guard);
+                let conn = self.open()?;
+                self.settle_operation(
+                    &conn,
+                    &operation,
+                    VibexUseOperationState::Failed,
+                    Some(&error),
+                )?;
+                return Err(error);
+            }
+            if !matches!(target, InterruptBeforeSend::None) {
+                interrupted = true;
+                let conn = self.open()?;
+                VibexUseOperationRepository::set_checkpoint_once(
+                    &conn,
+                    &operation.id,
+                    "send_interrupted",
+                    "true",
+                )?;
+                VibexUseOperationRepository::set_checkpoint_once(
+                    &conn,
+                    &operation.id,
+                    "send_interrupt_completed",
+                    "true",
+                )?;
+            }
+
+            let user_delivery = if interrupted {
+                UserMessageDelivery::Resend
+            } else {
+                UserMessageDelivery::Prompt
+            };
+            let submission_id =
+                match coordinator.prepare_prioritized_submission(SendAgentMessageRequest {
+                    mentions: Vec::new(),
+                    session_id: session_id.clone(),
+                    message_idempotency_key: message_key.clone(),
+                    reasoning_effort: desired_runtime.reasoning_effort.clone(),
+                    desired_runtime,
+                    text,
+                    attachments: Vec::new(),
+                    correlation_id: None,
+                    delivery: user_delivery,
+                    prompt_context,
+                    provenance: execution_provenance.clone(),
+                }) {
+                    Ok(submission_id) => submission_id,
+                    Err(error) => {
+                        drop(dispatch_guard);
+                        let conn = self.open()?;
+                        self.settle_operation(
+                            &conn,
+                            &operation,
+                            VibexUseOperationState::Failed,
+                            Some(&error),
+                        )?;
+                        return Err(error);
+                    }
+                };
+            if interrupted && let Some(guard) = wake_suppression.as_ref() {
+                guard.bind_replacement_submission(submission_id.clone());
+            }
+            drop(dispatch_guard);
+            coordinator.notify_progress();
+            submission_id
+        } else {
+            let conn = self.open()?;
+            VibexUseOperationRepository::set_checkpoint_once(
+                &conn,
+                &operation.id,
+                "send_delivery_mode",
+                VibexUseSendDelivery::Queue.as_str(),
+            )?;
+            drop(conn);
+            match coordinator.prepare_submission(SendAgentMessageRequest {
+                mentions: Vec::new(),
+                session_id: session_id.clone(),
+                message_idempotency_key: message_key.clone(),
+                reasoning_effort: desired_runtime.reasoning_effort.clone(),
+                desired_runtime,
+                text,
+                attachments: Vec::new(),
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context,
+                provenance: execution_provenance.clone(),
+            }) {
+                Ok(submission_id) => submission_id,
+                Err(error) => {
+                    let conn = self.open()?;
+                    self.settle_operation(
+                        &conn,
+                        &operation,
+                        VibexUseOperationState::Failed,
+                        Some(&error),
+                    )?;
+                    return Err(error);
+                }
+            }
+        };
+        drop(wake_suppression);
+
+        let conn = self.open()?;
         let execution = self.accepted_execution(&conn, &submission_id)?;
         // Admission reopened the task for another round. The parent's card is a
         // separate row, so it has to follow the task back to work instead of
@@ -4794,12 +5173,14 @@ impl VibexUseService {
         serde_json::to_value(MessageAccepted {
             status: MessageAccepted::ENQUEUED,
             session_ref: VibexUseRef::session(&session_id),
-            submission_id,
+            submission_id: Some(submission_id),
             operation_ref: operation.operation_ref.clone(),
-            execution_ref: execution.execution_ref,
+            execution_ref: Some(execution.execution_ref),
             queued: true,
             queue_position,
             provenance: execution.provenance,
+            delivery: effective_delivery,
+            interrupted,
         })
         .map_err(internal_encode_error)
     }
@@ -6758,31 +7139,45 @@ impl VibexUseService {
             .ok_or_else(|| {
                 VibexError::validation(use_codes::REQUEST_INVALID, "prNumber is required")
             })?;
-        let note = optional_string(arguments, "note", 2048)
-            .unwrap_or_else(|| format!("Check status of {repo}#{pr_number}"));
         let timeout_minutes = arguments
             .get("timeoutMinutes")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(15)
             .clamp(5, 1440);
+        let max_attempts = arguments
+            .get("maxAttempts")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v.clamp(1, 5) as u32);
         let item_id = optional_string(arguments, "itemId", 128)
             .map(vibex_core::BotItemId::parse)
             .transpose()?;
         let owner_login =
             optional_string(arguments, "ownerLogin", 128).unwrap_or_else(|| bot.slug.clone());
-        let wait = bots.schedule_wait(
+        let trigger = vibex_core::BotPrWatchTrigger {
+            repo,
+            pr_number,
+            pr_url: optional_string(arguments, "prUrl", 1024),
+            head_sha: optional_string(arguments, "headSha", 128),
+            owner_login,
+            worker_session_id: optional_string(arguments, "workerSessionId", 128)
+                .map(vibex_core::VibexSessionId::parse)
+                .transpose()?,
+            delegation_id: optional_string(arguments, "delegationId", 128)
+                .map(vibex_core::AgentDelegationId::parse)
+                .transpose()?,
+            trusted_bot_logins: Vec::new(),
+            last_failed_head_sha: None,
+            last_failed_run_id: None,
+            last_failed_fingerprint: None,
+            expires_at_ms: None,
+        };
+        let wait = bots.register_pr_watch(
             &bot.id,
             actor.session_id.clone(),
             item_id,
-            vibex_core::BotWaitKind::WatchPr,
+            trigger,
+            max_attempts,
             timeout_minutes.saturating_mul(60),
-            serde_json::json!({
-                "repo": repo,
-                "prNumber": pr_number,
-                "ownerLogin": owner_login,
-                "maxAttempts": arguments.get("maxAttempts").and_then(serde_json::Value::as_u64).unwrap_or(2),
-            }),
-            note,
         )?;
         serde_json::to_value(&wait).map_err(internal_encode_error)
     }
@@ -8938,6 +9333,51 @@ fn parse_layout_intent(arguments: &serde_json::Value) -> VibexResult<SessionGrou
 
 fn optional_string(arguments: &serde_json::Value, key: &str, limit: usize) -> Option<String> {
     vibex_core::optional_string(arguments, key, limit)
+}
+
+fn parse_send_delivery(arguments: &serde_json::Value) -> VibexResult<VibexUseSendDelivery> {
+    match arguments.get("delivery") {
+        None | Some(serde_json::Value::Null) => Ok(VibexUseSendDelivery::Queue),
+        Some(serde_json::Value::String(raw)) => VibexUseSendDelivery::parse(raw).ok_or_else(|| {
+            VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "delivery must be one of: queue, steer, steer_or_interrupt, interrupt_and_send",
+            )
+        }),
+        Some(_) => Err(VibexError::validation(
+            use_codes::REQUEST_INVALID,
+            "delivery must be a string",
+        )),
+    }
+}
+
+pub(super) fn map_steer_error(error: VibexError) -> VibexError {
+    match error.code.as_str() {
+        "provider_steering_unsupported"
+        | "acp_steering_unsupported"
+        | "agent_steering_unavailable" => VibexError::capability(
+            use_codes::CAPABILITY_UNAVAILABLE,
+            "target session runtime does not support native mid-turn steering; \
+             use delivery=steer_or_interrupt or delivery=interrupt_and_send",
+        )
+        .with_diagnostic("reason", error.code),
+        "acp_steering_no_active_turn" => VibexError::conflict(
+            use_codes::SESSION_NOT_STEERABLE,
+            "target session is not actively running and cannot be steered mid-turn; \
+             use delivery=queue or delivery=steer_or_interrupt instead",
+        )
+        .with_diagnostic("reason", error.code),
+        _ => error,
+    }
+}
+
+pub(super) fn is_steer_fallback_eligible(mapped: &VibexError) -> bool {
+    matches!(
+        mapped.code.as_str(),
+        use_codes::CAPABILITY_UNAVAILABLE
+            | use_codes::SESSION_NOT_STEERABLE
+            | "bot_steer_requires_owner_turn"
+    )
 }
 
 fn required_string(arguments: &serde_json::Value, key: &str, limit: usize) -> VibexResult<String> {

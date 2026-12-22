@@ -1899,11 +1899,20 @@ impl VibexWorkbench {
                 self.open_computer_panel(cx);
             }
             BotSpaceCommand::OpenSpeechSettings => {
-                if let Some(window_handle) = self.window_handle {
-                    let entity = cx.entity().downgrade();
-                    let _ = window_handle.update(cx, |_, window, cx| {
-                        let _ = entity.update(cx, |wb, cx| {
-                            wb.open_settings_section(super::SettingsSection::Speech, window, cx);
+                if let Some(handle) = self.window_handle {
+                    // Defer so the workbench lease held by `handle_bot_nsh_command`
+                    // is released before re-entering the workbench inside the window.
+                    let entity = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = cx.update_window(handle, move |_, window, cx| {
+                            let _ = entity.update(cx, |wb, cx| {
+                                wb.open_settings_section(
+                                    super::SettingsSection::Speech,
+                                    window,
+                                    cx,
+                                );
+                                wb.refresh_speech_status(cx);
+                            });
                         });
                     });
                 }
@@ -3123,6 +3132,8 @@ impl VibexWorkbench {
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
                     correlation_id: None,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 };
                 let steer_sid = sid.clone();
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {
