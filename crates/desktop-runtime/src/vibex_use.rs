@@ -71,6 +71,8 @@ mod operations;
 pub(crate) use budget::load_budget_policy;
 #[cfg(test)]
 mod integration_tests;
+#[cfg(test)]
+mod item_tests;
 mod read;
 mod remote;
 #[cfg(test)]
@@ -6677,6 +6679,8 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::UpdateUi => self.update_ui(&actor, &arguments).await,
                 VibexUseTool::BotMemorySave => self.bot_memory_save(&actor, &arguments),
                 VibexUseTool::BotMemoryForget => self.bot_memory_forget(&actor, &arguments),
+                VibexUseTool::BotItemList => self.bot_item_list(&actor, &arguments),
+                VibexUseTool::BotItemGet => self.bot_item_get(&actor, &arguments),
                 VibexUseTool::BotItemUpsert => self.bot_item_upsert(&actor, &arguments),
                 VibexUseTool::BotCheckBack => self.bot_check_back(&actor, &arguments),
                 VibexUseTool::BotWatchPr => self.bot_watch_pr(&actor, &arguments),
@@ -6995,6 +6999,157 @@ impl VibexUseService {
         }))
     }
 
+    fn parse_bot_item_status(raw: &str) -> VibexResult<vibex_core::BotItemStatus> {
+        match raw {
+            "planned" => Ok(vibex_core::BotItemStatus::Planned),
+            "working" => Ok(vibex_core::BotItemStatus::Working),
+            "waiting" => Ok(vibex_core::BotItemStatus::Waiting),
+            "needs_you" => Ok(vibex_core::BotItemStatus::NeedsYou),
+            "done" => Ok(vibex_core::BotItemStatus::Done),
+            "canceled" => Ok(vibex_core::BotItemStatus::Canceled),
+            other => Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!("invalid bot item status '{other}'"),
+            )),
+        }
+    }
+
+    fn resolve_bot_item_ref(
+        bots: &crate::BotHandle,
+        bot: &vibex_core::BotRecord,
+        raw: &str,
+    ) -> VibexResult<vibex_core::BotItemId> {
+        let trimmed = raw.trim();
+        let num_candidate = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if !num_candidate.is_empty()
+            && num_candidate.chars().all(|c| c.is_ascii_digit())
+            && let Ok(number) = num_candidate.parse::<u64>()
+        {
+            let resolved = bots
+                .get_item_by_number(&bot.id, number)
+                .map_err(|_| {
+                    VibexError::validation(
+                        "bot_item_not_found",
+                        format!("bot item #{number} not found for Bot '{}'", bot.name),
+                    )
+                })?
+                .id;
+            Ok(resolved)
+        } else {
+            vibex_core::BotItemId::parse(trimmed.to_string())
+        }
+    }
+
+    fn bot_item_list(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_context(actor)?;
+        let status = match arguments.get("status") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(Self::parse_bot_item_status(trimmed)?)
+                }
+            }
+            Some(_) => {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "status must be a string",
+                ));
+            }
+        };
+        let limit = match arguments.get("limit") {
+            None | Some(serde_json::Value::Null) => 50usize,
+            Some(value) => {
+                let raw = value.as_u64().ok_or_else(|| {
+                    VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "limit must be a positive integer",
+                    )
+                })?;
+                if raw == 0 {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "limit must be at least 1",
+                    ));
+                }
+                usize::try_from(raw.min(200)).unwrap_or(200)
+            }
+        };
+        let items = bots.list_items_filtered(&bot.id, status, limit)?;
+        Ok(serde_json::json!({
+            "botId": bot.id.as_str(),
+            "botName": bot.name,
+            "count": items.len(),
+            "items": items,
+        }))
+    }
+
+    fn bot_item_get(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_context(actor)?;
+        let raw_item_id = optional_string(arguments, "itemId", 128);
+        let number = match arguments.get("number") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let raw = value.as_u64().ok_or_else(|| {
+                    VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "number must be a positive integer",
+                    )
+                })?;
+                if raw == 0 {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "number must be at least 1",
+                    ));
+                }
+                Some(raw)
+            }
+        };
+        let item = match (raw_item_id, number) {
+            (Some(raw_id), maybe_number) => {
+                let item_id = Self::resolve_bot_item_ref(bots, &bot, &raw_id)?;
+                let item = bots.get_item_for_bot(&bot.id, &item_id)?;
+                if let Some(expected_number) = maybe_number
+                    && item.number != expected_number
+                {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        format!(
+                            "itemId '{}' resolves to item #{}, which does not match number #{}",
+                            item.id.as_str(),
+                            item.number,
+                            expected_number
+                        ),
+                    ));
+                }
+                item
+            }
+            (None, Some(num)) => bots.get_item_by_number(&bot.id, num).map_err(|_| {
+                VibexError::validation(
+                    "bot_item_not_found",
+                    format!("bot item #{num} not found for Bot '{}'", bot.name),
+                )
+            })?,
+            (None, None) => {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "itemId or number is required",
+                ));
+            }
+        };
+        serde_json::to_value(&item).map_err(internal_encode_error)
+    }
+
     fn bot_item_upsert(
         &self,
         actor: &VibexUseActor,
@@ -7002,48 +7157,36 @@ impl VibexUseService {
     ) -> VibexResult<serde_json::Value> {
         let (bots, bot) = self.require_bot_context(actor)?;
         let item_id = match optional_string(arguments, "itemId", 128) {
-            Some(raw) => {
-                let trimmed = raw.trim();
-                let num_candidate = trimmed.strip_prefix('#').unwrap_or(trimmed);
-                if !num_candidate.is_empty()
-                    && num_candidate.chars().all(|c| c.is_ascii_digit())
-                    && let Ok(number) = num_candidate.parse::<u64>()
-                {
-                    let resolved = bots
-                        .list_items(&bot.id, true)?
-                        .into_iter()
-                        .find(|item| item.number == number)
-                        .map(|item| item.id)
-                        .ok_or_else(|| {
-                            VibexError::validation(
-                                "bot_item_not_found",
-                                format!("bot item #{number} not found for Bot '{}'", bot.name),
-                            )
-                        })?;
-                    Some(resolved)
-                } else {
-                    Some(vibex_core::BotItemId::parse(trimmed.to_string())?)
-                }
-            }
+            Some(raw) => Some(Self::resolve_bot_item_ref(bots, &bot, &raw)?),
             None => None,
         };
         let title = required_string(arguments, "title", 256)?;
         let summary = optional_string(arguments, "summary", 2048);
         let status_str = required_string(arguments, "status", 32)?;
-        let status = match status_str.as_str() {
-            "planned" => vibex_core::BotItemStatus::Planned,
-            "working" => vibex_core::BotItemStatus::Working,
-            "waiting" => vibex_core::BotItemStatus::Waiting,
-            "needs_you" => vibex_core::BotItemStatus::NeedsYou,
-            "done" => vibex_core::BotItemStatus::Done,
-            "canceled" => vibex_core::BotItemStatus::Canceled,
-            other => {
+        let status = Self::parse_bot_item_status(&status_str)?;
+        let expected_status = match arguments.get("expectedStatus") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(Self::parse_bot_item_status(trimmed)?)
+                }
+            }
+            Some(_) => {
                 return Err(VibexError::validation(
                     use_codes::REQUEST_INVALID,
-                    format!("invalid bot item status '{other}'"),
+                    "expectedStatus must be a string",
                 ));
             }
         };
+        if expected_status.is_some() && item_id.is_none() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "expectedStatus requires itemId because optimistic locking applies only to updates",
+            ));
+        }
         let linked_delegation_ids = optional_string(arguments, "delegationId", 128)
             .map(vibex_core::AgentDelegationId::parse)
             .transpose()?
@@ -7094,12 +7237,13 @@ impl VibexUseService {
                 options: question_options,
             }
         });
-        let item = bots.upsert_item(
+        let item = bots.upsert_item_with_expected_status(
             &bot.id,
             item_id,
             title,
             summary,
             status,
+            expected_status,
             Some(actor.session_id.clone()),
             linked_delegation_ids,
             linked_pr_refs,

@@ -989,6 +989,17 @@ pub enum BotItemStatus {
 }
 
 impl BotItemStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::NeedsYou => "needs_you",
+            Self::Done => "done",
+            Self::Canceled => "canceled",
+        }
+    }
+
     pub const fn is_open(self) -> bool {
         matches!(
             self,

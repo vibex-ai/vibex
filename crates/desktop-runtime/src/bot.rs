@@ -902,12 +902,41 @@ impl BotHandle {
         linked_pr_refs: Vec<BotPrRef>,
         question: Option<BotItemQuestion>,
     ) -> VibexResult<BotItem> {
-        self.service.upsert_item(
+        self.service.upsert_item_with_expected_status(
             bot_id,
             item_id,
             title,
             summary,
             status,
+            None,
+            origin_session_id,
+            linked_delegation_ids,
+            linked_pr_refs,
+            question,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_item_with_expected_status(
+        &self,
+        bot_id: &BotId,
+        item_id: Option<BotItemId>,
+        title: String,
+        summary: Option<String>,
+        status: BotItemStatus,
+        expected_status: Option<BotItemStatus>,
+        origin_session_id: Option<VibexSessionId>,
+        linked_delegation_ids: Vec<AgentDelegationId>,
+        linked_pr_refs: Vec<BotPrRef>,
+        question: Option<BotItemQuestion>,
+    ) -> VibexResult<BotItem> {
+        self.service.upsert_item_with_expected_status(
+            bot_id,
+            item_id,
+            title,
+            summary,
+            status,
+            expected_status,
             origin_session_id,
             linked_delegation_ids,
             linked_pr_refs,
@@ -917,6 +946,23 @@ impl BotHandle {
 
     pub fn list_items(&self, bot_id: &BotId, include_closed: bool) -> VibexResult<Vec<BotItem>> {
         self.service.list_items(bot_id, include_closed)
+    }
+
+    pub fn list_items_filtered(
+        &self,
+        bot_id: &BotId,
+        status: Option<BotItemStatus>,
+        limit: usize,
+    ) -> VibexResult<Vec<BotItem>> {
+        self.service.list_items_filtered(bot_id, status, limit)
+    }
+
+    pub fn get_item_for_bot(&self, bot_id: &BotId, item_id: &BotItemId) -> VibexResult<BotItem> {
+        self.service.get_item_for_bot(bot_id, item_id)
+    }
+
+    pub fn get_item_by_number(&self, bot_id: &BotId, number: u64) -> VibexResult<BotItem> {
+        self.service.get_item_by_number(bot_id, number)
     }
 
     pub fn snooze_item(&self, item_id: &BotItemId, until_ms: i64) -> VibexResult<BotItem> {
@@ -6987,6 +7033,40 @@ impl BotService {
         linked_pr_refs: Vec<BotPrRef>,
         question: Option<BotItemQuestion>,
     ) -> VibexResult<BotItem> {
+        self.upsert_item_with_expected_status(
+            bot_id,
+            item_id,
+            title,
+            summary,
+            status,
+            None,
+            origin_session_id,
+            linked_delegation_ids,
+            linked_pr_refs,
+            question,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_item_with_expected_status(
+        &self,
+        bot_id: &BotId,
+        item_id: Option<BotItemId>,
+        title: String,
+        summary: Option<String>,
+        status: BotItemStatus,
+        expected_status: Option<BotItemStatus>,
+        origin_session_id: Option<VibexSessionId>,
+        linked_delegation_ids: Vec<AgentDelegationId>,
+        linked_pr_refs: Vec<BotPrRef>,
+        question: Option<BotItemQuestion>,
+    ) -> VibexResult<BotItem> {
+        if item_id.is_none() && expected_status.is_some() {
+            return Err(VibexError::validation(
+                "request_invalid",
+                "expectedStatus requires itemId because optimistic locking applies only to updates",
+            ));
+        }
         let mut conn = self.open()?;
         let item = if let Some(id) = item_id {
             let mut existing = BotItemRepository::get(&conn, &id)?.ok_or_else(|| {
@@ -7037,7 +7117,51 @@ impl BotService {
             }
             existing.question = question;
             existing.updated_at_ms = unix_timestamp_ms();
-            BotItemRepository::update(&conn, &existing)?;
+            if let Some(expected) = expected_status {
+                if !BotItemRepository::update_if_status(&conn, &existing, expected)? {
+                    let latest = BotItemRepository::get(&conn, &id)?.ok_or_else(|| {
+                        VibexError::validation(
+                            "bot_item_not_found",
+                            format!("bot item '{}' not found", id.as_str()),
+                        )
+                    })?;
+                    if latest.bot_id != *bot_id {
+                        return Err(VibexError::validation(
+                            "bot_item_forbidden",
+                            format!(
+                                "bot item '{}' belongs to another Bot and cannot be modified by '{}'",
+                                id.as_str(),
+                                bot_id.as_str()
+                            ),
+                        ));
+                    }
+                    let linked_ids: Vec<&str> = latest
+                        .linked_delegation_ids
+                        .iter()
+                        .map(AgentDelegationId::as_str)
+                        .collect();
+                    let linked_ids_json =
+                        serde_json::to_string(&linked_ids).unwrap_or_else(|_| "[]".to_string());
+                    return Err(VibexError::conflict(
+                        "bot_item_conflict",
+                        format!(
+                            "bot item '{}' (#{}) status is '{}' (expected '{}'); linkedDelegationIds={}",
+                            latest.id.as_str(),
+                            latest.number,
+                            latest.status.as_str(),
+                            expected.as_str(),
+                            linked_ids_json,
+                        ),
+                    )
+                    .with_diagnostic("itemId", latest.id.as_str())
+                    .with_diagnostic("number", latest.number.to_string())
+                    .with_diagnostic("expectedStatus", expected.as_str())
+                    .with_diagnostic("status", latest.status.as_str())
+                    .with_diagnostic("linkedDelegationIds", linked_ids_json));
+                }
+            } else {
+                BotItemRepository::update(&conn, &existing)?;
+            }
             existing
         } else {
             BotItemRepository::create(
@@ -7067,6 +7191,47 @@ impl BotService {
     fn list_items(&self, bot_id: &BotId, include_closed: bool) -> VibexResult<Vec<BotItem>> {
         let conn = self.open()?;
         BotItemRepository::list_by_bot(&conn, bot_id, include_closed)
+    }
+
+    fn list_items_filtered(
+        &self,
+        bot_id: &BotId,
+        status: Option<BotItemStatus>,
+        limit: usize,
+    ) -> VibexResult<Vec<BotItem>> {
+        let conn = self.open()?;
+        BotItemRepository::list_by_bot_filtered(&conn, bot_id, status, limit)
+    }
+
+    fn get_item_for_bot(&self, bot_id: &BotId, item_id: &BotItemId) -> VibexResult<BotItem> {
+        let conn = self.open()?;
+        let item = BotItemRepository::get(&conn, item_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_item_not_found",
+                format!("bot item '{}' not found", item_id.as_str()),
+            )
+        })?;
+        if item.bot_id != *bot_id {
+            return Err(VibexError::validation(
+                "bot_item_forbidden",
+                format!(
+                    "bot item '{}' belongs to another Bot and cannot be accessed by '{}'",
+                    item_id.as_str(),
+                    bot_id.as_str()
+                ),
+            ));
+        }
+        Ok(item)
+    }
+
+    fn get_item_by_number(&self, bot_id: &BotId, number: u64) -> VibexResult<BotItem> {
+        let conn = self.open()?;
+        BotItemRepository::get_by_number(&conn, bot_id, number)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_item_not_found",
+                format!("bot item #{number} not found for Bot '{}'", bot_id.as_str()),
+            )
+        })
     }
 
     fn snooze_item(&self, item_id: &BotItemId, until_ms: i64) -> VibexResult<BotItem> {
