@@ -1249,14 +1249,39 @@ fn allowed_meta_key(key: &str) -> bool {
     )
 }
 
+/// Keys a crowded metadata map keeps before any other: where the row belongs
+/// and which subagent it launched. Claude Code alone can fill the whole
+/// limit, and alphabetical order would otherwise decide what is dropped.
+const PRIORITY_EVENT_META_KEYS: [&str; 4] = [
+    crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY,
+    crate::claude_meta::CLAUDE_SUBAGENT_REF_META_KEY,
+    crate::claude_meta::CLAUDE_TOOL_NAME_META_KEY,
+    crate::claude_meta::CLAUDE_SUBAGENT_TYPE_META_KEY,
+];
+
 fn canonical_event_meta(meta: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    meta.iter()
+    let allowed = meta
+        .iter()
         .filter_map(|(key, value)| {
             let key = normalized_kind(key);
             allowed_meta_key(&key).then(|| (key, value.clone()))
         })
-        .take(EVENT_META_LIMIT)
-        .collect()
+        .collect::<BTreeMap<_, _>>();
+    if allowed.len() <= EVENT_META_LIMIT {
+        return allowed;
+    }
+    let mut canonical = PRIORITY_EVENT_META_KEYS
+        .iter()
+        .filter_map(|key| allowed.get_key_value(*key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for (key, value) in allowed {
+        if canonical.len() >= EVENT_META_LIMIT {
+            break;
+        }
+        canonical.entry(key).or_insert(value);
+    }
+    canonical
 }
 
 fn generic_tool_call(input: &AgentEventInput) -> CanonicalAgentEvent {
@@ -2946,6 +2971,34 @@ mod tests {
             &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &ambiguous)[0].event,
             CanonicalAgentEvent::ToolCall(_)
         ));
+    }
+
+    /// A crowded map keeps the keys that say where a row belongs and which
+    /// subagent it launched; alphabetical order decides only the rest. Every
+    /// Claude Code key fills the limit on its own, so a key that sorts ahead
+    /// of them must not push the attribution out.
+    #[test]
+    fn crowded_event_meta_keeps_subagent_attribution() {
+        assert_eq!(
+            crate::claude_meta::CLAUDE_EVENT_META_KEYS.len(),
+            EVENT_META_LIMIT
+        );
+        let mut meta = crate::claude_meta::CLAUDE_EVENT_META_KEYS
+            .iter()
+            .map(|key| (key.to_string(), "1".to_string()))
+            .collect::<BTreeMap<_, _>>();
+        meta.insert("agent".into(), "a".into());
+        meta.insert("description".into(), "d".into());
+        meta.insert("kind".into(), "k".into());
+        assert!(meta.len() > EVENT_META_LIMIT);
+        let canonical = canonical_event_meta(&meta);
+        assert_eq!(canonical.len(), EVENT_META_LIMIT);
+        for key in PRIORITY_EVENT_META_KEYS {
+            assert!(canonical.contains_key(key), "{key} was dropped");
+        }
+
+        let small = BTreeMap::from([("kind".to_string(), "k".to_string())]);
+        assert_eq!(canonical_event_meta(&small), small);
     }
 
     /// Claude Code's nested `_meta.claudeCode` reaches the event metadata as a
