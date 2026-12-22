@@ -364,7 +364,7 @@ pub trait BotBackend: BackendBound {
     fn subscribe_bot_live_events(&self) -> BackendResult<Box<dyn BotLiveEventSubscription>> {
         Err(BackendError::unsupported(
             "bot_live_unavailable",
-            "Bot Live Co-Pilot is unavailable on this backend",
+            "Bot SayGo is unavailable on this backend",
         ))
     }
 
@@ -372,7 +372,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -388,7 +388,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -400,7 +400,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -409,7 +409,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -421,7 +421,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -430,7 +430,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -439,7 +439,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -448,7 +448,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -460,7 +460,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -474,7 +474,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -487,7 +487,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -499,7 +499,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -511,7 +511,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -520,7 +520,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -532,7 +532,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }
@@ -541,7 +541,7 @@ pub trait BotBackend: BackendBound {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",
-                "Bot Live Co-Pilot is unavailable on this backend",
+                "Bot SayGo is unavailable on this backend",
             ))
         })
     }

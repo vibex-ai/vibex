@@ -1182,9 +1182,9 @@ impl ComputerSurface {
                             })
                             .when(self.live_copilot_active, |this| {
                                 let badge_label = locale::text(
-                                    "Co-pilot · Alt+drag circle",
-                                    "实时协同 · Alt 圈选",
-                                    "即時協同 · Alt 圈選",
+                                    "SayGo · Alt+drag circle",
+                                    "SayGo · Alt 圈选",
+                                    "SayGo · Alt 圈選",
                                 );
                                 this.child(
                                     div()

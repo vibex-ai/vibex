@@ -5736,12 +5736,11 @@ pub fn render_direct_chat_stage(
                     theme.fg_secondary
                 };
                 let live_label = if live_here {
-                    hdr.locale.tr("Live", "协同中", "協同中")
+                    hdr.locale.tr("SayGo Live", "SayGo 中", "SayGo 中")
                 } else if live_other {
-                    hdr.locale.tr("Switch co-pilot", "切换协同", "切換協同")
+                    hdr.locale.tr("Switch SayGo", "切换 SayGo", "切換 SayGo")
                 } else {
-                    hdr.locale
-                        .tr("Start co-pilot", "开启实时协同", "開啟即時協同")
+                    hdr.locale.tr("Start SayGo", "开启 SayGo", "開啟 SayGo")
                 };
                 let mut live_btn = button()
                     .pointer_events(PointerEvents::Auto)
@@ -14592,7 +14591,7 @@ fn render_live_copilot_summary_card(
 ) -> impl IntoElement {
     let is_collapsed = collapsed_set.with(|set| set.contains(item_id));
     let toggle_id = item_id.to_string();
-    let title = locale.tr("Live co-pilot summary", "实时协同摘要", "即時協同摘要");
+    let title = locale.tr("Bot SayGo summary", "Bot SayGo 摘要", "Bot SayGo 摘要");
     let mode_label = live_summary_mode_label(summary.mode, locale);
     let duration_label = format_live_summary_duration(summary.duration_ms);
     let actions_label = locale.tr_fmt(
@@ -14811,7 +14810,7 @@ fn render_live_copilot_summary_card(
             let bid = current_bot_id.clone();
             footer = footer.child(action_btn(
                 icons::mic(),
-                locale.tr("Resume live", "继续协同", "繼續協同"),
+                locale.tr("Resume SayGo", "继续 SayGo", "繼續 SayGo"),
                 pal.accent,
                 pal.soft_tint,
                 with_alpha(pal.accent, 0.22),

@@ -281,7 +281,7 @@ impl LiveCortexBackend for BotAgentLiveBackend {
                 runtime: desired_runtime.clone(),
                 workspace_root: home_dir.to_string_lossy().to_string(),
                 workspace_mode: WorkspaceMode::CurrentCheckout,
-                title: Some(format!("{} Live Co-Pilot", bot.name)),
+                title: Some(format!("{} Bot SayGo", bot.name)),
                 safety: Some(bot.safety.clone()),
                 session_id: None,
                 defer_runtime_materialization: true,
@@ -574,13 +574,13 @@ fn build_agent_live_prompt(base_instructions: &str, tool_names: &[&str]) -> Stri
     format!(
         "{base_instructions}\n\n\
          <vibex_live_tools_protocol>\n\
-         You are running inside Vibex Bot Live Co-Pilot using the Bot's default Agent runtime.\n\
+         You are running inside Vibex Bot SayGo using the Bot's default Agent runtime.\n\
          - Keep replies concise, grounded in the attached screenshot when present, and direct (1-3 sentences).\n\
-         - If you need to invoke Live Co-Pilot overlay or action tools ({tool_list}), append ONE XML block at the very end of your message:\n\
+         - If you need to invoke Bot SayGo overlay or action tools ({tool_list}), append ONE XML block at the very end of your message:\n\
          {LIVE_TOOLS_OPEN_TAG}\n\
          [{{\"name\":\"live_draw\",\"arguments\":{{\"shapes\":[{{\"kind\":\"box\",\"rect\":{{\"x\":100,\"y\":120,\"width\":200,\"height\":48}},\"label\":\"Target\"}}]}}}}]\n\
          {LIVE_TOOLS_CLOSE_TAG}\n\
-         - Omit {LIVE_TOOLS_OPEN_TAG} when no Live Co-Pilot tool call is needed.\n\
+         - Omit {LIVE_TOOLS_OPEN_TAG} when no Bot SayGo tool call is needed.\n\
          </vibex_live_tools_protocol>"
     )
 }

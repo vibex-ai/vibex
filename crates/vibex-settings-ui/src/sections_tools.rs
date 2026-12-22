@@ -1945,9 +1945,9 @@ pub fn render_speech_page(
         Some(
             locale
                 .tr(
-                    "Share one speech-to-text configuration across Project Chat, Bot Chat, and Bot Live Co-Pilot.",
-                    "为项目会话听写、Bot 会话听写与 Bot 实时协同统一提供语音转文字能力。",
-                    "為專案對話聽寫、Bot 對話聽寫與 Bot 即時協同統一提供語音轉文字能力。",
+                    "Share one speech-to-text configuration across Project Chat, Bot Chat, and Vibex Bot SayGo.",
+                    "为项目会话听写、Bot 会话听写与 Vibex Bot SayGo 统一提供语音转文字能力。",
+                    "為專案對話聽寫、Bot 對話聽寫與 Vibex Bot SayGo 統一提供語音轉文字能力。",
                 )
                 .to_string(),
         ),

@@ -3334,7 +3334,7 @@ impl vibex_remote::RemoteBotService for DesktopRemoteBotService {
                 let live = self.bot_live.get().ok_or_else(|| {
                     VibexError::capability(
                         vibex_core::bot_live_codes::NOT_ACTIVE,
-                        "Bot Live Co-Pilot runtime is still starting",
+                        "Bot SayGo runtime is still starting",
                     )
                 })?;
                 live.execute_remote_action(action).await

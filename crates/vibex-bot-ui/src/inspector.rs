@@ -4355,9 +4355,9 @@ fn render_bot_computer_tab(
     container = container
         .child(inspector_group_eyebrow(
             locale.tr(
-                "Live Co-Pilot & Device",
-                "实时协同与本机环境",
-                "即時協同與本機環境",
+                "Bot SayGo & Device",
+                "Bot SayGo 与本机环境",
+                "Bot SayGo 與本機環境",
             ),
             theme,
         ))
@@ -6180,12 +6180,12 @@ fn render_bot_live_copilot_card(
                     .items_center()
                     .gap(px(6.0))
                     .child(section_header(
-                        locale.tr("Live Co-Pilot", "实时协同", "即時協同"),
+                        locale.tr("Bot SayGo", "Bot SayGo", "Bot SayGo"),
                         theme,
                     ))
                     .child(badge_pill(
                         if is_live {
-                            locale.tr("Active", "协同中", "協同中")
+                            locale.tr("Active", "运行中", "執行中")
                         } else if is_custom_backend {
                             locale.tr("Custom", "自定义", "自訂")
                         } else {
@@ -6207,7 +6207,7 @@ fn render_bot_live_copilot_card(
                 if is_live {
                     locale.tr("Focus pill", "聚焦浮条", "聚焦浮條")
                 } else {
-                    locale.tr("Start live", "启动协同", "啟動協同")
+                    locale.tr("Start SayGo", "启动 SayGo", "啟動 SayGo")
                 },
                 Some(icons::mic()),
                 pal.soft_tint,
@@ -6326,7 +6326,7 @@ fn render_bot_live_copilot_card(
 
     card = card
         .child(live_field_label(
-            locale.tr("Co-pilot mode", "协同模式", "協同模式"),
+            locale.tr("SayGo mode", "SayGo 模式", "SayGo 模式"),
             theme,
         ))
         .child(mode_row);
@@ -6482,9 +6482,9 @@ fn render_bot_live_copilot_card(
         .gap(px(8.0))
         .child(
             text(locale.tr(
-                "Pointer co-pilot (point & circle)",
-                "人机鼠标协同（指向与圈选）",
-                "人機滑鼠協同（指向與圈選）",
+                "Pointer guidance (point & circle)",
+                "鼠标指向与圈选",
+                "滑鼠指向與圈選",
             ))
             .text_size(px(12.0))
             .text_color(theme.fg),
@@ -6618,7 +6618,7 @@ fn render_bot_live_copilot_card(
 
     card = card
         .child(live_field_label(
-            locale.tr("Live backend override", "实时后端来源", "即時後端來源"),
+            locale.tr("SayGo backend override", "SayGo 后端来源", "SayGo 後端來源"),
             theme,
         ))
         .child(

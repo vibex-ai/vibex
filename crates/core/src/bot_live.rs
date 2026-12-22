@@ -504,7 +504,7 @@ pub struct StartBotLiveCoPilotRequest {
 pub fn encode_live_summary_notice(summary: &BotLiveSummary) -> String {
     serde_json::to_string(summary).unwrap_or_else(|_| {
         format!(
-            "Live co-pilot session ended ({} actions): {}",
+            "Bot SayGo session ended ({} actions): {}",
             summary.action_count,
             summary.bullets.join(" ")
         )

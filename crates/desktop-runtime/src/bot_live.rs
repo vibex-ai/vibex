@@ -202,7 +202,7 @@ impl LiveSessionState {
         let duration_ms = now_ms.saturating_sub(self.started_at_ms).max(0) as u64;
         let bullets = if self.summary_bullets.is_empty() {
             vec![format!(
-                "Completed {} live co-pilot session ({} actions).",
+                "Completed {} Bot SayGo session ({} actions).",
                 mode_slug(self.floor.mode()),
                 self.action_count
             )]
@@ -334,7 +334,7 @@ impl BotLiveCoPilotRuntime {
         if !meets_floor {
             notes.push(match &driver_caps.driver_version {
                 Some(ver) => format!(
-                    "Installed cua-driver ({ver}) is below recommended Live Co-Pilot floor 0.79.3."
+                    "Installed cua-driver ({ver}) is below recommended Bot SayGo floor 0.79.3."
                 ),
                 None => {
                     "cua-driver version could not be probed; live features may degrade.".to_string()
@@ -515,7 +515,7 @@ impl BotLiveCoPilotRuntime {
                     return Err(VibexError::conflict(
                         bot_live_codes::ALREADY_ACTIVE,
                         format!(
-                            "Bot `{}` already holds the active Live Co-Pilot desktop lease",
+                            "Bot `{}` already holds the active Bot SayGo desktop lease",
                             st.bot_name
                         ),
                     )
@@ -982,7 +982,7 @@ impl BotLiveCoPilotRuntime {
                 let _ = backend_arc.lock().await.close().await;
                 return Err(VibexError::conflict(
                     bot_live_codes::ALREADY_ACTIVE,
-                    "another Live Co-Pilot session claimed the desktop lease concurrently",
+                    "another Bot SayGo session claimed the desktop lease concurrently",
                 ));
             }
             let st = state.lock().await;
@@ -1298,11 +1298,7 @@ impl BotLiveCoPilotRuntime {
 
         if let Some((session_id, bot_id, phase, speaking, scene_gen)) = phase_event {
             if matches!(reaction, FloorReaction::HardStopped { .. }) {
-                let _ = self
-                    .computer
-                    .service()
-                    .stop("live co-pilot hard stop")
-                    .await;
+                let _ = self.computer.service().stop("Bot SayGo hard stop").await;
                 let _ = backend_arc.lock().await.interrupt().await;
                 self.emit_event(
                     &session_id,
@@ -1381,10 +1377,7 @@ impl BotLiveCoPilotRuntime {
         let (state_arc, backend_arc, frame_source) = {
             let active = self.active.lock().await;
             let lease = active.as_ref().ok_or_else(|| {
-                VibexError::conflict(
-                    bot_live_codes::NOT_ACTIVE,
-                    "no active Live Co-Pilot session",
-                )
+                VibexError::conflict(bot_live_codes::NOT_ACTIVE, "no active Bot SayGo session")
             })?;
             (
                 Arc::clone(&lease.state),
@@ -1481,7 +1474,7 @@ impl BotLiveCoPilotRuntime {
         if !st.floor.set_mode(mode) {
             return Err(VibexError::conflict(
                 bot_live_codes::HARD_STOPPED,
-                "resume from hard stop before changing Live Co-Pilot mode",
+                "resume from hard stop before changing Bot SayGo mode",
             ));
         }
         let demo_initialized =
@@ -2205,7 +2198,7 @@ impl BotLiveCoPilotRuntime {
         let Some(lease) = active.as_ref() else {
             return Err(VibexError::conflict(
                 bot_live_codes::NOT_ACTIVE,
-                "no active Bot Live Co-Pilot session",
+                "no active Bot SayGo session",
             ));
         };
         Ok((
@@ -3292,7 +3285,7 @@ impl BotLiveCoPilotRuntime {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or("Live Co-Pilot delegated task")
+            .unwrap_or("Bot SayGo delegated task")
             .to_string();
         let goal = call
             .arguments
@@ -3407,7 +3400,7 @@ impl BotLiveCoPilotRuntime {
             scope,
             session_id: home_session_id,
             topic,
-            section: Some("Live Co-Pilot".to_string()),
+            section: Some("Bot SayGo".to_string()),
             content,
             until: None,
         };
@@ -3665,7 +3658,7 @@ impl BotLiveCoPilotRuntime {
                         let base_url = self.model_gateway.base_url().ok_or_else(|| {
                             VibexError::capability(
                                 bot_live_codes::PROVIDER_NOT_CONFIGURED,
-                                "Model Gateway is not running; start it or choose a Provider Profile for Live Co-Pilot",
+                                "Model Gateway is not running; start it or choose a Provider Profile for Bot SayGo",
                             )
                         })?;
                         ComposedBrainEndpoint {
@@ -4180,7 +4173,7 @@ fn load_enabled_provider(
     let profile_id = ModelProviderProfileId::parse(profile_id_str).map_err(|_| {
         VibexError::validation(
             bot_live_codes::PROVIDER_NOT_CONFIGURED,
-            "invalid provider profile id for Live Co-Pilot",
+            "invalid provider profile id for Bot SayGo",
         )
     })?;
     let profile = providers
@@ -4190,13 +4183,13 @@ fn load_enabled_provider(
         .ok_or_else(|| {
             VibexError::validation(
                 bot_live_codes::PROVIDER_NOT_CONFIGURED,
-                "configured Live Co-Pilot Provider Profile no longer exists",
+                "configured Bot SayGo Provider Profile no longer exists",
             )
         })?;
     if profile.status != ModelProviderProfileStatus::Enabled {
         return Err(VibexError::validation(
             bot_live_codes::PROVIDER_NOT_CONFIGURED,
-            "configured Live Co-Pilot Provider Profile is disabled",
+            "configured Bot SayGo Provider Profile is disabled",
         ));
     }
     Ok(profile)
@@ -4217,10 +4210,7 @@ fn resolve_profile_secret(profile: &ModelProviderProfile) -> VibexResult<Option<
     .map_err(|err| {
         VibexError::validation(
             bot_live_codes::PROVIDER_NOT_CONFIGURED,
-            format!(
-                "Live Co-Pilot Provider Key could not be read ({})",
-                err.code
-            ),
+            format!("Bot SayGo Provider Key could not be read ({})", err.code),
         )
     })
 }

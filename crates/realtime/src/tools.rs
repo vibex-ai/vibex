@@ -257,7 +257,7 @@ impl ConfirmGate {
     ) -> RealtimeResult<BotLiveConfirmResolution> {
         if is_synthetic {
             return Err(RealtimeError::ConfirmInvalid(
-                "synthetic input cannot resolve a live co-pilot confirmation".to_string(),
+                "synthetic input cannot resolve a Bot SayGo confirmation".to_string(),
             ));
         }
         let Some(pending) = self.pending.as_ref() else {

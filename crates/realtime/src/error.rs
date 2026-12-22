@@ -9,9 +9,9 @@ pub type RealtimeResult<T> = Result<T, RealtimeError>;
 /// Errors produced by `LiveCortexBackend`, audio/vision pipelines, or floor/tool guards.
 #[derive(Debug, Error)]
 pub enum RealtimeError {
-    #[error("live co-pilot backend not configured: {0}")]
+    #[error("Bot SayGo backend not configured: {0}")]
     NotConfigured(String),
-    #[error("invalid live co-pilot configuration: {0}")]
+    #[error("invalid Bot SayGo configuration: {0}")]
     InvalidConfig(String),
     #[error("realtime connection failed: {0}")]
     Connection(String),

@@ -1932,7 +1932,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .items_center()
                         .justify_center()
                         .child(
-                            text(locale.tr("End co-pilot", "结束协同", "結束協同"))
+                            text(locale.tr("End SayGo", "结束 SayGo", "結束 SayGo"))
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.danger),

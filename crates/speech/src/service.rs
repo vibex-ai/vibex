@@ -841,7 +841,7 @@ impl SpeechService {
             let mut inner = self.inner.lock().await;
             if inner.mic_lease == Some(MicLeaseOwner::LiveCoPilot) {
                 return Err(SpeechError::Busy(
-                    "microphone is currently in use by Bot Live Co-Pilot".to_string(),
+                    "microphone is currently in use by Bot SayGo".to_string(),
                 ));
             }
             if inner.active_recording.is_some() {

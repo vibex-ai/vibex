@@ -6158,7 +6158,7 @@ impl VibexWorkbench {
             let outcome = match join.await {
                 Ok(Ok(live)) => Ok(live),
                 Ok(Err(err)) => Err(format_bot_backend_error(&err)),
-                Err(_) => Err("Live co-pilot start task was interrupted".to_string()),
+                Err(_) => Err("Bot SayGo start task was interrupted".to_string()),
             };
             let _ = this.update(cx, |this, cx| {
                 this.bot_live_pill_open_task = None;
@@ -6324,15 +6324,15 @@ impl VibexWorkbench {
         let target_name = target_bot.name.clone();
         let locale = current_bot_locale();
         let title = locale.tr_fmt(
-            "Switch live co-pilot to \"{target}\"?",
-            "切换实时协同给「{target}」？",
-            "切換即時協同給「{target}」？",
+            "Switch Bot SayGo to \"{target}\"?",
+            "切换 Bot SayGo 给「{target}」？",
+            "切換 Bot SayGo 給「{target}」？",
             &[("target", target_name)],
         );
         let body = locale.tr_fmt(
-            "The active session for \"{holder}\" will end and save a summary to its home chat.",
-            "「{holder}」的当前实时协同将结束，并把摘要保存到其主对话。",
-            "「{holder}」的目前即時協同將結束，並把摘要儲存到其主對話。",
+            "The active Bot SayGo session for \"{holder}\" will end and save a summary to its home chat.",
+            "「{holder}」当前的 Bot SayGo 会话将结束，并把摘要保存到其主对话。",
+            "「{holder}」目前的 Bot SayGo 對話將結束，並把摘要儲存到其主對話。",
             &[("holder", holder_name)],
         );
         let cancel_label = locale.tr("Cancel", "取消", "取消").to_string();

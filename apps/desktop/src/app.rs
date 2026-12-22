@@ -130731,15 +130731,15 @@ fn shortcut_action_label(action: &str, strings: &'static Strings) -> &'static st
         }
         "toggle_bot_live_copilot" => locale::text_for(
             locale,
-            "Toggle Live Co-Pilot",
-            "切换实时协同",
-            "切換即時協同",
+            "Toggle Bot SayGo",
+            "切换 Bot SayGo",
+            "切換 Bot SayGo",
         ),
         "toggle_bot_live_mute" => locale::text_for(
             locale,
-            "Toggle Live Co-Pilot mute",
-            "切换实时协同静音",
-            "切換即時協同靜音",
+            "Toggle Bot SayGo mute",
+            "切换 Bot SayGo 静音",
+            "切換 Bot SayGo 靜音",
         ),
         _ => locale::text_for(locale, "Shortcut", "快捷键", "快速鍵"),
     }
@@ -130786,9 +130786,7 @@ fn shortcut_action_group(action: &str, strings: &'static Strings) -> &'static st
         "undo_image_edit" | "redo_image_edit" => {
             locale::text_for(locale, "Image editor", "图片编辑器", "圖片編輯器")
         }
-        "toggle_bot_live_copilot" | "toggle_bot_live_mute" => {
-            locale::text_for(locale, "Live Co-Pilot", "实时协同", "即時協同")
-        }
+        "toggle_bot_live_copilot" | "toggle_bot_live_mute" => "Bot SayGo",
         _ => "Vibex",
     }
 }
@@ -167273,15 +167271,17 @@ mod tests {
             locale::strings(locale::ResolvedLocale::ZhTw),
         ] {
             for (action, _) in FOUNDATION_SHORTCUTS {
-                // "Vibex" is the product name, and the one label that carries it
-                // keeps it in every locale; nothing else may stay Latin.
-                let label = shortcut_action_label(action, strings).replace("Vibex", "");
+                // "Vibex" and "Bot SayGo" are unified product names kept in every
+                // locale; nothing else may stay Latin.
+                let label = shortcut_action_label(action, strings)
+                    .replace("Vibex", "")
+                    .replace("Bot SayGo", "");
                 assert!(
                     !label.chars().any(|c| c.is_ascii_alphabetic()),
                     "{action} still reads English in {}: {label}",
                     strings.locale.tag(),
                 );
-                let group = shortcut_action_group(action, strings);
+                let group = shortcut_action_group(action, strings).replace("Bot SayGo", "");
                 assert!(
                     !group.chars().any(|c| c.is_ascii_alphabetic()),
                     "{action} still has an English group in {}: {group}",
