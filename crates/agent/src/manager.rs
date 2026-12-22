@@ -294,6 +294,9 @@ pub struct AgentManager {
         Arc<StdMutex<HashMap<String, mpsc::WeakUnboundedSender<ProviderSessionEvent>>>>,
     /// Turns the Agent started on its own that are still open, by session.
     agent_initiated_turns: agent_initiated_turns::AgentInitiatedTurns,
+    /// Sessions whose background-task rows from before this host started
+    /// have been ended. See [`Self::settle_stale_background_tasks`].
+    background_tasks_settled: StdMutex<HashSet<String>>,
     /// Sessions with a provider turn currently in flight.
     ///
     /// Session state cannot answer "is a turn active?" on its own: a mid-turn
@@ -813,6 +816,7 @@ impl AgentManager {
             context_bridge,
             session_event_pumps: Arc::new(StdMutex::new(HashMap::new())),
             agent_initiated_turns: Arc::new(StdMutex::new(HashMap::new())),
+            background_tasks_settled: StdMutex::new(HashSet::new()),
             active_turn_sessions: Arc::new(StdMutex::new(HashSet::new())),
             active_turn_notify: Arc::new(tokio::sync::Notify::new()),
             session_interrupt_epochs: Arc::new(StdMutex::new(HashMap::new())),
@@ -3303,7 +3307,60 @@ impl AgentManager {
     }
 
     pub async fn fetch_timeline(&self, request: FetchTimelineRequest) -> VibexResult<TimelinePage> {
+        self.settle_stale_background_tasks(&request.session_id);
         self.fetch_timeline_window(&request)
+    }
+
+    /// Ends the background-task rows a previous host left running.
+    ///
+    /// The task list is fed by the Agent process this host runs, and a detach
+    /// or crash ends the rows it still shows. A host that exits takes the
+    /// process along without either, and nothing would ever end those rows.
+    /// This runs once per session per host, before anything this host runs can
+    /// report a task of its own: when the session's history is first read, and
+    /// before its first turn hands a provider the session's event sink.
+    fn settle_stale_background_tasks(&self, session_id: &VibexSessionId) {
+        let first = self
+            .background_tasks_settled
+            .lock()
+            .map(|mut settled| settled.insert(session_id.as_str().to_string()))
+            .unwrap_or(false);
+        if !first {
+            return;
+        }
+        let settled = self.open_migrated().and_then(|mut conn| {
+            let items = TimelineRepository::fetch_collaborations(
+                &conn,
+                session_id,
+                vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION,
+            )?;
+            for (source, payload, provider_correlation_id) in stale_background_task_ends(&items) {
+                let item = TimelineRepository::append_with_attribution(
+                    &mut conn,
+                    session_id,
+                    source,
+                    payload,
+                    None,
+                    provider_correlation_id.as_deref(),
+                    TimelineRedactionState::None,
+                    None,
+                )?;
+                self.publish_timeline_item(item)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = settled {
+            // The next read or turn tries again.
+            if let Ok(mut settled) = self.background_tasks_settled.lock() {
+                settled.remove(session_id.as_str());
+            }
+            tracing::warn!(
+                target: "vibex_agent",
+                session_id = %session_id,
+                error_code = %error.code,
+                "stale background task rows could not be ended"
+            );
+        }
     }
 
     /// Reads a timeline page for a paired client.
@@ -4742,6 +4799,7 @@ impl AgentManager {
         provider: &Arc<dyn AgentProvider>,
         binding: &ProviderBinding,
     ) {
+        self.settle_stale_background_tasks(&binding.session_id);
         let session_key = binding.session_id.as_str().to_string();
         let sender = {
             let Ok(mut pumps) = self.session_event_pumps.lock() else {
@@ -9644,6 +9702,60 @@ fn fork_cut_point(items: &[TimelineItem], through_sequence: i64) -> Option<(i64,
                 .filter(|message_id| !message_id.trim().is_empty())
                 .map(|message_id| (item.sequence, message_id))
         })
+}
+
+/// The rows that end every background task `items` still shows running, as
+/// `(source, payload, provider correlation id)`.
+///
+/// `items` are a session's background-task rows in order; each task's rows
+/// share a correlation id and the newest says where it stands. A running task
+/// ends as stopped, under the same id, so the task list reads it as over.
+fn stale_background_task_ends(
+    items: &[TimelineItem],
+) -> Vec<(TimelineSource, TimelinePayload, Option<String>)> {
+    let mut newest = std::collections::BTreeMap::<String, &TimelineItem>::new();
+    for item in items {
+        let TimelinePayload::Collaboration(collaboration) = &item.payload else {
+            continue;
+        };
+        let identity = item.provider_correlation_id.clone().unwrap_or_else(|| {
+            format!(
+                "{}:{}",
+                collaboration.action,
+                collaboration.agent_label.as_deref().unwrap_or_default()
+            )
+        });
+        newest.insert(identity, item);
+    }
+    let mut running = newest
+        .into_values()
+        .filter_map(|item| match &item.payload {
+            TimelinePayload::Collaboration(collaboration)
+                if matches!(
+                    collaboration.status,
+                    vibex_core::ToolCallStatus::Started | vibex_core::ToolCallStatus::Progress
+                ) =>
+            {
+                Some((item, collaboration))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    running.sort_by_key(|(item, _)| item.sequence);
+    running
+        .into_iter()
+        .map(|(item, collaboration)| {
+            let mut ended = collaboration.clone();
+            ended.status = vibex_core::ToolCallStatus::Failed;
+            ended.summary = format!("{} · stopped", collaboration.summary);
+            ended.raw_extension = None;
+            (
+                item.source,
+                TimelinePayload::Collaboration(ended),
+                item.provider_correlation_id.clone(),
+            )
+        })
+        .collect()
 }
 
 fn fork_timeline_appends(items: &[TimelineItem]) -> Vec<TimelineAppend> {
@@ -17042,6 +17154,228 @@ mod tests {
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A background task's end reaches the timeline even while a prompt owns
+    /// the session, and a task a previous host left running ends the first
+    /// time a new host reads the session, so the task list never shows work
+    /// that nothing will end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_task_rows_end_during_a_prompt_and_after_a_restart() {
+        let db_path = temp_db_path("background-task-ends");
+        let workspace_root = temp_workspace_path("background-task-ends");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let provider = Arc::new(SessionSinkProvider::default());
+        let manager = crate::test_support::TestRuntimeHarness::new(
+            &db_path,
+            AgentId::parse("codex").unwrap(),
+            provider.clone(),
+        );
+        let selection = manager
+            .resolve_initial_runtime_selection(None, ProviderKind::Codex, None, None)
+            .unwrap();
+        let session = manager
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: selection.clone(),
+                workspace_root: workspace_root.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Background task ends".to_string()),
+                safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+        manager
+            .send_message(SendAgentMessageRequest {
+                mentions: Vec::new(),
+                session_id: session.id.clone(),
+                message_idempotency_key: "background-task-ends-1".to_string(),
+                desired_runtime: selection.clone(),
+                text: "run it in the background".to_string(),
+                attachments: Vec::new(),
+                reasoning_effort: selection.reasoning_effort.clone(),
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            })
+            .await
+            .unwrap();
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+        let mut sink = None;
+        for _ in 0..250 {
+            sink = provider.sink.lock().unwrap().clone();
+            if sink.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let sink = sink.expect("the turn hands its session sink to the provider");
+        let task_row =
+            |task: &str, status: vibex_core::ToolCallStatus, summary: &str| ProviderEvent {
+                source: TimelineSource::Provider,
+                payload: TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                    action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.to_string(),
+                    status,
+                    summary: summary.to_string(),
+                    agent_label: Some("Background command".to_string()),
+                    delegation_id: None,
+                    child_session_id: None,
+                    raw_extension: None,
+                }),
+                provider_correlation_id: Some(format!("claude-task:{task}")),
+                redaction_state: TimelineRedactionState::None,
+                session_title: None,
+            };
+        let task_rows = |manager: &AgentManager| {
+            let conn = manager.open_migrated().unwrap();
+            TimelineRepository::fetch_collaborations(
+                &conn,
+                &session.id,
+                vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION,
+            )
+            .unwrap()
+        };
+
+        // A prompt is in flight when the attachment goes away: the stopped
+        // row is recorded, while late turn output still is not.
+        manager
+            .active_turn_sessions
+            .lock()
+            .unwrap()
+            .insert(session.id.as_str().to_string());
+        sink.send(ProviderSessionEvent::Event(ProviderEvent::agent(
+            TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+                text_delta: "late output".to_string(),
+                chunk_index: 0,
+                phase: None,
+            }),
+        )))
+        .unwrap();
+        sink.send(ProviderSessionEvent::Event(task_row(
+            "dev",
+            vibex_core::ToolCallStatus::Failed,
+            "npm run dev · stopped",
+        )))
+        .unwrap();
+        let mut recorded = Vec::new();
+        for _ in 0..250 {
+            recorded = task_rows(&manager);
+            if !recorded.is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(recorded.len(), 1, "the task's end is recorded");
+        manager
+            .active_turn_sessions
+            .lock()
+            .unwrap()
+            .remove(session.id.as_str());
+        let conn = manager.open_migrated().unwrap();
+        assert!(
+            !TimelineRepository::fetch_after(&conn, &session.id, None, 500)
+                .unwrap()
+                .items
+                .iter()
+                .any(|item| matches!(
+                    &item.payload,
+                    TimelinePayload::AgentMessageDelta(delta) if delta.text_delta == "late output"
+                )),
+            "late turn output is still held back"
+        );
+
+        // A task the host was running when it exited stays open on disk.
+        let mut conn = conn;
+        let left_running = task_row("watch", vibex_core::ToolCallStatus::Started, "watch logs");
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            left_running.source,
+            left_running.payload,
+            None,
+            left_running.provider_correlation_id.as_deref(),
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        drop(conn);
+        drop(sink);
+        drop(manager);
+
+        let restarted = crate::test_support::TestRuntimeHarness::new(
+            &db_path,
+            AgentId::parse("codex").unwrap(),
+            Arc::new(SessionSinkProvider::default()),
+        );
+        let read = || FetchTimelineRequest {
+            session_id: session.id.clone(),
+            after_sequence: None,
+            before_sequence: None,
+            limit: 100,
+            max_turns: None,
+            max_bytes: None,
+        };
+        let page = restarted.fetch_timeline(read()).await.unwrap();
+        assert!(
+            page.items.iter().any(|item| matches!(
+                &item.payload,
+                TimelinePayload::Collaboration(task)
+                    if task.status == vibex_core::ToolCallStatus::Failed
+                        && task.summary == "watch logs · stopped"
+                        && item.provider_correlation_id.as_deref() == Some("claude-task:watch")
+            )),
+            "the first read ends the task the old host left running"
+        );
+        let before = task_rows(&restarted).len();
+        restarted.fetch_timeline(read()).await.unwrap();
+        assert_eq!(task_rows(&restarted).len(), before, "only once per host");
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn only_running_background_tasks_are_ended() {
+        let session_id = VibexSessionId::new();
+        let row = |sequence: i64, task: &str, status: vibex_core::ToolCallStatus| TimelineItem {
+            id: vibex_core::TimelineItemId::parse(format!("timeline_task_{sequence}")).unwrap(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: sequence,
+            source: TimelineSource::Provider,
+            kind: vibex_core::TimelineItemKind::Collaboration,
+            correlation_id: None,
+            provider_correlation_id: Some(format!("claude-task:{task}")),
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.to_string(),
+                status,
+                summary: task.to_string(),
+                agent_label: Some("Background command".to_string()),
+                delegation_id: None,
+                child_session_id: None,
+                raw_extension: None,
+            }),
+        };
+        let items = vec![
+            row(1, "done", vibex_core::ToolCallStatus::Started),
+            row(2, "running", vibex_core::ToolCallStatus::Started),
+            row(3, "done", vibex_core::ToolCallStatus::Completed),
+            row(4, "running", vibex_core::ToolCallStatus::Progress),
+        ];
+        let ends = stale_background_task_ends(&items);
+        assert_eq!(ends.len(), 1);
+        let (_, TimelinePayload::Collaboration(task), correlation) = &ends[0] else {
+            panic!("a collaboration row");
+        };
+        assert_eq!(task.status, vibex_core::ToolCallStatus::Failed);
+        assert_eq!(task.summary, "running · stopped");
+        assert_eq!(correlation.as_deref(), Some("claude-task:running"));
     }
 
     /// A prompt sent while the Agent's own turn still streams takes the
