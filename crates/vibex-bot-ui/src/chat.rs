@@ -5699,7 +5699,7 @@ pub fn render_direct_chat_stage(
                     .pointer_events(PointerEvents::None);
 
                 if hdr.managed_count > 0 {
-                    let is_active_drawer = inspector_open.get() && inspector_tab.get() == 2;
+                    let is_active_drawer = inspector_open.get() && inspector_tab.get() == 0;
                     let dot_color = if hdr.managed_controlled_count > 0 {
                         pal.accent
                     } else {
@@ -5744,10 +5744,10 @@ pub fn render_direct_chat_stage(
                             .pointer_events(PointerEvents::Auto)
                             .on_press(move || {
                                 history_menu_open.set(false);
-                                if inspector_open.get() && inspector_tab.get() == 2 {
+                                if inspector_open.get() && inspector_tab.get() == 0 {
                                     inspector_open.set(false);
                                 } else {
-                                    inspector_tab.set(2);
+                                    inspector_tab.set(0);
                                     inspector_open.set(true);
                                 }
                             })
@@ -11301,11 +11301,11 @@ pub fn render_direct_chat_stage(
                             ))
                             .child(render_quick_action_row(
                                 icons::book_open(),
-                                locale.tr("Memory & DREAM", "记忆与蒸馏", "記憶與蒸餾"),
+                                locale.tr("Memory & library", "知识库与记忆", "知識庫與記憶"),
                                 locale.tr(
-                                    "Inspect MEMORY.md, SOUL.md & topic notes",
-                                    "查看长期记忆、人格文档与主题笔记",
-                                    "查看長期記憶、人格文件與主題筆記",
+                                    "Inspect MEMORY.md, SOUL.md, notes & files",
+                                    "查看长期记忆、人格文档、笔记与工作区文件",
+                                    "查看長期記憶、人格文件、筆記與工作區檔案",
                                 ),
                                 theme.fg_secondary,
                                 theme,
@@ -11317,11 +11317,11 @@ pub fn render_direct_chat_stage(
                             ))
                             .child(render_quick_action_row(
                                 icons::laptop(),
-                                locale.tr("Computer & workspace", "电脑与工作区", "電腦與工作區"),
+                                locale.tr("Access & devices", "设备与权限", "裝置與權限"),
                                 locale.tr(
-                                    "Browse home files & project permissions",
-                                    "浏览工作区文件与代码仓库授权",
-                                    "瀏覽工作區檔案與程式碼倉庫授權",
+                                    "Manage project access, SayGo & device stages",
+                                    "管理项目授权、SayGo 与设备舞台",
+                                    "管理專案授權、SayGo 與裝置舞台",
                                 ),
                                 theme.fg_secondary,
                                 theme,

@@ -3499,6 +3499,456 @@ const ROWS: &[TranslationRow] = &[
         "Tópico",
         "Тема"
     ),
+    row!(
+        "Access",
+        "アクセスと機器",
+        "기기 및 권한",
+        "Zugriff",
+        "Accès",
+        "Acceso",
+        "Acesso",
+        "Доступ"
+    ),
+    row!(
+        "Access & devices",
+        "アクセスとデバイス",
+        "기기 및 권한",
+        "Zugriff & Geräte",
+        "Accès et appareils",
+        "Acceso y dispositivos",
+        "Acesso e dispositivos",
+        "Доступ и устройства"
+    ),
+    row!(
+        "Active · {count} routines",
+        "稼働中 · {count} 件のルーチン",
+        "활성 · 루틴 {count}개",
+        "Aktiv · {count} Routinen",
+        "Actif · {count} routines",
+        "Activo · {count} rutinas",
+        "Ativo · {count} rotinas",
+        "Активен · {count} задач"
+    ),
+    row!(
+        "Activity",
+        "アクティビティ",
+        "활동",
+        "Aktivität",
+        "Activité",
+        "Actividad",
+        "Atividade",
+        "Активность"
+    ),
+    row!(
+        "Agent & Identity",
+        "エージェントとプロフィール",
+        "에이전트 및 프로필",
+        "Agent & Identität",
+        "Agent et identité",
+        "Agente e identidad",
+        "Agente e identidade",
+        "Агент и профиль"
+    ),
+    row!(
+        "All clear",
+        "すべて完了",
+        "대기 작업 없음",
+        "Alles erledigt",
+        "Tout est à jour",
+        "Todo al día",
+        "Tudo em dia",
+        "Всё спокойно"
+    ),
+    row!(
+        "Appearance",
+        "外観",
+        "외형",
+        "Erscheinungsbild",
+        "Apparence",
+        "Apariencia",
+        "Aparência",
+        "Внешний вид"
+    ),
+    row!(
+        "Ask or hand off a task",
+        "質問またはタスクを引き継ぐ",
+        "질문하거나 작업 인계",
+        "Fragen oder Aufgabe übergeben",
+        "Demander ou confier une tâche",
+        "Consultar o delegar una tarea",
+        "Consultar ou delegar tarefa",
+        "Спросить или передать задачу"
+    ),
+    row!(
+        "Automation",
+        "自動化",
+        "자동화",
+        "Automatisierung",
+        "Automatisation",
+        "Automatización",
+        "Automação",
+        "Автоматизация"
+    ),
+    row!(
+        "Automation & Memory",
+        "自動化とメモリ",
+        "자동화 및 메모리",
+        "Automatisierung & Speicher",
+        "Automatisation et mémoire",
+        "Automatización y memoria",
+        "Automação e memória",
+        "Автоматизация и память"
+    ),
+    row!(
+        "Behavior",
+        "振る舞い",
+        "동작 방식",
+        "Verhalten",
+        "Comportement",
+        "Comportamiento",
+        "Comportamento",
+        "Поведение"
+    ),
+    row!(
+        "Bot settings",
+        "Bot 設定",
+        "Bot 설정",
+        "Bot-Einstellungen",
+        "Paramètres du Bot",
+        "Ajustes del Bot",
+        "Configurações do Bot",
+        "Настройки Bot"
+    ),
+    row!(
+        "Click the model row above to switch Agent, Provider, or reasoning effort.",
+        "上のモデル行をクリックして、エージェント・プロバイダー・推論強度を切り替えます。",
+        "위의 모델 행을 클릭해 에이전트, 프로바이더 또는 추론 강도를 전환하세요.",
+        "Klicke oben auf die Modellzeile, um Agent, Anbieter oder Denkaufwand zu wechseln.",
+        "Cliquez sur la ligne de modèle ci-dessus pour changer d'agent, de fournisseur ou d'effort de raisonnement.",
+        "Haz clic en la fila del modelo arriba para cambiar de agente, proveedor o esfuerzo de razonamiento.",
+        "Clique na linha de modelo acima para trocar de agente, provedor ou esforço de raciocínio.",
+        "Нажмите на строку модели выше, чтобы сменить агента, провайдера или глубину рассуждений."
+    ),
+    row!(
+        "Copy workspace path",
+        "ワークスペースのパスをコピー",
+        "워크스페이스 경로 복사",
+        "Workspace-Pfad kopieren",
+        "Copier le chemin de l'espace de travail",
+        "Copiar ruta del espacio de trabajo",
+        "Copiar caminho do workspace",
+        "Копировать путь рабочей области"
+    ),
+    row!(
+        "Edit SOUL.md",
+        "SOUL.md を編集",
+        "SOUL.md 편집",
+        "SOUL.md bearbeiten",
+        "Modifier SOUL.md",
+        "Editar SOUL.md",
+        "Editar SOUL.md",
+        "Редактировать SOUL.md"
+    ),
+    row!(
+        "Enable Look Around",
+        "巡回チェックを有効化",
+        "자동 둘러보기 활성화",
+        "Umschauen aktivieren",
+        "Activer la veille proactive",
+        "Activar supervisión activa",
+        "Ativar inspeção automática",
+        "Включить автообзор"
+    ),
+    row!(
+        "Enter keyword to forget",
+        "忘却するキーワードを入力",
+        "잊을 키워드를 입력하세요",
+        "Stichwort zum Vergessen eingeben",
+        "Saisir un mot-clé à oublier",
+        "Introduce una palabra clave a olvidar",
+        "Digite a palavra-chave para esquecer",
+        "Введите ключевое слово для удаления"
+    ),
+    row!(
+        "Forget Keyword",
+        "キーワードを忘却",
+        "키워드 잊기",
+        "Stichwort vergessen",
+        "Oublier un mot-clé",
+        "Olvidar palabra clave",
+        "Esquecer palavra-chave",
+        "Забыть ключевое слово"
+    ),
+    row!(
+        "Group Assignment",
+        "グループ割り当て",
+        "그룹 지정",
+        "Gruppenzuweisung",
+        "Attribution de groupe",
+        "Asignación de grupo",
+        "Atribuição de grupo",
+        "Назначение группы"
+    ),
+    row!(
+        "Host Readiness",
+        "ホスト準備状況",
+        "호스트 준비 상태",
+        "Host-Bereitschaft",
+        "État de l'hôte",
+        "Disponibilidad del host",
+        "Prontidão do host",
+        "Готовность хоста"
+    ),
+    row!(
+        "Inspect MEMORY.md, SOUL.md, notes & files",
+        "MEMORY.md・SOUL.md・ノート・ファイルを確認",
+        "MEMORY.md, SOUL.md, 노트 및 파일 확인",
+        "MEMORY.md, SOUL.md, Notizen & Dateien prüfen",
+        "Consulter MEMORY.md, SOUL.md, notes et fichiers",
+        "Ver MEMORY.md, SOUL.md, notas y archivos",
+        "Ver MEMORY.md, SOUL.md, notas e arquivos",
+        "Просмотр MEMORY.md, SOUL.md, заметок и файлов"
+    ),
+    row!(
+        "Look Around & Routines",
+        "巡回チェックとルーチン",
+        "자동 둘러보기 및 루틴",
+        "Umschauen & Routinen",
+        "Veille et routines",
+        "Supervisión y rutinas",
+        "Inspeção e rotinas",
+        "Автообзор и задачи"
+    ),
+    row!(
+        "Look Around on",
+        "巡回チェック有効",
+        "자동 둘러보기 켜짐",
+        "Umschauen an",
+        "Veille active",
+        "Supervisión activa",
+        "Inspeção ativa",
+        "Автообзор вкл."
+    ),
+    row!(
+        "Manage",
+        "管理",
+        "관리",
+        "Verwalten",
+        "Gérer",
+        "Gestionar",
+        "Gerenciar",
+        "Управление"
+    ),
+    row!(
+        "Manage project access, SayGo & device stages",
+        "プロジェクト権限・SayGo・デバイスステージを管理",
+        "프로젝트 권한, SayGo 및 기기 스테이지 관리",
+        "Projektzugriff, SayGo & Gerätestages verwalten",
+        "Gérer l'accès aux projets, SayGo et les scènes d'appareils",
+        "Gestionar acceso a proyectos, SayGo y vistas de dispositivos",
+        "Gerenciar acesso a projetos, SayGo e palcos de dispositivos",
+        "Управление доступом к проектам, SayGo и устройствами"
+    ),
+    row!(
+        "Memory & Persona",
+        "メモリとペルソナ",
+        "메모리 및 페르소나",
+        "Speicher & Persona",
+        "Mémoire et persona",
+        "Memoria y personalidad",
+        "Memória e persona",
+        "Память и личность"
+    ),
+    row!(
+        "Memory & library",
+        "メモリとライブラリ",
+        "메모리 및 라이브러리",
+        "Speicher & Bibliothek",
+        "Mémoire et bibliothèque",
+        "Memoria y biblioteca",
+        "Memória e biblioteca",
+        "Память и библиотека"
+    ),
+    row!(
+        "Memory Maintenance",
+        "メモリメンテナンス",
+        "메모리 유지 관리",
+        "Speicherwartung",
+        "Maintenance mémoire",
+        "Mantenimiento de memoria",
+        "Manutenção de memória",
+        "Обслуживание памяти"
+    ),
+    row!(
+        "No remote devices connected.",
+        "接続中のリモートデバイスはありません。",
+        "연결된 원격 기기가 없습니다.",
+        "Keine entfernten Geräte verbunden.",
+        "Aucun appareil distant connecté.",
+        "No hay dispositivos remotos conectados.",
+        "Nenhum dispositivo remoto conectado.",
+        "Удалённые устройства не подключены."
+    ),
+    row!(
+        "Pause Bot",
+        "Bot を一時停止",
+        "Bot 일시 중지",
+        "Bot pausieren",
+        "Mettre le Bot en pause",
+        "Pausar Bot",
+        "Pausar Bot",
+        "Приостановить Bot"
+    ),
+    row!(
+        "Permanently delete \"{name}\" and its memory?",
+        "「{name}」とそのメモリを完全に削除しますか？",
+        "\"{name}\" 및 모든 메모리를 영구 삭제할까요?",
+        "„{name}“ und seinen Speicher dauerhaft löschen?",
+        "Supprimer définitivement « {name} » et sa mémoire ?",
+        "¿Eliminar permanentemente «{name}» y su memoria?",
+        "Excluir permanentemente \"{name}\" e sua memória?",
+        "Навсегда удалить «{name}» и его память?"
+    ),
+    row!(
+        "Profile",
+        "プロフィール",
+        "프로필",
+        "Profil",
+        "Profil",
+        "Perfil",
+        "Perfil",
+        "Профиль"
+    ),
+    row!(
+        "Resume Bot",
+        "Bot を再開",
+        "Bot 재개",
+        "Bot fortsetzen",
+        "Reprendre le Bot",
+        "Reanudar Bot",
+        "Retomar Bot",
+        "Возобновить Bot"
+    ),
+    row!(
+        "Runtime Selection",
+        "ランタイム選択",
+        "런타임 선택",
+        "Laufzeitauswahl",
+        "Sélection du runtime",
+        "Selección de entorno",
+        "Seleção de runtime",
+        "Выбор среды выполнения"
+    ),
+    row!(
+        "SayGo & Environment",
+        "SayGo と環境",
+        "SayGo 및 환경",
+        "SayGo & Umgebung",
+        "SayGo et environnement",
+        "SayGo y entorno",
+        "SayGo e ambiente",
+        "SayGo и окружение"
+    ),
+    row!(
+        "SayGo & Host",
+        "SayGo とホスト",
+        "SayGo 및 호스트",
+        "SayGo & Host",
+        "SayGo et hôte",
+        "SayGo y host",
+        "SayGo e host",
+        "SayGo и хост"
+    ),
+    row!(
+        "SayGo Backend",
+        "SayGo バックエンド",
+        "SayGo 백엔드",
+        "SayGo-Backend",
+        "Backend SayGo",
+        "Backend de SayGo",
+        "Backend SayGo",
+        "Бэкенд SayGo"
+    ),
+    row!(
+        "Scheduled Routines",
+        "スケジュール済みルーチン",
+        "예약된 루틴",
+        "Geplante Routinen",
+        "Routines planifiées",
+        "Rutinas programadas",
+        "Rotinas agendadas",
+        "Задачи по расписанию"
+    ),
+    row!(
+        "Settings",
+        "設定",
+        "설정",
+        "Einstellungen",
+        "Paramètres",
+        "Ajustes",
+        "Configurações",
+        "Настройки"
+    ),
+    row!(
+        "Sidebar Tag",
+        "サイドバータグ",
+        "사이드바 태그",
+        "Seitenleisten-Tag",
+        "Étiquette latérale",
+        "Etiqueta lateral",
+        "Etiqueta lateral",
+        "Тег в боковой панели"
+    ),
+    row!(
+        "Tasks, background workers, watches, and routines will appear here as this Bot works.",
+        "この Bot が作業を始めると、タスク・バックグラウンドワーカー・監視・ルーチンがここに表示されます。",
+        "이 Bot이 작업을 시작하면 할 일, 백그라운드 워커, 감시 및 루틴이 여기에 표시됩니다.",
+        "Aufgaben, Hintergrund-Worker, Beobachtungen und Routinen erscheinen hier, sobald dieser Bot arbeitet.",
+        "Les tâches, workers en arrière-plan, surveillances et routines apparaîtront ici dès que ce Bot travaille.",
+        "Las tareas, workers en segundo plano, seguimientos y rutinas aparecerán aquí mientras este Bot trabaja.",
+        "Tarefas, workers em segundo plano, monitoramentos e rotinas aparecerão aqui conforme este Bot trabalha.",
+        "Задачи, фоновые воркеры, отслеживания и расписания появятся здесь по мере работы Bot."
+    ),
+    row!(
+        "Tidy memory now",
+        "今すぐメモリを整理",
+        "지금 메모리 정리",
+        "Speicher jetzt aufräumen",
+        "Ranger la mémoire maintenant",
+        "Ordenar memoria ahora",
+        "Organizar memória agora",
+        "Привести память в порядок"
+    ),
+    row!(
+        "Voice & pointer co-pilot on this desktop",
+        "このデスクトップでの音声・ポインター共同操作",
+        "이 데스크톱의 음성 및 포인터 코파일럿",
+        "Sprach- & Zeiger-Copilot auf diesem Desktop",
+        "Copilote vocal et pointeur sur ce bureau",
+        "Copiloto de voz y puntero en este escritorio",
+        "Copiloto de voz e ponteiro neste desktop",
+        "Голосовой и курсорный помощник на этом рабочем столе"
+    ),
+    row!(
+        "{count} devices",
+        "{count} 台のデバイス",
+        "기기 {count}대",
+        "{count} Geräte",
+        "{count} appareils",
+        "{count} dispositivos",
+        "{count} dispositivos",
+        "{count} устр."
+    ),
+    row!(
+        "{count} routines",
+        "{count} 件のルーチン",
+        "루틴 {count}개",
+        "{count} Routinen",
+        "{count} routines",
+        "{count} rutinas",
+        "{count} rotinas",
+        "{count} задач"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

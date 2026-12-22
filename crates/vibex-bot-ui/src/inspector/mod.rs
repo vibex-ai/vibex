@@ -1,0 +1,1755 @@
+//! Right Inspector panel for Direct Bots (`Activity` | `Library` | `Access`
+//! work tabs + drill-down `Settings` views) and Multi-Bot Group Rooms in NSH.
+
+mod hero;
+mod home;
+mod library;
+mod primitives;
+mod room;
+mod settings;
+mod workspace_tab;
+
+use std::{collections::HashSet, sync::Arc};
+
+use nsh_core::prelude::*;
+use vibex_core::{
+    BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExecutionPolicy, BotId,
+    BotPeerMessageKind, BotReplyStyle, BotRoomRecord, BotSilhouetteSpec, BotStatusSnapshot,
+};
+use vibex_ui::bot_avatar::to_silhouette_json;
+
+use crate::{
+    avatar::AvatarLiveClock,
+    bridge::{BotRoutinePreset, BotSpaceBridge, BotSpaceSnapshot},
+    carousel::AvatarCarouselSignals,
+    color_picker::ColorPickerSignals,
+    runtime_picker::BotRuntimePickerSignals,
+    theme::SpaceTheme,
+};
+
+pub use primitives::styled_input;
+pub use room::render_room_inspector;
+
+/// Active screen inside the Direct Bot Right Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotInspectorRoute {
+    #[default]
+    WorkTabs,
+    SettingsRoot,
+    SettingsSubpage(BotSettingsPage),
+}
+
+/// Drill-down subpages reachable from the Bot Settings root view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotSettingsPage {
+    AgentModel,
+    IdentityBehavior,
+    TagGroup,
+    Automation,
+    MemoryMaintenance,
+    SayGoHost,
+    RemoteAccess,
+}
+
+/// Local reactive state for the Bot & Room Right Inspector.
+#[derive(Clone, Copy)]
+pub struct BotInspectorSignals {
+    pub route: Signal<BotInspectorRoute>,
+    pub tab: Signal<usize>,
+    pub compact_header: Signal<bool>,
+    pub work_scroll_y: Signal<f32>,
+    pub settings_root_scroll_y: Signal<f32>,
+    pub restore_settings_scroll: Signal<bool>,
+    pub more_menu_open: Signal<bool>,
+    pub section_collapsed: Signal<HashSet<&'static str>>,
+    pub history_expanded: Signal<bool>,
+    pub runtime_edit_open: Signal<bool>,
+    pub runtime_picker: BotRuntimePickerSignals,
+    pub routine_form_open: Signal<bool>,
+    pub routine_title: Signal<String>,
+    pub routine_prompt: Signal<String>,
+    pub routine_preset: Signal<BotRoutinePreset>,
+    pub profile_edit_open: Signal<bool>,
+    pub profile_synced_bot: Signal<Option<BotId>>,
+    pub profile_synced_avatar_revision: Signal<u64>,
+    pub profile_name: Signal<String>,
+    pub profile_desc: Signal<String>,
+    pub profile_custom_silhouette: Signal<Option<BotSilhouetteSpec>>,
+    pub profile_json_open: Signal<bool>,
+    pub profile_json_text: Signal<String>,
+    pub profile_json_error: Signal<Option<String>>,
+    pub profile_color: Signal<BotAvatarColor>,
+    pub profile_color_picker_open: Signal<bool>,
+    pub color_picker: ColorPickerSignals,
+    pub profile_reply: Signal<BotReplyStyle>,
+    pub profile_autonomy: Signal<BotAutonomyPreset>,
+    pub profile_delegate: Signal<bool>,
+    pub carousel: AvatarCarouselSignals,
+    pub confirm_delete_bot: Signal<Option<BotId>>,
+    pub tag_draft: Signal<String>,
+    pub tag_synced_value: Signal<String>,
+    pub new_group_open: Signal<bool>,
+    pub new_group_draft: Signal<String>,
+    pub room_synced_id: Signal<Option<String>>,
+    pub room_title: Signal<String>,
+    pub confirm_delete_room: Signal<Option<String>>,
+    pub forget_query: Signal<String>,
+    pub peer_target_bot: Signal<Option<BotId>>,
+    pub peer_kind: Signal<BotPeerMessageKind>,
+    pub peer_message: Signal<String>,
+    pub live_synced_bot: Signal<Option<BotId>>,
+    pub live_synced_backend_key: Signal<String>,
+    pub live_advanced_open: Signal<bool>,
+    pub live_endpoint_draft: Signal<String>,
+    pub live_model_draft: Signal<String>,
+    pub items_expanded: Signal<bool>,
+    pub waits_expanded: Signal<bool>,
+    pub today_expanded: Signal<bool>,
+    pub org_edit_open: Signal<bool>,
+    pub collab_open: Signal<bool>,
+    pub forget_open: Signal<bool>,
+    pub journal_expanded: Signal<bool>,
+    pub readiness_expanded: Signal<bool>,
+    pub projects_expanded: Signal<bool>,
+    pub expanded_remote_peers: Signal<HashSet<String>>,
+    pub handover_expanded: Signal<bool>,
+    pub files_expanded: Signal<bool>,
+    pub managed_expanded: Signal<bool>,
+}
+
+impl BotInspectorSignals {
+    pub fn new() -> Self {
+        let mut initial_collapsed = HashSet::new();
+        // Topics list in the right inspector starts collapsed when the left
+        // sidebar already lists topics, keeping Activity focused on live work.
+        initial_collapsed.insert("activity_topics");
+        Self {
+            route: signal(BotInspectorRoute::WorkTabs),
+            tab: signal(0usize),
+            compact_header: signal(false),
+            work_scroll_y: signal(0.0f32),
+            settings_root_scroll_y: signal(0.0f32),
+            restore_settings_scroll: signal(false),
+            more_menu_open: signal(false),
+            section_collapsed: signal(initial_collapsed),
+            history_expanded: signal(false),
+            runtime_edit_open: signal(false),
+            runtime_picker: BotRuntimePickerSignals::new(),
+            routine_form_open: signal(false),
+            routine_title: signal(String::new()),
+            routine_prompt: signal(String::new()),
+            routine_preset: signal(BotRoutinePreset::DailyMorning),
+            profile_edit_open: signal(false),
+            profile_synced_bot: signal(None),
+            profile_synced_avatar_revision: signal(0u64),
+            profile_name: signal(String::new()),
+            profile_desc: signal(String::new()),
+            profile_custom_silhouette: signal(None),
+            profile_json_open: signal(false),
+            profile_json_text: signal(String::new()),
+            profile_json_error: signal(None),
+            profile_color: signal(BotAvatarColor::Sky),
+            profile_color_picker_open: signal(false),
+            color_picker: ColorPickerSignals::new(),
+            profile_reply: signal(BotReplyStyle::WarmDetailed),
+            profile_autonomy: signal(BotAutonomyPreset::StandardEngineering),
+            profile_delegate: signal(true),
+            carousel: AvatarCarouselSignals::new(),
+            confirm_delete_bot: signal(None),
+            tag_draft: signal(String::new()),
+            tag_synced_value: signal(String::new()),
+            new_group_open: signal(false),
+            new_group_draft: signal(String::new()),
+            room_synced_id: signal(None),
+            room_title: signal(String::new()),
+            confirm_delete_room: signal(None),
+            forget_query: signal(String::new()),
+            peer_target_bot: signal(None),
+            peer_kind: signal(BotPeerMessageKind::Consult),
+            peer_message: signal(String::new()),
+            live_synced_bot: signal(None),
+            live_synced_backend_key: signal(String::new()),
+            live_advanced_open: signal(false),
+            live_endpoint_draft: signal(String::new()),
+            live_model_draft: signal(String::new()),
+            items_expanded: signal(false),
+            waits_expanded: signal(false),
+            today_expanded: signal(false),
+            org_edit_open: signal(false),
+            collab_open: signal(false),
+            forget_open: signal(false),
+            journal_expanded: signal(false),
+            readiness_expanded: signal(false),
+            projects_expanded: signal(false),
+            expanded_remote_peers: signal(HashSet::new()),
+            handover_expanded: signal(false),
+            files_expanded: signal(false),
+            managed_expanded: signal(false),
+        }
+    }
+
+    pub(crate) fn toggle_section_collapsed(&self, key: &'static str) {
+        self.section_collapsed.update(|set| {
+            if !set.remove(key) {
+                set.insert(key);
+            }
+        });
+    }
+
+    pub(crate) fn set_section_expanded(&self, key: &'static str) {
+        self.section_collapsed.update(|set| {
+            set.remove(key);
+        });
+    }
+
+    /// Resets transient inspector chrome when switching stages or closing.
+    pub fn reset_transient_overlays(&self) {
+        self.runtime_edit_open.set(false);
+        self.more_menu_open.set(false);
+        self.compact_header.set(false);
+        self.work_scroll_y.set(0.0);
+    }
+
+    /// Navigates back to the Work-mode tab view (e.g. when a chat shortcut
+    /// deep-links to a specific Work tab while Settings was open).
+    pub fn open_work_tab(&self, tab: usize) {
+        self.more_menu_open.set(false);
+        self.runtime_edit_open.set(false);
+        self.route.set(BotInspectorRoute::WorkTabs);
+        self.tab.set(tab.min(2));
+        self.compact_header.set(false);
+        self.work_scroll_y.set(0.0);
+    }
+
+    fn sync_avatar_fields(&self, avatar: &BotAvatar) {
+        match &avatar.kind {
+            BotAvatarKind::Silhouette { spec } => {
+                self.profile_custom_silhouette.set(Some(spec.clone()));
+                self.profile_json_text.set(to_silhouette_json(spec));
+            }
+            BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
+                self.profile_custom_silhouette.set(None);
+                self.profile_json_text.set(String::new());
+            }
+        }
+        self.profile_json_error.set(None);
+        self.profile_color.set(avatar.tile_color);
+        self.profile_synced_avatar_revision.set(avatar.revision);
+    }
+
+    pub fn sync_for_bot(&self, status: &BotStatusSnapshot, current_tag: &str) {
+        if self.profile_synced_bot.get().as_ref() != Some(&status.bot.id) {
+            self.profile_synced_bot.set(Some(status.bot.id.clone()));
+            self.route.set(BotInspectorRoute::WorkTabs);
+            self.compact_header.set(false);
+            self.work_scroll_y.set(0.0);
+            self.settings_root_scroll_y.set(0.0);
+            self.restore_settings_scroll.set(false);
+            self.more_menu_open.set(false);
+            self.history_expanded.set(false);
+            self.runtime_edit_open.set(false);
+            self.runtime_picker.reset();
+            self.profile_edit_open.set(false);
+            self.profile_name.set(status.bot.name.clone());
+            self.profile_desc.set(status.bot.description.clone());
+            self.sync_avatar_fields(&status.bot.avatar);
+            self.profile_json_open.set(false);
+            self.profile_color_picker_open.set(false);
+            self.color_picker.reset();
+            self.profile_reply.set(status.bot.reply_style);
+            self.profile_autonomy.set(status.bot.autonomy_preset);
+            self.profile_delegate.set(matches!(
+                status.bot.execution_policy,
+                BotExecutionPolicy::DelegateCodeWork
+            ));
+            self.carousel.reset();
+            self.confirm_delete_bot.set(None);
+            self.routine_form_open.set(false);
+            self.tag_draft.set(current_tag.to_string());
+            self.tag_synced_value.set(current_tag.to_string());
+            self.new_group_open.set(false);
+            self.new_group_draft.set(String::new());
+            self.live_advanced_open.set(false);
+            self.items_expanded.set(false);
+            self.waits_expanded.set(false);
+            self.today_expanded.set(false);
+            self.org_edit_open.set(false);
+            self.collab_open.set(false);
+            self.forget_open.set(false);
+            self.journal_expanded.set(false);
+            self.readiness_expanded.set(false);
+            self.projects_expanded.set(false);
+            self.expanded_remote_peers.set(HashSet::new());
+            self.handover_expanded.set(false);
+            self.files_expanded.set(false);
+            self.managed_expanded.set(false);
+        } else {
+            if self.profile_synced_avatar_revision.get() != status.bot.avatar.revision {
+                self.sync_avatar_fields(&status.bot.avatar);
+            }
+            if self.tag_synced_value.get() != current_tag {
+                self.tag_synced_value.set(current_tag.to_string());
+                self.tag_draft.set(current_tag.to_string());
+            }
+        }
+    }
+
+    pub fn sync_for_room(&self, room: &BotRoomRecord) {
+        if self.room_synced_id.get().as_deref() != Some(room.id.as_str()) {
+            self.room_synced_id.set(Some(room.id.clone()));
+            self.room_title.set(room.title.clone());
+            self.confirm_delete_room.set(None);
+        }
+    }
+}
+
+impl Default for BotInspectorSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Renders the Direct Bot Right Inspector:
+/// - In `WorkTabs`: preserves Vibex's draggable 74px 3D Bot avatar at the top
+///   of the scroll viewport, smoothly switching to a pinned 46px compact header
+///   on scroll, above 3 flat work tabs (`Activity` | `Library` | `Access`).
+/// - In `SettingsRoot` / `SettingsSubpage`: renders native single-layer inset
+///   grouped settings with sticky breadcrumb navigation.
+pub fn render_bot_inspector(
+    snap: &BotSpaceSnapshot,
+    status: &BotStatusSnapshot,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement + use<> {
+    let current_tag = snap
+        .bot_tags
+        .get(&status.bot.id)
+        .map(String::as_str)
+        .unwrap_or("");
+    sig.sync_for_bot(status, current_tag);
+
+    match sig.route.get() {
+        BotInspectorRoute::SettingsRoot => {
+            settings::render_bot_settings_view(snap, status, None, theme, bridge, sig, avatar_clock)
+                .into_element()
+        }
+        BotInspectorRoute::SettingsSubpage(page) => settings::render_bot_settings_view(
+            snap,
+            status,
+            Some(page),
+            theme,
+            bridge,
+            sig,
+            avatar_clock,
+        )
+        .into_element(),
+        BotInspectorRoute::WorkTabs => {
+            let active_tab = sig.tab.get().min(2);
+            let hero_avatar = hero::resolve_hero_avatar(status, sig);
+            let status_line = hero::build_hero_status_line(snap, status, theme);
+            let work_scroll_ref = element_ref();
+
+            let body = match active_tab {
+                0 => home::render_bot_activity_tab(snap, status, theme, bridge.clone(), sig)
+                    .into_element(),
+                1 => library::render_bot_library_tab(snap, status, theme, bridge.clone(), sig)
+                    .into_element(),
+                _ => workspace_tab::render_bot_access_tab(snap, status, theme, bridge.clone(), sig)
+                    .into_element(),
+            };
+
+            let scroll_content = view()
+                .w_full()
+                .min_w(px(0.0))
+                .child(hero::render_scrollable_bot_hero(
+                    snap,
+                    status,
+                    &hero_avatar,
+                    &status_line,
+                    active_tab,
+                    theme,
+                    sig,
+                    avatar_clock,
+                    work_scroll_ref,
+                ))
+                .child(body);
+
+            view()
+                .relative()
+                .w_full()
+                .min_w(px(0.0))
+                .h_full()
+                .bg(theme.inspector_bg)
+                .border_l_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    scroll()
+                        .element_ref(&work_scroll_ref)
+                        .on_scroll(move |ev: &ScrollEvent| {
+                            let next_y = ev.offset.y.0;
+                            sig.work_scroll_y.set(next_y);
+                            let cur = sig.compact_header.get_untracked();
+                            let next_compact = hero::resolve_compact_header_state(cur, next_y);
+                            if next_compact != cur {
+                                sig.compact_header.set(next_compact);
+                            }
+                        })
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(scroll_content),
+                )
+                .child(hero::render_sticky_compact_header(
+                    snap,
+                    status,
+                    &hero_avatar,
+                    &status_line,
+                    active_tab,
+                    theme,
+                    sig,
+                    work_scroll_ref,
+                ))
+                .child(hero::render_work_top_actions(
+                    snap,
+                    status,
+                    theme,
+                    bridge.clone(),
+                    sig,
+                ))
+                .child(hero::render_more_menu_overlay(
+                    snap, status, theme, bridge, sig,
+                ))
+                .into_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_copilot_inspector_tests {
+    use vibex_core::{
+        BotLiveBackendSelection, BotLiveBrainSource, BotLiveCapabilitySupport, BotLiveSttConfig,
+        BotLiveTtsConfig, ComputerPlatform,
+    };
+
+    use crate::bridge::BotSpaceLocale;
+
+    use super::settings::{
+        capability_status_label, display_server_label, is_loopback_endpoint,
+        live_backend_privacy_hint,
+    };
+
+    #[test]
+    fn loopback_endpoint_detection_matches_local_hosts_only() {
+        assert!(is_loopback_endpoint("http://127.0.0.1:8178"));
+        assert!(is_loopback_endpoint("ws://127.0.0.1:8099/v1/realtime"));
+        assert!(is_loopback_endpoint("http://[::1]:8880/v1/audio"));
+        assert!(is_loopback_endpoint("ws://localhost:8000/v1/realtime"));
+        assert!(!is_loopback_endpoint("wss://api.openai.com/v1/realtime"));
+        assert!(!is_loopback_endpoint("https://127.0.0.1.evil.example/v1"));
+    }
+
+    #[test]
+    fn readiness_and_privacy_copy_have_no_trailing_ellipses() {
+        let locales = [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ];
+        let backends: [Option<BotLiveBackendSelection>; 6] = [
+            None,
+            Some(BotLiveBackendSelection::BotDefault {
+                stt: BotLiveSttConfig::Off,
+            }),
+            Some(BotLiveBackendSelection::NativeRealtime {
+                protocol: "openai_realtime_compat".to_string(),
+                provider_profile_id: None,
+                endpoint_url: Some("ws://127.0.0.1:8099/v1/realtime".to_string()),
+                model: "qwen2.5-omni".to_string(),
+            }),
+            Some(BotLiveBackendSelection::NativeRealtime {
+                protocol: "gemini_live".to_string(),
+                provider_profile_id: None,
+                endpoint_url: None,
+                model: "gemini-2.5-flash-native-audio".to_string(),
+            }),
+            Some(BotLiveBackendSelection::Composed {
+                brain_source: BotLiveBrainSource::Gateway {
+                    model: "claude-sonnet-4-5".to_string(),
+                },
+                stt: BotLiveSttConfig::LocalLoopback {
+                    base_url: "http://127.0.0.1:8178".to_string(),
+                    language: None,
+                },
+                tts: BotLiveTtsConfig::Off,
+            }),
+            Some(BotLiveBackendSelection::Composed {
+                brain_source: BotLiveBrainSource::Provider {
+                    provider_profile_id: "p1".to_string(),
+                    model: "gpt-5.4".to_string(),
+                },
+                stt: BotLiveSttConfig::Provider {
+                    provider_profile_id: "p1".to_string(),
+                    model: "whisper-1".to_string(),
+                    language: None,
+                },
+                tts: BotLiveTtsConfig::SystemNative { voice: None },
+            }),
+        ];
+
+        for locale in locales {
+            for support in [
+                BotLiveCapabilitySupport::Full,
+                BotLiveCapabilitySupport::Degraded,
+                BotLiveCapabilitySupport::Unavailable,
+            ] {
+                let lbl = capability_status_label(support, locale);
+                assert!(!lbl.is_empty());
+                assert!(!lbl.ends_with('…') && !lbl.ends_with("..."));
+            }
+            for platform in [
+                ComputerPlatform::Macos,
+                ComputerPlatform::Windows,
+                ComputerPlatform::LinuxX11,
+                ComputerPlatform::LinuxWayland,
+                ComputerPlatform::Unknown,
+            ] {
+                let lbl = display_server_label(platform, locale);
+                assert!(!lbl.is_empty());
+                assert!(!lbl.ends_with('…') && !lbl.ends_with("..."));
+            }
+            for backend in &backends {
+                let hint = live_backend_privacy_hint(backend.as_ref(), locale);
+                assert!(!hint.is_empty());
+                assert!(!hint.ends_with('…') && !hint.ends_with("..."));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+    use chrono::{TimeZone as _, Utc};
+    use nsh_core::{
+        AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size, TextEngine,
+        TextLayout,
+        element::{IntoElement, Root, component},
+    };
+    use vibex_core::{
+        AgentDelegationId, AgentSessionSafety, AgentSessionState, BotExpressionState,
+        BotHomeSessionSummary, BotItem, BotItemId, BotItemStatus, BotLookAroundConfig,
+        BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, BotMemoryConfig,
+        BotPrRef, BotRecord, BotTodayDigest, BotTodayEntry, BotWait, BotWaitId, BotWaitKind,
+        BotWaitStatus, BotWorkerSummary, ProjectId, SessionToolSettings, VibexSessionId,
+        WorkspaceId, WorkspaceMode,
+    };
+
+    use crate::{
+        bridge::{BotProjectChoice, BotSpaceCommand, BotSpaceLocale, BotWorkspaceFileItem},
+        theme::bot_palette,
+    };
+
+    use super::{
+        hero::{COMPACT_HEADER_ENTER_Y, COMPACT_HEADER_EXIT_Y, resolve_compact_header_state},
+        home::{
+            build_item_number_index, build_localized_snooze_presets, build_wait_display_rows,
+            format_item_number_badge, format_pr_ref_badge, format_wait_due_label_with_offset,
+            render_bot_items_card, render_bot_items_card_with_limit, render_bot_waits_card,
+            should_show_item_snooze_actions,
+        },
+        primitives::{clean_journal_summary, humanize_memory_journal_action, shorten_display_path},
+        settings::settings_page_title,
+        *,
+    };
+
+    #[derive(Default)]
+    struct FixedTextEngine;
+
+    impl TextEngine for FixedTextEngine {
+        type Prepared = usize;
+        fn prepare(&self, text: &AttributedText) -> usize {
+            text.text.chars().count()
+        }
+        fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+            Size {
+                width: Points((chars as f32) * 8.0),
+                height: Points(16.0),
+            }
+        }
+        fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    struct MountedSnapshot {
+        core: Core<FixedTextEngine>,
+        parents: HashMap<NodeId, NodeId>,
+        pressable: std::collections::HashSet<NodeId>,
+        ordered_texts: Vec<(NodeId, String)>,
+    }
+
+    impl MountedSnapshot {
+        fn all_texts(&self) -> Vec<String> {
+            self.ordered_texts.iter().map(|(_, t)| t.clone()).collect()
+        }
+
+        fn find_clickable_ancestor(&self, text_match: &str) -> Option<NodeId> {
+            let &(mut cur, _) = self
+                .ordered_texts
+                .iter()
+                .find(|(_, value)| value == text_match)?;
+            loop {
+                if self.pressable.contains(&cur) {
+                    return Some(cur);
+                }
+                cur = *self.parents.get(&cur)?;
+            }
+        }
+
+        fn press_text(&mut self, text_match: &str) {
+            let target = self
+                .find_clickable_ancestor(text_match)
+                .unwrap_or_else(|| panic!("clickable node for text {text_match:?} not found"));
+            self.core
+                .component_event(target, EventKind::Press, &EventPayload::None);
+            let _ = self.core.commit();
+        }
+    }
+
+    type OptionalViewFactory = Box<dyn FnOnce() -> Option<View>>;
+
+    thread_local! {
+        static TEST_VIEW_FACTORY: RefCell<Option<OptionalViewFactory>> =
+            const { RefCell::new(None) };
+        static TEST_VIEW_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[component]
+    fn InspectorCardHarness() -> impl IntoElement {
+        let factory = TEST_VIEW_FACTORY
+            .with(|slot| slot.borrow_mut().take())
+            .expect("test view factory populated");
+        match factory() {
+            Some(view_node) => {
+                TEST_VIEW_PRESENT.with(|flag| flag.set(true));
+                view_node
+            }
+            None => {
+                TEST_VIEW_PRESENT.with(|flag| flag.set(false));
+                view()
+            }
+        }
+    }
+
+    fn mount_optional_card(
+        factory: impl FnOnce() -> Option<View> + 'static,
+    ) -> Option<MountedSnapshot> {
+        TEST_VIEW_PRESENT.with(|flag| flag.set(false));
+        TEST_VIEW_FACTORY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(factory));
+        });
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(340.0),
+                height: Points(800.0),
+            },
+        );
+        let root = Root::new::<InspectorCardHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut parents = HashMap::new();
+        let mut pressable = std::collections::HashSet::new();
+        let mut ordered_texts = Vec::new();
+        for _ in 0..4 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        ordered_texts.push((id, text.text.to_string()));
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !TEST_VIEW_PRESENT.with(|flag| flag.get()) {
+            return None;
+        }
+        Some(MountedSnapshot {
+            core,
+            parents,
+            pressable,
+            ordered_texts,
+        })
+    }
+
+    fn mount_items_card(
+        status: &BotStatusSnapshot,
+        bridge: &Arc<BotSpaceBridge>,
+        locale: BotSpaceLocale,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Option<MountedSnapshot> {
+        let status = status.clone();
+        let bridge = bridge.clone();
+        mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let code_family = SharedString::from("monospace");
+            render_bot_items_card(
+                &status,
+                &code_family,
+                theme,
+                &bridge,
+                locale,
+                now_ms,
+                tz_offset_minutes,
+                false,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_waits_card(
+        status: &BotStatusSnapshot,
+        active_session_id: Option<&VibexSessionId>,
+        home_sessions: &[BotHomeSessionSummary],
+        digest: Option<&BotTodayDigest>,
+        bridge: &Arc<BotSpaceBridge>,
+        locale: BotSpaceLocale,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Option<MountedSnapshot> {
+        let status = status.clone();
+        let active_session_id = active_session_id.cloned();
+        let home_sessions = home_sessions.to_vec();
+        let digest = digest.cloned();
+        let bridge = bridge.clone();
+        mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let pal = bot_palette(status.bot.avatar.tile_color, false);
+            let code_family = SharedString::from("monospace");
+            render_bot_waits_card(
+                &status,
+                active_session_id.as_ref(),
+                &home_sessions,
+                digest.as_ref(),
+                &code_family,
+                pal,
+                theme,
+                &bridge,
+                locale,
+                now_ms,
+                tz_offset_minutes,
+            )
+        })
+    }
+
+    fn make_bot_status(home_sid: VibexSessionId) -> BotStatusSnapshot {
+        let bot = BotRecord {
+            id: BotId::parse("bot_inspector_test").unwrap(),
+            slug: "nova".to_string(),
+            name: "Nova".to_string(),
+            description: String::new(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: Some(home_sid),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            pending_offers: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: String::new(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            managed_sessions: Vec::new(),
+        }
+    }
+
+    fn make_item(
+        bot_id: &BotId,
+        id: &str,
+        number: u64,
+        title: &str,
+        status: BotItemStatus,
+        updated_at_ms: i64,
+    ) -> BotItem {
+        BotItem {
+            id: BotItemId::parse(id).unwrap(),
+            bot_id: bot_id.clone(),
+            number,
+            title: title.to_string(),
+            summary: None,
+            status,
+            origin_session_id: None,
+            linked_delegation_ids: Vec::new(),
+            linked_pr_refs: Vec::new(),
+            linked_issue_refs: Vec::new(),
+            question: None,
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: updated_at_ms,
+            updated_at_ms,
+        }
+    }
+
+    fn make_wait(
+        bot_id: &BotId,
+        id: &str,
+        session_id: &VibexSessionId,
+        item_id: Option<BotItemId>,
+        kind: BotWaitKind,
+        prompt: &str,
+        due_at_ms: i64,
+    ) -> BotWait {
+        BotWait {
+            id: BotWaitId::parse(id).unwrap(),
+            bot_id: bot_id.clone(),
+            session_id: session_id.clone(),
+            item_id,
+            kind,
+            trigger: serde_json::Value::Null,
+            prompt: prompt.to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms,
+            status: BotWaitStatus::Pending,
+            created_at_ms: due_at_ms - 60_000,
+            updated_at_ms: due_at_ms - 60_000,
+        }
+    }
+
+    fn make_topic(
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        title: &str,
+        is_home: bool,
+    ) -> BotHomeSessionSummary {
+        BotHomeSessionSummary {
+            bot_id: bot_id.clone(),
+            session_id: session_id.clone(),
+            title: title.to_string(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            is_home,
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
+            message_count: 3,
+            preview: None,
+            archived_at_ms: None,
+            pending_context_reset_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn sticky_compact_header_applies_scroll_hysteresis() {
+        assert!(!resolve_compact_header_state(false, 0.0));
+        assert!(!resolve_compact_header_state(false, COMPACT_HEADER_ENTER_Y));
+        assert!(resolve_compact_header_state(
+            false,
+            COMPACT_HEADER_ENTER_Y + 1.0
+        ));
+
+        // Inside the hysteresis band [EXIT, ENTER], state stays latched.
+        let mid = (COMPACT_HEADER_EXIT_Y + COMPACT_HEADER_ENTER_Y) * 0.5;
+        assert!(resolve_compact_header_state(true, mid));
+        assert!(!resolve_compact_header_state(false, mid));
+
+        assert!(resolve_compact_header_state(true, COMPACT_HEADER_EXIT_Y));
+        assert!(!resolve_compact_header_state(
+            true,
+            COMPACT_HEADER_EXIT_Y - 1.0
+        ));
+    }
+
+    #[test]
+    fn settings_page_titles_have_no_trailing_ellipses() {
+        let pages = [
+            BotSettingsPage::AgentModel,
+            BotSettingsPage::IdentityBehavior,
+            BotSettingsPage::TagGroup,
+            BotSettingsPage::Automation,
+            BotSettingsPage::MemoryMaintenance,
+            BotSettingsPage::SayGoHost,
+            BotSettingsPage::RemoteAccess,
+        ];
+        for locale in [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ] {
+            for page in pages {
+                let title = settings_page_title(page, locale);
+                assert!(!title.is_empty());
+                assert!(!title.ends_with('…') && !title.ends_with("..."));
+            }
+        }
+    }
+
+    #[test]
+    fn work_tabs_route_active_work_to_activity_files_to_library_and_projects_to_access() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let worker_sid = VibexSessionId::parse("session_worker_1").unwrap();
+        let managed_sid = VibexSessionId::parse("session_managed_1").unwrap();
+        let mut status = make_bot_status(home_sid);
+        status.active_workers.push(BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: status.bot.id.clone(),
+            parent_session_id: None,
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(worker_sid),
+            project_id: None,
+            workspace_id: None,
+            title: "Fix Safari tap bug".to_string(),
+            status: "running".to_string(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 2_000,
+        });
+        status.managed_sessions.push(BotManagedSessionSummary {
+            bot_id: status.bot.id.clone(),
+            bot_name: status.bot.name.clone(),
+            bot_avatar: status.bot.avatar.clone(),
+            session_id: managed_sid,
+            project_id: ProjectId::new(),
+            project_name: "vibex".to_string(),
+            workspace_id: WorkspaceId::new(),
+            workspace_mode: WorkspaceMode::VibexWorktree,
+            branch_name: Some("feat/inspector".to_string()),
+            title: "Refactor right inspector".to_string(),
+            origin: BotManagedSessionOrigin::Created,
+            custody_state: BotManagedSessionState::Controlled,
+            session_state: AgentSessionState::Running,
+            keep_open: false,
+            needs_attention: false,
+            item_id: None,
+            item_number: None,
+            created_at_ms: 2_000,
+            updated_at_ms: 2_500,
+        });
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            workspace_files: vec![BotWorkspaceFileItem {
+                name: "playbook.md".to_string(),
+                path: "/home/dev/bot/playbook.md".to_string(),
+                is_dir: false,
+                size_bytes: 512,
+            }],
+            projects: vec![BotProjectChoice {
+                id: ProjectId::new(),
+                name: "vibex-core".to_string(),
+                root_path: "/home/dev/code/vibex".to_string(),
+            }],
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+
+        // Tab 0 (Activity): displays Active Work (worker + managed session) directly.
+        let snap_t0 = snap.clone();
+        let status_t0 = status.clone();
+        let bridge_t0 = bridge.clone();
+        let act_mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            Some(view().child(home::render_bot_activity_tab(
+                &snap_t0, &status_t0, theme, bridge_t0, sig,
+            )))
+        })
+        .unwrap();
+        let act_texts = act_mounted.all_texts();
+        assert!(act_texts.iter().any(|t| t == "进行中的工作"));
+        assert!(act_texts.iter().any(|t| t == "Fix Safari tap bug"));
+        assert!(act_texts.iter().any(|t| t == "Refactor right inspector"));
+
+        // Tab 1 (Library): displays Home Workspace files when expanded.
+        let snap_t1 = snap.clone();
+        let status_t1 = status.clone();
+        let bridge_t1 = bridge.clone();
+        let lib_mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            sig.files_expanded.set(true);
+            Some(view().child(library::render_bot_library_tab(
+                &snap_t1, &status_t1, theme, bridge_t1, sig,
+            )))
+        })
+        .unwrap();
+        let lib_texts = lib_mounted.all_texts();
+        assert!(lib_texts.iter().any(|t| t == "工作区文件"));
+        assert!(lib_texts.iter().any(|t| t == "playbook.md"));
+
+        // Tab 2 (Access): displays SayGo quick launch & Project Access without giant forms.
+        let snap_t2 = snap;
+        let status_t2 = status;
+        let bridge_t2 = bridge;
+        let acc_mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            Some(view().child(workspace_tab::render_bot_access_tab(
+                &snap_t2, &status_t2, theme, bridge_t2, sig,
+            )))
+        })
+        .unwrap();
+        let acc_texts = acc_mounted.all_texts();
+        assert!(acc_texts.iter().any(|t| t == "启动 SayGo"));
+        assert!(acc_texts.iter().any(|t| t == "可访问的项目"));
+        assert!(acc_texts.iter().any(|t| t == "vibex-core"));
+    }
+
+    #[test]
+    fn settings_root_drills_into_subpage_and_returns_via_breadcrumb() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let status = make_bot_status(home_sid);
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+
+        let route_mirror = Arc::new(std::sync::Mutex::new(BotInspectorRoute::SettingsRoot));
+        let route_mirror_w = route_mirror.clone();
+        let mut mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            sig.route.set(BotInspectorRoute::SettingsRoot);
+            effect(move || {
+                *route_mirror_w.lock().unwrap() = sig.route.get();
+            });
+            let clock = crate::avatar::use_avatar_clock();
+            Some(view().child(settings::render_bot_settings_view(
+                &snap, &status, None, theme, bridge, sig, clock,
+            )))
+        })
+        .unwrap();
+
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "Nova"));
+        assert!(texts.iter().any(|t| t == "设置"));
+        assert!(texts.iter().any(|t| t == "形象与行为"));
+        assert!(texts.iter().any(|t| t == "SayGo 与本机环境"));
+
+        // Clicking an Inset row drills into its SettingsSubpage.
+        mounted.press_text("SayGo 与本机环境");
+        assert_eq!(
+            *route_mirror.lock().unwrap(),
+            BotInspectorRoute::SettingsSubpage(BotSettingsPage::SayGoHost)
+        );
+    }
+
+    #[test]
+    fn items_and_waits_cards_split_and_hide_independently_when_empty() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid.clone());
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        assert!(mount_items_card(&status, &bridge, BotSpaceLocale::En, now_ms, 8 * 60).is_none());
+        assert!(
+            mount_waits_card(
+                &status,
+                Some(&home_sid),
+                &[],
+                None,
+                &bridge,
+                BotSpaceLocale::En,
+                now_ms,
+                8 * 60,
+            )
+            .is_none()
+        );
+
+        status.open_items.push(make_item(
+            &status.bot.id,
+            "bot_item_1",
+            12,
+            "Review rollout checklist",
+            BotItemStatus::Working,
+            now_ms,
+        ));
+        let items_only = mount_items_card(&status, &bridge, BotSpaceLocale::ZhCn, now_ms, 8 * 60)
+            .expect("items card should render when open_items is non-empty");
+        assert!(
+            mount_waits_card(
+                &status,
+                Some(&home_sid),
+                &[],
+                None,
+                &bridge,
+                BotSpaceLocale::ZhCn,
+                now_ms,
+                8 * 60,
+            )
+            .is_none()
+        );
+        let items_texts = items_only.all_texts();
+        assert!(items_texts.iter().any(|t| t == "跟进事项"));
+        assert!(!items_texts.iter().any(|t| t == "挂起监听"));
+
+        status.open_items.clear();
+        status.pending_waits.push(make_wait(
+            &status.bot.id,
+            "bot_wait_1",
+            &home_sid,
+            None,
+            BotWaitKind::CheckBack,
+            "Check CI status",
+            now_ms + 15 * 60_000,
+        ));
+        assert!(mount_items_card(&status, &bridge, BotSpaceLocale::ZhCn, now_ms, 8 * 60).is_none());
+        let waits_only = mount_waits_card(
+            &status,
+            Some(&home_sid),
+            &[],
+            None,
+            &bridge,
+            BotSpaceLocale::ZhCn,
+            now_ms,
+            8 * 60,
+        )
+        .expect("waits card should render when pending_waits is non-empty");
+        let waits_texts = waits_only.all_texts();
+        assert!(waits_texts.iter().any(|t| t == "挂起监听"));
+        assert!(!waits_texts.iter().any(|t| t == "跟进事项"));
+
+        status.open_items.push(make_item(
+            &status.bot.id,
+            "bot_item_2",
+            5,
+            "Verify telemetry",
+            BotItemStatus::Planned,
+            now_ms,
+        ));
+        let items_en = mount_items_card(&status, &bridge, BotSpaceLocale::En, now_ms, 0)
+            .unwrap()
+            .all_texts();
+        let waits_en = mount_waits_card(
+            &status,
+            Some(&home_sid),
+            &[],
+            None,
+            &bridge,
+            BotSpaceLocale::En,
+            now_ms,
+            0,
+        )
+        .unwrap()
+        .all_texts();
+        assert!(items_en.iter().any(|t| t == "FOLLOW-UPS"));
+        assert!(waits_en.iter().any(|t| t == "PENDING WATCHES"));
+    }
+
+    #[test]
+    fn item_card_displays_item_number_distinct_from_pr_badge_and_opens_pr_url() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid);
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let mut item = make_item(
+            &status.bot.id,
+            "bot_item_42",
+            7,
+            "Ship Inspector card split",
+            BotItemStatus::Working,
+            now_ms,
+        );
+        item.linked_pr_refs.push(BotPrRef {
+            repo: "vibex-ai/vibex".to_string(),
+            number: 108,
+            url: Some("https://github.com/vibex-ai/vibex/pull/108".to_string()),
+            state: Some("open".to_string()),
+        });
+        status.open_items.push(item);
+
+        assert_eq!(format_item_number_badge(7), Some("#7".to_string()));
+        assert_eq!(format_item_number_badge(0), None);
+        assert_eq!(format_pr_ref_badge(108), "PR #108");
+
+        let (bridge, mut rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut mounted =
+            mount_items_card(&status, &bridge, BotSpaceLocale::En, now_ms, 8 * 60).unwrap();
+        let texts = mounted.all_texts();
+        let item_num_pos = texts
+            .iter()
+            .position(|t| t == "#7")
+            .expect("item number #7 rendered");
+        let title_pos = texts
+            .iter()
+            .position(|t| t == "Ship Inspector card split")
+            .expect("item title rendered");
+        let pr_pos = texts
+            .iter()
+            .position(|t| t == "PR #108")
+            .expect("PR #108 badge rendered");
+        assert!(item_num_pos < title_pos);
+        assert!(title_pos < pr_pos);
+
+        mounted.press_text("PR #108");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::OpenExternalUrl(url)) => {
+                assert_eq!(url, "https://github.com/vibex-ai/vibex/pull/108");
+            }
+            other => panic!("expected OpenExternalUrl command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn waits_pin_current_topic_and_surface_topic_jump_due_time_and_linked_item_number() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let active_sid = VibexSessionId::parse("session_topic_active").unwrap();
+        let other_sid = VibexSessionId::parse("session_topic_other").unwrap();
+        let mut status = make_bot_status(home_sid.clone());
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let item_active = make_item(
+            &status.bot.id,
+            "bot_item_active",
+            9,
+            "Track PR #128 checks",
+            BotItemStatus::Waiting,
+            now_ms,
+        );
+        let item_digest_id = BotItemId::parse("bot_item_digest").unwrap();
+        status.open_items.push(item_active.clone());
+
+        let digest = BotTodayDigest {
+            bot_id: Some(status.bot.id.clone()),
+            window_hours: 24,
+            generated_at_ms: now_ms,
+            delivered: vec![BotTodayEntry {
+                id: "delivered:1".to_string(),
+                bot_id: status.bot.id.clone(),
+                bot_name: "Nova".to_string(),
+                item_id: Some(item_digest_id.clone()),
+                item_number: Some(15),
+                title: "Merged release fix".to_string(),
+                summary: "Done".to_string(),
+                pr_url: None,
+                session_id: Some(other_sid.clone()),
+                timestamp_ms: now_ms - 1000,
+                is_blocker: false,
+            }],
+            blockers: Vec::new(),
+            forge_highlights: Default::default(),
+        };
+
+        let wait_other = make_wait(
+            &status.bot.id,
+            "bot_wait_other",
+            &other_sid,
+            Some(item_digest_id),
+            BotWaitKind::CheckBack,
+            "Recheck staging deploy",
+            now_ms + 5 * 60_000,
+        );
+        let wait_active = make_wait(
+            &status.bot.id,
+            "bot_wait_active",
+            &active_sid,
+            Some(item_active.id.clone()),
+            BotWaitKind::WatchPr,
+            "Watch PR #128 CI",
+            now_ms + 20 * 60_000,
+        );
+        let wait_home = make_wait(
+            &status.bot.id,
+            "bot_wait_home",
+            &home_sid,
+            None,
+            BotWaitKind::QuotaResume,
+            "Resume after quota reset",
+            now_ms - 5_000,
+        );
+        status.pending_waits = vec![wait_other, wait_active, wait_home];
+
+        let topics = vec![
+            make_topic(&status.bot.id, &home_sid, "Nova Home", true),
+            make_topic(&status.bot.id, &active_sid, "PR Review Thread", false),
+            make_topic(&status.bot.id, &other_sid, "Staging Release", false),
+        ];
+
+        let item_numbers = build_item_number_index(&status, Some(&digest));
+        let rows = build_wait_display_rows(
+            &status.pending_waits,
+            Some(&active_sid),
+            status.bot.home_session_id.as_ref(),
+            &topics,
+            &status.bot.name,
+            &item_numbers,
+            now_ms,
+            8 * 60,
+            BotSpaceLocale::ZhCn,
+        );
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].wait_id.as_str(), "bot_wait_active");
+        assert!(rows[0].is_current_topic);
+        assert_eq!(rows[0].topic_label, "PR Review Thread");
+        assert_eq!(rows[0].linked_item_number, Some(9));
+        assert_eq!(rows[0].due_label, "20 分钟后 · 14:20");
+
+        assert_eq!(rows[1].wait_id.as_str(), "bot_wait_home");
+        assert!(!rows[1].is_current_topic);
+        assert_eq!(rows[1].topic_label, "主话题");
+        assert_eq!(rows[1].linked_item_number, None);
+        assert_eq!(rows[1].due_label, "即将触发");
+        assert!(rows[1].is_due_now);
+
+        assert_eq!(rows[2].wait_id.as_str(), "bot_wait_other");
+        assert!(!rows[2].is_current_topic);
+        assert_eq!(rows[2].topic_label, "Staging Release");
+        assert_eq!(rows[2].linked_item_number, Some(15));
+        assert_eq!(rows[2].due_label, "5 分钟后 · 14:05");
+
+        let (bridge, mut rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut mounted = mount_waits_card(
+            &status,
+            Some(&active_sid),
+            &topics,
+            Some(&digest),
+            &bridge,
+            BotSpaceLocale::ZhCn,
+            now_ms,
+            8 * 60,
+        )
+        .unwrap();
+        let texts = mounted.all_texts();
+        let active_prompt_pos = texts
+            .iter()
+            .position(|t| t == "Watch PR #128 CI")
+            .expect("active wait rendered");
+        let other_prompt_pos = texts
+            .iter()
+            .position(|t| t == "Recheck staging deploy")
+            .expect("other wait rendered");
+        assert!(active_prompt_pos < other_prompt_pos);
+        assert!(texts.iter().any(|t| t == "#9"));
+        assert!(texts.iter().any(|t| t == "#15"));
+        assert!(texts.iter().any(|t| t == "20 分钟后 · 14:20"));
+        assert!(texts.iter().any(|t| t == "即将触发"));
+
+        assert!(
+            mounted
+                .find_clickable_ancestor("PR Review Thread")
+                .is_none()
+        );
+        mounted.press_text("Staging Release");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::SelectBotTopic { bot_id, session_id }) => {
+                assert_eq!(bot_id, status.bot.id);
+                assert_eq!(session_id, other_sid);
+            }
+            other => panic!("expected SelectBotTopic command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_due_label_formats_countdowns_and_dates_with_injected_timezone() {
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        assert_eq!(
+            format_wait_due_label_with_offset(now_ms, now_ms, 8 * 60, BotSpaceLocale::En),
+            "Due now"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(now_ms + 30_000, now_ms, 8 * 60, BotSpaceLocale::En),
+            "In <1m"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 30_000,
+                now_ms,
+                8 * 60,
+                BotSpaceLocale::ZhCn
+            ),
+            "1 分钟内"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 2 * 3_600_000,
+                now_ms,
+                8 * 60,
+                BotSpaceLocale::En
+            ),
+            "In 2h · 16:00"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 2 * 3_600_000 + 30 * 60_000,
+                now_ms,
+                -5 * 60,
+                BotSpaceLocale::ZhCn
+            ),
+            "2 小时 30 分后 · 03:30"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 30 * 3_600_000,
+                now_ms,
+                8 * 60,
+                BotSpaceLocale::ZhCn
+            ),
+            "明天 20:00"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 72 * 3_600_000,
+                now_ms,
+                8 * 60,
+                BotSpaceLocale::En
+            ),
+            "12-10 14:00"
+        );
+    }
+
+    #[test]
+    fn snooze_presets_respect_local_timezone_offset_and_localize_labels() {
+        let now_utc = Utc.with_ymd_and_hms(2026, 12, 7, 9, 30, 0).unwrap();
+        let now_ms = now_utc.timestamp_millis();
+
+        let cst_zh = build_localized_snooze_presets(now_ms, 8 * 60, BotSpaceLocale::ZhCn);
+        assert_eq!(cst_zh[0].key, "in_3h");
+        assert_eq!(cst_zh[0].label, "3 小时后");
+        assert_eq!(cst_zh[0].until_ms, now_ms + 3 * 3_600_000);
+        assert_eq!(cst_zh[1].key, "tomorrow_9");
+        assert_eq!(cst_zh[1].label, "明天 09:00");
+        assert_eq!(
+            cst_zh[1].until_ms,
+            Utc.with_ymd_and_hms(2026, 12, 8, 1, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        let est_zh = build_localized_snooze_presets(now_ms, -5 * 60, BotSpaceLocale::ZhCn);
+        assert_eq!(est_zh[0].key, "today_18");
+        assert_eq!(est_zh[0].label, "今天 18:00");
+        assert_eq!(
+            est_zh[0].until_ms,
+            Utc.with_ymd_and_hms(2026, 12, 7, 23, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(est_zh[1].key, "tomorrow_9");
+        assert_eq!(est_zh[1].label, "明天 09:00");
+        assert_eq!(
+            est_zh[1].until_ms,
+            Utc.with_ymd_and_hms(2026, 12, 8, 14, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        let est_en = build_localized_snooze_presets(now_ms, -5 * 60, BotSpaceLocale::En);
+        assert_eq!(est_en[0].label, "Today 18:00");
+        assert_eq!(est_en[1].label, "Tomorrow 09:00");
+        assert_eq!(est_en[2].label, "Next Monday 09:00");
+    }
+
+    #[test]
+    fn snooze_quick_buttons_only_appear_for_needs_you_items_and_emit_local_until_ms() {
+        assert!(should_show_item_snooze_actions(BotItemStatus::NeedsYou));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Planned));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Working));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Waiting));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Done));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Canceled));
+
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let mut status_no_snooze = make_bot_status(home_sid.clone());
+        status_no_snooze.open_items = vec![
+            make_item(
+                &status_no_snooze.bot.id,
+                "bot_item_p",
+                1,
+                "Planned task",
+                BotItemStatus::Planned,
+                now_ms,
+            ),
+            make_item(
+                &status_no_snooze.bot.id,
+                "bot_item_w",
+                2,
+                "Working task",
+                BotItemStatus::Working,
+                now_ms,
+            ),
+            make_item(
+                &status_no_snooze.bot.id,
+                "bot_item_wt",
+                3,
+                "Waiting task",
+                BotItemStatus::Waiting,
+                now_ms,
+            ),
+        ];
+        let (bridge_no, _rx_no) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let no_snooze_texts = mount_items_card(
+            &status_no_snooze,
+            &bridge_no,
+            BotSpaceLocale::ZhCn,
+            now_ms,
+            8 * 60,
+        )
+        .unwrap()
+        .all_texts();
+        assert!(!no_snooze_texts.iter().any(|t| t == "稍后提醒"));
+        assert!(!no_snooze_texts.iter().any(|t| t == "今天 18:00"));
+        assert!(!no_snooze_texts.iter().any(|t| t == "明天 09:00"));
+
+        let mut status_needs_you = make_bot_status(home_sid);
+        let needs_you_item = make_item(
+            &status_needs_you.bot.id,
+            "bot_item_ny",
+            4,
+            "Approve schema migration",
+            BotItemStatus::NeedsYou,
+            now_ms,
+        );
+        status_needs_you.open_items.push(needs_you_item.clone());
+        let (bridge_yes, mut rx_yes) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut mounted = mount_items_card(
+            &status_needs_you,
+            &bridge_yes,
+            BotSpaceLocale::ZhCn,
+            now_ms,
+            8 * 60,
+        )
+        .unwrap();
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "稍后提醒"));
+        assert!(texts.iter().any(|t| t == "今天 18:00"));
+        assert!(texts.iter().any(|t| t == "明天 09:00"));
+
+        mounted.press_text("今天 18:00");
+        match rx_yes.try_recv().ok() {
+            Some(BotSpaceCommand::SnoozeItem {
+                bot_id,
+                item_id,
+                until_ms,
+            }) => {
+                assert_eq!(bot_id, status_needs_you.bot.id);
+                assert_eq!(item_id, needs_you_item.id);
+                let expected = Utc
+                    .with_ymd_and_hms(2026, 12, 7, 10, 0, 0)
+                    .unwrap()
+                    .timestamp_millis();
+                assert_eq!(until_ms, expected);
+            }
+            other => panic!("expected SnoozeItem command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inspector_rejects_non_web_pr_urls_and_unlisted_wait_topic_jumps() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let unlisted_sid = VibexSessionId::parse("session_routine_unlisted").unwrap();
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let mut status = make_bot_status(home_sid.clone());
+        let mut item = make_item(
+            &status.bot.id,
+            "bot_item_url",
+            9,
+            "Check links",
+            BotItemStatus::Working,
+            now_ms,
+        );
+        item.linked_pr_refs = vec![
+            BotPrRef {
+                repo: "vibex-ai/vibex".to_string(),
+                number: 0,
+                url: Some("https://github.com/vibex-ai/vibex/pull/0".to_string()),
+                state: Some("open".to_string()),
+            },
+            BotPrRef {
+                repo: "vibex-ai/vibex".to_string(),
+                number: 42,
+                url: Some("file:///etc/passwd".to_string()),
+                state: Some("open".to_string()),
+            },
+        ];
+        status.open_items.push(item);
+
+        let (bridge_items, mut rx_items) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mounted_items =
+            mount_items_card(&status, &bridge_items, BotSpaceLocale::En, now_ms, 0).unwrap();
+        let item_texts = mounted_items.all_texts();
+        assert!(!item_texts.iter().any(|t| t == "PR #0"));
+        assert!(item_texts.iter().any(|t| t == "PR #42"));
+        assert!(mounted_items.find_clickable_ancestor("PR #42").is_none());
+        assert!(rx_items.try_recv().is_err());
+
+        status.pending_waits.push(make_wait(
+            &status.bot.id,
+            "bot_wait_unlisted",
+            &unlisted_sid,
+            None,
+            BotWaitKind::CheckBack,
+            "Follow up background check",
+            now_ms + 300_000,
+        ));
+        let (bridge_waits, _rx_waits) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mounted_waits = mount_waits_card(
+            &status,
+            Some(&home_sid),
+            &[],
+            None,
+            &bridge_waits,
+            BotSpaceLocale::En,
+            now_ms,
+            0,
+        )
+        .unwrap();
+        assert!(mounted_waits.all_texts().iter().any(|t| t == "Topic"));
+        assert!(mounted_waits.find_clickable_ancestor("Topic").is_none());
+    }
+
+    #[test]
+    fn memory_journal_humanizer_and_path_shortener_hide_internal_jargon() {
+        let theme = SpaceTheme::for_mode(false);
+        assert_eq!(
+            humanize_memory_journal_action("save", BotSpaceLocale::ZhCn, theme).0,
+            "已记住"
+        );
+        assert_eq!(
+            humanize_memory_journal_action("forget", BotSpaceLocale::ZhCn, theme).0,
+            "已遗忘"
+        );
+        assert_eq!(
+            humanize_memory_journal_action("readd_guard_divert", BotSpaceLocale::ZhCn, theme).0,
+            "已归档跳过"
+        );
+        assert_eq!(
+            humanize_memory_journal_action("readd_guard_divert", BotSpaceLocale::En, theme).0,
+            "Archived"
+        );
+        assert_eq!(
+            clean_journal_summary("  - Owner prefers squash merges  "),
+            "Owner prefers squash merges"
+        );
+        assert_eq!(
+            shorten_display_path("/home/peatboy/code/vibex"),
+            "~/code/vibex"
+        );
+        assert_eq!(
+            shorten_display_path("/Users/alice/projects/app"),
+            "~/projects/app"
+        );
+        assert_eq!(
+            shorten_display_path("/tmp/vibex/sessions"),
+            "/tmp/vibex/sessions"
+        );
+    }
+
+    #[test]
+    fn items_card_collapses_overflow_behind_expand_toggle_when_limited() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid);
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        for idx in 1..=5 {
+            status.open_items.push(make_item(
+                &status.bot.id,
+                &format!("bot_item_{idx}"),
+                idx,
+                &format!("Follow-up item {idx}"),
+                BotItemStatus::Working,
+                now_ms + (idx as i64) * 1_000,
+            ));
+        }
+
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let toggled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let toggled_cb = toggled.clone();
+        let status_clone = status.clone();
+        let bridge_clone = bridge.clone();
+        let mut mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let code_family = SharedString::from("monospace");
+            render_bot_items_card_with_limit(
+                &status_clone,
+                &code_family,
+                theme,
+                &bridge_clone,
+                BotSpaceLocale::ZhCn,
+                now_ms,
+                8 * 60,
+                false,
+                Some(3),
+                Some(Rc::new(move || {
+                    toggled_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+        })
+        .unwrap();
+
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "展开全部（5）"));
+        mounted.press_text("展开全部（5）");
+        assert!(toggled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}

@@ -54,7 +54,9 @@ pub use crate::live_pill::{
 
 use crate::{
     controls::icon_btn,
-    inspector::{BotInspectorSignals, render_bot_inspector, render_room_inspector},
+    inspector::{
+        BotInspectorRoute, BotInspectorSignals, render_bot_inspector, render_room_inspector,
+    },
     runtime_picker::{
         BotRuntimePickerSignals, render_runtime_popover_card, resolve_effective_selection,
     },
@@ -312,6 +314,9 @@ pub fn BotMainRoot() -> impl IntoElement {
                 if renaming_topic.get_untracked() {
                     renaming_topic.set(false);
                 }
+                if inspector_signals.more_menu_open.get_untracked() {
+                    inspector_signals.more_menu_open.set(false);
+                }
             }
         }
     });
@@ -438,7 +443,8 @@ pub fn BotMainRoot() -> impl IntoElement {
             renaming_topic.set(false);
             chat_runtime_picker.reset();
             if stage_changed {
-                inspector_signals.runtime_edit_open.set(false);
+                inspector_signals.reset_transient_overlays();
+                inspector_signals.route.set(BotInspectorRoute::WorkTabs);
                 inspector_resizing.set(false);
                 new_group_title_focused.set(false);
             }
@@ -486,8 +492,18 @@ pub fn BotMainRoot() -> impl IntoElement {
     });
 
     effect(move || {
-        if !inspector_open.get() {
+        let _tab = inspector_signals.tab.get();
+        if inspector_signals.route.get_untracked() != BotInspectorRoute::WorkTabs {
+            inspector_signals.more_menu_open.set(false);
             inspector_signals.runtime_edit_open.set(false);
+            inspector_signals.route.set(BotInspectorRoute::WorkTabs);
+        }
+    });
+
+    effect(move || {
+        if !inspector_open.get() {
+            inspector_signals.reset_transient_overlays();
+            inspector_signals.route.set(BotInspectorRoute::WorkTabs);
             inspector_resizing.set(false);
             let (has_doc, has_preview) = snapshot
                 .with_untracked(|snap| (snap.doc_editor.is_some(), snap.file_preview.is_some()));
