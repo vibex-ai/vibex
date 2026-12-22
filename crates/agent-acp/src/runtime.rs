@@ -1833,6 +1833,21 @@ static NEXT_AGENT_TURN_ID: AtomicU64 = AtomicU64::new(1);
 /// Such a turn is how the Agent reports on a command it sent to the
 /// background, so ending one releases the oldest command the attachment
 /// holds for that (see [`ACP_BACKGROUND_COMMAND_MAX_HOLD`]).
+/// Keeps the process hold only for the background tasks the task list still
+/// shows. An interrupted turn does not stop a backgrounded task, and Claude Code
+/// reports each task's own end, so the list and the process's life agree;
+/// wakeups, foreground subagents and unlisted work are released.
+fn keep_sdk_holds_for_listed_tasks(state: &mut AcpAttachmentShared) {
+    let listed = state
+        .claude_task_board
+        .shown_task_ids()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    state
+        .claude_sdk_holds
+        .retain_tasks(listed.iter().map(String::as_str));
+}
+
 fn take_agent_turn(state: &mut AcpAttachmentShared) -> Option<ActiveTurn> {
     if !state
         .active_turn
@@ -5221,12 +5236,12 @@ impl AcpSessionAttachment {
     }
 
     /// Forgets the background work this attachment holds the process for:
-    /// backgrounded commands and the work Claude Code reported over its SDK
-    /// stream. Work that is still running announces itself again.
+    /// backgrounded commands and the SDK holds of anything the task list does
+    /// not show. Work that is still running announces itself again.
     fn clear_background_commands(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.background_commands.clear();
-            state.claude_sdk_holds.clear();
+            keep_sdk_holds_for_listed_tasks(&mut state);
         }
     }
 
@@ -7287,16 +7302,8 @@ impl AcpSessionAttachment {
             state.background_commands.clear();
             // The background task list is left alone: an interrupted turn does
             // not stop a backgrounded command, and Claude Code reports each
-            // task's own end. The hold on each task the list still shows stays
-            // with it, so the list and the process's life agree.
-            let listed = state
-                .claude_task_board
-                .shown_task_ids()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            state
-                .claude_sdk_holds
-                .retain_tasks(listed.iter().map(String::as_str));
+            // task's own end.
+            keep_sdk_holds_for_listed_tasks(&mut state);
             state.active_terminal_ids.clear();
             agent_turn
         } else {
@@ -13933,7 +13940,7 @@ impl ActiveWorkGate for AcpRuntimeSwitchBridge {
                     state.active_turn = None;
                     state.tool_calls.clear();
                     state.background_commands.clear();
-                    state.claude_sdk_holds.clear();
+                    keep_sdk_holds_for_listed_tasks(&mut state);
                     agent_turn
                 } else {
                     None
@@ -29935,8 +29942,15 @@ mod tests {
         }));
         assert_eq!(background_count(), 1, "moved to the background, it counts");
 
-        // Stopping the turn releases every hold the SDK stream set.
+        // Stopping the turn does not stop a backgrounded task: the task list
+        // still shows it, so its hold stays until Claude Code reports its end.
         client.interrupt(&binding).await.unwrap();
+        assert!(payload.has_background_command_hold());
+        assert_eq!(background_count(), 1, "still listed, still held");
+        sdk(json!({
+            "type": "system", "subtype": "task_updated", "task_id": "agent-1",
+            "patch": { "status": "stopped" }
+        }));
         assert!(!payload.has_background_command_hold());
         assert_eq!(background_count(), 0);
 
