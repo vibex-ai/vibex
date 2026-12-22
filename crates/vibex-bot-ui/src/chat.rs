@@ -405,7 +405,8 @@ const BOT_COMPOSER_FULL_LINE_HEIGHT_MULTIPLE: f32 = 1.6;
 /// caret and subpixel rounding safety margin.
 const BOT_COMPOSER_INPUT_TEXT_INSET: f32 = 2.0 * BOT_COMPOSER_INPUT_HORIZONTAL_PADDING + 2.0;
 const BOT_COMPOSER_INPUT_FONT_SIZE: f32 = 13.5;
-const BOT_COMPOSER_SLIM_DIRECT_LEADING_WIDTH: f32 = 60.0;
+const BOT_COMPOSER_SLIM_DIRECT_LEADING_WIDTH: f32 = 30.0;
+const BOT_COMPOSER_SLIM_DIRECT_MEDIA_ACTIONS_WIDTH: f32 = 64.0;
 const BOT_COMPOSER_SLIM_ROOM_LEADING_WIDTH: f32 = 28.0;
 const BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH: f32 = 260.0;
 const BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH: f32 = 32.0;
@@ -967,6 +968,68 @@ fn bot_composer_handle_content_size_change(
             g.record_slim_wrap_cap(measured_w, font_spec_hash);
         });
     }
+}
+
+/// Truncates `text` to a single line with a trailing `…` so its measured width
+/// stays within `max_width`, avoiding wrapped/clipped placeholders in Slim mode.
+fn truncate_placeholder_to_width(
+    text: &str,
+    max_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
+    if text.is_empty() || max_width <= 0.0 {
+        return String::new();
+    }
+    if measure(text) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_w = measure(ellipsis);
+    if ellipsis_w > max_width {
+        return String::new();
+    }
+    let mut best = String::new();
+    let mut prefix = String::new();
+    for ch in text.chars() {
+        prefix.push(ch);
+        let trimmed = prefix.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = format!("{trimmed}{ellipsis}");
+        if measure(&candidate) <= max_width {
+            best = candidate;
+        } else {
+            break;
+        }
+    }
+    if best.is_empty() {
+        ellipsis.to_string()
+    } else {
+        best
+    }
+}
+
+/// Picks the richest placeholder candidate (`full` -> `short` -> `compact`)
+/// that fits on one line inside `wrap_width`, falling back to clean ellipsis
+/// truncation when the Slim input is very narrow.
+fn fit_slim_placeholder(
+    full: &str,
+    short: &str,
+    compact: &str,
+    wrap_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
+    if measure(full) <= wrap_width {
+        return full.to_string();
+    }
+    if measure(short) <= wrap_width {
+        return short.to_string();
+    }
+    if measure(compact) <= wrap_width {
+        return compact.to_string();
+    }
+    truncate_placeholder_to_width(compact, wrap_width, measure)
 }
 
 /// The width the Slim pill gives its `input()` slot.
@@ -3642,6 +3705,10 @@ struct DirectOffersMemo {
 /// the stream memo.
 const DIRECT_STREAM_BOTTOM_PADDING_PX: f32 = 48.0;
 const ACTIVITY_PILL_COMPOSER_GAP_PX: f32 = 2.0;
+/// Inset below `composer`'s top edge (`composer` has `pt(6.0)`) so the sticky
+/// Needs-You tray sits `4.0px` above the composer card, matching the `4.0px`
+/// gap between the tray and the activity pill above it.
+const NEEDS_YOU_TRAY_COMPOSER_INSET_PX: f32 = 2.0;
 
 #[derive(Clone, PartialEq)]
 struct BotVisualRef {
@@ -8287,14 +8354,14 @@ pub fn render_direct_chat_stage(
         .absolute()
         .left(px(0.0))
         .right(px(0.0))
-        .bottom(move || px(composer_height.get() + 6.0))
+        .bottom(move || px((composer_height.get() - NEEDS_YOU_TRAY_COMPOSER_INSET_PX).max(0.0)))
         .z_index(9)
         .px(px(24.0))
         .items_center()
         .pointer_events(PointerEvents::None)
         .on_layout(move |bounds: &Bounds<Points>| {
             let h = if bounds.size.height.0 > 1.0 {
-                bounds.size.height.0 + 6.0
+                bounds.size.height.0
             } else {
                 0.0
             };
@@ -8898,7 +8965,8 @@ pub fn render_direct_chat_stage(
                 let draft_is_empty = draft.is_empty() && composing.is_empty();
                 let has_draft_for_action =
                     !draft.trim().is_empty() || !composing.trim().is_empty() || has_attachments;
-                let trailing_width = BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH
+                let trailing_width = BOT_COMPOSER_SLIM_DIRECT_MEDIA_ACTIONS_WIDTH
+                    + BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH
                     + 4.0
                     + if is_generating && has_draft_for_action {
                         BOT_COMPOSER_SLIM_DUAL_ACTION_WIDTH
@@ -9223,15 +9291,70 @@ pub fn render_direct_chat_stage(
 
     // Permanently mounted at tree position [0, 0] so `input()` stays fixed at [0, 1, 0]
     // across Slim <-> Full auto-grow transitions without dropping focus.
-    let top_leading_slot = {
+    let top_leading_slot = dynamic(move || {
+        if !is_slim_memo.get() {
+            return view().into_element();
+        }
+        let theme = theme_memo.get();
+        let menu_open = quick_menu_open.get();
+        let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
+
+        view()
+            .flex_shrink_0()
+            .h(px(32.0))
+            .flex_row()
+            .items_center()
+            .child(icon_btn(
+                if menu_open {
+                    icons::x_mark()
+                } else {
+                    icons::plus()
+                },
+                30.0,
+                15.0,
+                if menu_open {
+                    theme.fg
+                } else {
+                    theme.fg_secondary
+                },
+                hover_bg,
+                if menu_open {
+                    Some(theme.surface_active)
+                } else {
+                    None
+                },
+                move || {
+                    let next = !quick_menu_open.get();
+                    if next {
+                        runtime_menu_open.set(false);
+                        tool_drawer_open.set(false);
+                    }
+                    quick_menu_open.set(next);
+                },
+            ))
+            .into_element()
+    });
+
+    let build_runtime_chip_top = build_runtime_chip;
+    let top_trailing_slot = {
         let bridge = bridge.clone();
         dynamic(move || {
             if !is_slim_memo.get() {
                 return view().into_element();
             }
-            let theme = theme_memo.get();
-            let menu_open = quick_menu_open.get();
+            let style = composer_style_memo.get();
+            let theme = style.theme;
             let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
+            let (rt_chip, runtime_status) =
+                build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
+            let dispatch = dispatch_btn_top.clone();
+            let stop_fn = stop_btn_top.clone();
+            let is_generating = is_generating_memo.get();
+            let has_draft = has_draft_memo.get();
+            let predicted = predicted_input_memo.get();
+            let empty_draft = composer_text.with(|t| t.is_empty())
+                && composer_composing_text.with(|c| c.is_empty());
+
             let b_attach = bridge.clone();
             let sk_attach = direct_scope_key_memo.get();
             let (speech_rec_scope, speech_transcribing, speech_elapsed_ms, speech_dl_pct, locale) =
@@ -9321,40 +9444,11 @@ pub fn render_direct_chat_stage(
                 .into_element()
             };
 
-            view()
+            let media_actions = view()
                 .flex_shrink_0()
-                .h(px(32.0))
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
-                .child(icon_btn(
-                    if menu_open {
-                        icons::x_mark()
-                    } else {
-                        icons::plus()
-                    },
-                    30.0,
-                    15.0,
-                    if menu_open {
-                        theme.fg
-                    } else {
-                        theme.fg_secondary
-                    },
-                    hover_bg,
-                    if menu_open {
-                        Some(theme.surface_active)
-                    } else {
-                        None
-                    },
-                    move || {
-                        let next = !quick_menu_open.get();
-                        if next {
-                            runtime_menu_open.set(false);
-                            tool_drawer_open.set(false);
-                        }
-                        quick_menu_open.set(next);
-                    },
-                ))
                 .child(icon_btn(
                     icons::paperclip(),
                     28.0,
@@ -9368,29 +9462,7 @@ pub fn render_direct_chat_stage(
                         });
                     },
                 ))
-                .child(mic_control)
-                .into_element()
-        })
-    };
-
-    let build_runtime_chip_top = build_runtime_chip;
-    let top_trailing_slot = {
-        let bridge = bridge.clone();
-        dynamic(move || {
-            if !is_slim_memo.get() {
-                return view().into_element();
-            }
-            let style = composer_style_memo.get();
-            let theme = style.theme;
-            let (rt_chip, runtime_status) =
-                build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
-            let dispatch = dispatch_btn_top.clone();
-            let stop_fn = stop_btn_top.clone();
-            let is_generating = is_generating_memo.get();
-            let has_draft = has_draft_memo.get();
-            let predicted = predicted_input_memo.get();
-            let empty_draft = composer_text.with(|t| t.is_empty())
-                && composer_composing_text.with(|c| c.is_empty());
+                .child(mic_control);
 
             let mut row = view()
                 .flex_shrink_0()
@@ -9433,13 +9505,10 @@ pub fn render_direct_chat_stage(
             }
 
             let b_send_top = bridge.clone();
-            let sk_send_top = direct_scope_key_memo.get();
-            let recording_here_top = snapshot.with(|snap| {
-                !snap.speech_dictation_transcribing
-                    && snap.speech_dictation_scope.as_deref() == Some(sk_send_top.as_str())
-            });
+            let recording_here_top = is_rec_here;
 
-            row.child(rt_chip)
+            row.child(media_actions)
+                .child(rt_chip)
                 .child(render_composer_action_buttons(
                     theme,
                     is_generating,
@@ -9885,16 +9954,65 @@ pub fn render_direct_chat_stage(
                                 })
                                 .value(move || composer_text.get())
                                 .placeholder(move || {
+                                    let is_slim = is_slim_memo.get();
+                                    let geometry = composer_geometry.get();
+                                    let slim_wrap_width = if is_slim
+                                        && (geometry.surface_width > 0.0
+                                            || geometry.slim_input_width.is_some())
+                                    {
+                                        let slim_w = bot_composer_slim_input_width(
+                                            geometry.surface_width,
+                                            BOT_COMPOSER_SLIM_DIRECT_LEADING_WIDTH,
+                                            BOT_COMPOSER_SLIM_DIRECT_MEDIA_ACTIONS_WIDTH
+                                                + BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH
+                                                + 4.0
+                                                + BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH,
+                                            geometry.slim_input_width,
+                                        );
+                                        Some((slim_w - BOT_COMPOSER_INPUT_TEXT_INSET).max(0.0))
+                                    } else {
+                                        None
+                                    };
+                                    let (font_weight, interface_font_family) = snapshot
+                                        .with_untracked(|snap| {
+                                            (
+                                                snap.appearance.clamped_interface_font_weight(),
+                                                snap.appearance.interface_font_family.clone(),
+                                            )
+                                        });
+                                    let font_spec = bot_composer_measure_font_spec(
+                                        font_weight,
+                                        font_scale(),
+                                        interface_font_family.as_deref(),
+                                    );
+                                    let measure = |s: &str| measure_text(&font_spec, s).0;
+
                                     if let Some(pred) = predicted_input_memo.get() {
-                                        return pred.text;
+                                        return match slim_wrap_width {
+                                            Some(max_w) => truncate_placeholder_to_width(
+                                                &pred.text, max_w, measure,
+                                            ),
+                                            None => pred.text,
+                                        };
                                     }
                                     let st = composer_style_memo.get();
-                                    st.locale.tr_fmt(
+                                    let full = st.locale.tr_fmt(
                                         "Message {name}… (/ commands, @ mention)",
                                         "给 {name} 发消息…（/ 命令、@ 引用）",
                                         "傳訊息給 {name}…（/ 指令、@ 引用）",
+                                        &[("name", st.bot_name.clone())],
+                                    );
+                                    let Some(max_w) = slim_wrap_width else {
+                                        return full;
+                                    };
+                                    let short = st.locale.tr_fmt(
+                                        "Message {name}…",
+                                        "给 {name} 发消息…",
+                                        "傳訊息給 {name}…",
                                         &[("name", st.bot_name)],
-                                    )
+                                    );
+                                    let compact = st.locale.tr("Message…", "发消息…", "傳訊息…");
+                                    fit_slim_placeholder(&full, &short, compact, max_w, measure)
                                 })
                                 .placeholder_color(move || theme_memo.get().fg_muted)
                                 .caret_color(move || theme_memo.get().fg)
@@ -12235,14 +12353,47 @@ pub fn render_room_chat_stage(
                                 })
                                 .value(move || composer_text.get())
                                 .placeholder(move || {
-                                    locale_memo
-                                        .get()
-                                        .tr(
-                                            "Message group (@Bot, @everyone, or attach files)…",
-                                            "在群聊中发消息（支持 @Bot、@everyone 或附件）…",
-                                            "在群聊中傳訊息（支援 @Bot、@everyone 或附件）…",
-                                        )
-                                        .to_string()
+                                    let locale = locale_memo.get();
+                                    let full = locale.tr(
+                                        "Message group (@Bot, @everyone, or attach files)…",
+                                        "在群聊中发消息（支持 @Bot、@everyone 或附件）…",
+                                        "在群聊中傳訊息（支援 @Bot、@everyone 或附件）…",
+                                    );
+                                    let is_slim = is_slim_memo.get();
+                                    let geometry = composer_geometry.get();
+                                    if !is_slim
+                                        || (geometry.surface_width <= 0.0
+                                            && geometry.slim_input_width.is_none())
+                                    {
+                                        return full.to_string();
+                                    }
+                                    let slim_w = bot_composer_slim_input_width(
+                                        geometry.surface_width,
+                                        BOT_COMPOSER_SLIM_ROOM_LEADING_WIDTH,
+                                        BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH,
+                                        geometry.slim_input_width,
+                                    );
+                                    let max_w = (slim_w - BOT_COMPOSER_INPUT_TEXT_INSET).max(0.0);
+                                    let (font_weight, interface_font_family) = snapshot
+                                        .with_untracked(|snap| {
+                                            (
+                                                snap.appearance.clamped_interface_font_weight(),
+                                                snap.appearance.interface_font_family.clone(),
+                                            )
+                                        });
+                                    let font_spec = bot_composer_measure_font_spec(
+                                        font_weight,
+                                        font_scale(),
+                                        interface_font_family.as_deref(),
+                                    );
+                                    let measure = |s: &str| measure_text(&font_spec, s).0;
+                                    let short = locale.tr(
+                                        "Message group…",
+                                        "在群聊中发消息…",
+                                        "在群聊中傳訊息…",
+                                    );
+                                    let compact = locale.tr("Message…", "发消息…", "傳訊息…");
+                                    fit_slim_placeholder(full, short, compact, max_w, measure)
                                 })
                                 .placeholder_color(move || theme_memo.get().fg_muted)
                                 .caret_color(move || theme_memo.get().fg)
@@ -24624,5 +24775,326 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn fit_slim_placeholder_shortens_and_truncates_for_narrow_widths() {
+        use super::{fit_slim_placeholder, truncate_placeholder_to_width};
+
+        let measure = |s: &str| {
+            s.chars()
+                .map(|c| if c.is_ascii() { 7.0 } else { 13.5 })
+                .sum::<f32>()
+        };
+        let full = "给 方方 发消息…（/ 命令、@ 引用）";
+        let short = "给 方方 发消息…";
+        let compact = "发消息…";
+
+        // Wide enough for the complete hint.
+        assert_eq!(
+            fit_slim_placeholder(full, short, compact, 260.0, measure),
+            full
+        );
+        // Medium narrow screen drops the parenthetical hint cleanly.
+        assert_eq!(
+            fit_slim_placeholder(full, short, compact, 140.0, measure),
+            short
+        );
+        // Narrow screen falls back to compact placeholder.
+        assert_eq!(
+            fit_slim_placeholder(full, short, compact, 65.0, measure),
+            compact
+        );
+        // Ultra-narrow width truncates with an ellipsis without overflowing.
+        let tiny = fit_slim_placeholder(full, short, compact, 34.0, measure);
+        assert!(tiny.ends_with('…'));
+        assert!(measure(&tiny) <= 34.0);
+
+        let pred_cut =
+            truncate_placeholder_to_width("帮我检查一下这几个 PR 的最新进展", 90.0, measure);
+        assert!(pred_cut.ends_with('…'));
+        assert!(measure(&pred_cut) <= 90.0);
+    }
+
+    #[test]
+    fn direct_slim_composer_places_attachment_and_mic_before_runtime_chip() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_core::{
+            AttributedText, Bounds, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32 * 8.0).min(max_width.map_or(f32::INFINITY, |m| m.0));
+                Size {
+                    width: Points(w),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_slim_order").unwrap();
+        let sid_main = VibexSessionId::parse("session_slim_order").unwrap();
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "fang".into(),
+                name: "Fang".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main);
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        thread_local! {
+            static SLIM_SETUP: RefCell<Option<(BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>)>> =
+                const { RefCell::new(None) };
+        }
+        SLIM_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge)));
+
+        #[component]
+        fn SlimOrderStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = SLIM_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("slim setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                signal(String::new()),
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(820.0),
+                height: Points(640.0),
+            },
+        );
+        let root = Root::new::<SlimOrderStage>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut kinds: HashMap<NodeId, ViewKind> = HashMap::new();
+        let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        for _ in 0..8 {
+            let mut evs = Vec::new();
+            core.take_events(&mut evs);
+            for ev in evs {
+                if let JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } = ev
+                {
+                    core.component_layout(host, id, &listener, frame);
+                }
+            }
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Create { id, kind } => {
+                        kinds.insert(id, kind);
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        if let Some(prev) = parents.insert(child, parent)
+                            && let Some(sibs) = children.get_mut(&prev)
+                        {
+                            sibs.retain(|&c| c != child);
+                        }
+                        let sibs = children.entry(parent).or_default();
+                        if !sibs.contains(&child) {
+                            sibs.push(child);
+                        }
+                    }
+                    MountItem::Remove { id } | MountItem::Delete { id } => {
+                        if let Some(parent) = parents.remove(&id)
+                            && let Some(sibs) = children.get_mut(&parent)
+                        {
+                            sibs.retain(|&c| c != id);
+                        }
+                        pressable.remove(&id);
+                        frames.remove(&id);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(id, frame);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let abs_x = |mut id: NodeId| -> f32 {
+            let mut x = 0.0f32;
+            for _ in 0..64 {
+                if let Some(frame) = frames.get(&id) {
+                    x += frame.origin.x.0;
+                }
+                let Some(&p) = parents.get(&id) else {
+                    break;
+                };
+                id = p;
+            }
+            x
+        };
+
+        let input_id = kinds
+            .iter()
+            .find(|&(&id, kind)| *kind == ViewKind::Input && frames.contains_key(&id))
+            .map(|(&id, _)| id)
+            .expect("slim input mounted");
+        let input_x = abs_x(input_id);
+
+        let rt_text_id = texts
+            .iter()
+            .find(|(_, t)| t.contains("Auto (default)") || t.contains("自动选择默认"))
+            .map(|(&id, _)| id)
+            .expect("runtime chip label mounted");
+        let rt_x = abs_x(rt_text_id);
+
+        // Walk up from the runtime chip label to its pressable chip, then its trailing row.
+        let mut rt_btn = rt_text_id;
+        for _ in 0..16 {
+            if pressable.contains(&rt_btn) {
+                break;
+            }
+            rt_btn = *parents.get(&rt_btn).expect("runtime chip pressable");
+        }
+        let trailing_row = *parents.get(&rt_btn).expect("top trailing row");
+
+        // Collect only the pressable buttons inside `trailing_row` (strictly deterministic).
+        let mut stack = vec![trailing_row];
+        let mut trailing_buttons = Vec::new();
+        while let Some(node) = stack.pop() {
+            if node != rt_btn && pressable.contains(&node) && frames.contains_key(&node) {
+                trailing_buttons.push(node);
+            }
+            if let Some(kids) = children.get(&node) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+
+        let mut attach_x = None;
+        let mut mic_x = None;
+        for pid in trailing_buttons {
+            core.component_event(pid, EventKind::Press, &EventPayload::None);
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    BotSpaceCommand::PickComposerAttachments { .. } => {
+                        attach_x = Some(abs_x(pid));
+                    }
+                    BotSpaceCommand::ToggleBotDictation { .. } => {
+                        mic_x = Some(abs_x(pid));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let ax = attach_x.expect("attachment button found in slim trailing bar");
+        let mx = mic_x.expect("mic button found in slim trailing bar");
+        assert!(
+            ax > input_x && mx > ax && mx < rt_x,
+            "expected input ({input_x}) < attach ({ax}) < mic ({mx}) < runtime chip ({rt_x})"
+        );
     }
 }
