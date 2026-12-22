@@ -851,6 +851,28 @@ fn activity_shimmer_stops_when_settled_or_motion_is_reduced(cx: &mut TestAppCont
     }
 }
 
+#[test]
+fn activity_row_sweep_segments_partition_action_and_target_monotonically() {
+    let ((a_start, a_end), (t_start, t_end)) =
+        activity_row_sweep_segments("Reading", "apps/desktop/src/shimmer.rs");
+    assert_eq!(a_start, 0.0);
+    assert_eq!(t_end, 1.0);
+    assert!(a_end > a_start);
+    assert!(
+        t_start > a_end,
+        "gap sits cleanly between action and target"
+    );
+    assert!(t_end > t_start);
+
+    // Extreme lengths remain well-bounded so neither side collapses to zero.
+    let ((short_a_start, short_a_end), (long_t_start, long_t_end)) =
+        activity_row_sweep_segments("R", &"x".repeat(200));
+    assert_eq!(short_a_start, 0.0);
+    assert!(short_a_end >= 0.12);
+    assert!(long_t_start > short_a_end);
+    assert_eq!(long_t_end, 1.0);
+}
+
 /// The gate that keeps a repeating sweep from driving frames a late timeline
 /// cannot deliver on time. Its hysteresis is a pure state machine, so the two
 /// budgets and the streaks between them are checked without a window.

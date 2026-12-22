@@ -33,11 +33,12 @@ use crate::worker::{AppMessage, ClipboardContent, Worker};
 /// Logical tick period. A tick never performs I/O; it only expires toasts and
 /// re-evaluates time-based state.
 pub const TICK: Duration = Duration::from_millis(200);
-/// Tick period while a turn is running, so the rail animation is smooth.
+/// Tick period while a turn is running, so the rail animation and character
+/// shimmer glide smoothly (~16.7fps).
 ///
 /// This is the only condition under which the interface repaints without input
 /// or an event, and it stops the moment the turn does.
-pub const ANIMATION_TICK: Duration = Duration::from_millis(120);
+pub const ANIMATION_TICK: Duration = Duration::from_millis(60);
 /// Upper bound on frames per second.
 pub const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// Maximum key events drained in one batch.

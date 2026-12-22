@@ -7082,7 +7082,7 @@ fn push_pair_panel(
     let indent = "    ";
     if pairing.busy == Some(method) {
         let frames = crate::glyphs::spinner_frames(app.glyph_tier());
-        let frame = crate::glyphs::frame_at(frames, app.animation_phase(), 2);
+        let frame = crate::glyphs::frame_at(frames, app.animation_phase(), 4);
         lines.push(Line::from(Span::styled(
             format!("{indent}{frame} {}", strings.devices_pair_working()),
             theme.muted(),

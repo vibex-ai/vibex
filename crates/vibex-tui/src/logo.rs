@@ -146,7 +146,7 @@ const WORDMARK_ASCII: [&str; 2] = ["V  V  i  b  e  x", " VV   vibex.dev"];
 // ---------------------------------------------------------------------------
 
 /// Frames one light takes to cross the word.
-pub const SWEEP_FRAMES: u32 = 20;
+pub const SWEEP_FRAMES: u32 = 36;
 
 /// Frames one whole loop takes: the crossing, and the quiet stretch after it.
 ///
@@ -155,7 +155,7 @@ pub const SWEEP_FRAMES: u32 = 20;
 /// and start being a flicker on it. At the tick the client runs while a light
 /// is moving, and the slower one it runs between lights, a loop is about ten
 /// seconds with the light itself taking a quarter of that.
-pub const LOOP_FRAMES: u32 = 60;
+pub const LOOP_FRAMES: u32 = 120;
 
 /// Columns either side of the light's centre that it reaches across.
 const WASH_WIDTH: f32 = 5.0;
@@ -375,7 +375,7 @@ fn resting_colour(theme: &TuiTheme, row: usize, height: usize) -> Color {
 // ---------------------------------------------------------------------------
 
 /// Frames one burst takes.
-pub const GLITCH_BURST_FRAMES: u32 = 10;
+pub const GLITCH_BURST_FRAMES: u32 = 20;
 
 /// Frames one whole glitch loop takes: the tear, and the still stretch after it.
 ///
@@ -383,7 +383,7 @@ pub const GLITCH_BURST_FRAMES: u32 = 10;
 /// was always happening would be the mark's own appearance. A loop is about
 /// five seconds at the tick the client runs while one is moving, a quarter of
 /// which is the burst.
-pub const GLITCH_LOOP_FRAMES: u32 = 40;
+pub const GLITCH_LOOP_FRAMES: u32 = 80;
 
 /// How many steps down the burst dies over.
 const TEAR_STEPS: u32 = 3;

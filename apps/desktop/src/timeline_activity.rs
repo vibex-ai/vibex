@@ -233,12 +233,22 @@ pub(super) fn header(
     } else {
         cx.theme().foreground
     };
+    let (action_segment, target_segment) = if highlighted_target.is_none()
+        && running
+        && live_labels_animate
+        && !activity.target().is_empty()
+    {
+        activity_row_sweep_segments(activity.action(), activity.target())
+    } else {
+        ((0.0, 1.0), (0.0, 1.0))
+    };
     let target = highlighted_target.unwrap_or_else(|| {
-        activity_text(
+        activity_text_segment(
             "target-shimmer",
             activity.target(),
             running,
             live_labels_animate,
+            target_segment,
         )
     });
     let target = h_flex()
@@ -297,11 +307,12 @@ pub(super) fn header(
                         .flex_none()
                         .text_color(color)
                         .group_hover(HOVER_GROUP, |style| style.text_color(hover_color))
-                        .child(activity_text(
+                        .child(activity_text_segment(
                             "action-shimmer",
                             activity.action(),
                             running,
                             live_labels_animate,
+                            action_segment,
                         )),
                 )
                 .child(target)
@@ -474,6 +485,26 @@ pub(super) fn summary_header(
         )
 }
 
+fn activity_row_sweep_segments(action: &str, target: &str) -> ((f32, f32), (f32, f32)) {
+    let action_weight = action.chars().count().max(1) as f32;
+    let target_weight = target.chars().count().max(1) as f32;
+    let gap_weight = 2.0_f32;
+    let total = action_weight + gap_weight + target_weight;
+    let action_end = (action_weight / total).clamp(0.12, 0.80);
+    let target_start = ((action_weight + gap_weight) / total).clamp(action_end + 0.02, 0.90);
+    ((0.0, action_end), (target_start, 1.0))
+}
+
+fn activity_shimmer_text(id: &'static str, text: &str, segment: (f32, f32)) -> AnyElement {
+    ShimmerText::new(text.to_string())
+        .id(id)
+        .debug_selector(format!("activity-shimmer:{id}"))
+        .duration(TIMELINE_SHIMMER_SWEEP)
+        .spread(TIMELINE_SHIMMER_SPREAD)
+        .sweep_segment(segment.0, segment.1)
+        .into_any_element()
+}
+
 fn activity_text(
     id: &'static str,
     text: &str,
@@ -481,12 +512,21 @@ fn activity_text(
     live_labels_animate: bool,
 ) -> AnyElement {
     if running && live_labels_animate {
-        ShimmerText::new(text.to_string())
-            .id(id)
-            .debug_selector(format!("activity-shimmer:{id}"))
-            .duration(TIMELINE_SHIMMER_SWEEP)
-            .spread(TIMELINE_SHIMMER_SPREAD)
-            .into_any_element()
+        activity_shimmer_text(id, text, (0.0, 1.0))
+    } else {
+        StyledText::new(text.to_string()).into_any_element()
+    }
+}
+
+fn activity_text_segment(
+    id: &'static str,
+    text: &str,
+    running: bool,
+    live_labels_animate: bool,
+    segment: (f32, f32),
+) -> AnyElement {
+    if running && live_labels_animate {
+        activity_shimmer_text(id, text, segment)
     } else {
         StyledText::new(text.to_string()).into_any_element()
     }

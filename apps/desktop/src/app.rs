@@ -1387,7 +1387,7 @@ const TIMELINE_REASONING_SUMMARY_CACHE_LIMIT: usize = 256;
 const TIMELINE_REASONING_SUMMARY_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const TIMELINE_STREAMING_MARKDOWN_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 const TIMELINE_STREAMING_MARKDOWN_REFRESH_BYTES: usize = 8 * 1024;
-const STARTUP_WORDMARK_SHIMMER_DURATION: Duration = Duration::from_secs(12);
+const STARTUP_WORDMARK_SHIMMER_DURATION: Duration = Duration::from_secs(16);
 const SHIMMER_SCAN_PASSES: f32 = 10.0;
 /// Frame rate cap for the app's own repeating animations.
 ///
@@ -1398,7 +1398,7 @@ const SHIMMER_SCAN_PASSES: f32 = 10.0;
 /// panel.
 const REPEATING_ANIMATION_MAX_FPS: f32 = 30.0;
 /// One complete sweep of a live timeline label, shared by thought and tool rows.
-const TIMELINE_SHIMMER_SWEEP: Duration = Duration::from_millis(1_200);
+const TIMELINE_SHIMMER_SWEEP: Duration = Duration::from_millis(1_600);
 /// Highlight half-width as a fraction of the label width.
 const TIMELINE_SHIMMER_SPREAD: f32 = 0.42;
 const AGENT_THINKING_LABEL_MAX_CHARS: usize = 48;
@@ -122253,7 +122253,19 @@ fn agent_progress_tooltip(label: &str, fallback: &str) -> String {
 }
 
 fn shimmer_scan_position(delta: f32, visible_start: f32, visible_span: f32) -> f32 {
-    visible_start - visible_span * 0.35 + (delta * SHIMMER_SCAN_PASSES).fract() * visible_span * 1.7
+    let pass_phase = (delta * SHIMMER_SCAN_PASSES).fract();
+    // Reserve the last 12% of each pass as a clean off-edge breath and clear
+    // 0.50 × visible_span past both ends (> 0.42 scan_radius) so loop wraps
+    // never snap the first or last glyph.
+    const ACTIVE_FRACTION: f32 = 0.88;
+    let margin = visible_span * 0.50;
+    if pass_phase >= ACTIVE_FRACTION {
+        return visible_start + visible_span + margin;
+    }
+    let t = (pass_phase / ACTIVE_FRACTION).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    let travel = t * 0.85 + smooth * 0.15;
+    visible_start - margin + travel * (visible_span + margin * 2.0)
 }
 
 fn shimmer_color(
@@ -122263,14 +122275,16 @@ fn shimmer_color(
     scan_position: f32,
     scan_radius: f32,
 ) -> Hsla {
-    let intensity = (1.0 - (position - scan_position).abs() / scan_radius).clamp(0.0, 1.0);
-    let intensity = intensity * intensity * (3.0 - 2.0 * intensity);
-    Hsla {
-        h: base.h + (glow.h - base.h) * intensity,
-        s: base.s + (glow.s - base.s) * intensity,
-        l: base.l + (glow.l - base.l) * intensity,
-        a: base.a + (glow.a - base.a) * intensity,
+    let dist = (position - scan_position).abs() / scan_radius.max(1e-4);
+    if dist >= 1.0 {
+        return base;
     }
+    let hann = 0.5 * (1.0 + (dist * std::f32::consts::PI).cos());
+    let intensity = hann.powf(1.15);
+    if intensity >= 0.998 {
+        return glow;
+    }
+    base.mix_oklab(glow, 1.0 - intensity)
 }
 
 fn truncate_agent_thinking_label(label: &str) -> String {
@@ -138103,7 +138117,7 @@ fn startup_loading_wordmark(show_shimmer: bool, cx: &App) -> AnyElement {
             "startup-wordmark-shimmer",
             motion::synced_repeating_animation(
                 STARTUP_WORDMARK_SHIMMER_DURATION,
-                REPEATING_ANIMATION_MAX_FPS,
+                crate::shimmer::SHIMMER_MAX_FPS,
             ),
             move |this, delta| this.child(wordmark(Some(shimmer_scan_position(delta, 0.0, 1.0)))),
         )
@@ -145041,7 +145055,12 @@ mod tests {
 
         assert_eq!(shimmer_color(base, glow, 0.5, 0.5, 0.42), glow);
         assert_eq!(shimmer_color(base, glow, 0.0, 1.0, 0.42), base);
-        assert_eq!(shimmer_scan_position(0.0, 0.0, 1.0), -0.35);
+        let start = shimmer_scan_position(0.0, 0.0, 1.0);
+        let end = shimmer_scan_position(0.999 / SHIMMER_SCAN_PASSES, 0.0, 1.0);
+        assert_eq!(start, -0.5);
+        assert_eq!(end, 1.5);
+        assert_eq!(shimmer_color(base, glow, 0.0, start, 0.42), base);
+        assert_eq!(shimmer_color(base, glow, 1.0, end, 0.42), base);
     }
 
     #[test]
