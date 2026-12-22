@@ -1082,6 +1082,20 @@ pub fn subagent_card_facts(
     }
 }
 
+/// Whether `row` is a row of the session's background task list (see
+/// [`vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION`]). Such a row stays
+/// open while its work runs, which is not what the turn itself is doing.
+fn is_background_task_row(row: &TimelineRow, items: &[TimelineItem]) -> bool {
+    row.kind == TimelineRowKind::Collaboration
+        && timeline_row_newest_item(row, items).is_some_and(|item| {
+            matches!(
+                &item.payload,
+                TimelinePayload::Collaboration(collaboration)
+                    if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+            )
+        })
+}
+
 fn is_subagent_tool_row(kind: TimelineRowKind) -> bool {
     matches!(
         kind,
@@ -1115,14 +1129,14 @@ pub enum TurnWaitReason {
 
 /// The one reason a running `turn` is still open, if the timeline says.
 ///
-/// `background_tasks` are the session's running background-task rows (see
-/// [`active_collaborations`]); they are only named when nothing in the turn
+/// `background_tasks` reads the session's running background-task rows (see
+/// [`active_collaborations`]); it is only called when nothing in the turn
 /// itself is running, which is how a turn held open by background subagents
-/// reads.
+/// reads. The turn's own background-task rows never count as a running tool.
 pub fn turn_wait_reason(
     turn: &TimelineConversationTurn,
     items: &[TimelineItem],
-    background_tasks: &[ActiveCollaborationProjection],
+    background_tasks: impl FnOnce() -> Vec<ActiveCollaborationProjection>,
 ) -> Option<TurnWaitReason> {
     if turn.complete || turn.superseded {
         return None;
@@ -1141,8 +1155,9 @@ pub fn turn_wait_reason(
     }
     if let Some(row) = turn
         .process_rows
-        .last()
-        .filter(|row| row.kind == TimelineRowKind::Retry && row.streaming)
+        .iter()
+        .rev()
+        .find(|row| row.kind == TimelineRowKind::Retry && row.streaming)
     {
         return Some(TurnWaitReason::Retry {
             title: row.title.clone(),
@@ -1160,12 +1175,9 @@ pub fn turn_wait_reason(
             latest: timeline_row_activity_label(latest, items),
         });
     }
-    if let Some(row) = turn
-        .process_rows
-        .iter()
-        .rev()
-        .find(|row| is_subagent_tool_row(row.kind) && row.streaming)
-    {
+    if let Some(row) = turn.process_rows.iter().rev().find(|row| {
+        is_subagent_tool_row(row.kind) && row.streaming && !is_background_task_row(row, items)
+    }) {
         return Some(TurnWaitReason::Tool {
             title: timeline_row_activity_label(row, items),
         });
@@ -1177,10 +1189,14 @@ pub fn turn_wait_reason(
             .conclusion_row
             .as_ref()
             .is_some_and(|row| row.streaming)
-        || turn.process_rows.iter().any(|row| row.streaming);
+        || turn
+            .process_rows
+            .iter()
+            .any(|row| row.streaming && !is_background_task_row(row, items));
     if busy {
         return None;
     }
+    let background_tasks = background_tasks();
     let held_by = background_tasks
         .iter()
         .filter(|task| task.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION)
@@ -3874,7 +3890,7 @@ mod tests {
         let turn = turns.last_mut().unwrap();
         nest_subagent_rows(turn);
         assert_eq!(
-            turn_wait_reason(turn, &items, &[]),
+            turn_wait_reason(turn, &items, Vec::new),
             Some(TurnWaitReason::Subagents {
                 count: 1,
                 latest: "Explore the protocol".into(),
@@ -3882,31 +3898,77 @@ mod tests {
         );
 
         // Without a running subagent or tool, background work holding the
-        // turn open is the reason.
-        let quiet = &items[..1];
-        let turns = timeline_conversation_turns(quiet, Some(AgentSessionState::Running), true);
-        let background = [ActiveCollaborationProjection {
-            sequence: 9,
-            action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.into(),
-            status: ToolCallStatus::Started,
-            summary: "npm run dev".into(),
-            agent_label: Some("Background command".into()),
-            started_at_ms: 9,
-        }];
+        // turn open is the reason, even though its own row is in the turn
+        // and still open.
+        let mut quiet = items[..1].to_vec();
+        quiet.push(background_task_item(2, "task-a", ToolCallStatus::Started));
+        let turns = timeline_conversation_turns(&quiet, Some(AgentSessionState::Running), true);
+        assert!(
+            turns.last().unwrap().process_rows[0].streaming,
+            "the task's row is open while it runs"
+        );
         assert_eq!(
-            turn_wait_reason(turns.last().unwrap(), quiet, &background),
+            turn_wait_reason(turns.last().unwrap(), &quiet, || active_collaborations(
+                &quiet
+            )),
             Some(TurnWaitReason::BackgroundTasks {
                 count: 1,
                 latest: "npm run dev".into(),
             })
         );
-        // While the model writes, that is what the turn is doing.
-        let writing = &items[..2];
-        let turns = timeline_conversation_turns(writing, Some(AgentSessionState::Running), true);
+        // While the model writes, that is what the turn is doing, and the
+        // task list is not even read.
+        let mut writing = items[..2].to_vec();
+        writing.push(background_task_item(3, "task-a", ToolCallStatus::Started));
+        let turns = timeline_conversation_turns(&writing, Some(AgentSessionState::Running), true);
         assert_eq!(
-            turn_wait_reason(turns.last().unwrap(), writing, &background),
+            turn_wait_reason(turns.last().unwrap(), &writing, || {
+                panic!("the task list is only read when the turn shows nothing else")
+            }),
             None
         );
+    }
+
+    fn background_task_item(sequence: i64, task: &str, status: ToolCallStatus) -> TimelineItem {
+        let mut item = item(
+            sequence,
+            None,
+            TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.into(),
+                status,
+                summary: "npm run dev".into(),
+                agent_label: Some("Background command".into()),
+                delegation_id: None,
+                child_session_id: None,
+                raw_extension: None,
+            }),
+        );
+        item.provider_correlation_id = Some(format!("claude-task:{task}"));
+        item
+    }
+
+    /// A model retry is named even when a later row, such as a background
+    /// task's, landed after it.
+    #[test]
+    fn a_retry_is_named_even_when_it_is_not_the_last_row() {
+        let items = vec![
+            item(
+                1,
+                None,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Map the protocol".into(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+            ),
+            retry_item(2, "retry-1", RetryPhase::Started, Some(1), Some(3), None),
+            background_task_item(3, "task-a", ToolCallStatus::Started),
+        ];
+        let turns = timeline_conversation_turns(&items, Some(AgentSessionState::Running), true);
+        assert!(matches!(
+            turn_wait_reason(turns.last().unwrap(), &items, Vec::new),
+            Some(TurnWaitReason::Retry { .. })
+        ));
     }
 
     #[test]

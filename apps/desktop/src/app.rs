@@ -49879,11 +49879,10 @@ impl VibexWorkbench {
         let phase_label = agent_generation_status_label(&turn, locale);
         // What the turn is waiting on, read from its rows: the subagent, the
         // retry, the running call, or the background work holding it open.
-        let wait_reason = turn_wait_reason(
-            &turn,
-            &self.timeline.items,
-            &active_collaborations(&self.timeline.items),
-        )
+        // The task list is only read when nothing in the turn explains it.
+        let wait_reason = turn_wait_reason(&turn, &self.timeline.items, || {
+            active_collaborations(&self.timeline.items)
+        })
         .map(|reason| turn_wait_reason_text(&reason));
         let duration = format_compact_duration(started_at_ms, None);
         let tool_count = agent_generation_tool_call_count(&turn);
