@@ -1077,6 +1077,10 @@ impl CuaDriverCli {
         {
             merge_windows_by_pid(&mut apps, &mut directory, &windows_reply);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(display) = self.virtual_display() {
+            filter_virtual_desktop_apps(&mut apps, &mut directory, display);
+        }
         *self.directory.lock().await = Some(Directory {
             at: Some(std::time::Instant::now()),
             apps: directory.clone(),
@@ -1206,9 +1210,31 @@ impl CuaDriverCli {
         })
     }
 
+    /// The isolated X11 display (e.g. `:89`) when this driver is bound to a
+    /// Linux virtual desktop (`WAYLAND_DISPLAY` stripped and `DISPLAY` overridden).
+    fn virtual_display(&self) -> Option<&str> {
+        if !self.env_removals.iter().any(|key| key == "WAYLAND_DISPLAY") {
+            return None;
+        }
+        self.extra_env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "DISPLAY")
+            .map(|(_, value)| value.as_str())
+            .filter(|value| !value.is_empty())
+    }
+
     /// Why a running application may have no visible window, when this machine
     /// has a known reason.
     fn window_visibility_hint(&self) -> Option<String> {
+        if self.virtual_display().is_some() {
+            return Some(
+                "This process has no window on the isolated virtual desktop (it may belong to \
+                 the host desktop). Call computer_launch_app to start an application inside the \
+                 virtual desktop."
+                    .to_string(),
+            );
+        }
         if detect_platform() == ComputerPlatform::LinuxWayland
             && std::env::var_os(ComputerPlatform::wayland_opt_in_variable()).is_none()
         {
@@ -1440,32 +1466,41 @@ impl CuaDriverCli {
         let Some(target_pid) = pid.filter(|&p| p > 0) else {
             return;
         };
-        let Ok(reply) = self
-            .invoke_routed("list_windows", &json!({}), DRIVER_PROBE_TIMEOUT_MS, false)
-            .await
-        else {
-            return;
-        };
-        let Some(windows) = reply.get("windows").and_then(Value::as_array) else {
-            return;
-        };
-        let candidate = windows
-            .iter()
-            .filter_map(|window| {
-                let win_pid = integer_at(window, &["pid"])?;
-                if win_pid != i64::from(target_pid) {
-                    return None;
-                }
-                let window_id = integer_at(window, &["window_id", "id", "handle"])?;
-                let bounds = rect_at(window, &["bounds", "frame"])?;
-                // Skip tiny utility/splash windows and windows already filling the display.
-                if bounds.width < 300.0 || bounds.height < 200.0 {
-                    return None;
-                }
-                let area = bounds.width * bounds.height;
-                Some((window_id, bounds, area))
-            })
-            .max_by(|a, b| a.2.total_cmp(&b.2));
+        let mut candidate = None;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            let Ok(reply) = self
+                .invoke_routed("list_windows", &json!({}), DRIVER_PROBE_TIMEOUT_MS, false)
+                .await
+            else {
+                return;
+            };
+            let Some(windows) = reply.get("windows").and_then(Value::as_array) else {
+                continue;
+            };
+            candidate = windows
+                .iter()
+                .filter_map(|window| {
+                    let win_pid = integer_at(window, &["pid"])?;
+                    if win_pid != i64::from(target_pid) {
+                        return None;
+                    }
+                    let window_id = integer_at(window, &["window_id", "id", "handle"])?;
+                    let bounds = rect_at(window, &["bounds", "frame"])?;
+                    // Skip tiny utility/splash windows.
+                    if bounds.width < 300.0 || bounds.height < 200.0 {
+                        return None;
+                    }
+                    let area = bounds.width * bounds.height;
+                    Some((window_id, bounds, area))
+                })
+                .max_by(|a, b| a.2.total_cmp(&b.2));
+            if candidate.is_some() {
+                break;
+            }
+        }
         let Some((window_id, bounds, _)) = candidate else {
             return;
         };
@@ -1493,6 +1528,77 @@ impl CuaDriverCli {
                 false,
             )
             .await;
+        let _ = self.refresh_directory().await;
+    }
+
+    /// Launches an application inside an isolated Linux virtual desktop, adding
+    /// profile isolation and full-display sizing arguments for browsers so they
+    /// never attach to a host browser's singleton socket on Wayland/X11.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn launch_app_in_virtual_desktop(
+        &self,
+        app_id: &str,
+        profile_root: Option<&std::path::Path>,
+        desktop_width: u32,
+        desktop_height: u32,
+    ) -> ComputerResult<ComputerApplication> {
+        let apps = self.directory().await?;
+        let entry = apps
+            .iter()
+            .find(|app| directory_app_matches(app, app_id))
+            .cloned()
+            .ok_or_else(|| {
+                ComputerError::validation(
+                    codes::UNKNOWN_APP,
+                    format!("`{app_id}` is not an application the desktop driver reports"),
+                )
+                .with_recovery_hint("Call computer_list_apps and use the app id it reports.")
+            })?;
+        let extra_args = virtual_desktop_browser_launch_args(
+            app_id,
+            &entry.name,
+            entry.launch_path.as_deref(),
+            profile_root,
+            desktop_width,
+            desktop_height,
+        );
+        self.launch_directory_entry(&entry, &extra_args).await
+    }
+
+    async fn launch_directory_entry(
+        &self,
+        entry: &DirectoryApp,
+        additional_arguments: &[String],
+    ) -> ComputerResult<ComputerApplication> {
+        // The launcher command is what this engine resolves; the display name
+        // is the fallback it tries as a command too.
+        let mut params = match &entry.launch_path {
+            Some(path) if !path.trim().is_empty() => json!({ "launch_path": path }),
+            _ => json!({ "name": entry.name }),
+        };
+        if !additional_arguments.is_empty() {
+            params["additional_arguments"] = json!(additional_arguments);
+        }
+        let reply = self.invoke("launch_app", &params).await?;
+        let mut launched = parse_applications(&reply);
+        if launched.is_empty() {
+            // The engine answered; the launch succeeded as far as it is
+            // concerned. Report the identity the caller already addresses, and
+            // no pid: the directory entry's pid is the *pre-launch* one, and
+            // presenting it as the launched process would turn a dispatch into
+            // a verified launch.
+            launched.push(ComputerApplication {
+                app_id: entry.id.clone(),
+                display_name: entry.name.clone(),
+                executable_path: None,
+                bundle_id: None,
+                running: true,
+                pid: None,
+                windows: Vec::new(),
+            });
+        }
+        self.refresh_directory().await.ok();
+        Ok(launched.pop().expect("a launched application was built"))
     }
 
     /// Whether the compositor advertises what the Wayland backend needs.
@@ -1607,6 +1713,190 @@ fn select_directory_app(
 }
 
 /// Reads the driver's application directory.
+/// Returns `Some(true)` when `/proc/<pid>/environ` shows the process runs on
+/// `expected_display` without a host `WAYLAND_DISPLAY`, `Some(false)` when it
+/// clearly belongs to another display (e.g. host Wayland or `:0`), and `None`
+/// if `/proc/<pid>/environ` cannot be read or carries no display variables.
+#[cfg(target_os = "linux")]
+fn process_belongs_to_x11_display(pid: i64, expected_display: &str) -> Option<bool> {
+    if pid <= 0 {
+        return None;
+    }
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let mut found_display = None;
+    let mut has_wayland = false;
+    for entry in raw.split(|&byte| byte == 0) {
+        if let Some(value) = entry.strip_prefix(b"DISPLAY=") {
+            found_display = Some(String::from_utf8_lossy(value).into_owned());
+        } else if entry.starts_with(b"WAYLAND_DISPLAY=") {
+            has_wayland = true;
+        }
+    }
+    match found_display.as_deref() {
+        Some(actual) => Some(actual == expected_display && !has_wayland),
+        None if has_wayland => Some(false),
+        None => None,
+    }
+}
+
+/// Drops or resets host-desktop processes that have no window on the isolated
+/// virtual X11 display so `computer_list_apps` does not trick agents into
+/// targeting host Wayland apps instead of launching inside the virtual desktop.
+#[cfg(target_os = "linux")]
+fn filter_virtual_desktop_apps(
+    apps: &mut Vec<ComputerApplication>,
+    directory: &mut Vec<DirectoryApp>,
+    expected_display: &str,
+) {
+    use std::collections::HashSet;
+
+    let mut foreign_pids: HashSet<i64> = HashSet::new();
+    for entry in directory.iter() {
+        if entry.windows.is_empty()
+            && let Some(pid) = entry.pid
+            && process_belongs_to_x11_display(pid, expected_display) == Some(false)
+        {
+            foreign_pids.insert(pid);
+        }
+    }
+    for app in apps.iter() {
+        if app.windows.is_empty()
+            && let Some(pid) = app.pid
+            && process_belongs_to_x11_display(i64::from(pid), expected_display) == Some(false)
+        {
+            foreign_pids.insert(i64::from(pid));
+        }
+    }
+    if foreign_pids.is_empty() {
+        return;
+    }
+
+    let mut launcher_ids: HashSet<String> = HashSet::new();
+    directory.retain_mut(|entry| {
+        if entry.windows.is_empty()
+            && entry.pid.is_some_and(|pid| foreign_pids.contains(&pid))
+        {
+            if entry
+                .launch_path
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+            {
+                entry.pid = None;
+                launcher_ids.insert(entry.id.clone());
+                return true;
+            }
+            return false;
+        }
+        true
+    });
+
+    apps.retain_mut(|app| {
+        if app.windows.is_empty()
+            && app
+                .pid
+                .is_some_and(|pid| foreign_pids.contains(&i64::from(pid)))
+        {
+            if launcher_ids.contains(&app.app_id) {
+                app.running = false;
+                app.pid = None;
+                return true;
+            }
+            return false;
+        }
+        true
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn virtual_desktop_browser_launch_args(
+    app_id: &str,
+    name: &str,
+    launch_path: Option<&str>,
+    profile_root: Option<&std::path::Path>,
+    desktop_width: u32,
+    desktop_height: u32,
+) -> Vec<String> {
+    let command_token = launch_path
+        .and_then(|raw| raw.split_whitespace().next())
+        .and_then(|cmd| std::path::Path::new(cmd).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let id_lower = app_id.trim().to_ascii_lowercase();
+    let name_lower = name.trim().to_ascii_lowercase();
+
+    let is_chromium = matches!(
+        command_token.as_str(),
+        "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "chromium"
+            | "chromium-browser"
+            | "brave"
+            | "brave-browser"
+            | "brave-browser-stable"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+            | "vivaldi"
+            | "vivaldi-stable"
+            | "opera"
+    ) || matches!(
+        id_lower.as_str(),
+        "google-chrome"
+            | "google-chrome-stable"
+            | "chromium"
+            | "chromium-browser"
+            | "brave-browser"
+            | "microsoft-edge"
+            | "vivaldi-stable"
+    ) || name_lower == "google chrome"
+        || name_lower == "chromium";
+
+    if is_chromium {
+        let mut args = vec![
+            "--ozone-platform=x11".to_string(),
+            "--window-position=0,0".to_string(),
+            format!("--window-size={desktop_width},{desktop_height}"),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+        ];
+        if let Some(root) = profile_root {
+            let dir = root.join("chromium");
+            let _ = std::fs::create_dir_all(&dir);
+            args.push(format!("--user-data-dir={}", dir.display()));
+        }
+        return args;
+    }
+
+    let is_firefox = matches!(
+        command_token.as_str(),
+        "firefox" | "firefox-esr" | "firefox-developer-edition" | "librewolf" | "zen-browser"
+    ) || matches!(
+        id_lower.as_str(),
+        "firefox" | "firefox-esr" | "librewolf" | "zen-browser"
+    ) || name_lower == "firefox";
+
+    if is_firefox {
+        let mut args = vec![
+            "--new-instance".to_string(),
+            "--width".to_string(),
+            desktop_width.to_string(),
+            "--height".to_string(),
+            desktop_height.to_string(),
+        ];
+        if let Some(root) = profile_root {
+            let dir = root.join("firefox");
+            let _ = std::fs::create_dir_all(&dir);
+            args.push("--profile".to_string());
+            args.push(dir.display().to_string());
+        }
+        return args;
+    }
+
+    Vec::new()
+}
+
 fn parse_directory(reply: &Value) -> Vec<DirectoryApp> {
     let items: Vec<&Value> = match reply.get("apps").and_then(Value::as_array) {
         Some(items) => items.iter().collect(),
@@ -2118,32 +2408,7 @@ impl ComputerEngine for CuaDriverCli {
                 )
                 .with_recovery_hint("Call computer_list_apps and use the app id it reports.")
             })?;
-        // The launcher command is what this engine resolves; the display name
-        // is the fallback it tries as a command too.
-        let params = match &entry.launch_path {
-            Some(path) if !path.trim().is_empty() => json!({ "launch_path": path }),
-            _ => json!({ "name": entry.name }),
-        };
-        let reply = self.invoke("launch_app", &params).await?;
-        let mut launched = parse_applications(&reply);
-        if launched.is_empty() {
-            // The engine answered; the launch succeeded as far as it is
-            // concerned. Report the identity the caller already addresses, and
-            // no pid: the directory entry's pid is the *pre-launch* one, and
-            // presenting it as the launched process would turn a dispatch into
-            // a verified launch.
-            launched.push(ComputerApplication {
-                app_id: entry.id.clone(),
-                display_name: entry.name.clone(),
-                executable_path: None,
-                bundle_id: None,
-                running: true,
-                pid: None,
-                windows: Vec::new(),
-            });
-        }
-        self.refresh_directory().await.ok();
-        Ok(launched.pop().expect("a launched application was built"))
+        self.launch_directory_entry(&entry, &[]).await
     }
 
     async fn kill_app(&self, app_id: &str) -> ComputerResult<()> {

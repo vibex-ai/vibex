@@ -51,6 +51,7 @@ pub const VIRTUAL_DESKTOP_ENGINE_TAG: &str = "virtual desktop";
 pub struct VirtualDesktop {
     label: String,
     socket_path: PathBuf,
+    profile_dir: Option<PathBuf>,
     env_overrides: Vec<(String, String)>,
     env_removals: Vec<&'static str>,
     windows_desktop_name: Option<String>,
@@ -92,6 +93,11 @@ impl VirtualDesktop {
     /// Private `cua-driver` daemon socket scoped to this virtual desktop.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Isolated profile root for browsers launched inside this virtual desktop.
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.profile_dir.as_deref()
     }
 
     /// Environment variables to inject into `cua-driver`.
@@ -313,11 +319,24 @@ impl ComputerEngine for VirtualDesktopEngine {
     }
 
     async fn launch_app(&self, app_id: &str) -> ComputerResult<ComputerApplication> {
-        let app = self.inner.launch_app(app_id).await?;
         #[cfg(target_os = "linux")]
-        self.inner
-            .fit_window_to_desktop(app.pid, VIRTUAL_DESKTOP_WIDTH, VIRTUAL_DESKTOP_HEIGHT)
-            .await;
+        let app = {
+            let app = self
+                .inner
+                .launch_app_in_virtual_desktop(
+                    app_id,
+                    self.desktop.profile_dir(),
+                    VIRTUAL_DESKTOP_WIDTH,
+                    VIRTUAL_DESKTOP_HEIGHT,
+                )
+                .await?;
+            self.inner
+                .fit_window_to_desktop(app.pid, VIRTUAL_DESKTOP_WIDTH, VIRTUAL_DESKTOP_HEIGHT)
+                .await;
+            app
+        };
+        #[cfg(not(target_os = "linux"))]
+        let app = self.inner.launch_app(app_id).await?;
         Ok(app)
     }
 
@@ -499,13 +518,21 @@ mod linux_impl {
 
         let socket_path = state_dir.join(format!("cua-vdesk-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket_path);
+        let profile_dir = state_dir.join("profiles");
 
         Ok(Some(VirtualDesktop {
             label: display.clone(),
             socket_path,
+            profile_dir: Some(profile_dir),
             env_overrides: vec![
                 ("DISPLAY".to_string(), display),
                 ("XDG_SESSION_TYPE".to_string(), "x11".to_string()),
+                ("GDK_BACKEND".to_string(), "x11".to_string()),
+                ("QT_QPA_PLATFORM".to_string(), "xcb".to_string()),
+                ("ELECTRON_OZONE_PLATFORM_HINT".to_string(), "x11".to_string()),
+                ("OZONE_PLATFORM".to_string(), "x11".to_string()),
+                ("MOZ_ENABLE_WAYLAND".to_string(), "0".to_string()),
+                ("MOZ_NO_REMOTE".to_string(), "1".to_string()),
             ],
             env_removals: vec![
                 "WAYLAND_DISPLAY",
@@ -817,6 +844,7 @@ mod windows_impl {
         Ok(Some(VirtualDesktop {
             label: DESKTOP_SHORT_NAME.to_string(),
             socket_path,
+            profile_dir: None,
             env_overrides: Vec::new(),
             env_removals: Vec::new(),
             windows_desktop_name: Some(DESKTOP_FULL_NAME.to_string()),
