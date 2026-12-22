@@ -5027,6 +5027,7 @@ struct MarkdownTextState {
     /// selection source ranges back to `source`.
     prepared_edits: Vec<crate::markdown::MarkdownSourceEdit>,
     streaming: bool,
+    motion_tier: crate::markdown::TimelineTextMotionTier,
     query: Option<Arc<str>>,
     active: bool,
     /// The rendered text the highlights were last searched against, so a parse
@@ -9070,6 +9071,12 @@ pub struct SessionView {
     /// rows stay on their boxes' tops while the extent catches up with them.
     /// See [`Self::timeline_rows_hang_from_bottom`].
     timeline_disclosure_holds_screen: bool,
+    /// Per-session exponentially damped bottom-follow & smooth jump controller.
+    timeline_smooth_scroll: crate::timeline_motion::TimelineSmoothScroll,
+    /// Per-session adaptive streaming reveal pacer for the active prose row.
+    timeline_streaming_pacer: crate::timeline_motion::StreamingRevealPacer,
+    /// One-shot entrance tracker for newly arriving live process rows.
+    timeline_live_row_entrances: crate::timeline_motion::LiveRowEntranceTracker,
     /// This view's live-label frame gate: the gap since its last timeline frame
     /// and whether a running label may keep its sweep.
     ///
@@ -9324,6 +9331,9 @@ impl SessionView {
             last_timeline_shell_passthrough_safe: false,
             timeline_inline_attachment_scan_revision: None,
             timeline_disclosure_holds_screen: false,
+            timeline_smooth_scroll: crate::timeline_motion::TimelineSmoothScroll::default(),
+            timeline_streaming_pacer: crate::timeline_motion::StreamingRevealPacer::default(),
+            timeline_live_row_entrances: crate::timeline_motion::LiveRowEntranceTracker::default(),
             live_label_frame_gate: timeline_activity::LiveLabelFrameGate::default(),
             timeline_load_updates: Default::default(),
             timeline_layout_width: None,
@@ -9460,6 +9470,7 @@ impl SessionView {
             || self.timeline_scrollbar_interaction_active
             || self.pending_timeline_reveal_delta != px(0.0)
             || self.timeline_scroll.is_following_tail()
+            || self.timeline_smooth_scroll.is_active()
         {
             return;
         }
@@ -9536,6 +9547,9 @@ impl SessionView {
         self.timeline_elapsed_duration_views.clear();
         self.timeline_inline_attachment_scan_revision = None;
         self.timeline_item_index.get_mut().invalidate();
+        self.timeline_smooth_scroll.cancel();
+        self.timeline_streaming_pacer.reset();
+        self.timeline_live_row_entrances.reset();
     }
 
     fn calculate_estimated_resident_bytes(&self) -> usize {
@@ -13963,9 +13977,7 @@ fn render_timeline_bottom_control_element(
                 .on_click(move |_, _, cx| {
                     let _ = follow_workbench.update(cx, |this, cx| {
                         this.with_session_view_for_render(session_id.as_ref(), |this| {
-                            this.timeline_scroll_wheel_idle_task = None;
-                            this.timeline_follow.set_following_bottom(true);
-                            this.request_timeline_scroll_to_latest();
+                            this.request_timeline_smooth_jump_to_latest();
                         });
                         cx.notify();
                     });
@@ -14493,6 +14505,16 @@ impl TimelineSurfaceView {
     }
 }
 
+/// Next-frame scheduling intent collected once per [`TimelineSurfaceView`]
+/// render so smooth scroll chases, live row entrances, and the 30Hz streaming
+/// pacer share one narrow repaint boundary without triggering `owner_animating`
+/// on `TimelineSurfaceView`.
+#[derive(Default, Clone, Copy)]
+struct TimelineSurfaceMotionSchedule {
+    needs_animation_frame: bool,
+    pacer_delay: Option<Duration>,
+}
+
 impl Render for TimelineSurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -14502,6 +14524,7 @@ impl Render for TimelineSurfaceView {
         };
         let owner = cx.entity_id();
         let session_id = self.session_id.clone();
+        let mut motion_schedule = TimelineSurfaceMotionSchedule::default();
         // The element is wrapped so the view's own root is a sized container:
         // `cached` applies its style to the view, and a surface that sizes
         // itself through `flex_1` inside the pane needs the wrapper to take the
@@ -14522,12 +14545,49 @@ impl Render for TimelineSurfaceView {
                         this.schedule_selection_translation_overlay_sync(window);
                     }
                     this.with_session_view_for_render(session_id.as_ref(), |this| {
-                        this.render_timeline_surface(cx)
+                        let rendered = this.render_timeline_surface(cx);
+                        motion_schedule = this.collect_timeline_surface_motion_schedule(cx);
+                        rendered
                     })
                 })
             }))
             .into_any_element();
         motion::schedule_hover_frames_for(owner, window);
+        if motion_schedule.needs_animation_frame {
+            let frame_workbench = self.workbench.clone();
+            let frame_session_id = self.session_id.clone();
+            window.on_next_frame(move |_window, cx| {
+                let Some(workbench) = frame_workbench.upgrade() else {
+                    return;
+                };
+                let should_notify = workbench.update(cx, |this, cx| {
+                    this.should_notify_timeline_motion_frame(frame_session_id.as_ref(), cx)
+                });
+                if should_notify {
+                    cx.notify(owner);
+                }
+            });
+        } else if let Some(delay) = motion_schedule.pacer_delay {
+            let timer_workbench = self.workbench.clone();
+            let timer_session_id = self.session_id.clone();
+            cx.spawn(async move |surface, cx| {
+                cx.background_executor()
+                    .timer(delay.max(Duration::from_millis(1)))
+                    .await;
+                let still_has_backlog = timer_workbench
+                    .update(cx, |this, _| {
+                        this.with_session_view_for_render(timer_session_id.as_ref(), |this| {
+                            this.timeline_streaming_pacer.clear_timer_armed();
+                            this.timeline_streaming_pacer.has_backlog()
+                        })
+                    })
+                    .unwrap_or(false);
+                if still_has_backlog {
+                    let _ = surface.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
         element
     }
 }
@@ -55330,14 +55390,42 @@ impl VibexWorkbench {
             return self.rebuild_timeline_sizes();
         }
 
-        let row_sizes = Rc::make_mut(&mut self.timeline_row_sizes);
-        let mut changed = false;
-        for (turn_index, (_, height)) in pending {
-            let height = px(height);
-            if row_sizes[turn_index].height != height {
-                row_sizes[turn_index].height = height;
-                changed = true;
+        let row_count = self.timeline_row_sizes.len();
+        let mut trailing_grew = false;
+        let mut total_height = px(0.0);
+        let changed = {
+            let row_sizes = Rc::make_mut(&mut self.timeline_row_sizes);
+            let mut changed = false;
+            for (turn_index, (_, height)) in pending {
+                let height = px(height);
+                if row_sizes[turn_index].height != height {
+                    if turn_index + 1 == row_count && height > row_sizes[turn_index].height {
+                        trailing_grew = true;
+                    }
+                    row_sizes[turn_index].height = height;
+                    changed = true;
+                }
             }
+            if trailing_grew {
+                total_height = row_sizes.iter().map(|row| row.height).sum();
+            }
+            changed
+        };
+        // Smoothly glide the live edge when the trailing turn grows while the
+        // reader is following the bottom: pause `FollowMode::Tail` before layout
+        // so the newly added height sits cleanly below the fold for one frame
+        // instead of snapping the viewport upward, then chase it via `scroll_by`.
+        if trailing_grew
+            && self.timeline_follow.following_bottom
+            && self.timeline_smooth_scroll_allowed()
+            && self.timeline_viewport.size.height > px(0.0)
+            && (total_height > self.timeline_viewport.size.height
+                || self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0))
+        {
+            if self.timeline_scroll.is_following_tail() {
+                self.timeline_scroll.pause_following_tail();
+            }
+            self.timeline_smooth_scroll.arm_live_chase();
         }
         changed
     }
@@ -55469,8 +55557,137 @@ impl VibexWorkbench {
         }));
     }
 
+    fn timeline_smooth_motion_allowed(&self) -> bool {
+        !self.ui_state.appearance.reduced_motion
+            && !motion::pauses_while_inactive(motion::window_is_inactive())
+            && self.live_label_frame_gate.animating()
+            && !self.rendering_child_agent_timeline()
+    }
+
+    fn timeline_smooth_scroll_allowed(&self) -> bool {
+        self.timeline_smooth_motion_allowed()
+            && !self.timeline_disclosure_animating
+            && self.timeline_disclosure_settle_frames == 0
+            && self.timeline_scroll_wheel_idle_task.is_none()
+            && !self.timeline_scrollbar_interaction_active
+    }
+
+    /// Collects next-frame scheduling intent for the borrowed session's
+    /// [`TimelineSurfaceView`] without recording any GPUI scroll-offset reads.
+    fn collect_timeline_surface_motion_schedule(
+        &mut self,
+        cx: &Context<Self>,
+    ) -> TimelineSurfaceMotionSchedule {
+        if !self.timeline_smooth_motion_allowed() {
+            self.timeline_smooth_scroll.cancel();
+            self.timeline_streaming_pacer.reset();
+            return TimelineSurfaceMotionSchedule::default();
+        }
+        let now = cx.background_executor().now();
+        let entrances_active = self
+            .timeline_live_row_entrances
+            .prune_and_has_active(now, motion::speed_scale());
+        let smooth_scroll_active =
+            self.timeline_smooth_scroll.is_active() && self.timeline_smooth_scroll_allowed();
+        if smooth_scroll_active || entrances_active {
+            if self.timeline_smooth_scroll.try_mark_frame_scheduled() {
+                return TimelineSurfaceMotionSchedule {
+                    needs_animation_frame: true,
+                    pacer_delay: None,
+                };
+            }
+            return TimelineSurfaceMotionSchedule::default();
+        }
+        if let Some(delay) = self.timeline_streaming_pacer.next_tick_delay(now)
+            && self.timeline_streaming_pacer.try_mark_timer_armed()
+        {
+            return TimelineSurfaceMotionSchedule {
+                needs_animation_frame: false,
+                pacer_delay: Some(delay),
+            };
+        }
+        TimelineSurfaceMotionSchedule::default()
+    }
+
+    /// Advances one frame of smooth bottom-follow / jump-to-bottom scrolling
+    /// right before `gpui::list` lays out the frame.
+    ///
+    /// No-op (zero scroll-offset reads) whenever `timeline_smooth_scroll` is
+    /// idle, so settled `TimelineSurfaceView` frames keep `splice_cached` intact.
+    fn step_timeline_smooth_scroll(&mut self, cx: &Context<Self>) {
+        if !self.timeline_smooth_scroll.is_active() {
+            return;
+        }
+        if !self.timeline_follow.following_bottom {
+            self.timeline_smooth_scroll.cancel();
+            return;
+        }
+        if !self.timeline_smooth_scroll_allowed() {
+            self.timeline_smooth_scroll.cancel();
+            self.scroll_timeline_to_latest();
+            return;
+        }
+        if self.timeline_smooth_scroll.take_pending_layout_frame() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let remaining = self.timeline_distance_to_bottom();
+        let viewport_h = f32::from(self.timeline_scroll.viewport_bounds().size.height);
+        match self.timeline_smooth_scroll.step(
+            remaining,
+            viewport_h,
+            now,
+            motion::speed_scale(),
+        ) {
+            crate::timeline_motion::SmoothScrollStep::Advance(delta) => {
+                self.timeline_scroll.scroll_by(px(delta));
+            }
+            crate::timeline_motion::SmoothScrollStep::LandAtBottom => {
+                self.scroll_timeline_to_latest();
+            }
+            crate::timeline_motion::SmoothScrollStep::Idle => {}
+        }
+    }
+
+    /// Runs inside `window.on_next_frame` to clear the frame latch and decide
+    /// whether [`TimelineSurfaceView`] still needs another vsync redraw.
+    fn should_notify_timeline_motion_frame(
+        &mut self,
+        session_id: Option<&VibexSessionId>,
+        cx: &Context<Self>,
+    ) -> bool {
+        let now = cx.background_executor().now();
+        self.with_session_view_for_render(session_id, |this| {
+            this.timeline_smooth_scroll.clear_frame_scheduled();
+            this.timeline_smooth_scroll.is_active()
+                || this
+                    .timeline_live_row_entrances
+                    .prune_and_has_active(now, motion::speed_scale())
+                || this.timeline_streaming_pacer.has_backlog()
+        })
+    }
+
     fn request_timeline_scroll_to_latest(&mut self) {
         self.timeline_scroll_to_latest_pending = true;
+    }
+
+    /// Resumes bottom-follow from the floating "return to bottom" affordance
+    /// with a smooth damped glide (or an immediate snap under reduced motion).
+    fn request_timeline_smooth_jump_to_latest(&mut self) {
+        self.timeline_scroll_wheel_idle_task = None;
+        self.timeline_scroll_anchor_pending = false;
+        self.timeline_follow.set_following_bottom(true);
+        self.request_timeline_scroll_to_latest();
+        if self.timeline_smooth_scroll_allowed()
+            && self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0)
+        {
+            let was_following_tail = self.timeline_scroll.is_following_tail();
+            if was_following_tail {
+                self.timeline_scroll.pause_following_tail();
+            }
+            self.timeline_smooth_scroll
+                .arm_jump_to_bottom(was_following_tail);
+        }
     }
 
     /// Land the timeline on the turn the reader just sent.
@@ -55488,6 +55705,16 @@ impl VibexWorkbench {
         self.timeline_scroll_anchor_pending = false;
         self.timeline_follow.set_following_bottom(true);
         self.request_timeline_scroll_to_latest();
+        if self.timeline_smooth_scroll_allowed()
+            && self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0)
+        {
+            let was_following_tail = self.timeline_scroll.is_following_tail();
+            if was_following_tail {
+                self.timeline_scroll.pause_following_tail();
+            }
+            self.timeline_smooth_scroll
+                .arm_jump_to_bottom(was_following_tail);
+        }
     }
 
     /// Lands the transcript on the live edge when the reader asked to follow it.
@@ -55503,7 +55730,17 @@ impl VibexWorkbench {
             && self.timeline_scroll_wheel_idle_task.is_none()
             && !self.timeline_scrollbar_interaction_active
         {
-            self.scroll_timeline_to_latest();
+            if self.timeline_smooth_scroll.is_active()
+                && self.timeline_smooth_scroll_allowed()
+                && self.timeline_viewport.size.height > px(0.0)
+            {
+                if self.timeline_scroll.is_following_tail() {
+                    self.timeline_scroll.pause_following_tail();
+                }
+            } else {
+                self.timeline_smooth_scroll.cancel();
+                self.scroll_timeline_to_latest();
+            }
         }
     }
 
@@ -55579,6 +55816,7 @@ impl VibexWorkbench {
             return;
         };
         let holds_screen = opening && timeline_turn_finished(turn);
+        self.timeline_smooth_scroll.cancel();
         if holds_screen {
             // The idle task carries a decision made before this click.
             self.timeline_scroll_wheel_idle_task = None;
@@ -55856,6 +56094,7 @@ impl VibexWorkbench {
         self.timeline_scroll_wheel_idle_task = None;
         self.timeline_scroll_to_latest_pending = false;
         self.timeline_scroll_anchor_pending = false;
+        self.timeline_smooth_scroll.cancel();
         // A manual scroll outranks a reveal that never landed, so a match the
         // user scrolled away from is not yanked back into view later.
         self.pending_session_search_reveal_item_id = None;
@@ -55918,6 +56157,7 @@ impl VibexWorkbench {
         self.timeline_scrollbar_interaction_active = true;
         self.timeline_scroll_to_latest_pending = false;
         self.timeline_scroll_anchor_pending = false;
+        self.timeline_smooth_scroll.cancel();
         self.pending_session_search_reveal_item_id = None;
         self.pending_permission_reveal_item_id = None;
         self.timeline_follow.set_following_bottom(false);
@@ -55952,6 +56192,7 @@ impl VibexWorkbench {
         self.timeline_follow.set_following_bottom(false);
         self.timeline_scroll_to_latest_pending = false;
         self.timeline_scroll_anchor_pending = false;
+        self.timeline_smooth_scroll.cancel();
         self.timeline_scroll.scroll_to(gpui::ListOffset {
             item_ix: turn_index,
             offset_in_item: px(0.0),
@@ -55973,6 +56214,7 @@ impl VibexWorkbench {
         self.timeline_follow.set_following_bottom(false);
         self.timeline_scroll_to_latest_pending = false;
         self.timeline_scroll_anchor_pending = false;
+        self.timeline_smooth_scroll.cancel();
         self.pending_session_search_reveal_item_id = None;
         self.timeline_process_expansion
             .insert(target.turn_id.clone(), true);
@@ -56038,6 +56280,7 @@ impl VibexWorkbench {
         self.timeline_follow.set_following_bottom(false);
         self.timeline_scroll_to_latest_pending = false;
         self.timeline_scroll_anchor_pending = false;
+        self.timeline_smooth_scroll.cancel();
         self.timeline_scroll.scroll_to(gpui::ListOffset {
             item_ix: turn_index,
             offset_in_item,
@@ -62690,6 +62933,19 @@ impl VibexWorkbench {
         let query = search.map(|highlight| highlight.query.clone());
         let active = search.is_some_and(|highlight| highlight.active);
         let owner = self.markdown_surface_owner();
+        let smooth_motion_allowed =
+            self.timeline_smooth_motion_allowed() && owner == MarkdownSurfaceOwner::BorrowedView;
+        let motion_tier = if !smooth_motion_allowed {
+            crate::markdown::TimelineTextMotionTier::Snap
+        } else if streaming {
+            if crate::timeline_motion::source_ends_in_fenced_code_block(source.as_ref()) {
+                crate::markdown::TimelineTextMotionTier::Crisp
+            } else {
+                crate::markdown::TimelineTextMotionTier::Smooth
+            }
+        } else {
+            crate::markdown::TimelineTextMotionTier::Smooth
+        };
         let last_painted = self.next_markdown_surface_stamp();
         if let Some(entry) = markdown_surface_entry(self, &owner, id) {
             entry.last_painted = last_painted;
@@ -62702,7 +62958,7 @@ impl VibexWorkbench {
             }
             let unchanged =
                 entry.source.len() == source.len() && Arc::ptr_eq(&entry.source, source);
-            if !unchanged || entry.streaming != streaming {
+            if !unchanged || entry.streaming != streaming || entry.motion_tier != motion_tier {
                 let (prepared_source, prepared_edits) = if unchanged {
                     (entry.prepared_source.clone(), None)
                 } else {
@@ -62715,11 +62971,11 @@ impl VibexWorkbench {
                     source_changed && prepared_source.starts_with(entry.prepared_source.as_ref());
                 let before_committed = state.read(cx).rendered_text();
                 state.update(cx, |state, cx| {
-                    crate::markdown::update_timeline_text(
+                    crate::markdown::update_timeline_text_with_motion(
                         state,
                         &entry.prepared_source,
                         &prepared_source,
-                        streaming,
+                        motion_tier,
                         cx,
                     )
                 });
@@ -62742,6 +62998,7 @@ impl VibexWorkbench {
                     entry.prepared_edits = edits;
                 }
                 entry.streaming = streaming;
+                entry.motion_tier = motion_tier;
             }
             if query_changed || !unchanged {
                 // The parse may already have landed (small documents parse on
@@ -62756,7 +63013,7 @@ impl VibexWorkbench {
         let state = cx.new(|cx| {
             TextViewState::markdown(&prepared_source, cx)
                 .hit_testable(true)
-                .motion(crate::markdown::timeline_text_motion(streaming))
+                .motion(crate::markdown::timeline_text_motion_for_tier(motion_tier))
         });
         let (last_committed, parse_pending) = {
             let read = state.read(cx);
@@ -62792,6 +63049,7 @@ impl VibexWorkbench {
                 prepared_source,
                 prepared_edits,
                 streaming,
+                motion_tier,
                 query,
                 active,
                 searched: None,
@@ -97715,12 +97973,20 @@ impl VibexWorkbench {
         self.flush_deferred_timeline_turn_heights(cx);
         self.apply_pending_timeline_row_heights();
         self.apply_pending_timeline_scroll();
+        self.step_timeline_smooth_scroll(cx);
         let strings = self.strings();
         let content_max_width = session_content_max_width(self.ui_state.session.content_width);
         let content_insets = self.session_content_insets();
         let live_session_id = self.timeline.session_id.clone();
         let selected = self.selected_session().cloned();
         let turns = self.conversation_turns_cached();
+        if !turns.is_empty() {
+            self.timeline_live_row_entrances.absorb_bulk_unseen(
+                turns
+                    .iter()
+                    .flat_map(|turn| turn.process_rows.iter().map(|row| row.id.as_str())),
+            );
+        }
         let rendered_turns = self.conversation_turns_render_cache.clone();
         let rendered_row_sizes = self.timeline_row_sizes.clone();
         let render_entity = cx.weak_entity();
@@ -98075,6 +98341,9 @@ impl VibexWorkbench {
                             .gap_0(),
                         )
                         .child(render_timeline_top_fade_veil(cx.theme().background))
+                        .child(crate::timeline_motion::render_timeline_bottom_fade_veil(
+                            cx.theme().background,
+                        ))
                         .context_menu({
                             let menu_entity = cx.weak_entity();
                             move |menu, _, cx| {
@@ -98141,6 +98410,7 @@ impl VibexWorkbench {
             disclosure_was_settling && self.timeline_disclosure_settle_frames == 0;
         self.timeline_disclosure_animating = false;
         if self.timeline_disclosure_settle_frames > 0 {
+            self.timeline_smooth_scroll.cancel();
             // The spring asks for no frame once it stops, and the settling that
             // follows is only seen by the renders after that.
             window.request_animation_frame();
@@ -98202,9 +98472,11 @@ impl VibexWorkbench {
         let viewport = self.timeline_scroll.viewport_bounds();
         if self.timeline_follow.following_bottom
             && viewport.size.height != self.timeline_viewport.size.height
-            && self.timeline_scroll.is_following_tail()
         {
-            self.timeline_scroll.pause_following_tail();
+            self.timeline_smooth_scroll.cancel();
+            if self.timeline_scroll.is_following_tail() {
+                self.timeline_scroll.pause_following_tail();
+            }
         }
         self.timeline_viewport = viewport;
         self.apply_pending_timeline_reveal();
@@ -98374,9 +98646,7 @@ impl VibexWorkbench {
                                 this.with_session_view_for_render(
                                     follow_session_id.as_ref(),
                                     |this| {
-                                        this.timeline_scroll_wheel_idle_task = None;
-                                        this.timeline_follow.set_following_bottom(true);
-                                        this.request_timeline_scroll_to_latest();
+                                        this.request_timeline_smooth_jump_to_latest();
                                     },
                                 );
                                 cx.notify();
@@ -106357,7 +106627,12 @@ impl VibexWorkbench {
     }
 
     /// The Markdown source a row's surface draws, and the bytes the fold hides.
-    fn timeline_row_body_source(&mut self, row: &TimelineRow, revealed: bool) -> (Arc<str>, usize) {
+    fn timeline_row_body_source(
+        &mut self,
+        row: &TimelineRow,
+        revealed: bool,
+        now: Instant,
+    ) -> (Arc<str>, usize) {
         let cut = if self.row_body_folds(row) && !revealed {
             self.timeline_body_fold_cut(&row.id, row.last_sequence, row.body.as_str(), revealed)
         } else {
@@ -106366,6 +106641,18 @@ impl VibexWorkbench {
         let head = row.body.get(..cut).unwrap_or(row.body.as_str());
         let allow_throttle = self.timeline_markdown_allow_throttle(row);
         let arriving = self.row_is_arriving(row);
+        if allow_throttle && !self.rendering_child_agent_timeline() {
+            let smooth_enabled = self.timeline_smooth_motion_allowed();
+            if let Some(paced) = self.timeline_streaming_pacer.resolve_source(
+                row.id.as_str(),
+                head,
+                arriving,
+                smooth_enabled,
+                now,
+            ) {
+                return (paced, row.body.len() - head.len());
+            }
+        }
         let (source, _) = timeline_markdown_source_snapshot(
             &mut self.timeline_markdown_sources,
             row.id.as_str(),
@@ -106441,6 +106728,7 @@ impl VibexWorkbench {
         if self.timeline_follow.following_bottom {
             self.timeline_follow.set_following_bottom(false);
         }
+        self.timeline_smooth_scroll.cancel();
         self.capture_timeline_scroll_anchor();
         let revealed = self.timeline_row_body_revealed(&row_id);
         self.timeline_body_reveal.insert(row_id, !revealed);
@@ -107440,20 +107728,34 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows = &turn.process_rows[unit.rows.clone()];
+        let live_turn = self.activity_turn_is_live(turn);
         let element = match &unit.kind {
-            TimelineProcessUnitKind::CommandPair => self.render_command_execution_card(
-                &rows[0],
-                rows.get(1),
-                self.activity_turn_is_live(turn),
-                window,
-                cx,
-            ),
+            TimelineProcessUnitKind::CommandPair => {
+                self.render_command_execution_card(&rows[0], rows.get(1), live_turn, window, cx)
+            }
             TimelineProcessUnitKind::Group(group) => {
                 self.render_process_activity_group(turn, group, rows, window, cx)
             }
             TimelineProcessUnitKind::Row => {
                 self.render_timeline_row(&rows[0], turn, None, None, window, cx)
             }
+        };
+        let element = if !self.rendering_child_agent_timeline()
+            && let Some(first_row) = rows.first()
+        {
+            let smooth_enabled = self.timeline_smooth_motion_allowed()
+                && !self.timeline_disclosure_animating
+                && self.timeline_disclosure_settle_frames == 0;
+            let entrance = self.timeline_live_row_entrances.observe(
+                first_row.id.as_str(),
+                live_turn,
+                smooth_enabled,
+                cx.background_executor().now(),
+                motion::speed_scale(),
+            );
+            crate::timeline_motion::apply_live_row_entrance(element, entrance)
+        } else {
+            element
         };
         self.highlight_session_search_rows(rows, element, cx)
     }
@@ -108370,7 +108672,7 @@ impl VibexWorkbench {
         // report. The cut belongs to the row's revision, not to the frame.
         let body_revealed = self.timeline_row_body_revealed(&row.id);
         let (markdown_source, hidden_body_bytes) =
-            self.timeline_row_body_source(row, body_revealed);
+            self.timeline_row_body_source(row, body_revealed, cx.background_executor().now());
         // A body past the viewport allowance is read through a chunk table of
         // its own: what it costs stops following its length, so the fold
         // allowance above only decides how much of a message the reader sees.
@@ -145170,6 +145472,7 @@ mod tests {
                     prepared_source: Arc::from("alpha beta"),
                     prepared_edits: Vec::new(),
                     streaming: false,
+                    motion_tier: crate::markdown::TimelineTextMotionTier::Snap,
                     // The close already dropped both the query and the search
                     // bookkeeping; the surface itself still paints the hits.
                     query: None,

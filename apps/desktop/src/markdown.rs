@@ -18,16 +18,37 @@ use gpui_component::ActiveTheme as _;
 
 pub use gpui_base::text::{RangeHighlight, RenderedText, TextView, TextViewState};
 
+/// Motion tier for a timeline Markdown surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TimelineTextMotionTier {
+    /// No stream-fade clock: used for reduced motion, inactive-window pause,
+    /// child-agent previews, or when the frame gate degrades under load.
+    #[default]
+    Snap,
+    /// Short, crisp fade without per-word stagger for streaming fenced code
+    /// blocks so rapid code output remains immediately scannable.
+    Crisp,
+    /// Ink-flow fade with word / CJK-character stagger for active visible prose.
+    Smooth,
+}
+
+/// Duration for streaming prose tokens to fade to full foreground opacity.
+pub(crate) const STREAM_FADE_PROSE: std::time::Duration = std::time::Duration::from_millis(140);
+/// Per-word (and per-CJK-character) stagger separating freshly appended tokens.
+pub(crate) const STREAM_FADE_STAGGER: std::time::Duration = std::time::Duration::from_millis(14);
+/// Crisper non-staggered fade duration for streaming fenced code blocks.
+pub(crate) const STREAM_FADE_CODE: std::time::Duration = std::time::Duration::from_millis(85);
+
 /// Preserve the measured prefix and selection while an answer grows. A full
 /// replacement is reserved for corrections, edits, or a different document.
-pub(crate) fn update_timeline_text(
+pub(crate) fn update_timeline_text_with_motion(
     state: &mut TextViewState,
     previous: &str,
     source: &str,
-    streaming: bool,
+    motion_tier: TimelineTextMotionTier,
     cx: &mut gpui::Context<TextViewState>,
 ) {
-    state.set_motion(timeline_text_motion(streaming));
+    state.set_motion(timeline_text_motion_for_tier(motion_tier));
     if let Some(delta) = source.strip_prefix(previous) {
         state.push_str(delta, cx);
     } else {
@@ -35,17 +56,52 @@ pub(crate) fn update_timeline_text(
     }
 }
 
-pub(crate) fn timeline_text_motion(streaming: bool) -> gpui_base::text::TextViewMotion {
-    // A fade that outlives the gap between two streamed updates keeps its own
-    // 33ms tick alive for the whole answer. The body already arrives in 50ms
-    // chunks, so the fade adds a second, independent frame clock without adding
-    // readable motion. Settled text still fades.
-    let fade = if streaming {
-        std::time::Duration::ZERO
+/// Legacy convenience wrapper kept for tests and callers that do not compute an
+/// adaptive motion tier.
+#[cfg(test)]
+pub(crate) fn update_timeline_text(
+    state: &mut TextViewState,
+    previous: &str,
+    source: &str,
+    streaming: bool,
+    cx: &mut gpui::Context<TextViewState>,
+) {
+    let tier = if streaming {
+        TimelineTextMotionTier::Smooth
     } else {
-        crate::motion::FADE_QUICK.total()
+        TimelineTextMotionTier::Crisp
     };
-    gpui_base::text::TextViewMotion::default().with_stream_fade(fade)
+    update_timeline_text_with_motion(state, previous, source, tier, cx);
+}
+
+pub(crate) fn timeline_text_motion_for_tier(
+    tier: TimelineTextMotionTier,
+) -> gpui_base::text::TextViewMotion {
+    match tier {
+        TimelineTextMotionTier::Snap => gpui_base::text::TextViewMotion::default(),
+        TimelineTextMotionTier::Crisp => gpui_base::text::TextViewMotion::default()
+            .with_stream_fade(STREAM_FADE_CODE)
+            .with_stream_fade_easing(gpui_base::motion::Easing::EaseOut),
+        TimelineTextMotionTier::Smooth => gpui_base::text::TextViewMotion::default()
+            .with_stream_fade(STREAM_FADE_PROSE)
+            .with_stream_fade_stagger(STREAM_FADE_STAGGER)
+            .with_stream_fade_easing(gpui_base::motion::Easing::CubicBezier {
+                x1: crate::motion::EASE_OUT_EXPO.x1,
+                y1: crate::motion::EASE_OUT_EXPO.y1,
+                x2: crate::motion::EASE_OUT_EXPO.x2,
+                y2: crate::motion::EASE_OUT_EXPO.y2,
+            }),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn timeline_text_motion(streaming: bool) -> gpui_base::text::TextViewMotion {
+    if streaming {
+        timeline_text_motion_for_tier(TimelineTextMotionTier::Smooth)
+    } else {
+        gpui_base::text::TextViewMotion::default()
+            .with_stream_fade(crate::motion::FADE_QUICK.total())
+    }
 }
 pub use vibex_ui::markdown::{
     MarkdownLinkKind, MarkdownResource, MarkdownSourceEdit, PreparedMarkdown, base_path_for_file,
@@ -223,15 +279,24 @@ mod tests {
         assert_eq!(style.table_row_hover(), Some(theme.table_hover));
     }
 
-    /// A live answer already repaints on its own 30fps stream clock. A 150ms
-    /// fade between those updates would keep a second 33ms clock alive for the
-    /// whole turn, so streaming text must not schedule one.
+    /// Streaming prose uses a short staggered ink-flow fade; code blocks use a
+    /// crisper non-staggered fade; reduced-motion / degraded tiers snap with no
+    /// fade clock at all.
     #[test]
-    fn streaming_text_does_not_schedule_a_fade_clock() {
-        assert_eq!(
-            timeline_text_motion(true).stream_fade(),
-            std::time::Duration::ZERO
-        );
+    fn timeline_text_motion_tiers_match_prose_code_and_snap_budgets() {
+        let smooth = timeline_text_motion_for_tier(TimelineTextMotionTier::Smooth);
+        assert_eq!(smooth.stream_fade(), STREAM_FADE_PROSE);
+        assert_eq!(smooth.stream_fade_stagger(), STREAM_FADE_STAGGER);
+
+        let crisp = timeline_text_motion_for_tier(TimelineTextMotionTier::Crisp);
+        assert_eq!(crisp.stream_fade(), STREAM_FADE_CODE);
+        assert_eq!(crisp.stream_fade_stagger(), std::time::Duration::ZERO);
+
+        let snap = timeline_text_motion_for_tier(TimelineTextMotionTier::Snap);
+        assert_eq!(snap.stream_fade(), std::time::Duration::ZERO);
+        assert_eq!(snap.stream_fade_stagger(), std::time::Duration::ZERO);
+
+        assert_eq!(timeline_text_motion(true).stream_fade(), STREAM_FADE_PROSE);
         assert_eq!(
             timeline_text_motion(false).stream_fade(),
             crate::motion::FADE_QUICK.total()

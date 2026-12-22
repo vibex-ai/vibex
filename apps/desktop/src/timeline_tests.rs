@@ -8406,3 +8406,218 @@ fn p6_passive_ui_surface_turn_retention_and_collapsed_reasoning_noop(cx: &mut Te
         );
     });
 }
+
+#[gpui::test]
+fn smooth_bottom_follow_glides_on_streaming_growth_and_yields_immediately_to_wheel(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let mut items = Vec::new();
+    for turn in 0..10_usize {
+        let base = 1000 + turn as i64 * 4;
+        items.push(live_timeline_item(
+            base,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: format!("question {turn}"),
+                ..Default::default()
+            }),
+        ));
+        items.push(live_timeline_item(
+            base + 1,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: format!("answer {turn}: {}", "detail ".repeat(30)),
+                is_final: true,
+            }),
+        ));
+    }
+    items.push(live_timeline_item(
+        5000,
+        TimelinePayload::UserMessage(UserMessagePayload {
+            text: "stream smoothly".into(),
+            ..Default::default()
+        }),
+    ));
+    let (workbench, _, cx) = tool_rows_at_the_live_edge(cx, items, None);
+    for _ in 0..6 {
+        draw_disclosure_frame(cx);
+    }
+
+    // Stream a multi-line burst to grow the trailing turn at the live edge.
+    let mut seq = workbench.read_with(cx, |w, _| w.timeline.authoritative_end_sequence.unwrap());
+    for chunk in 0..6_u32 {
+        seq += 1;
+        apply_live_timeline_item(
+            &workbench,
+            cx,
+            live_timeline_item(
+                seq,
+                TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+                    text_delta: format!(
+                        "Paragraph line {chunk} with enough text to wrap cleanly across the viewport width.\n\n"
+                    ),
+                    chunk_index: chunk,
+                    phase: None,
+                }),
+            ),
+        );
+    }
+
+    // Step frames until both the adaptive pacer and damped bottom chase settle.
+    let mut saw_progress = false;
+    let mut prev_offset = workbench.read_with(cx, |w, _| w.timeline_scroll_offset());
+    for _ in 0..48 {
+        draw_disclosure_frame(cx);
+        let offset = workbench.read_with(cx, |w, _| w.timeline_scroll_offset());
+        if offset < prev_offset {
+            saw_progress = true;
+        }
+        prev_offset = offset;
+    }
+    assert!(
+        saw_progress,
+        "streaming burst at the live edge should advance the transcript downward"
+    );
+    let (following, dist, smooth_active) = workbench.read_with(cx, |w, _| {
+        (
+            w.timeline_follow.following_bottom,
+            w.timeline_distance_to_bottom(),
+            w.timeline_smooth_scroll.is_active(),
+        )
+    });
+    assert!(following, "live edge follow must remain engaged");
+    assert!(
+        dist <= 2.0,
+        "damped chase should land at the bottom, remaining={dist}"
+    );
+    assert!(
+        !smooth_active,
+        "settled chase must stop scheduling animation frames"
+    );
+
+    // Arm another chase, then scroll upward: smooth chase must cancel at once
+    // and never pull the reader back toward the bottom.
+    workbench.update(cx, |w, _| {
+        w.timeline_smooth_scroll.arm_live_chase();
+    });
+    let scroll_up = ScrollEvent {
+        position: point(px(120.0), px(120.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(180.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    };
+    workbench.update(cx, |w, cx| {
+        w.timeline_scroll.scroll_by(px(-180.0));
+        w.handle_timeline_scroll_wheel(&scroll_up, px(20.0), cx);
+    });
+    assert!(
+        workbench.read_with(cx, |w, _| !w.timeline_smooth_scroll.is_active()
+            && !w.timeline_follow.following_bottom),
+        "upward wheel scroll must cancel smooth bottom chase immediately"
+    );
+    let parked_offset = workbench.read_with(cx, |w, _| w.timeline_scroll_offset());
+    for _ in 0..8 {
+        draw_disclosure_frame(cx);
+    }
+    let after_offset = workbench.read_with(cx, |w, _| w.timeline_scroll_offset());
+    assert!(
+        (f32::from(after_offset - parked_offset)).abs() <= 2.0,
+        "cancelling smooth chase must leave the user parked ({parked_offset:?} vs {after_offset:?})"
+    );
+}
+
+#[gpui::test]
+fn smooth_jump_to_bottom_glides_when_enabled_and_snaps_under_reduced_motion(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let mut items = Vec::new();
+    for turn in 0..14_usize {
+        let base = 2000 + turn as i64 * 4;
+        items.push(live_timeline_item(
+            base,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: format!("turn {turn}"),
+                ..Default::default()
+            }),
+        ));
+        items.push(live_timeline_item(
+            base + 1,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: format!("body {turn}: {}", "sentence ".repeat(35)),
+                is_final: true,
+            }),
+        ));
+    }
+    let (workbench, _, cx) = tool_rows_at_the_live_edge(cx, items, None);
+    for _ in 0..6 {
+        draw_disclosure_frame(cx);
+    }
+
+    // Park far above the bottom.
+    workbench.update(cx, |w, cx| {
+        w.timeline_follow.set_following_bottom(false);
+        w.timeline_scroll.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+        cx.notify();
+    });
+    draw_disclosure_frame(cx);
+    let dist_before = workbench.read_with(cx, |w, _| w.timeline_distance_to_bottom());
+    assert!(dist_before > 300.0, "fixture should start scrolled up");
+
+    // 1. With motion enabled, request_timeline_smooth_jump_to_latest arms a
+    // smooth jump that glides cleanly to the bottom and stops.
+    workbench.update(cx, |w, cx| {
+        w.request_timeline_smooth_jump_to_latest();
+        cx.notify();
+    });
+    assert!(
+        workbench.read_with(cx, |w, _| w.timeline_smooth_scroll.is_jump()),
+        "return-to-bottom should arm smooth jump when motion is enabled"
+    );
+    for _ in 0..45 {
+        draw_disclosure_frame(cx);
+    }
+    let (dist_after, active_after) = workbench.read_with(cx, |w, _| {
+        (
+            w.timeline_distance_to_bottom(),
+            w.timeline_smooth_scroll.is_active(),
+        )
+    });
+    assert!(
+        dist_after <= 2.0,
+        "smooth jump should settle at bottom, remaining={dist_after}"
+    );
+    assert!(
+        !active_after,
+        "smooth jump must go idle once landed at the bottom"
+    );
+
+    // 2. Under reduced motion, jumping back snaps immediately without arming.
+    workbench.update(cx, |w, cx| {
+        w.ui_state.appearance.reduced_motion = true;
+        w.timeline_follow.set_following_bottom(false);
+        w.timeline_scroll.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+        cx.notify();
+    });
+    draw_disclosure_frame(cx);
+    workbench.update(cx, |w, cx| {
+        w.request_timeline_smooth_jump_to_latest();
+        cx.notify();
+    });
+    assert!(
+        workbench.read_with(cx, |w, _| !w.timeline_smooth_scroll.is_active()),
+        "reduced motion must snap directly without arming smooth jump"
+    );
+    draw_disclosure_frame(cx);
+    let reduced_dist = workbench.read_with(cx, |w, _| w.timeline_distance_to_bottom());
+    assert!(
+        reduced_dist <= 2.0,
+        "reduced motion jump must land in one frame, remaining={reduced_dist}"
+    );
+}

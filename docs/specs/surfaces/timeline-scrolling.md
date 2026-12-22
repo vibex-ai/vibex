@@ -113,12 +113,59 @@ unnecessarily:
   crossing into or out of the live edge, and `TLSCROLL` traces may report
   `unexplained` for wheel events the list ignores at the document boundary.
 
-### Streaming row growth
+### Streaming row growth & smooth streaming motion (`timeline_motion.rs`)
 
 - A streaming last row holds its height until its turn finishes (when scrolled
   up; see §6 for the live-edge disclosure interaction) so a shorter Markdown
   reparse does not pull content below it upward mid-read. All other rows accept
   measurements immediately.
+- **Damped bottom-follow & smooth jump (`TimelineSmoothScroll`)**:
+  - When the trailing turn grows while `following_bottom == true` (and
+    `!reduced_motion`, `!pauses_while_inactive`, `live_label_frame_gate.animating()`,
+    no disclosure is animating/settling, and content overflows),
+    `apply_pending_timeline_row_heights` pauses `FollowMode::Tail` before
+    applying the new height and arms `TimelineSmoothScroll::LiveChase`
+    (`τ = 65 ms`, with a lag clamp at `1.1×` viewport height).
+  - Explicit return-to-bottom clicks (`request_timeline_smooth_jump_to_latest`)
+    and sent-message focus (`focus_timeline_on_sent_message`) arm
+    `JumpToBottom` (`τ = 58 ms`, pre-positioning within `1.1×` viewport when
+    jumping from beyond `1.4×` viewport). Cold session opens and cached session
+    restores still snap directly to the end.
+  - Frames advance via `window.on_next_frame` (scheduled by
+    `TimelineSurfaceView::render`, outside the list's paint pass) calling
+    `ListState::scroll_by` and notifying only `TimelineSurfaceView`. This keeps
+    `owner_animating == false` so `gpui-fast`'s list scroll layer stays
+    composited and settled `.cached()` `TimelineTurnView`s are not rebuilt.
+    Once `timeline_distance_to_bottom() <= 0.75 px`, the chase lands cleanly
+    into `FollowMode::Tail` and stops scheduling frames (0 idle frames).
+  - Any user scroll (`handle_timeline_scroll_wheel`, scrollbar drag), explicit
+    turn/reveal jump, body-fold toggle, viewport height change, or disclosure
+    animation cancels `TimelineSmoothScroll` immediately with zero resistance.
+- **Bottom fade veil (`render_timeline_bottom_fade_veil`)**:
+  - A static 24 px (`3 × 8 px`) non-interactive gradient veil sits at the
+    bottom edge of project-session timelines, inside the `py_4 + pb_5` (36 px)
+    bottom breathing room. It performs zero scroll-offset reads (preserving
+    `splice_cached`) and dissolves lines gliding upward above the composer.
+- **Adaptive streaming reveal pacer & `TextViewMotion` (`StreamingRevealPacer`)**:
+  - For the active streaming prose row on the main timeline,
+    `StreamingRevealPacer` drains uneven SSE/ACP chunk bursts on a 30 Hz
+    (`33 ms`) cadence aligned with `RUNTIME_UI_STREAMING_COALESCE_DELAY` and
+    `gpui-base`'s `STREAM_FADE_TICK`, using backlog-proportional catch-up with
+    UTF-8, ASCII-word, and same-line inline-Markdown delimiter lookahead.
+    Existing rows longer than 96 bytes seed immediately (no replay on session
+    switch), and completion / reduced motion / frame-gate degradation bypass the
+    pacer immediately.
+  - `markdown::timeline_text_motion_for_tier` enables `gpui-base`'s built-in
+    `TextViewMotion` (`140 ms` + `14 ms` word/CJK stagger over `EASE_OUT_EXPO`
+    for prose; `85 ms` non-staggered `EaseOut` inside open fenced code blocks;
+    `Duration::ZERO` under reduced motion, inactive pause, child-agent rail, or
+    frame-gate degradation).
+- **One-shot live process row entrances (`LiveRowEntranceTracker`)**:
+  - Newly arriving process units in a live turn play a single `150 ms`
+    `EASE_OUT_EXPO` opacity + `4 px` relative `top` rise (zero sibling layout
+    shift), keyed on the first underlying `TimelineRow::id` so merging into an
+    activity group never replays. Session loads, switches, authoritative
+    replaces, and bulk arrivals (> 4 unseen rows in one frame) seed silently.
 
 ### Reopen under load
 

@@ -64,6 +64,7 @@ pub mod terminal_surface;
 pub mod terminal_transport;
 pub mod testing;
 pub mod theme;
+pub(crate) mod timeline_motion;
 pub mod topbar_nsh;
 pub mod translation;
 pub mod typography;
