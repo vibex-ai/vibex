@@ -4431,15 +4431,17 @@ impl AgentManager {
         };
         let provider = self.runtime(&route_key).ok()?;
         let available = provider.discover_commands(discover_request).await.ok()?;
-        provider_catalog_advertises(&available.entries, command_name)
-            .then(|| command_name.to_string())
+        advertised_provider_command(&available.entries, command_name).map(str::to_string)
     }
 
     /// Runs a typed slash command as a provider command turn.
     ///
     /// This is the menu's path ([`Self::execute_provider_command`]) reached from
     /// the message queue, so the message keeps its place in the queue and its
-    /// submission id while the provider receives exactly what was typed.
+    /// submission id while the provider receives exactly what was typed. The
+    /// one exception is the command name, which goes out spelled as the
+    /// catalog spells it (`/COMPACT` runs `/compact`); the transcript keeps
+    /// what was typed.
     async fn dispatch_typed_provider_command(
         &self,
         submission_id: Option<MessageSubmissionId>,
@@ -4451,8 +4453,8 @@ impl AgentManager {
             command_id: None,
             trigger: AgentCommandTrigger::Slash,
             source_kind: AgentCommandSourceKind::Provider,
-            command_text: request.text.clone(),
-            command_name: Some(command_name),
+            command_text: with_canonical_command_name(&request.text, &command_name),
+            command_name: Some(command_name.clone()),
             arguments: None,
             prompt_id: None,
             attachments: request.attachments.clone(),
@@ -4483,8 +4485,9 @@ impl AgentManager {
             // next ordinary message, as it does for a command from the menu.
             ContextBridgeTurnBehavior::PreservePending,
             submission_id,
-            move |provider, handle, turn_request| {
+            move |provider, handle, mut turn_request| {
                 let command_request = command_request.clone();
+                turn_request.text = with_canonical_command_name(&turn_request.text, &command_name);
                 async move {
                     provider
                         .execute_command(handle, command_request, turn_request)
@@ -5300,12 +5303,14 @@ impl AgentManager {
                 "the session has no live command catalog of its own",
             ));
         }
-        if !provider_catalog_advertises(&available.entries, command_name) {
+        let Some(command_name) =
+            advertised_provider_command(&available.entries, command_name).map(str::to_string)
+        else {
             return Err(VibexError::capability(
                 "acp_slash_command_not_available",
                 "the current ACP session did not advertise this slash command",
             ));
-        }
+        };
 
         let send_request = AgentTurnRequest {
             mentions: Vec::new(),
@@ -5323,7 +5328,13 @@ impl AgentManager {
             // the reaction guideline must not open it.
             provider_command: true,
         };
-        let command_request = request.clone();
+        // The provider gets the name as the catalog spells it; the transcript
+        // keeps what was typed.
+        let command_request = AgentCommandExecuteRequest {
+            command_text: with_canonical_command_name(&request.command_text, &command_name),
+            command_name: Some(command_name.clone()),
+            ..request.clone()
+        };
         let on_dispatched = on_turn_dispatched.map(|tx| {
             Box::new(move |items| {
                 let _ = tx.send(AgentCommandExecuteResult {
@@ -5342,8 +5353,10 @@ impl AgentManager {
                 None,
                 start_interrupt_epoch,
                 on_dispatched,
-                move |provider, handle, turn_request| {
+                move |provider, handle, mut turn_request| {
                     let command_request = command_request.clone();
+                    turn_request.text =
+                        with_canonical_command_name(&turn_request.text, &command_name);
                     async move {
                         provider
                             .execute_command(handle, command_request, turn_request)
@@ -10492,16 +10505,45 @@ enum ProviderCommandCatalog {
     Live,
 }
 
-/// Whether a discovered catalog advertises `name` as a provider slash command.
-fn provider_catalog_advertises(entries: &[AgentCommandEntry], name: &str) -> bool {
-    entries.iter().any(|entry| {
-        entry.source_kind == AgentCommandSourceKind::Provider
-            && entry.trigger == AgentCommandTrigger::Slash
-            && entry
-                .command_name
-                .as_deref()
-                .is_some_and(|available| available.eq_ignore_ascii_case(name))
-    })
+/// The catalog's own spelling of `name`, when the catalog advertises it as a
+/// provider slash command.
+///
+/// A name matches whatever its ASCII case, because people type `/Compact` and
+/// mean `/compact`. The caller sends the returned spelling, never the typed
+/// one: an adapter that compares names exactly would read `/COMPACT` as
+/// plain chat. An exact match wins over a case-insensitive one.
+fn advertised_provider_command<'a>(
+    entries: &'a [AgentCommandEntry],
+    name: &str,
+) -> Option<&'a str> {
+    let advertised = || {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.source_kind == AgentCommandSourceKind::Provider
+                    && entry.trigger == AgentCommandTrigger::Slash
+            })
+            .filter_map(|entry| entry.command_name.as_deref())
+    };
+    advertised()
+        .find(|available| *available == name)
+        .or_else(|| advertised().find(|available| available.eq_ignore_ascii_case(name)))
+}
+
+/// `text` with its leading `/name` spelled `canonical`; the rest, arguments
+/// and leading whitespace included, stays exactly as it was. Text that does
+/// not open with that name (ignoring ASCII case) is returned unchanged.
+fn with_canonical_command_name(text: &str, canonical: &str) -> String {
+    let leading = text.len() - text.trim_start().len();
+    let (indent, rest) = text.split_at(leading);
+    let Some(command) = rest.strip_prefix('/') else {
+        return text.to_string();
+    };
+    let name_end = command.find(char::is_whitespace).unwrap_or(command.len());
+    if !command[..name_end].eq_ignore_ascii_case(canonical) {
+        return text.to_string();
+    }
+    format!("{indent}/{canonical}{}", &command[name_end..])
 }
 
 fn slash_command_name(text: &str) -> Option<&str> {
@@ -12291,15 +12333,23 @@ mod tests {
                 if message.text == "/review focus on correctness"
         )));
 
-        // Matching follows the catalog, not the case the person typed.
-        manager
-            .dispatch_message_direct(None, typed_message(&session, &selection, "/REVIEW"))
+        // A name matches whatever its case, and goes out as the catalog
+        // spells it; the transcript keeps what was typed.
+        let items = manager
+            .dispatch_message_direct(
+                None,
+                typed_message(&session, &selection, "/REVIEW  the API notes"),
+            )
             .await
             .unwrap();
         assert_eq!(
             provider.executed_turns.lock().unwrap().last().unwrap(),
-            "/REVIEW"
+            "/review  the API notes"
         );
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::UserMessage(message) if message.text == "/REVIEW  the API notes"
+        )));
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
@@ -12524,6 +12574,64 @@ mod tests {
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn a_command_name_goes_out_as_the_catalog_spells_it() {
+        assert_eq!(
+            with_canonical_command_name("/COMPACT keep The Notes", "compact"),
+            "/compact keep The Notes"
+        );
+        assert_eq!(
+            with_canonical_command_name(" /Review\n123", "review"),
+            " /review\n123"
+        );
+        assert_eq!(with_canonical_command_name("/review", "review"), "/review");
+        // Anything that does not open with that name is left alone.
+        assert_eq!(
+            with_canonical_command_name("/reviewer x", "review"),
+            "/reviewer x"
+        );
+        assert_eq!(
+            with_canonical_command_name("please /REVIEW", "review"),
+            "please /REVIEW"
+        );
+
+        let entry = |name: &str| AgentCommandEntry {
+            id: format!("provider:test:{name}"),
+            trigger: AgentCommandTrigger::Slash,
+            source_kind: AgentCommandSourceKind::Provider,
+            label: format!("/{name}"),
+            description: None,
+            insertion_text: format!("/{name} "),
+            command_name: Some(name.to_string()),
+            provider_kind: Some(ProviderKind::Acp),
+            prompt_id: None,
+            skill_id: None,
+            reference_path: None,
+            selection_behavior: AgentCommandSelectionBehavior::Insert,
+            execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
+            destructive: false,
+            metadata: Vec::new(),
+        };
+        let entries = vec![entry("Deploy"), entry("deploy"), entry("compact")];
+        assert_eq!(
+            advertised_provider_command(&entries, "COMPACT"),
+            Some("compact")
+        );
+        assert_eq!(
+            advertised_provider_command(&entries, "deploy"),
+            Some("deploy")
+        );
+        assert_eq!(
+            advertised_provider_command(&entries, "Deploy"),
+            Some("Deploy")
+        );
+        assert_eq!(
+            advertised_provider_command(&entries, "DEPLOY"),
+            Some("Deploy")
+        );
+        assert_eq!(advertised_provider_command(&entries, "review"), None);
     }
 
     #[test]
