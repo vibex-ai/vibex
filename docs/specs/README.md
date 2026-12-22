@@ -91,6 +91,7 @@ Client presentation, state reconciliation, and surface-specific contracts:
 - [GPUI Retention](surfaces/gpui-retention.md) — memory bounds, subscription cleanup, entity retention rules
 - [Pixel Arena](surfaces/pixel-arena.md) — Pixel Arena surface state and rendering rules
 - [Vibex Bot SayGo Surface](surfaces/bot-live-copilot.md) — proposal: Floating Bot Companion Pill (3D avatar gaze), Click-Through Overlay, Target-Anchored Confirm Pill, main Bot workbench & Mobile/TUI projections
+- [Vibex Bot Live Stage Surface](surfaces/bot-live-stage.md) — proposal: Conversation-first unified right companion stage (`Bot Live Stage`) on Desktop (Embedded Browser, Computer Use, Phone Control, Agent Canvas) and Agent Canvas-only support on Mobile (no TUI stage)
 - [Usage View](surfaces/usage-view.md) — live token snapshots and aggregated usage presentation
 
 ### Terminal & Mobile Clients
