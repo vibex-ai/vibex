@@ -1220,7 +1220,7 @@ impl VibexUseService {
             delivery,
             VibexUseSendDelivery::SteerOrInterrupt | VibexUseSendDelivery::InterruptAndSend
         );
-        let remote_idle_suppression = prioritized
+        let mut remote_idle_suppression = prioritized
             .then(|| {
                 self.peer_pool.get().map(|pool| {
                     pool.begin_remote_idle_suppression(instance_id.clone(), session_id.clone())
@@ -1361,8 +1361,6 @@ impl VibexUseService {
                 return Err(error);
             }
         };
-        drop(remote_idle_suppression);
-
         if let Some(d) = delegation
             && let Ok(conn) = self.open()
         {
@@ -1379,6 +1377,10 @@ impl VibexUseService {
                 pool.notify_progress();
             }
         }
+        if let Some(guard) = remote_idle_suppression.as_mut() {
+            guard.arm_post_send_verification();
+        }
+        drop(remote_idle_suppression);
         let conn = self.open()?;
         VibexUseOperationRepository::set_checkpoint_once(
             &conn,

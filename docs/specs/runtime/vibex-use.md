@@ -108,7 +108,8 @@ evidence; old taskless causal task identity may remain unknown. Existing tasks r
     when supported and active, otherwise atomically interrupt the active turn and enqueue the message ahead of normal
     queue order while suppressing any spurious `worker_wake` caused by the deliberate self-initiated interrupt.
   - `interrupt_and_send` skips native steering and directly performs the atomic interrupt + prioritized send with
-    spurious `worker_wake` suppression.
+    spurious `worker_wake` suppression. Note that on remote peers, Layer 2 invokes `RemoteAgentRequest::Interrupt`,
+    which cancels pending queued submissions on the remote session (unlike local queue-preserving prioritized dispatch).
   - Durable operation checkpoints preserve delivery and interrupt decisions so retries with the same `idempotencyKey`
     never double-steer or double-interrupt across local or remote forwarding paths.
 - `vibex_get_session` exposes `supportsNativeSteering` (boolean) on both local and remote sessions reflecting whether

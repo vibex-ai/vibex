@@ -7372,15 +7372,28 @@ async fn dispatch_agent_request(
             sanitized.prompt_context = None;
             sanitized.provenance = vibex_core::MessageProvenance::HumanInput;
             let session_id = sanitized.session_id.clone();
-            let actor_label = if auth.device_role == RemoteDeviceRole::PeerInstance {
-                format!("peer:device:{}", auth.device_id)
+            let is_bot_session = if let Some(bot_service) = state.bot_service.as_ref() {
+                bot_service.is_bot_session(&session_id)?
             } else {
-                format!("human:device:{}", auth.device_id)
+                let conn = open_migrated_database(manager.database_path())?;
+                vibex_db::BotSessionRepository::is_bot_session(&conn, &session_id)?
             };
-            let result = if let Some(bot_service) = state.bot_service.as_ref()
-                && bot_service.is_bot_session(&session_id)?
-            {
-                bot_service.steer_bot_message(sanitized, actor_label).await
+            let result = if is_bot_session {
+                if auth.device_role == RemoteDeviceRole::PeerInstance {
+                    Err(VibexError::new(
+                        ErrorCategory::Permission,
+                        "remote_permission_denied",
+                        "peer instances may not steer Bot sessions directly",
+                    ))
+                } else if let Some(bot_service) = state.bot_service.as_ref() {
+                    let actor_label = format!("human:device:{}", auth.device_id);
+                    bot_service.steer_bot_message(sanitized, actor_label).await
+                } else {
+                    Err(VibexError::capability(
+                        "bot_service_unavailable",
+                        "Bot capabilities are unavailable on this runtime",
+                    ))
+                }
             } else {
                 manager.steer_message(sanitized).await
             };
@@ -12592,6 +12605,134 @@ mod tests {
             assert_eq!(calls[0].0.prompt_context, None);
             assert_eq!(calls[0].0.provenance, MessageProvenance::HumanInput);
             assert_eq!(calls[0].1, format!("human:device:{}", controller.device_id));
+        }
+
+        // 2b. A FullControl PeerInstance must NEVER be allowed to steer a Bot
+        //     session (preventing owner-authority escalation), and a runtime
+        //     without `bot_service` installed must fail closed on DB-linked Bot sessions.
+        {
+            let conn = open_migrated_database(&db_path).unwrap();
+            let peer_code = RemoteTrustService::create_peer_instance_pairing_code(
+                &conn,
+                RemoteDevicePermissionLevel::FullControl,
+                Some(60_000),
+            )
+            .unwrap();
+            let peer_claimed = RemoteTrustService::claim_peer_instance_pairing_code(
+                &conn,
+                RemoteClaimPairingCodeRequest {
+                    pairing_code: peer_code.pairing_code,
+                    display_name: "remote-peer".to_string(),
+                    public_key: Some("peer-key-steer".to_string()),
+                },
+            )
+            .unwrap();
+            let peer_auth = RemoteAuthProof {
+                device_id: peer_claimed.device.device_id,
+                auth_token: peer_claimed.auth_token,
+            };
+            let peer_bot_resp = post_agent(
+                router.clone(),
+                RemoteAgentRequest::SteerMessage(RemoteAgentSteerMessageRequest {
+                    auth: peer_auth,
+                    request: SteerAgentMessageRequest {
+                        session_id: bot_session.id.clone(),
+                        text: "hijack owner turn".to_string(),
+                        attachments: Vec::new(),
+                        correlation_id: None,
+                        prompt_context: None,
+                        provenance: MessageProvenance::HumanInput,
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(peer_bot_resp.status, RemoteEnvelopeStatus::Error);
+            assert_eq!(
+                peer_bot_resp.error.as_ref().map(|err| err.code.as_str()),
+                Some("remote_permission_denied"),
+                "PeerInstance must be rejected from steering Bot sessions"
+            );
+            assert_eq!(
+                captured.lock().unwrap().len(),
+                1,
+                "PeerInstance steer must never reach RemoteBotService::steer_bot_message"
+            );
+
+            // Fail-closed check when `bot_service` is None on a DB-linked Bot session.
+            let now_ms = unix_timestamp_ms();
+            let bot_id = vibex_core::BotId::new();
+            vibex_db::BotRepository::insert(
+                &conn,
+                &vibex_core::BotRecord {
+                    id: bot_id.clone(),
+                    name: "Guard Bot".to_string(),
+                    slug: format!("guard-bot-{}", bot_id.as_str()),
+                    description: String::new(),
+                    template_id: None,
+                    avatar: vibex_core::BotAvatar::default(),
+                    reply_style: vibex_core::BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: false,
+                    home_workspace_id: bot_session.workspace_id.clone(),
+                    home_session_id: Some(bot_session.id.clone()),
+                    default_runtime: None,
+                    autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                    safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: vibex_core::SessionToolSettings::default(),
+                    execution_policy: vibex_core::BotExecutionPolicy::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    accepted_offers: Vec::new(),
+                    memory_config: vibex_core::BotMemoryConfig::default(),
+                    look_around: vibex_core::BotLookAroundConfig::default(),
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    archived_at_ms: None,
+                },
+            )
+            .unwrap();
+            vibex_db::BotSessionRepository::link(
+                &conn,
+                &vibex_core::BotSessionLink {
+                    bot_id,
+                    session_id: bot_session.id.clone(),
+                    kind: vibex_core::BotSessionKind::Home,
+                    external_ref: None,
+                    is_home: true,
+                    created_at_ms: now_ms,
+                },
+            )
+            .unwrap();
+            drop(conn);
+
+            let router_no_bot_svc =
+                build_router_with_dispatcher(RemoteDispatcher::with_agent_manager(
+                    RemoteServiceConfig::loopback_disabled(),
+                    manager.clone(),
+                ));
+            let fail_closed_resp = post_agent(
+                router_no_bot_svc,
+                RemoteAgentRequest::SteerMessage(RemoteAgentSteerMessageRequest {
+                    auth: controller.clone(),
+                    request: SteerAgentMessageRequest {
+                        session_id: bot_session.id.clone(),
+                        text: "steer without bot_service".to_string(),
+                        attachments: Vec::new(),
+                        correlation_id: None,
+                        prompt_context: None,
+                        provenance: MessageProvenance::HumanInput,
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(fail_closed_resp.status, RemoteEnvelopeStatus::Error);
+            assert_eq!(
+                fail_closed_resp.error.as_ref().map(|err| err.code.as_str()),
+                Some("bot_service_unavailable"),
+                "DB-linked Bot session must fail closed when bot_service is not installed"
+            );
         }
 
         // 3. Real remote SendMessage through dispatch_agent_request ->

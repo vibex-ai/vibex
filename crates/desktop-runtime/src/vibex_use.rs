@@ -4698,29 +4698,34 @@ impl VibexUseService {
         let expected_controller_revision = optional_u64(arguments, "expectedControllerRevision");
         if let Some(task) = task.as_ref() {
             let check_conflict = if delivery == VibexUseSendDelivery::Steer {
-                SessionControllerRepository::get(&conn, &session_id)?.and_then(|controller| {
-                    if controller.human_controlled {
-                        Some(("the user took this session over", controller.revision))
-                    } else if controller
-                        .owner_task_id
-                        .as_ref()
-                        .is_some_and(|owner| owner != &task.id)
-                    {
-                        Some((
-                            "another task currently owns this session's message queue",
-                            controller.revision,
-                        ))
-                    } else if expected_controller_revision
-                        .is_some_and(|expected| expected != controller.revision)
-                    {
-                        Some((
-                            "the session controller changed since it was read",
-                            controller.revision,
-                        ))
-                    } else {
-                        None
+                match SessionControllerRepository::get(&conn, &session_id)? {
+                    Some(controller) => {
+                        if controller.human_controlled {
+                            Some(("the user took this session over", controller.revision))
+                        } else if controller
+                            .owner_task_id
+                            .as_ref()
+                            .is_some_and(|owner| owner != &task.id)
+                        {
+                            Some((
+                                "another task currently owns this session's message queue",
+                                controller.revision,
+                            ))
+                        } else if expected_controller_revision
+                            .is_some_and(|expected| expected != controller.revision)
+                        {
+                            Some((
+                                "the session controller changed since it was read",
+                                controller.revision,
+                            ))
+                        } else {
+                            None
+                        }
                     }
-                })
+                    None => expected_controller_revision
+                        .filter(|&expected| expected != 1)
+                        .map(|_| ("the session controller changed since it was read", 1)),
+                }
             } else {
                 match SessionControllerRepository::claim(
                     &conn,
@@ -5103,10 +5108,16 @@ impl VibexUseService {
             if interrupted && let Some(guard) = wake_suppression.as_ref() {
                 guard.bind_replacement_submission(submission_id.clone());
             }
+            // Drop `wake_suppression` before releasing `dispatch_guard` so
+            // `in_flight` returns to 0 before any worker can dispatch and settle
+            // the replacement turn (leaving suppression gated strictly on the
+            // bound pre-dispatch submission status).
+            drop(wake_suppression);
             drop(dispatch_guard);
             coordinator.notify_progress();
             submission_id
         } else {
+            drop(wake_suppression);
             let conn = self.open()?;
             VibexUseOperationRepository::set_checkpoint_once(
                 &conn,
@@ -5141,7 +5152,6 @@ impl VibexUseService {
                 }
             }
         };
-        drop(wake_suppression);
 
         let conn = self.open()?;
         let execution = self.accepted_execution(&conn, &submission_id)?;

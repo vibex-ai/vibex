@@ -169,26 +169,47 @@ pub struct PeerPoolHandle {
     progress_notify: Arc<Notify>,
     /// Remote sessions currently undergoing a deliberate parent-initiated
     /// interrupt-and-send transition. Transient `Idle` updates observed while
-    /// non-zero must not mark the delegation `Completed` or fire
-    /// `remote_worker_wake`.
-    suppressed_idle_sessions: Arc<Mutex<HashMap<(String, VibexSessionId), usize>>>,
+    /// `in_flight > 0` are suppressed immediately; once the replacement send
+    /// succeeds, `verify_next_idle` arms a live `open_session` check so delayed
+    /// async `Idle` frames from the deliberate interrupt never prematurely
+    /// complete the delegation.
+    suppressed_idle_sessions:
+        Arc<Mutex<HashMap<(String, VibexSessionId), RemoteIdleSuppressionState>>>,
+}
+
+#[derive(Debug, Default)]
+struct RemoteIdleSuppressionState {
+    in_flight: usize,
+    verify_next_idle: bool,
 }
 
 /// RAII guard suppressing transient remote `Idle` completion/wake events while
 /// `remote_send_message` performs a deliberate interrupt-and-send transition.
 pub struct RemoteIdleSuppressionGuard {
-    suppressed: Arc<Mutex<HashMap<(String, VibexSessionId), usize>>>,
+    suppressed: Arc<Mutex<HashMap<(String, VibexSessionId), RemoteIdleSuppressionState>>>,
     key: (String, VibexSessionId),
+    verify_after_drop: bool,
+}
+
+impl RemoteIdleSuppressionGuard {
+    /// Arms post-drop verification so delayed async `SessionStateChanged(Idle)`
+    /// events from our deliberate interrupt are checked against the remote
+    /// session's live state before marking the delegation completed.
+    pub fn arm_post_send_verification(&mut self) {
+        self.verify_after_drop = true;
+    }
 }
 
 impl Drop for RemoteIdleSuppressionGuard {
     fn drop(&mut self) {
         let mut guard = self.suppressed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = guard.get_mut(&self.key) {
-            if *count <= 1 {
+        if let Some(entry) = guard.get_mut(&self.key) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            if self.verify_after_drop {
+                entry.verify_next_idle = true;
+            }
+            if entry.in_flight == 0 && !entry.verify_next_idle {
                 guard.remove(&self.key);
-            } else {
-                *count -= 1;
             }
         }
     }
@@ -216,11 +237,12 @@ impl PeerPoolHandle {
             .suppressed_idle_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *guard.entry(key.clone()).or_insert(0) += 1;
+        guard.entry(key.clone()).or_default().in_flight += 1;
         drop(guard);
         RemoteIdleSuppressionGuard {
             suppressed: Arc::clone(&self.suppressed_idle_sessions),
             key,
+            verify_after_drop: false,
         }
     }
 
@@ -783,7 +805,7 @@ async fn handle_peer_live_event(
     event: PeerLiveEvent,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
-    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), usize>>,
+    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), RemoteIdleSuppressionState>>,
 ) {
     match event {
         PeerLiveEvent::Disconnected { .. } => {
@@ -1016,17 +1038,48 @@ async fn apply_remote_session_state(
     client: &dyn PeerRuntimeClient,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
-    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), usize>>,
+    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), RemoteIdleSuppressionState>>,
 ) {
-    if state == AgentSessionState::Idle
-        && suppressed_idle_sessions.lock().ok().is_some_and(|map| {
-            map.get(&(instance_id.to_string(), session_id.clone()))
-                .copied()
-                .unwrap_or(0)
-                > 0
-        })
+    let key = (instance_id.to_string(), session_id.clone());
+    if state == AgentSessionState::Idle {
+        let (in_flight, verify_next_idle) = suppressed_idle_sessions
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).map(|e| (e.in_flight, e.verify_next_idle)))
+            .unwrap_or((0, false));
+        if in_flight > 0 {
+            return;
+        }
+        if verify_next_idle {
+            if let Ok(live) = client.open_session(session_id.clone()).await
+                && matches!(
+                    live.state,
+                    AgentSessionState::Initializing
+                        | AgentSessionState::Running
+                        | AgentSessionState::NeedsInput
+                )
+            {
+                // Delayed async `Idle` from our deliberate interrupt while the
+                // replacement turn is actively running on the remote peer.
+                return;
+            }
+            if let Ok(mut map) = suppressed_idle_sessions.lock()
+                && let Some(entry) = map.get_mut(&key)
+            {
+                entry.verify_next_idle = false;
+                if entry.in_flight == 0 {
+                    map.remove(&key);
+                }
+            }
+        }
+    } else if state == AgentSessionState::Error
+        && let Ok(mut map) = suppressed_idle_sessions.lock()
+        && let Some(entry) = map.get_mut(&key)
     {
-        return;
+        entry.verify_next_idle = false;
+        if entry.in_flight == 0 {
+            map.remove(&key);
+        }
     }
     let delegation = match open_database(db_path).and_then(|conn| {
         BotRemoteDelegationRepository::get_by_remote_session(&conn, instance_id, session_id)
@@ -1143,7 +1196,7 @@ async fn reconcile_peer_delegations(
     client: &dyn PeerRuntimeClient,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
-    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), usize>>,
+    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), RemoteIdleSuppressionState>>,
 ) -> VibexResult<usize> {
     let delegations = {
         let conn = open_database(db_path)?;
@@ -1946,11 +1999,11 @@ mod tests {
             send_before + 1
         );
 
-        // Verify remote idle suppression prevents a deliberate interrupt's
-        // transient Idle event from prematurely marking the delegation Completed.
+        // Verify remote idle suppression prevents BOTH in-flight and delayed
+        // post-send async Idle events from prematurely completing the delegation.
         {
             let remote_sid_check = VibexSessionId::parse("session_rem_1").unwrap();
-            let guard = runtime
+            let mut guard = runtime
                 .peer_pool()
                 .begin_remote_idle_suppression("gpu-box".to_string(), remote_sid_check.clone());
             apply_remote_session_state(
@@ -1964,14 +2017,29 @@ mod tests {
                 &runtime.peer_pool().suppressed_idle_sessions,
             )
             .await;
+            guard.arm_post_send_verification();
             drop(guard);
+
+            // Delayed async Idle arriving AFTER guard drop while the remote peer's
+            // replacement turn is still Running must be verified and suppressed.
+            apply_remote_session_state(
+                &runtime.peer_pool().db_path,
+                "gpu-box",
+                &remote_sid_check,
+                AgentSessionState::Idle,
+                gpu_client.as_ref(),
+                None,
+                &runtime.peer_pool().progress_notify,
+                &runtime.peer_pool().suppressed_idle_sessions,
+            )
+            .await;
             let rows = bots
                 .list_remote_delegations(Some(&bot.id), true)
                 .expect("list delegations after suppressed idle");
             assert_eq!(
                 rows[0].status,
                 BotRemoteDelegationStatus::Running,
-                "suppressed transient Idle during remote interrupt-and-send must not complete delegation"
+                "in-flight and delayed post-send Idle during remote interrupt-and-send must not complete delegation"
             );
         }
 
