@@ -113,7 +113,7 @@ use vibex_core::{TimelineRedactionState, WorkspaceMode};
 use vibex_db::{
     AgentAuthContextRepository, AgentAuthModelCatalogRepository,
     AgentAuthenticationOperationRepository, AgentModelProviderBindingRepository,
-    AgentRuntimeOptionSnapshotRepository, AgentRuntimeProbeRepository,
+    AgentReportedModeOutcome, AgentRuntimeOptionSnapshotRepository, AgentRuntimeProbeRepository,
     AgentRuntimeProfileRepository, AgentSessionRuntimeRepository,
     ProviderModelRuntimeOptionSnapshotRepository, ProviderRuntimeOptionSnapshotRepository,
     RuntimeBindingRepository, SessionRepository, SwitchOperationRecord, apply_migrations,
@@ -3871,14 +3871,14 @@ struct AcpAttachmentShared {
     /// While one is, a mode the Agent reports is that mutation's answer, which
     /// the mutation confirms itself, not a change the Agent made on its own.
     config_mutations_in_flight: usize,
-    /// Modes the user granted on this attachment by the permission option they
-    /// chose, such as "Yes, and bypass permissions" when approving a plan, and
-    /// modes the session already had before the Agent changed it. An Agent may
-    /// move the session into a mode that widens permissions only when it is in
-    /// this set. See [`mode_widens_permissions`].
-    user_granted_modes: BTreeSet<String>,
+    /// Modes the Agent may move this session into on its own although the
+    /// move is an escalation, keyed by [`agent_mode_key`]: a mode a person
+    /// chose on a permission card, such as "Yes, and auto-accept edits" when
+    /// approving a plan, and the mode the session ran before the Agent last
+    /// changed it. See [`AcpSessionAttachment::begin_agent_mode_adoption`].
+    agent_mode_consents: BTreeMap<String, vibex_core::AgentModeConsent>,
     /// The mode the Agent last reported, waiting for
-    /// [`AcpSessionAttachment::adopt_reported_agent_mode`].
+    /// [`AcpSessionAttachment::begin_agent_mode_adoption`].
     reported_agent_mode: Option<String>,
     session_config_state: Option<ProviderSessionConfigState>,
     session_runtime_config_state: SessionRuntimeConfigState,
@@ -3938,14 +3938,20 @@ struct TerminalCreateWorkGuard {
     attachment: Arc<AcpSessionAttachment>,
 }
 
-/// A mode the Agent switched to on its own that the live attachment adopted
-/// and the process still has to record durably.
+/// A mode the Agent switched to on its own that the attachment may adopt as
+/// the session's mode once the database records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentModeAdoption {
     session_id: VibexSessionId,
     binding_id: RuntimeBindingId,
+    native_session_id: String,
     activation_generation: i64,
     mode: String,
+    /// The session's preferred mode when the Agent reported the change. The
+    /// adoption applies only while it still is.
+    previous_mode: Option<String>,
+    /// Why the change may sit above the session's safety ceiling, if it may.
+    consent: Option<vibex_core::AgentModeConsent>,
 }
 
 /// Marks a Vibex session config mutation as on the wire for one attachment
@@ -4772,17 +4778,17 @@ impl AcpSessionAttachment {
         self.activation_generation.store(next, Ordering::Release);
     }
 
-    /// Notes a mode the Agent reported. The process adopts it once routing
+    /// Notes a mode the Agent reported. The process judges it once routing
     /// has released the attachment registry; see
-    /// [`Self::adopt_reported_agent_mode`].
+    /// [`Self::begin_agent_mode_adoption`].
     fn note_agent_reported_mode(&self, mode: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.reported_agent_mode = Some(mode.to_string());
         }
     }
 
-    /// Adopts the mode the Agent last reported as the session's mode, when the
-    /// Agent switched to it on its own.
+    /// Judges the mode the Agent last reported, when it switched to it on its
+    /// own, and returns the adoption the process records durably.
     ///
     /// Claude Code leaves plan mode for the mode the user picked when approving
     /// the plan, and enters plan mode when it decides to plan. Until now only
@@ -4792,61 +4798,143 @@ impl AcpSessionAttachment {
     ///
     /// Runs only for the committed current attachment (the caller routes it
     /// there). A report is left alone while Vibex has its own config mutation
-    /// on the wire, since that mutation confirms its own answer, and a mode
-    /// that widens permissions is adopted only when the user granted it on
-    /// this attachment. Returns what the process records durably.
-    fn adopt_reported_agent_mode(&self) -> Option<AgentModeAdoption> {
+    /// on the wire, since that mutation confirms its own answer.
+    ///
+    /// Otherwise the Agent runs the reported mode now, whatever Vibex makes of
+    /// it, so it becomes the effective mode at once. Until the preference
+    /// follows, in [`Self::finish_agent_mode_adoption`] after the database
+    /// recorded it, the runtime is unconverged: the turn fence refuses the next
+    /// prompt and materialization reconciles the Agent back to the preference
+    /// first. That is all a refused change ever gets. An escalation (see
+    /// [`vibex_core::is_agent_mode_escalation`]) is refused unless it has
+    /// consent on this attachment.
+    fn begin_agent_mode_adoption(&self) -> Option<AgentModeAdoption> {
         let generation = self.activation_generation();
-        let (mode, adopted) = {
+        let process = self.process();
+        let (adoption, snapshot) = {
             let mut state = self.state.lock().ok()?;
-            let mode = state.reported_agent_mode.take()?;
+            let reported = state.reported_agent_mode.take()?;
             if state.config_mutations_in_flight > 0 {
                 return None;
             }
+            // Pi mirrors thinking levels through ACP modes, and a launch-pinned
+            // mode is the only mode the runtime records for its process.
+            if process.agent_id.as_str() == PI_AGENT_ID || process.startup_mode.is_some() {
+                return None;
+            }
             let previous = state.session_runtime_config_state.preferred_mode.clone();
-            if previous.as_deref() == Some(mode.as_str()) {
-                return None;
-            }
-            if mode_widens_permissions(&mode) && !state.user_granted_modes.contains(&mode) {
-                tracing::warn!(
-                    target: "vibex_agent_acp",
-                    session_id = %self.logical_session_id,
-                    mode = mode.as_str(),
-                    "not adopting a mode the Agent switched to that widens permissions without the user's grant"
-                );
-                return None;
-            }
-            // Going back to the mode the session had is never an escalation.
-            if let Some(previous) = previous {
-                state.user_granted_modes.insert(previous);
-            }
+            let mode = normalize_reported_effective_mode(
+                &process.agent_id,
+                previous.as_deref(),
+                Some(reported),
+            )?;
             let runtime_state = &mut state.session_runtime_config_state;
-            runtime_state.preferred_mode = Some(mode.clone());
             runtime_state.effective_mode = Some(mode.clone());
             runtime_state.applied_activation_generation = None;
             runtime_state.mark_generation_if_converged(generation);
-            (mode, runtime_state.clone())
+            let snapshot = runtime_state.clone();
+            let adoption = if previous.as_deref() == Some(mode.as_str()) {
+                None
+            } else {
+                let escalation = vibex_core::is_agent_mode_escalation(previous.as_deref(), &mode);
+                let consent = if escalation {
+                    state
+                        .agent_mode_consents
+                        .get(&agent_mode_key(&mode))
+                        .copied()
+                } else {
+                    Some(vibex_core::AgentModeConsent::AlreadyHeld)
+                };
+                if consent.is_none() {
+                    tracing::warn!(
+                        target: "vibex_agent_acp",
+                        session_id = %self.logical_session_id,
+                        mode = mode.as_str(),
+                        previous_mode = previous.as_deref().unwrap_or("<none>"),
+                        "not adopting a mode the Agent switched to that widens permissions without the user's consent"
+                    );
+                    None
+                } else {
+                    Some(AgentModeAdoption {
+                        session_id: self.logical_session_id.clone(),
+                        binding_id: self.binding_id.clone(),
+                        native_session_id: self.native_session_id.clone(),
+                        activation_generation: generation,
+                        mode,
+                        previous_mode: previous,
+                        consent,
+                    })
+                }
+            };
+            (adoption, snapshot)
         };
-        if let Ok(mut states) = self.process().runtime_config_states.lock() {
-            states.insert(self.binding_id.clone(), adopted);
+        if let Ok(mut states) = process.runtime_config_states.lock() {
+            states.insert(self.binding_id.clone(), snapshot);
         }
-        Some(AgentModeAdoption {
-            session_id: self.logical_session_id.clone(),
-            binding_id: self.binding_id.clone(),
-            activation_generation: generation,
-            mode,
-        })
+        adoption
     }
 
-    /// Remembers the mode a permission answer granted, so the Agent's switch to
-    /// it can be recorded as the session's mode. See
-    /// [`Self::adopt_reported_agent_mode`].
+    /// Makes an adoption the database recorded the session's preference on
+    /// this attachment, so the runtime converges on the Agent's mode again.
+    ///
+    /// Applies only while nothing moved since
+    /// [`Self::begin_agent_mode_adoption`]: the same binding and generation,
+    /// no Vibex config mutation on the wire, the same preference, and the Agent
+    /// still running the mode. Otherwise the runtime stays unconverged and is
+    /// reconciled to the preference before the next turn. Returns whether the
+    /// preference moved.
+    fn finish_agent_mode_adoption(&self, adoption: &AgentModeAdoption) -> bool {
+        if self.binding_id != adoption.binding_id
+            || self.activation_generation() != adoption.activation_generation
+        {
+            return false;
+        }
+        let snapshot = {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            let current = &state.session_runtime_config_state;
+            if state.config_mutations_in_flight > 0
+                || current.preferred_mode != adoption.previous_mode
+                || current.effective_mode.as_deref() != Some(adoption.mode.as_str())
+            {
+                return false;
+            }
+            // A consent is spent by the change it allowed; going back to the
+            // mode the session had stays allowed.
+            state
+                .agent_mode_consents
+                .remove(&agent_mode_key(&adoption.mode));
+            if let Some(previous) = adoption.previous_mode.as_deref() {
+                state.agent_mode_consents.insert(
+                    agent_mode_key(previous),
+                    vibex_core::AgentModeConsent::AlreadyHeld,
+                );
+            }
+            let runtime_state = &mut state.session_runtime_config_state;
+            runtime_state.preferred_mode = Some(adoption.mode.clone());
+            runtime_state.applied_activation_generation = None;
+            runtime_state.mark_generation_if_converged(adoption.activation_generation);
+            runtime_state.clone()
+        };
+        if let Ok(mut states) = self.process().runtime_config_states.lock() {
+            states.insert(self.binding_id.clone(), snapshot);
+        }
+        true
+    }
+
+    /// Remembers the mode a permission answer chose, so the Agent's switch to
+    /// it may be adopted as the session's mode. See
+    /// [`Self::begin_agent_mode_adoption`].
     fn record_permission_mode_grant(&self, option_id: &str) {
         let Some(mode) = mode_granted_by_permission_option(option_id) else {
             return;
         };
         if let Ok(mut state) = self.state.lock() {
-            state.user_granted_modes.insert(mode.to_string());
+            state.agent_mode_consents.insert(
+                agent_mode_key(mode),
+                vibex_core::AgentModeConsent::PersonChoice,
+            );
         }
     }
 
@@ -7291,7 +7379,7 @@ impl AcpSessionAttachment {
                 next.applied_activation_generation = None;
                 next.mark_generation_if_converged(generation);
                 // A mode the option set reports that nobody asked for is the
-                // Agent's own change; see `adopt_reported_agent_mode`.
+                // Agent's own change; see `begin_agent_mode_adoption`.
                 if next.effective_mode != previous.effective_mode
                     && next.effective_mode != next.preferred_mode
                 {
@@ -7762,8 +7850,17 @@ impl AcpSessionAttachment {
                     {
                         return;
                     }
+                    let pi = self.process().agent_id.as_str() == PI_AGENT_ID;
                     if let Ok(mut state) = self.state.lock() {
                         state.current_mode_id = Some(mode.clone());
+                        // Pi's modes are thinking levels, never a session mode.
+                        if !pi && let Some(discovery) = state.session_config_state.as_mut() {
+                            discovery.current_mode = Some(ProviderSessionConfigValue {
+                                value: mode.clone(),
+                                label: None,
+                            });
+                            discovery.updated_at_ms = unix_timestamp_ms();
+                        }
                     }
                     self.note_agent_reported_mode(&mode);
                     self.emit_turn_event(AcpEvent::SystemNotice {
@@ -9747,7 +9844,11 @@ impl AcpProcess {
         let has_id = value.get("id").is_some();
         match (method, has_id) {
             (Some(method), true) => self.handle_incoming_request(&method, &value),
-            (Some(method), false) => self.handle_notification(&method, &value),
+            (Some(method), false) => {
+                if let Some(adoption) = self.handle_notification(&method, &value) {
+                    self.record_agent_mode_adoption(adoption).await;
+                }
+            }
             (None, _) => self.handle_response(&value).await,
         }
     }
@@ -10380,35 +10481,38 @@ impl AcpProcess {
         });
     }
 
-    fn handle_notification(&self, method: &str, value: &Value) {
+    /// Handles one notification. Returns a mode the Agent switched to on its
+    /// own that the caller still has to record; see
+    /// [`Self::record_agent_mode_adoption`].
+    fn handle_notification(&self, method: &str, value: &Value) -> Option<AgentModeAdoption> {
         if method.starts_with("_claude/") {
             let Some(params) = value.get("params") else {
-                return;
+                return None;
             };
             let _ = self.with_routed_params(params, method, |attachment| {
                 attachment.handle_claude_extension(method, params)
             });
-            return;
+            return None;
         }
         if method.starts_with("_codex/") {
             let Some(params) = value.get("params") else {
-                return;
+                return None;
             };
             let _ = self.with_routed_params(params, method, |attachment| {
                 attachment.handle_codex_extension(method, params)
             });
-            return;
+            return None;
         }
         match AcpOperation::from_method(method) {
             AcpOperation::SessionUpdate => {
                 let Some(params) = value.get("params") else {
-                    return;
+                    return None;
                 };
-                self.handle_session_update(params);
+                return self.handle_session_update(params);
             }
             AcpOperation::QuotaStatusUpdate => {
                 let Some(params) = value.get("params") else {
-                    return;
+                    return None;
                 };
                 let Ok(notification) =
                     serde_json::from_value::<AcpQuotaStatusUpdateNotification>(params.clone())
@@ -10418,7 +10522,7 @@ impl AcpProcess {
                         agent_id = %self.agent_id,
                         "Ignored malformed ACP quota/status_update notification"
                     );
-                    return;
+                    return None;
                 };
                 let snapshot = crate::quota::convert_acp_quota_pools(
                     &self.agent_id,
@@ -10429,7 +10533,7 @@ impl AcpProcess {
             }
             AcpOperation::ElicitationComplete => {
                 let Some(params) = value.get("params") else {
-                    return;
+                    return None;
                 };
                 if let Ok(notification) =
                     serde_json::from_value::<AcpCompleteElicitationNotification>(params.clone())
@@ -10473,14 +10577,18 @@ impl AcpProcess {
                 );
             }
         }
+        None
     }
 
-    fn handle_session_update(&self, params: &Value) {
+    /// Applies one `session/update`, and returns a mode the Agent switched to
+    /// on its own that the caller still has to record; see
+    /// [`Self::record_agent_mode_adoption`].
+    fn handle_session_update(&self, params: &Value) -> Option<AgentModeAdoption> {
         if self.capture_probe_config_update(params) {
-            return;
+            return None;
         }
         if self.capture_session_replay(params) {
-            return;
+            return None;
         }
         let session_update_kind = params
             .get("update")
@@ -10499,10 +10607,12 @@ impl AcpProcess {
                 true,
                 |attachment| attachment.handle_session_update(params),
             ) {
-                AcpNativeRouteOutcome::Delivered(_) | AcpNativeRouteOutcome::Consumed => return,
+                AcpNativeRouteOutcome::Delivered(_) | AcpNativeRouteOutcome::Consumed => {
+                    return None;
+                }
                 AcpNativeRouteOutcome::Diagnostic(
                     SessionAttachmentRouteRejection::UnknownNativeSessionId,
-                ) if self.buffer_available_commands(params) => return,
+                ) if self.buffer_available_commands(params) => return None,
                 AcpNativeRouteOutcome::Diagnostic(_) => {}
             }
         }
@@ -10523,48 +10633,80 @@ impl AcpProcess {
             })
         };
         let _ = routed;
-        // A mode the Agent reported is adopted in a second pass: the first one
-        // runs under the attachment registry, and recording the mode durably
-        // must not.
+        // A mode the Agent reported is judged in a second pass, and recorded
+        // by the caller: the first pass runs under the attachment registry,
+        // and the database write must not.
         if matches!(
             session_update_kind,
             Some("current_mode_update" | "config_option_update" | "config_options_update")
-        ) && let Some(Some(adoption)) =
-            self.with_routed_params(params, AcpOperation::SessionUpdate.method(), |attachment| {
-                attachment.adopt_reported_agent_mode()
-            })
-        {
-            self.record_agent_mode_adoption(&adoption);
+        ) {
+            return self
+                .with_routed_params(params, AcpOperation::SessionUpdate.method(), |attachment| {
+                    attachment.begin_agent_mode_adoption()
+                })
+                .flatten();
         }
+        None
     }
 
-    /// Records a mode the Agent switched to on its own as the session's mode
-    /// in the database, and tells listeners so clients show it.
-    fn record_agent_mode_adoption(&self, adoption: &AgentModeAdoption) {
-        let Some(database_path) = self.database_path.as_ref() else {
-            return;
-        };
-        let recorded = open_database(database_path).and_then(|mut conn| {
-            AgentSessionRuntimeRepository::adopt_agent_reported_mode(
-                &mut conn,
-                &adoption.session_id,
-                &adoption.binding_id,
-                adoption.activation_generation,
-                &adoption.mode,
-                None,
-            )
-        });
-        match recorded {
-            Ok(vibex_db::AgentReportedModeOutcome::Recorded) => {
-                let _ = self.agent_mode_changes.send(adoption.session_id.clone());
+    /// Records a mode the Agent switched to on its own as the session's mode:
+    /// in the database first, then on the attachment, then to listeners so
+    /// clients show it.
+    ///
+    /// The stdout reader awaits this so later updates apply in order, but the
+    /// database work runs on a blocking thread with a short lock wait, and a
+    /// contended write is retried only briefly. A change the database does not
+    /// record (superseded by a user change, above the session's ceiling, or a
+    /// failed write) is never adopted: the attachment stays unconverged and is
+    /// reconciled to the preference before the next turn.
+    async fn record_agent_mode_adoption(&self, adoption: AgentModeAdoption) {
+        let outcome = match self.database_path.clone() {
+            Some(database_path) => {
+                match record_agent_mode_durably(database_path, adoption.clone()).await {
+                    Ok(outcome) => Some(outcome),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_agent_acp",
+                            session_id = %adoption.session_id,
+                            error_code = %error.code,
+                            "failed to record the mode the Agent switched to"
+                        );
+                        return;
+                    }
+                }
             }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(
+            // Probe processes and tests keep such a change live-only.
+            None => None,
+        };
+        if let Some(outcome) = outcome
+            && !outcome.is_recorded()
+        {
+            tracing::info!(
                 target: "vibex_agent_acp",
                 session_id = %adoption.session_id,
-                error_code = %error.code,
-                "failed to record the mode the Agent switched to"
-            ),
+                mode = adoption.mode.as_str(),
+                outcome = ?outcome,
+                "not adopting the mode the Agent switched to"
+            );
+            return;
+        }
+        let adopted = self
+            .with_routed_native(
+                Some(adoption.native_session_id.as_str()),
+                AcpOperation::SessionUpdate.method(),
+                |attachment| attachment.finish_agent_mode_adoption(&adoption),
+            )
+            .unwrap_or(false);
+        if !adopted {
+            tracing::info!(
+                target: "vibex_agent_acp",
+                session_id = %adoption.session_id,
+                mode = adoption.mode.as_str(),
+                "the attachment moved on before the Agent's mode was adopted"
+            );
+        }
+        if outcome == Some(AgentReportedModeOutcome::Recorded) {
+            let _ = self.agent_mode_changes.send(adoption.session_id.clone());
         }
     }
 
@@ -28442,20 +28584,80 @@ pub(crate) fn extract_current_model_id(response: &Value) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Whether `mode` lets the Agent act with fewer approvals than an ordinary
-/// mode: Claude Code's bypass, and the full-access/YOLO modes other Agents
-/// name. The Agent may switch to one of these, but Vibex records it as the
-/// session's mode only when the user granted it.
-fn mode_widens_permissions(mode: &str) -> bool {
-    [
-        "bypassPermissions",
-        "bypass",
-        "yolo",
-        "full-access",
-        "danger-full-access",
-    ]
-    .iter()
-    .any(|candidate| candidate.eq_ignore_ascii_case(mode))
+/// The key a mode is consented under: trimmed and ASCII lowercase, so a
+/// consent and the Agent's later report name the same mode however each
+/// spells it.
+fn agent_mode_key(mode: &str) -> String {
+    mode.trim().to_ascii_lowercase()
+}
+
+/// How long one attempt to record an Agent's own mode change waits on a
+/// SQLite write lock. The stdout reader waits for the write, so it must not
+/// inherit the connection's long default busy timeout.
+const AGENT_MODE_RECORD_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+/// Pauses before retrying a write that found the database locked.
+const AGENT_MODE_RECORD_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+];
+
+/// Records `adoption` in the database on a blocking thread, retrying briefly
+/// while another writer holds the lock.
+async fn record_agent_mode_durably(
+    database_path: PathBuf,
+    adoption: AgentModeAdoption,
+) -> VibexResult<AgentReportedModeOutcome> {
+    let mut retries = AGENT_MODE_RECORD_RETRY_DELAYS.iter();
+    loop {
+        let path = database_path.clone();
+        let attempt = adoption.clone();
+        let recorded = tokio::task::spawn_blocking(move || {
+            let mut conn = open_database(&path)?;
+            conn.busy_timeout(AGENT_MODE_RECORD_BUSY_TIMEOUT)
+                .map_err(|error| {
+                    VibexError::storage(
+                        "acp_agent_mode_record_failed",
+                        "failed to configure the database connection",
+                    )
+                    .with_diagnostic("error", error.to_string())
+                })?;
+            AgentSessionRuntimeRepository::adopt_agent_reported_mode(
+                &mut conn,
+                &attempt.session_id,
+                &attempt.binding_id,
+                attempt.activation_generation,
+                &attempt.mode,
+                attempt.consent,
+            )
+        })
+        .await
+        .map_err(|_| {
+            VibexError::process(
+                "acp_agent_mode_record_failed",
+                "recording the Agent's mode did not finish",
+            )
+        })?;
+        match recorded {
+            Err(error) if is_sqlite_lock_contention(&error) => match retries.next() {
+                Some(delay) => sleep(*delay).await,
+                None => return Err(error),
+            },
+            other => return other,
+        }
+    }
+}
+
+/// Whether `error` is SQLite reporting another writer's lock, which clears
+/// once that writer commits.
+fn is_sqlite_lock_contention(error: &VibexError) -> bool {
+    error.diagnostics.iter().any(|diagnostic| {
+        let value = diagnostic.value.to_ascii_lowercase();
+        value.contains("database is locked")
+            || value.contains("database table is locked")
+            || value.contains("database busy")
+            || value.contains("sqlite_busy")
+    })
 }
 
 /// The mode a permission option switches the session to, for the options
@@ -45934,183 +46136,446 @@ for line in sys.stdin:
     }
 
     /// Delivers the Agent's mode report the way the wire does: routed by the
-    /// process through the attachment registry.
-    fn agent_switches_mode(attachment: &AcpAttachmentHandle, mode: &str) {
+    /// process through the attachment registry, then recorded the way the
+    /// stdout reader records it.
+    async fn agent_switches_mode(attachment: &AcpAttachmentHandle, mode: &str) {
         let payload = attachment.payload();
-        payload.process().handle_session_update(&json!({
+        let process = payload.process();
+        if let Some(adoption) = process.handle_session_update(&json!({
             "sessionId": payload.native_session_id,
             "update": { "sessionUpdate": "current_mode_update", "currentModeId": mode }
-        }));
+        })) {
+            process.record_agent_mode_adoption(adoption).await;
+        }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_mode_the_agent_switches_to_survives_the_next_reattach() {
-        let Some(fixture) = MockAcpFixture::create("agent-mode-change") else {
+    /// The mode the durable desired selection, effective selection and
+    /// current binding name for the fixture's session.
+    fn durable_session_mode(
+        fixture: &RuntimeSwitchFixture,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+            .unwrap()
+            .unwrap();
+        let binding =
+            RuntimeBindingRepository::get(&conn, state.current_binding_id.as_ref().unwrap())
+                .unwrap()
+                .unwrap();
+        (
+            state
+                .desired_runtime_selection
+                .and_then(|selection| selection.mode_id),
+            state
+                .effective_runtime_selection
+                .and_then(|selection| selection.mode_id),
+            binding.session_runtime_config_state.preferred_mode,
+        )
+    }
+
+    /// Whether the fixture session's next fenced turn would pass the turn
+    /// fence against its durable selection.
+    fn turn_fence_passes(fixture: &RuntimeSwitchFixture, attachment: &AcpAttachmentHandle) -> bool {
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let selection =
+            AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                .unwrap()
+                .unwrap()
+                .effective_runtime_selection
+                .unwrap();
+        let identity = ProviderTurnExecutionIdentity {
+            binding_id: attachment.binding_id().clone(),
+            activation_generation: attachment.fence().activation_generation as i64,
+            model_id: attachment.payload().runtime_config_state().effective_model,
+        };
+        fixture
+            .client
+            .validate_fenced_turn_attachment(attachment, &selection, &identity)
+            .is_ok()
+    }
+
+    fn release_runtime_switch_fixture(fixture: RuntimeSwitchFixture) {
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    /// Claude Code enters plan mode on its own, and leaves it for the mode the
+    /// user approved the plan with. The change is recorded in the database
+    /// before the attachment adopts it, every listener hears about it, the
+    /// next turn passes the fence, and a rebuilt attachment does not replay
+    /// the old mode over it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_the_agent_switches_to_is_recorded_then_adopted_and_survives_a_reattach() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-change").await else {
             return;
         };
-        let client = fixture.client();
-        let session_id = VibexSessionId::new();
-        let session = client
-            .create_session(AcpCreateSessionRequest {
-                session_id: session_id.clone(),
-                provider_profile_id: fixture.profile_id.clone(),
-                model: None,
-                workspace_root: fixture.workspace.display().to_string(),
-                runtime_resources: ProviderRuntimeResources::default(),
-            })
-            .await
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
             .unwrap();
-        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
-        let attachment = client.current_attachment(&session_id).unwrap();
-        let generation = pin_attachment_mode(&attachment, "plan");
         let payload = attachment.payload();
-        // Mid-turn, as when Claude Code leaves plan mode after the user
-        // approved the plan: Vibex's own config changes are refused now.
+        let generation = attachment.fence().activation_generation as i64;
+        let mut changes = fixture.client.subscribe_agent_mode_changes();
+        assert_eq!(
+            durable_session_mode(&fixture),
+            (
+                Some("build".to_string()),
+                Some("build".to_string()),
+                Some("build".to_string())
+            )
+        );
+        // Mid-turn: Vibex's own config changes are refused now, the Agent's
+        // are not.
         payload.state.lock().unwrap().terminal_creates_in_flight = 1;
         assert!(!payload.config_is_idle());
 
-        agent_switches_mode(&attachment, "acceptEdits");
+        agent_switches_mode(&attachment, "review").await;
 
-        let state = payload.runtime_config_state();
-        assert_eq!(state.preferred_mode.as_deref(), Some("acceptEdits"));
-        assert_eq!(state.effective_mode.as_deref(), Some("acceptEdits"));
-        // The turn fence compares the session's selection with this state for
-        // this generation; a selection naming the new mode now passes it.
-        assert!(state.is_applied_to_generation(generation));
-        let selection = SessionRuntimeSelection {
-            mode_id: Some("acceptEdits".to_string()),
-            model: vibex_core::RuntimeModelSelection::AgentDefault,
-            ..SessionRuntimeSelection::provider(
-                payload.process().agent_id.clone(),
-                fixture.profile_id.clone(),
-                "unused",
-            )
-        };
-        assert!(selection.matches_effective_config(&state));
         assert_eq!(
-            client
+            durable_session_mode(&fixture),
+            (
+                Some("review".to_string()),
+                Some("review".to_string()),
+                Some("review".to_string())
+            )
+        );
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("review"));
+        assert_eq!(state.effective_mode.as_deref(), Some("review"));
+        assert!(state.is_applied_to_generation(generation));
+        assert_eq!(
+            fixture
+                .client
                 .runtime_config_states
                 .lock()
                 .unwrap()
                 .get(attachment.binding_id())
                 .and_then(|stored| stored.preferred_mode.clone())
                 .as_deref(),
-            Some("acceptEdits")
+            Some("review")
         );
+        assert_eq!(changes.try_recv().unwrap(), fixture.session.id);
+        assert!(turn_fence_passes(&fixture, &attachment));
+        // Clients are told through the runtime selection service.
+        let published = fixture
+            .runtime_selection
+            .publish_selection(&fixture.session.id)
+            .unwrap();
+        assert_eq!(published.state.effective.mode_id.as_deref(), Some("review"));
+
+        // Back to the mode the session had: never an escalation.
+        agent_switches_mode(&attachment, "build").await;
+        assert_eq!(
+            durable_session_mode(&fixture).2.as_deref(),
+            Some("build"),
+            "returning to the session's earlier mode is recorded"
+        );
+        assert_eq!(changes.try_recv().unwrap(), fixture.session.id);
 
         // The next prompt's reattach rebuilds from the stored preference and
-        // replays it. It must not put the session back in plan mode.
+        // replays it. It must not put the session back in another mode.
         payload.state.lock().unwrap().terminal_creates_in_flight = 0;
-        client
-            .configure_attachment_runtime_state(&attachment, AttachmentMutationMode::Current)
-            .unwrap();
-        let replay = client
+        let replay = fixture
+            .client
             .replay_attachment_preferred_state(&attachment, AttachmentMutationMode::Current)
             .await
             .unwrap();
-        assert!(replay.outcomes.is_empty(), "{replay:#?}");
-        assert_eq!(replay.state.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(replay.state.preferred_mode.as_deref(), Some("build"));
         assert_eq!(
-            logged_request_count(&fixture.request_log(), "session/set_mode"),
+            logged_request_count(&fixture.fixture.request_log(), "session/set_mode"),
             0
         );
 
-        client.close_session(&binding).await.unwrap();
-        fixture.cleanup();
+        release_runtime_switch_fixture(fixture);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_agent_never_widens_permissions_without_the_users_grant() {
-        let Some(fixture) = MockAcpFixture::create("agent-mode-escalation") else {
+    /// An escalation the user never consented to is not adopted. The Agent
+    /// runs the mode all the same, so the runtime is left unconverged: the
+    /// turn fence refuses the next prompt until reconciliation puts the
+    /// session's own mode back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_escalation_fails_the_turn_fence_until_reconciled() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-escalation").await else {
             return;
         };
-        let client = fixture.client();
-        let session_id = VibexSessionId::new();
-        let session = client
-            .create_session(AcpCreateSessionRequest {
-                session_id: session_id.clone(),
-                provider_profile_id: fixture.profile_id.clone(),
-                model: None,
-                workspace_root: fixture.workspace.display().to_string(),
-                runtime_resources: ProviderRuntimeResources::default(),
-            })
-            .await
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
             .unwrap();
-        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
-        let attachment = client.current_attachment(&session_id).unwrap();
-        pin_attachment_mode(&attachment, "plan");
         let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let mut changes = fixture.client.subscribe_agent_mode_changes();
+        assert!(turn_fence_passes(&fixture, &attachment));
 
-        // Nobody granted bypass: the preference stays where the user put it.
-        agent_switches_mode(&attachment, "bypassPermissions");
-        assert_eq!(
-            payload.runtime_config_state().preferred_mode.as_deref(),
-            Some("plan")
-        );
+        for mode in ["bypassPermissions", "agent-full-access", "dontAsk", "auto"] {
+            agent_switches_mode(&attachment, mode).await;
+            let state = payload.runtime_config_state();
+            assert_eq!(state.preferred_mode.as_deref(), Some("build"), "{mode}");
+            assert_eq!(state.effective_mode.as_deref(), Some(mode));
+            assert!(!state.is_applied_to_generation(generation), "{mode}");
+            assert!(!turn_fence_passes(&fixture, &attachment), "{mode}");
+            assert_eq!(
+                fixture
+                    .client
+                    .runtime_config_states
+                    .lock()
+                    .unwrap()
+                    .get(attachment.binding_id())
+                    .and_then(|stored| stored.effective_mode.clone())
+                    .as_deref(),
+                Some(mode),
+                "a rebuilt attachment must see the runtime is not converged"
+            );
+            assert_eq!(
+                durable_session_mode(&fixture).2.as_deref(),
+                Some("build"),
+                "{mode}"
+            );
+        }
+        assert!(changes.try_recv().is_err());
 
-        // A grant for another mode is not a grant for bypass.
-        payload.record_permission_mode_grant("exit-plan-accept-edits");
-        agent_switches_mode(&attachment, "bypassPermissions");
-        assert_eq!(
-            payload.runtime_config_state().preferred_mode.as_deref(),
-            Some("plan")
-        );
-
-        // The user picked "Yes, and bypass permissions" on the plan card.
-        payload.record_permission_mode_grant("exit-plan-bypass");
-        agent_switches_mode(&attachment, "bypassPermissions");
-        assert_eq!(
-            payload.runtime_config_state().preferred_mode.as_deref(),
-            Some("bypassPermissions")
-        );
-
-        client.close_session(&binding).await.unwrap();
-        fixture.cleanup();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_mode_report_during_a_vibex_config_change_is_left_to_that_change() {
-        let Some(fixture) = MockAcpFixture::create("agent-mode-in-flight") else {
-            return;
-        };
-        let client = fixture.client();
-        let session_id = VibexSessionId::new();
-        let session = client
-            .create_session(AcpCreateSessionRequest {
-                session_id: session_id.clone(),
-                provider_profile_id: fixture.profile_id.clone(),
-                model: None,
-                workspace_root: fixture.workspace.display().to_string(),
-                runtime_resources: ProviderRuntimeResources::default(),
-            })
+        // Reconciliation puts the session's own mode back.
+        let replay = fixture
+            .client
+            .replay_attachment_preferred_state(&attachment, AttachmentMutationMode::Current)
             .await
             .unwrap();
-        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
-        let attachment = client.current_attachment(&session_id).unwrap();
-        pin_attachment_mode(&attachment, "plan");
+        assert_eq!(replay.state.effective_mode.as_deref(), Some("build"));
+        assert!(replay.state.is_applied_to_generation(generation));
+        assert!(turn_fence_passes(&fixture, &attachment));
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// The database is the authority: a change it does not record, because a
+    /// user change is pending or the session's safety ceiling forbids it, is
+    /// never adopted by the attachment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_change_the_database_refuses_is_never_adopted() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-refused").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let mut changes = fixture.client.subscribe_agent_mode_changes();
+
+        // The user chose bypass on a plan card, but this session's safety
+        // contract does not allow full access.
+        payload.record_permission_mode_grant("exit-plan-bypass");
+        agent_switches_mode(&attachment, "bypassPermissions").await;
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("build"));
+        assert!(!state.is_applied_to_generation(generation));
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
+        assert!(changes.try_recv().is_err());
+
+        // The user's own change is not applied yet: it wins.
+        agent_switches_mode(&attachment, "build").await;
+        assert!(
+            payload
+                .runtime_config_state()
+                .is_applied_to_generation(generation)
+        );
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let user_choice = SessionRuntimeSelection {
+            mode_id: Some("build".to_string()),
+            reasoning_effort: Some("high".to_string()),
+            ..fixture.selection.clone()
+        };
+        conn.execute(
+            "UPDATE agent_sessions SET desired_runtime_selection_json = ?2 WHERE session_id = ?1",
+            rusqlite::params![
+                fixture.session.id.as_str(),
+                serde_json::to_string(&user_choice).unwrap()
+            ],
+        )
+        .unwrap();
+        agent_switches_mode(&attachment, "review").await;
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("build"));
+        assert_eq!(state.effective_mode.as_deref(), Some("review"));
+        assert!(!state.is_applied_to_generation(generation));
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
+        assert!(changes.try_recv().is_err());
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_report_during_a_vibex_config_change_is_left_to_that_change() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-in-flight").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
         let payload = attachment.payload();
 
         {
             let _in_flight = ConfigMutationInFlight::begin(&payload);
-            agent_switches_mode(&attachment, "acceptEdits");
+            agent_switches_mode(&attachment, "review").await;
+            let state = payload.runtime_config_state();
             assert_eq!(
-                payload.runtime_config_state().preferred_mode.as_deref(),
-                Some("plan"),
+                state.preferred_mode.as_deref(),
+                Some("build"),
                 "the mutation on the wire confirms its own answer"
             );
+            assert_eq!(state.effective_mode.as_deref(), Some("build"));
         }
         assert_eq!(payload.state.lock().unwrap().config_mutations_in_flight, 0);
 
         // A mode replayed from history by `session/load` is not a new change.
         payload.replay_history(vec![json!({
             "sessionId": payload.native_session_id,
-            "update": { "sessionUpdate": "current_mode_update", "currentModeId": "default" }
+            "update": { "sessionUpdate": "current_mode_update", "currentModeId": "review" }
         })]);
-        assert_eq!(payload.adopt_reported_agent_mode(), None);
+        assert_eq!(payload.begin_agent_mode_adoption(), None);
         assert_eq!(
             payload.runtime_config_state().preferred_mode.as_deref(),
-            Some("plan")
+            Some("build")
         );
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// `current_mode_update` keeps the Agent quirks the option update already
+    /// had: ZCode's `auto` reports the concrete mode that handled a turn, and
+    /// Pi's modes are thinking levels.
+    #[tokio::test]
+    async fn a_mode_report_keeps_the_zcode_and_pi_mode_quirks() {
+        for (agent, pinned, reported, effective) in [
+            (
+                crate::registry::ZCODE_AGENT_ID,
+                Some("auto"),
+                "build",
+                Some("auto"),
+            ),
+            (PI_AGENT_ID, None, "high", None),
+            // The routing control: any other Agent does report its mode.
+            (OPENCODE_AGENT_ID, Some("build"), "review", Some("review")),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let db_path = workspace.path().join("vibex.db");
+            let client = AcpRuntimeClient::new(ProviderConfigService::new(&db_path));
+            let snapshot = lifecycle_spawn_snapshot(ProviderProfileId::new());
+            let process_key = lifecycle_process_key(workspace.path(), &snapshot);
+            let agent_id = AgentId::parse(agent).unwrap();
+            let lease = client
+                .process_registry
+                .acquire_reusable_with_snapshot(
+                    process_key.clone(),
+                    Some(snapshot.clone()),
+                    move |process_instance_id| async move {
+                        Ok(test_process_with_agent_and_projection(
+                            agent_id,
+                            AcpModelIdProjection::default(),
+                            process_instance_id,
+                            None,
+                            None,
+                            None,
+                            Arc::new(DisabledAcpTerminalHost),
+                            false,
+                            false,
+                        ))
+                    },
+                    |_| async { Ok(()) },
+                )
+                .await
+                .unwrap();
+            let session_id = VibexSessionId::new();
+            let attachment = register_lifecycle_attachment(&client, &session_id, lease, 1).await;
+            if let Some(pinned) = pinned {
+                pin_attachment_mode(&attachment, pinned);
+            }
+            let payload = attachment.payload();
+            let before = payload.runtime_config_state();
+
+            // The two passes the process makes when it routes the update.
+            payload.handle_session_update(&json!({
+                "sessionId": payload.native_session_id,
+                "update": { "sessionUpdate": "current_mode_update", "currentModeId": reported }
+            }));
+            let adoption = payload.begin_agent_mode_adoption();
+            let after = payload.runtime_config_state();
+            assert_eq!(after.preferred_mode, before.preferred_mode, "{agent}");
+            assert_eq!(after.effective_mode.as_deref(), effective, "{agent}");
+            if after.effective_mode == before.effective_mode {
+                assert_eq!(adoption, None, "{agent}");
+                assert_eq!(
+                    after.applied_activation_generation, before.applied_activation_generation,
+                    "{agent}"
+                );
+            } else {
+                assert_eq!(
+                    adoption.map(|adoption| adoption.mode).as_deref(),
+                    effective,
+                    "{agent}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mode_report_updates_the_discovered_current_mode() {
+        let Some(fixture) = MockAcpFixture::create("agent-mode-discovery") else {
+            return;
+        };
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let payload = client.current_attachment(&session_id).unwrap().payload();
+        payload.state.lock().unwrap().session_config_state = Some(ProviderSessionConfigState {
+            provider_kind: ProviderKind::Acp,
+            provider_profile_id: None,
+            native_session_id: None,
+            current_model: None,
+            models: Vec::new(),
+            current_mode: Some(ProviderSessionConfigValue {
+                value: "build".to_string(),
+                label: None,
+            }),
+            modes: Vec::new(),
+            options: Vec::new(),
+            source: "test".to_string(),
+            updated_at_ms: 0,
+            metadata: Vec::new(),
+        });
+
+        payload.handle_session_update(&json!({
+            "sessionId": payload.native_session_id,
+            "update": { "sessionUpdate": "current_mode_update", "currentModeId": "review" }
+        }));
+        let state = payload.state.lock().unwrap();
+        assert_eq!(state.current_mode_id.as_deref(), Some("review"));
+        assert_eq!(
+            state
+                .session_config_state
+                .as_ref()
+                .and_then(|discovery| discovery.current_mode.as_ref())
+                .map(|mode| mode.value.as_str()),
+            Some("review")
+        );
+        drop(state);
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
