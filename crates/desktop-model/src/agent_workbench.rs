@@ -1053,14 +1053,16 @@ pub fn subagent_card_facts(
     let launch_item = timeline_row_newest_item(row, items);
     let meta = |key: &str| launch_item.and_then(|item| item.event_meta_value(key));
     let number = |key: &str| meta(key).and_then(|value| value.parse::<u64>().ok());
-    let raw_input = launch_item.and_then(|item| match &item.payload {
-        TimelinePayload::ToolCall(tool) => tool
-            .raw_extension
-            .as_ref()
-            .and_then(|extension| extension.raw_input.as_deref())
-            .and_then(|input| serde_json::from_str::<serde_json::Value>(input).ok()),
+    let launch_tool = launch_item.and_then(|item| match &item.payload {
+        TimelinePayload::ToolCall(tool) => Some(tool),
         _ => None,
     });
+    // A long prompt cuts the recorded input short of valid JSON; the call's
+    // title and the scalar type key still name the subagent then.
+    let raw_input = launch_tool
+        .and_then(|tool| tool.raw_extension.as_ref())
+        .and_then(|extension| extension.raw_input.as_deref())
+        .and_then(|input| serde_json::from_str::<serde_json::Value>(input).ok());
     let input_text = |key: &str| {
         raw_input
             .as_ref()
@@ -1078,7 +1080,12 @@ pub fn subagent_card_facts(
         subagent_type: meta(vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY)
             .map(str::to_string)
             .or_else(|| input_text("subagent_type")),
-        description: input_text("description"),
+        description: input_text("description").or_else(|| {
+            launch_tool
+                .map(|tool| tool.summary.trim())
+                .filter(|summary| !summary.is_empty())
+                .map(str::to_string)
+        }),
         total_tokens: number(vibex_core::CLAUDE_AGENT_TOTAL_TOKENS_META_KEY),
         duration_ms: number(vibex_core::CLAUDE_AGENT_DURATION_MS_META_KEY),
         tool_use_count: number(vibex_core::CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY),
@@ -1749,21 +1756,28 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
             // Sessions recorded before the transcript tail stopped echoing
             // the wire keep those copies on disk; they are not drawn.
             TimelinePayload::ToolCall(tool) if is_claude_transcript_echo(tool) => {}
-            TimelinePayload::ToolCall(tool) => rows.push(simple_row(
-                item,
-                tool_call_row_id(&tool.tool_call_id, item),
-                TimelineRowKind::ToolCall,
-                tool.tool_name.clone(),
-                tool.output_summary
-                    .clone()
-                    .or_else(|| tool.input_summary.clone())
-                    .unwrap_or_else(|| tool.summary.clone()),
-                matches!(
-                    tool.status,
-                    vibex_core::ToolCallStatus::Started | vibex_core::ToolCallStatus::Progress
-                ),
-                true,
-            )),
+            TimelinePayload::ToolCall(tool) => {
+                let mut row = simple_row(
+                    item,
+                    tool_call_row_id(&tool.tool_call_id, item),
+                    TimelineRowKind::ToolCall,
+                    tool.tool_name.clone(),
+                    tool.output_summary
+                        .clone()
+                        .or_else(|| tool.input_summary.clone())
+                        .unwrap_or_else(|| tool.summary.clone()),
+                    matches!(
+                        tool.status,
+                        vibex_core::ToolCallStatus::Started | vibex_core::ToolCallStatus::Progress
+                    ),
+                    true,
+                );
+                // A subagent card states how its subagent ended.
+                if row.subagent_ref.is_some() {
+                    row.failed = tool.status == vibex_core::ToolCallStatus::Failed;
+                }
+                rows.push(row);
+            }
             TimelinePayload::Command(command) => rows.push(simple_row(
                 item,
                 format!("command:{}", item.id),
@@ -4017,6 +4031,38 @@ mod tests {
             .find(|row| row.kind == TimelineRowKind::Reasoning)
             .expect("a settled turn keeps it too");
         assert!(!row.streaming, "and it no longer streams");
+    }
+
+    /// A failed subagent's card reads as failed, and a prompt long enough to
+    /// cut its recorded input short still leaves the card its task.
+    #[test]
+    fn a_failed_subagent_with_a_long_prompt_keeps_its_status_and_task() {
+        let mut items = subagent_turn_items(ToolCallStatus::Failed);
+        let TimelinePayload::ToolCall(tool) = &mut items[3].payload else {
+            panic!("the launching call");
+        };
+        let extension = tool.raw_extension.as_mut().unwrap();
+        extension.raw_input =
+            Some(r#"{"description":"Explore the protocol","prompt":"Read every"#.into());
+        extension.meta.insert(
+            vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY.into(),
+            "Explore".into(),
+        );
+        let raw_input = extension.raw_input.clone().unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&raw_input).is_err());
+
+        let mut turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        nest_subagent_rows(&mut turns[0]);
+        let launch = turns[0]
+            .process_rows
+            .iter()
+            .find(|row| row.subagent_ref.is_some())
+            .unwrap();
+        assert!(launch.failed);
+        let nested = turns[0].subagent_rows.get("ref_a").unwrap();
+        let facts = subagent_card_facts(launch, &items, nested);
+        assert_eq!(facts.subagent_type.as_deref(), Some("Explore"));
+        assert_eq!(facts.description.as_deref(), Some("Explore the protocol"));
     }
 
     #[test]
