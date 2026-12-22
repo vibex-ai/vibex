@@ -1084,3 +1084,373 @@ async fn bot_routine_update_rejects_resuming_completed_or_past_one_shot_without_
 
     fx.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_routine_mcp_mode_and_topic_bindings_validation_and_updates() {
+    let fx = RoutineFixture::new().await;
+    let (bot, home_sid, actor) = fx.create_bot("Mode Binding Bot").await;
+    let (other_bot, other_home_sid, _) = fx.create_bot("Other Bot").await;
+    fx.set_owner_turn(&home_sid);
+
+    let side_topic = fx
+        .bots
+        .create_direct_topic(&bot.id, Some("Release Desk".to_string()))
+        .await
+        .expect("create side topic");
+    let archived_topic = fx
+        .bots
+        .create_direct_topic(&bot.id, Some("Old Topic".to_string()))
+        .await
+        .expect("create topic to archive");
+    fx.bots
+        .archive_direct_topic(&bot.id, &archived_topic.id, true)
+        .expect("archive side topic");
+
+    // 1. Reject look_around creation, invalid combinations, cross-bot and archived session bindings.
+    let look_around_err = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Forbidden system routine",
+                "prompt": "Look around",
+                "mode": "look_around",
+            }),
+        )
+        .await
+        .expect_err("look_around mode must be rejected on create");
+    assert_eq!(look_around_err.code, "bot_system_routine_protected");
+
+    let home_with_delivery_err = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Bad combo 1",
+                "prompt": "Check",
+                "mode": "home_session",
+                "deliverySessionId": side_topic.id.as_str(),
+            }),
+        )
+        .await
+        .expect_err("home_session with deliverySessionId must fail");
+    assert_eq!(home_with_delivery_err.code, "bot_routine_invalid_binding");
+
+    let fresh_with_target_err = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Bad combo 2",
+                "prompt": "Check",
+                "mode": "fresh_routine_session",
+                "targetSessionId": side_topic.id.as_str(),
+            }),
+        )
+        .await
+        .expect_err("fresh_routine_session with targetSessionId must fail");
+    assert_eq!(fresh_with_target_err.code, "bot_routine_invalid_binding");
+
+    let cross_bot_err = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Cross bot binding",
+                "prompt": "Check",
+                "mode": "home_session",
+                "targetSessionId": other_home_sid.as_str(),
+            }),
+        )
+        .await
+        .expect_err("cross-bot session binding must fail");
+    assert_eq!(cross_bot_err.code, "bot_session_not_owned");
+    let _ = other_bot;
+
+    let archived_err = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Archived topic binding",
+                "prompt": "Check",
+                "mode": "home_session",
+                "targetSessionId": archived_topic.id.as_str(),
+            }),
+        )
+        .await
+        .expect_err("archived topic binding must fail");
+    assert_eq!(archived_err.code, "session_archived");
+
+    // 2. Create home_session bound to side_topic and fresh_routine_session delivering to side_topic.
+    let home_created = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "In-place Release Check",
+                "prompt": "Check release checklist",
+                "mode": "home_session",
+                "targetSessionId": side_topic.id.as_str(),
+                "scheduleKind": "daily",
+                "hour": 9,
+                "minute": 0,
+                "timezone": "UTC",
+            }),
+        )
+        .await
+        .expect("create target-bound home_session routine");
+    assert_eq!(home_created["mode"], json!("home_session"));
+    assert_eq!(
+        home_created["targetSessionId"],
+        json!(side_topic.id.as_str())
+    );
+    assert!(home_created["deliverySessionId"].is_null());
+
+    let fresh_created = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Isolated CI Patrol",
+                "prompt": "Check CI workflows",
+                "mode": "fresh_routine_session",
+                "deliverySessionId": side_topic.id.as_str(),
+                "scheduleKind": "interval",
+                "intervalMinutes": 60,
+            }),
+        )
+        .await
+        .expect("create fresh_routine_session routine");
+    assert_eq!(fresh_created["mode"], json!("fresh_routine_session"));
+    assert!(fresh_created["targetSessionId"].is_null());
+    assert_eq!(
+        fresh_created["deliverySessionId"],
+        json!(side_topic.id.as_str())
+    );
+
+    // 3. List exposes mode, targetSessionId, and deliverySessionId.
+    let listed = fx
+        .service
+        .call(actor.clone(), VibexUseTool::BotRoutineList, json!({}))
+        .await
+        .expect("list routines");
+    let routines = listed["routines"].as_array().expect("routines array");
+    let home_entry = routines
+        .iter()
+        .find(|r| r["taskId"] == home_created["taskId"])
+        .expect("home routine in list");
+    assert_eq!(home_entry["mode"], json!("home_session"));
+    assert_eq!(home_entry["targetSessionId"], json!(side_topic.id.as_str()));
+    assert!(home_entry["deliverySessionId"].is_null());
+
+    let fresh_entry = routines
+        .iter()
+        .find(|r| r["taskId"] == fresh_created["taskId"])
+        .expect("fresh routine in list");
+    assert_eq!(fresh_entry["mode"], json!("fresh_routine_session"));
+    assert!(fresh_entry["targetSessionId"].is_null());
+    assert_eq!(
+        fresh_entry["deliverySessionId"],
+        json!(side_topic.id.as_str())
+    );
+
+    // 4. Update: switch home_created to fresh_routine_session with deliverySessionId, then clear it.
+    let switched = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineUpdate,
+            json!({
+                "taskId": home_created["taskId"],
+                "mode": "fresh_routine_session",
+                "deliverySessionId": home_sid.as_str(),
+            }),
+        )
+        .await
+        .expect("switch mode and bind deliverySessionId");
+    assert_eq!(switched["mode"], json!("fresh_routine_session"));
+    assert!(switched["targetSessionId"].is_null());
+    assert_eq!(switched["deliverySessionId"], json!(home_sid.as_str()));
+
+    let cleared = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineUpdate,
+            json!({
+                "taskId": home_created["taskId"],
+                "deliverySessionId": null,
+            }),
+        )
+        .await
+        .expect("clear deliverySessionId");
+    assert_eq!(cleared["mode"], json!("fresh_routine_session"));
+    assert!(cleared["deliverySessionId"].is_null());
+
+    // Reject assigning look_around on update.
+    let bad_mode_update = fx
+        .service
+        .call(
+            actor,
+            VibexUseTool::BotRoutineUpdate,
+            json!({
+                "taskId": home_created["taskId"],
+                "mode": "look_around",
+            }),
+        )
+        .await
+        .expect_err("assigning look_around on update must fail");
+    assert_eq!(bad_mode_update.code, "bot_system_routine_protected");
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_routine_auto_pauses_when_bound_topic_archived_or_deleted() {
+    let fx = RoutineFixture::new().await;
+    let (bot, home_sid, actor) = fx.create_bot("Lifecycle Bot").await;
+    fx.set_owner_turn(&home_sid);
+
+    let topic_a = fx
+        .bots
+        .create_direct_topic(&bot.id, Some("Topic A".to_string()))
+        .await
+        .expect("create topic A");
+    let topic_b = fx
+        .bots
+        .create_direct_topic(&bot.id, Some("Topic B".to_string()))
+        .await
+        .expect("create topic B");
+
+    let routine_target_a = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Target A Routine",
+                "prompt": "Run in topic A",
+                "mode": "home_session",
+                "targetSessionId": topic_a.id.as_str(),
+                "scheduleKind": "interval",
+                "intervalMinutes": 30,
+            }),
+        )
+        .await
+        .expect("create target A routine");
+    let routine_delivery_a = fx
+        .service
+        .call(
+            actor.clone(),
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Delivery A Routine",
+                "prompt": "Deliver to topic A",
+                "mode": "fresh_routine_session",
+                "deliverySessionId": topic_a.id.as_str(),
+                "scheduleKind": "interval",
+                "intervalMinutes": 30,
+            }),
+        )
+        .await
+        .expect("create delivery A routine");
+    let routine_target_b = fx
+        .service
+        .call(
+            actor,
+            VibexUseTool::BotRoutineCreate,
+            json!({
+                "title": "Target B Routine",
+                "prompt": "Run in topic B",
+                "mode": "home_session",
+                "targetSessionId": topic_b.id.as_str(),
+                "scheduleKind": "interval",
+                "intervalMinutes": 30,
+            }),
+        )
+        .await
+        .expect("create target B routine");
+
+    let id_target_a = ScheduledTaskId::parse(routine_target_a["taskId"].as_str().unwrap()).unwrap();
+    let id_delivery_a =
+        ScheduledTaskId::parse(routine_delivery_a["taskId"].as_str().unwrap()).unwrap();
+    let id_target_b = ScheduledTaskId::parse(routine_target_b["taskId"].as_str().unwrap()).unwrap();
+
+    // 1. Archiving Topic A pauses both routines bound to Topic A without touching Topic B's routine.
+    fx.bots
+        .archive_direct_topic(&bot.id, &topic_a.id, true)
+        .expect("archive topic A");
+
+    {
+        let conn = fx.open_db();
+        assert_eq!(
+            ScheduledTaskRepository::get(&conn, &id_target_a)
+                .unwrap()
+                .unwrap()
+                .status,
+            ScheduledTaskStatus::Paused
+        );
+        assert_eq!(
+            ScheduledTaskRepository::get(&conn, &id_delivery_a)
+                .unwrap()
+                .unwrap()
+                .status,
+            ScheduledTaskStatus::Paused
+        );
+        assert_eq!(
+            ScheduledTaskRepository::get(&conn, &id_target_b)
+                .unwrap()
+                .unwrap()
+                .status,
+            ScheduledTaskStatus::Active
+        );
+        let page = TimelineRepository::fetch_before(&conn, &home_sid, None, 20).unwrap();
+        assert!(
+            page.items.iter().any(|item| matches!(
+                &item.payload,
+                TimelinePayload::SystemNotice(notice)
+                    if notice.message.contains("Target A Routine")
+                        && notice.message.contains("Delivery A Routine")
+            )),
+            "main home session should record a clear notice naming paused routines"
+        );
+    }
+
+    // 2. Deleting Topic B pauses the routine bound to Topic B via session removal lifecycle.
+    fx.runtime
+        .agent
+        .manager
+        .delete_session(&topic_b.id)
+        .await
+        .expect("delete topic B");
+
+    let mut paused_b = false;
+    for _ in 0..40 {
+        let conn = fx.open_db();
+        if ScheduledTaskRepository::get(&conn, &id_target_b)
+            .unwrap()
+            .unwrap()
+            .status
+            == ScheduledTaskStatus::Paused
+        {
+            paused_b = true;
+            break;
+        }
+        drop(conn);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        paused_b,
+        "deleting Topic B must automatically pause routines bound to Topic B"
+    );
+
+    fx.shutdown().await;
+}

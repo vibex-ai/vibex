@@ -118,6 +118,17 @@ evidence; old taskless causal task identity may remain unknown. Existing tasks r
   or `Closed` sessions); archiving also rejects `Initializing`, `Running`, `NeedsInput`, and active-execution sessions.
 - `vibex_set_session_title` updates the caller's own session by default and accepts an optional `sessionRef` targeting
   the caller or an `Owned` child session while preserving manually locked titles.
+- Bot routines (`vibex_bot_routine_list`, `vibex_bot_routine_create`, `vibex_bot_routine_update`,
+  `vibex_bot_routine_delete`) support `mode` (`home_session` default, or `fresh_routine_session`) and optional
+  topic bindings:
+  - `home_session` accepts optional `targetSessionId` (active direct topic owned by the target Bot; defaults to the
+    Bot's main home session when omitted) and rejects `deliverySessionId`.
+  - `fresh_routine_session` runs in an isolated `RoutineRun` session, accepts optional `deliverySessionId` (active
+    direct topic owned by the target Bot to receive concise reports when output is non-empty and not `[[QUIET]]` or
+    `vibex_bot_noop`), and rejects `targetSessionId`.
+  - Built-in system routines (`look_around`) cannot be created, assigned, updated, or deleted through these tools.
+  - Archiving or deleting a bound direct topic automatically pauses active routines referencing it via
+    `targetSessionId` or `deliverySessionId`.
 - Accepted creation, enqueued input, settled execution, and accepted task are separate facts. Return the original
   submission, operation, and execution refs. Dispatch reserves the start sequence; observers settle only that round.
 - Normal `owner_review` results await review. `vibex_finish_task` accepts/rejects only `awaiting_review`; acceptance

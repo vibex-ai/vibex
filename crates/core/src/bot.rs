@@ -2126,6 +2126,10 @@ pub struct CreateBotRoutineRequest {
     pub mode: crate::ScheduledTaskBotRoutineMode,
     #[serde(default)]
     pub precheck: crate::ScheduledTaskPrecheckKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_session_id: Option<VibexSessionId>,
 }
 
 /// Correlation prefix used for structured inline Bot timeline events stored as
@@ -2991,6 +2995,24 @@ mod tests {
         assert_eq!(legacy_decoded.pending_attention_count, 0);
         assert_eq!(legacy_decoded.archived_at_ms, None);
         assert_eq!(legacy_decoded.pending_context_reset_at_ms, None);
+
+        let legacy_routine_req_json = serde_json::json!({
+            "botId": b1.as_str(),
+            "title": "Legacy Routine",
+            "prompt": "Check CI",
+            "schedule": {
+                "type": "one_shot",
+                "data": { "runAtMs": 1_800_000_000_000_i64 }
+            }
+        });
+        let legacy_routine_req: CreateBotRoutineRequest =
+            serde_json::from_value(legacy_routine_req_json).unwrap();
+        assert_eq!(
+            legacy_routine_req.mode,
+            crate::ScheduledTaskBotRoutineMode::HomeSession
+        );
+        assert_eq!(legacy_routine_req.target_session_id, None);
+        assert_eq!(legacy_routine_req.delivery_session_id, None);
     }
 
     #[test]

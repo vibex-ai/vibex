@@ -7890,12 +7890,125 @@ impl VibexUseService {
         Ok(Some(schedule))
     }
 
+    fn bot_routine_target_fields(
+        task: &vibex_core::ScheduledTask,
+    ) -> (
+        vibex_core::ScheduledTaskBotRoutineMode,
+        Option<&VibexSessionId>,
+        Option<&VibexSessionId>,
+    ) {
+        match &task.target {
+            vibex_core::ScheduledTaskTarget::BotRoutine {
+                mode,
+                target_session_id,
+                delivery_session_id,
+                ..
+            } => (
+                *mode,
+                target_session_id.as_ref(),
+                delivery_session_id.as_ref(),
+            ),
+            _ => (
+                vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+                None,
+                None,
+            ),
+        }
+    }
+
     fn bot_routine_mode(
         task: &vibex_core::ScheduledTask,
     ) -> vibex_core::ScheduledTaskBotRoutineMode {
-        match task.target {
-            vibex_core::ScheduledTaskTarget::BotRoutine { mode, .. } => mode,
-            _ => vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+        Self::bot_routine_target_fields(task).0
+    }
+
+    fn parse_bot_routine_mode(
+        arguments: &serde_json::Value,
+    ) -> VibexResult<Option<vibex_core::ScheduledTaskBotRoutineMode>> {
+        match arguments.get("mode") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(raw)) => {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "home_session" => {
+                        Ok(Some(vibex_core::ScheduledTaskBotRoutineMode::HomeSession))
+                    }
+                    "fresh_routine_session" => Ok(Some(
+                        vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession,
+                    )),
+                    "look_around" => Err(VibexError::validation(
+                        "bot_system_routine_protected",
+                        "built-in system routine mode 'look_around' cannot be created or assigned via routine tools; adjust the Bot's Look Around settings instead",
+                    )),
+                    other => Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        format!(
+                            "invalid mode '{other}'; expected 'home_session' or 'fresh_routine_session'"
+                        ),
+                    )),
+                }
+            }
+            Some(_) => Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "mode must be a string ('home_session' or 'fresh_routine_session')",
+            )),
+        }
+    }
+
+    fn parse_bot_routine_session_id_create(
+        arguments: &serde_json::Value,
+        key: &str,
+    ) -> VibexResult<Option<VibexSessionId>> {
+        match arguments.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        format!("{key} must not be empty"),
+                    ));
+                }
+                VibexSessionId::parse(trimmed).map(Some).map_err(|_| {
+                    VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        format!("invalid {key} '{trimmed}'"),
+                    )
+                })
+            }
+            Some(_) => Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!("{key} must be a string"),
+            )),
+        }
+    }
+
+    fn parse_bot_routine_session_id_update(
+        arguments: &serde_json::Value,
+        key: &str,
+    ) -> VibexResult<Option<Option<VibexSessionId>>> {
+        let Some(value) = arguments.get(key) else {
+            return Ok(None);
+        };
+        match value {
+            serde_json::Value::Null => Ok(Some(None)),
+            serde_json::Value::String(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Ok(Some(None));
+                }
+                VibexSessionId::parse(trimmed)
+                    .map(|sid| Some(Some(sid)))
+                    .map_err(|_| {
+                        VibexError::validation(
+                            use_codes::REQUEST_INVALID,
+                            format!("invalid {key} '{trimmed}'"),
+                        )
+                    })
+            }
+            _ => Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!("{key} must be a string or null"),
+            )),
         }
     }
 
@@ -7903,7 +8016,7 @@ impl VibexUseService {
         task: &vibex_core::ScheduledTask,
         last_run_at_ms: Option<i64>,
     ) -> serde_json::Value {
-        let mode = Self::bot_routine_mode(task);
+        let (mode, target_session_id, delivery_session_id) = Self::bot_routine_target_fields(task);
         let system_kind = crate::bot::system_routine_kind(mode);
         serde_json::json!({
             "taskId": task.id.as_str(),
@@ -7916,6 +8029,8 @@ impl VibexUseService {
             "lastRunAtMs": last_run_at_ms,
             "prompt": task.prompt,
             "mode": mode,
+            "targetSessionId": target_session_id.map(VibexSessionId::as_str),
+            "deliverySessionId": delivery_session_id.map(VibexSessionId::as_str),
             "isSystem": system_kind.is_some(),
             "systemKind": system_kind,
         })
@@ -7963,14 +8078,22 @@ impl VibexUseService {
         let now_ms = unix_timestamp_ms();
         let schedule = Self::parse_bot_routine_schedule(arguments, now_ms, None)?
             .expect("create schedule parser always yields a schedule");
+        let mode = Self::parse_bot_routine_mode(arguments)?
+            .unwrap_or(vibex_core::ScheduledTaskBotRoutineMode::HomeSession);
+        let target_session_id =
+            Self::parse_bot_routine_session_id_create(arguments, "targetSessionId")?;
+        let delivery_session_id =
+            Self::parse_bot_routine_session_id_create(arguments, "deliverySessionId")?;
 
         let task = bots.create_bot_routine(vibex_core::CreateBotRoutineRequest {
             bot_id: target_bot.id.clone(),
             title,
             prompt,
             schedule,
-            mode: vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+            mode,
             precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+            target_session_id,
+            delivery_session_id,
         })?;
 
         // If the caller created a routine on a different Bot (or non-home thread),
@@ -7994,6 +8117,8 @@ impl VibexUseService {
             );
         }
 
+        let (created_mode, created_target_sid, created_delivery_sid) =
+            Self::bot_routine_target_fields(&task);
         Ok(serde_json::json!({
             "taskId": task.id.as_str(),
             "botId": target_bot.id.as_str(),
@@ -8001,6 +8126,9 @@ impl VibexUseService {
             "title": task.title,
             "schedule": crate::bot::describe_routine_schedule(&task.schedule),
             "nextRunAtMs": task.next_run_at_ms,
+            "mode": created_mode,
+            "targetSessionId": created_target_sid.map(VibexSessionId::as_str),
+            "deliverySessionId": created_delivery_sid.map(VibexSessionId::as_str),
         }))
     }
 
@@ -8093,11 +8221,23 @@ impl VibexUseService {
         let now_ms = unix_timestamp_ms();
         let schedule =
             Self::parse_bot_routine_schedule(arguments, now_ms, Some(&existing.schedule))?;
+        let mode = Self::parse_bot_routine_mode(arguments)?;
+        let target_session_id =
+            Self::parse_bot_routine_session_id_update(arguments, "targetSessionId")?;
+        let delivery_session_id =
+            Self::parse_bot_routine_session_id_update(arguments, "deliverySessionId")?;
 
-        if paused.is_none() && title.is_none() && prompt.is_none() && schedule.is_none() {
+        if paused.is_none()
+            && title.is_none()
+            && prompt.is_none()
+            && schedule.is_none()
+            && mode.is_none()
+            && target_session_id.is_none()
+            && delivery_session_id.is_none()
+        {
             return Err(VibexError::validation(
                 use_codes::REQUEST_INVALID,
-                "provide at least one field to update (paused, title, prompt, or schedule)",
+                "provide at least one field to update (paused, title, prompt, schedule, mode, targetSessionId, or deliverySessionId)",
             ));
         }
 
@@ -8108,9 +8248,13 @@ impl VibexUseService {
             prompt,
             schedule,
             paused,
+            mode,
+            target_session_id,
+            delivery_session_id,
         )?;
-        let mode = Self::bot_routine_mode(&updated);
-        let system_kind = crate::bot::system_routine_kind(mode);
+        let (updated_mode, updated_target_sid, updated_delivery_sid) =
+            Self::bot_routine_target_fields(&updated);
+        let system_kind = crate::bot::system_routine_kind(updated_mode);
         Ok(serde_json::json!({
             "taskId": updated.id.as_str(),
             "botId": target_bot.id.as_str(),
@@ -8122,7 +8266,9 @@ impl VibexUseService {
             "scheduleSpec": updated.schedule,
             "nextRunAtMs": updated.next_run_at_ms,
             "prompt": updated.prompt,
-            "mode": mode,
+            "mode": updated_mode,
+            "targetSessionId": updated_target_sid.map(VibexSessionId::as_str),
+            "deliverySessionId": updated_delivery_sid.map(VibexSessionId::as_str),
             "isSystem": system_kind.is_some(),
             "systemKind": system_kind,
             "updatedAtMs": updated.updated_at_ms,

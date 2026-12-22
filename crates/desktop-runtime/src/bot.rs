@@ -1396,6 +1396,7 @@ impl BotHandle {
         self.service.create_bot_routine(request)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_bot_routine_for_bot(
         &self,
         bot_id: &BotId,
@@ -1404,9 +1405,29 @@ impl BotHandle {
         prompt: Option<String>,
         schedule: Option<ScheduledTaskSchedule>,
         paused: Option<bool>,
+        mode: Option<ScheduledTaskBotRoutineMode>,
+        target_session_id: Option<Option<VibexSessionId>>,
+        delivery_session_id: Option<Option<VibexSessionId>>,
     ) -> VibexResult<ScheduledTask> {
+        self.service.update_bot_routine_for_bot(
+            bot_id,
+            task_id,
+            title,
+            prompt,
+            schedule,
+            paused,
+            mode,
+            target_session_id,
+            delivery_session_id,
+        )
+    }
+
+    pub fn pause_routines_for_deleted_sessions(
+        &self,
+        session_ids: &[VibexSessionId],
+    ) -> VibexResult<usize> {
         self.service
-            .update_bot_routine_for_bot(bot_id, task_id, title, prompt, schedule, paused)
+            .pause_routines_for_deleted_sessions(session_ids)
     }
 
     pub fn set_bot_routine_paused(
@@ -5278,6 +5299,7 @@ impl BotService {
         }
         let updated_session = if archived {
             SessionRepository::archive(&conn, session_id)?;
+            let _ = self.pause_routines_bound_to_session(&conn, &bot, session_id, "archived")?;
             SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
                 VibexError::storage(
                     "bot_session_not_found",
@@ -9777,6 +9799,8 @@ impl BotService {
             bot_id: bot.id.clone(),
             mode: ScheduledTaskBotRoutineMode::LookAround,
             precheck: ScheduledTaskPrecheckKind::None,
+            target_session_id: None,
+            delivery_session_id: None,
         };
         set_scheduled_task_target(conn, &created.id, &target)?;
         created.target = target;
@@ -14129,6 +14153,268 @@ impl BotService {
         Ok(task)
     }
 
+    fn validate_active_routine_topic_session(
+        conn: &DbConnection,
+        bot: &BotRecord,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<()> {
+        let link = BotSessionRepository::get_by_session(conn, session_id)?;
+        let owned_as_direct_topic = match link {
+            Some(link) => {
+                if link.bot_id != bot.id {
+                    return Err(VibexError::validation(
+                        "bot_session_not_owned",
+                        format!(
+                            "session `{}` does not belong to bot `{}`",
+                            session_id.as_str(),
+                            bot.id.as_str()
+                        ),
+                    ));
+                }
+                if link.kind != BotSessionKind::Home {
+                    return Err(VibexError::validation(
+                        "bot_session_not_home",
+                        format!("session `{}` is not a direct topic", session_id.as_str()),
+                    ));
+                }
+                true
+            }
+            None => bot.home_session_id.as_ref() == Some(session_id),
+        };
+        if !owned_as_direct_topic {
+            return Err(VibexError::validation(
+                "bot_session_not_owned",
+                format!(
+                    "session `{}` does not belong to bot `{}`",
+                    session_id.as_str(),
+                    bot.id.as_str()
+                ),
+            ));
+        }
+        match SessionRepository::get(conn, session_id)? {
+            Some(session) if session.deleted_at_ms.is_some() => Err(VibexError::validation(
+                "session_deleted",
+                format!("session `{}` has been deleted", session_id.as_str()),
+            )),
+            Some(session) if session.archived_at_ms.is_some() => Err(VibexError::validation(
+                "session_archived",
+                format!(
+                    "session `{}` is archived and cannot be bound to a routine",
+                    session_id.as_str()
+                ),
+            )),
+            Some(_) => Ok(()),
+            None => Err(VibexError::validation(
+                "bot_session_not_owned",
+                format!(
+                    "session `{}` was not found for bot `{}`",
+                    session_id.as_str(),
+                    bot.id.as_str()
+                ),
+            )),
+        }
+    }
+
+    fn validate_routine_session_bindings(
+        conn: &DbConnection,
+        bot: &BotRecord,
+        mode: ScheduledTaskBotRoutineMode,
+        target_session_id: Option<&VibexSessionId>,
+        delivery_session_id: Option<&VibexSessionId>,
+    ) -> VibexResult<()> {
+        match mode {
+            ScheduledTaskBotRoutineMode::HomeSession => {
+                if delivery_session_id.is_some() {
+                    return Err(VibexError::validation(
+                        "bot_routine_invalid_binding",
+                        "deliverySessionId is only supported for fresh_routine_session routines",
+                    ));
+                }
+                if let Some(sid) = target_session_id {
+                    Self::validate_active_routine_topic_session(conn, bot, sid)?;
+                }
+            }
+            ScheduledTaskBotRoutineMode::FreshRoutineSession => {
+                if target_session_id.is_some() {
+                    return Err(VibexError::validation(
+                        "bot_routine_invalid_binding",
+                        "targetSessionId is only supported for home_session routines",
+                    ));
+                }
+                if let Some(sid) = delivery_session_id {
+                    Self::validate_active_routine_topic_session(conn, bot, sid)?;
+                }
+            }
+            ScheduledTaskBotRoutineMode::LookAround => {
+                if target_session_id.is_some() || delivery_session_id.is_some() {
+                    return Err(VibexError::validation(
+                        "bot_routine_invalid_binding",
+                        "look_around routines cannot bind targetSessionId or deliverySessionId",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pause_routines_bound_to_session(
+        &self,
+        conn: &DbConnection,
+        bot: &BotRecord,
+        session_id: &VibexSessionId,
+        reason: &str,
+    ) -> VibexResult<Vec<ScheduledTask>> {
+        let tasks = list_scheduled_tasks_for_bot(conn, &bot.id)?;
+        let mut paused_tasks = Vec::new();
+        for task in tasks {
+            if task.status != ScheduledTaskStatus::Active {
+                continue;
+            }
+            let bound = matches!(
+                &task.target,
+                ScheduledTaskTarget::BotRoutine {
+                    target_session_id,
+                    delivery_session_id,
+                    ..
+                } if target_session_id.as_ref() == Some(session_id)
+                    || delivery_session_id.as_ref() == Some(session_id)
+            );
+            if !bound {
+                continue;
+            }
+            let paused = ScheduledTaskRepository::pause(conn, &task.id)?;
+            paused_tasks.push(paused);
+        }
+
+        if !paused_tasks.is_empty()
+            && let Some(home_sid) = bot.home_session_id.as_ref()
+            && home_sid != session_id
+            && let Ok(mut notice_conn) = self.open()
+        {
+            let titles = paused_tasks
+                .iter()
+                .map(|t| format!("'{}'", t.title))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let message = format!(
+                "Paused {} routine(s) bound to the {} topic: {}. Update their target/delivery topic or resume them manually.",
+                paused_tasks.len(),
+                reason,
+                titles
+            );
+            let correlation = format!(
+                "vibex:bot:routine_topic_paused:{}:{}",
+                session_id.as_str(),
+                unix_timestamp_ms()
+            );
+            if let Ok(item) = TimelineRepository::append(
+                &mut notice_conn,
+                home_sid,
+                TimelineSource::System,
+                TimelinePayload::SystemNotice(SystemNoticePayload {
+                    level: SystemNoticeLevel::Info,
+                    message,
+                }),
+                None,
+                Some(&correlation),
+                TimelineRedactionState::None,
+            ) {
+                let _ = self.manager.publish_external_timeline_item(item);
+            }
+        }
+        Ok(paused_tasks)
+    }
+
+    fn pause_routines_for_deleted_sessions(
+        &self,
+        session_ids: &[VibexSessionId],
+    ) -> VibexResult<usize> {
+        if session_ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.open()?;
+        let all_active = ScheduledTaskRepository::list(
+            &conn,
+            vibex_core::ScheduledTaskListRequest {
+                workspace_id: None,
+                status: Some(ScheduledTaskStatus::Active),
+                include_deleted: false,
+                limit: Some(512),
+            },
+        )?;
+        let mut paused_by_bot: std::collections::BTreeMap<
+            BotId,
+            Vec<(VibexSessionId, ScheduledTask)>,
+        > = std::collections::BTreeMap::new();
+        for task in all_active {
+            let ScheduledTaskTarget::BotRoutine {
+                bot_id,
+                target_session_id,
+                delivery_session_id,
+                ..
+            } = &task.target
+            else {
+                continue;
+            };
+            let matched_sid = session_ids.iter().find(|sid| {
+                target_session_id.as_ref() == Some(*sid)
+                    || delivery_session_id.as_ref() == Some(*sid)
+            });
+            let Some(matched_sid) = matched_sid else {
+                continue;
+            };
+            let bot_id = bot_id.clone();
+            let paused = ScheduledTaskRepository::pause(&conn, &task.id)?;
+            paused_by_bot
+                .entry(bot_id)
+                .or_default()
+                .push((matched_sid.clone(), paused));
+        }
+
+        let mut total_paused = 0usize;
+        for (bot_id, entries) in paused_by_bot {
+            total_paused += entries.len();
+            if let Ok(Some(bot)) = BotRepository::get(&conn, &bot_id) {
+                if let Some(home_sid) = bot.home_session_id.as_ref()
+                    && !session_ids.contains(home_sid)
+                    && let Ok(mut notice_conn) = self.open()
+                {
+                    let titles = entries
+                        .iter()
+                        .map(|(_, t)| format!("'{}'", t.title))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let message = format!(
+                        "Paused {} routine(s) bound to a deleted topic: {}. Update their target/delivery topic or resume them manually.",
+                        entries.len(),
+                        titles
+                    );
+                    let correlation = format!(
+                        "vibex:bot:routine_topic_deleted:{}:{}",
+                        bot.id.as_str(),
+                        unix_timestamp_ms()
+                    );
+                    if let Ok(item) = TimelineRepository::append(
+                        &mut notice_conn,
+                        home_sid,
+                        TimelineSource::System,
+                        TimelinePayload::SystemNotice(SystemNoticePayload {
+                            level: SystemNoticeLevel::Info,
+                            message,
+                        }),
+                        None,
+                        Some(&correlation),
+                        TimelineRedactionState::None,
+                    ) {
+                        let _ = self.manager.publish_external_timeline_item(item);
+                    }
+                }
+                self.emit(BotEvent::BotUpdated { bot });
+            }
+        }
+        Ok(total_paused)
+    }
+
     fn create_bot_routine(&self, request: CreateBotRoutineRequest) -> VibexResult<ScheduledTask> {
         let bot = self.get_bot(&request.bot_id)?;
         let title = request.title.trim();
@@ -14145,6 +14431,14 @@ impl BotService {
                 "Routine prompt must not be empty",
             ));
         }
+        let conn = self.open()?;
+        Self::validate_routine_session_bindings(
+            &conn,
+            &bot,
+            request.mode,
+            request.target_session_id.as_ref(),
+            request.delivery_session_id.as_ref(),
+        )?;
         let now_ms = unix_timestamp_ms();
         let next_run_at_ms = compute_initial_routine_next_run(&request.schedule, now_ms);
         let paths = self.home_fs.paths_for_slug(&bot.slug);
@@ -14163,7 +14457,6 @@ impl BotService {
             })
             .unwrap_or(ProviderKind::Claude);
 
-        let conn = self.open()?;
         let mut task = ScheduledTaskRepository::create(
             &conn,
             ScheduledTaskCreateRequest {
@@ -14187,6 +14480,8 @@ impl BotService {
             bot_id: bot.id.clone(),
             mode: request.mode,
             precheck: request.precheck,
+            target_session_id: request.target_session_id,
+            delivery_session_id: request.delivery_session_id,
         };
         set_scheduled_task_target(&conn, &task.id, &target)?;
         task.target = target;
@@ -14209,6 +14504,7 @@ impl BotService {
         Ok(task)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_bot_routine_for_bot(
         &self,
         bot_id: &BotId,
@@ -14217,6 +14513,9 @@ impl BotService {
         prompt: Option<String>,
         schedule: Option<ScheduledTaskSchedule>,
         paused: Option<bool>,
+        mode: Option<ScheduledTaskBotRoutineMode>,
+        target_session_id: Option<Option<VibexSessionId>>,
+        delivery_session_id: Option<Option<VibexSessionId>>,
     ) -> VibexResult<ScheduledTask> {
         let title = match title {
             Some(raw) => {
@@ -14244,6 +14543,9 @@ impl BotService {
             }
             None => None,
         };
+        if let Some(requested_mode) = mode {
+            Self::ensure_mutable_bot_routine(requested_mode, "assigned")?;
+        }
 
         let mut conn = self.open()?;
         let tx = conn.transaction().map_err(|err| {
@@ -14252,8 +14554,63 @@ impl BotService {
                 format!("Failed to begin routine update transaction: {err}"),
             )
         })?;
-        let (existing, mode) = Self::validate_owned_bot_routine(&tx, bot_id, task_id)?;
-        Self::ensure_mutable_bot_routine(mode, "modified")?;
+        let (existing, existing_mode) = Self::validate_owned_bot_routine(&tx, bot_id, task_id)?;
+        Self::ensure_mutable_bot_routine(existing_mode, "modified")?;
+
+        let (existing_precheck, existing_target_sid, existing_delivery_sid) = match &existing.target
+        {
+            ScheduledTaskTarget::BotRoutine {
+                precheck,
+                target_session_id,
+                delivery_session_id,
+                ..
+            } => (
+                *precheck,
+                target_session_id.clone(),
+                delivery_session_id.clone(),
+            ),
+            _ => (ScheduledTaskPrecheckKind::None, None, None),
+        };
+
+        let next_mode = mode.unwrap_or(existing_mode);
+        let mode_changed = next_mode != existing_mode;
+        let next_target_sid = match target_session_id {
+            Some(explicit) => explicit,
+            None if mode_changed
+                && !matches!(next_mode, ScheduledTaskBotRoutineMode::HomeSession) =>
+            {
+                None
+            }
+            None => existing_target_sid.clone(),
+        };
+        let next_delivery_sid = match delivery_session_id {
+            Some(explicit) => explicit,
+            None if mode_changed
+                && !matches!(next_mode, ScheduledTaskBotRoutineMode::FreshRoutineSession) =>
+            {
+                None
+            }
+            None => existing_delivery_sid.clone(),
+        };
+
+        let target_changed = next_mode != existing_mode
+            || next_target_sid != existing_target_sid
+            || next_delivery_sid != existing_delivery_sid;
+        if target_changed {
+            let bot = BotRepository::get(&tx, bot_id)?.ok_or_else(|| {
+                VibexError::validation(
+                    vibex_use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                    format!("bot '{}' was not found", bot_id.as_str()),
+                )
+            })?;
+            Self::validate_routine_session_bindings(
+                &tx,
+                &bot,
+                next_mode,
+                next_target_sid.as_ref(),
+                next_delivery_sid.as_ref(),
+            )?;
+        }
 
         let now_ms = unix_timestamp_ms();
         let next_run_at_ms = if let Some(ref next_schedule) = schedule {
@@ -14306,6 +14663,18 @@ impl BotService {
         } else {
             existing
         };
+
+        if target_changed {
+            let next_target = ScheduledTaskTarget::BotRoutine {
+                bot_id: bot_id.clone(),
+                mode: next_mode,
+                precheck: existing_precheck,
+                target_session_id: next_target_sid,
+                delivery_session_id: next_delivery_sid,
+            };
+            set_scheduled_task_target(&tx, task_id, &next_target)?;
+            task.target = next_target;
+        }
 
         if let Some(paused) = paused {
             task = if paused {
@@ -16811,6 +17180,8 @@ mod tests {
                 ),
                 mode: vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
                 precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+                target_session_id: None,
+                delivery_session_id: None,
             })
             .expect("create routine");
         assert_eq!(bots.list_bot_routines(&alpha.id).unwrap().len(), 1);
