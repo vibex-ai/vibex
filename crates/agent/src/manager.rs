@@ -4385,6 +4385,10 @@ impl AgentManager {
     /// session's live catalog advertises counts: any other leading slash (a
     /// path, a typo, a smiley) stays ordinary chat. A steer joins a turn that is
     /// already running and is never a command.
+    ///
+    /// Bot sessions never take this path: every owner turn carries the Bot's
+    /// persona, memory and seed context, which a command turn would drop, and
+    /// the clients do not offer provider commands there either.
     async fn typed_provider_command(&self, request: &SendAgentMessageRequest) -> Option<String> {
         if request.provenance != vibex_core::MessageProvenance::HumanInput
             || request.delivery == UserMessageDelivery::Steer
@@ -4394,6 +4398,13 @@ impl AgentManager {
         let command_name = typed_slash_command_name(&request.text)?;
         let (route_key, discover_request) = {
             let conn = self.open_migrated().ok()?;
+            // An unreadable answer counts as a Bot: the ordinary prompt is
+            // the safe side.
+            if vibex_db::BotSessionRepository::is_bot_session(&conn, &request.session_id)
+                .unwrap_or(true)
+            {
+                return None;
+            }
             let session = SessionRepository::get(&conn, &request.session_id).ok()??;
             let (selection, _binding, _identity, route_key) =
                 self.durable_session_execution(&conn, &session).ok()?;
@@ -12244,6 +12255,65 @@ mod tests {
             );
             assert!(provider_text.contains("caller context"));
         }
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A Bot owner turn carries the Bot's persona, memory and seed context.
+    /// A command turn would drop all of it, so a Bot session keeps typed
+    /// `/name` text an ordinary prompt even when the catalog advertises it.
+    #[tokio::test]
+    async fn a_typed_slash_command_in_a_bot_session_stays_an_ordinary_prompt() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-command-bot-session");
+        let conn = manager.open_migrated().unwrap();
+        vibex_db::BotRepository::insert(
+            &conn,
+            &vibex_core::BotRecord {
+                id: vibex_core::BotId::new(),
+                slug: "typed-command-bot".to_string(),
+                name: "Typed Command Bot".to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: vibex_core::BotAvatar::default(),
+                reply_style: vibex_core::BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: false,
+                default_runtime: None,
+                autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: session.workspace_id.clone(),
+                home_session_id: Some(session.id.clone()),
+                memory_config: vibex_core::BotMemoryConfig::default(),
+                look_around: vibex_core::BotLookAroundConfig::default(),
+                accepted_offers: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                archived_at_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(vibex_db::BotSessionRepository::is_bot_session(&conn, &session.id).unwrap());
+        drop(conn);
+
+        let mut message = typed_message(&session, &selection, "/review the latest change");
+        message.prompt_context = None;
+        manager
+            .dispatch_message_direct(None, message)
+            .await
+            .unwrap();
+
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        let sent = provider.sent_turns.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].ends_with("/review the latest change"));
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
