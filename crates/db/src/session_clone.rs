@@ -520,9 +520,14 @@ mod tests {
             redaction_state: TimelineRedactionState::None,
             execution_attribution: None,
         };
-        let inserted =
-            SessionCloneRepository::insert_cloned_session(&mut conn, &session, &[entry], None, None)
-                .expect("insert cloned session");
+        let inserted = SessionCloneRepository::insert_cloned_session(
+            &mut conn,
+            &session,
+            &[entry],
+            None,
+            None,
+        )
+        .expect("insert cloned session");
         assert!(inserted[0].has_complete_payload());
         let stored = TimelineRepository::fetch_item(&conn, &session.id, inserted[0].sequence)
             .expect("fetch")

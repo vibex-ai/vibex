@@ -2811,13 +2811,17 @@ mod tests {
         assert!(loaded.has_complete_payload());
 
         extension.take_full_detail();
-        let mut stored = completion_item(&session_id, 1, TimelineSource::Provider, payload(extension));
+        let mut stored =
+            completion_item(&session_id, 1, TimelineSource::Provider, payload(extension));
         stored.mark_withheld_full_detail();
         assert!(!stored.has_complete_payload());
         let summary = stored.into_summary();
         assert!(!summary.has_complete_payload());
         let extension = summary.payload.raw_extension().unwrap();
-        assert!(extension.raw_output.is_none(), "a summary drops the row output");
+        assert!(
+            extension.raw_output.is_none(),
+            "a summary drops the row output"
+        );
         assert!(extension.has_full_detail, "and keeps the marker");
     }
 
@@ -3683,7 +3687,9 @@ mod tests {
         let side = "d".repeat(FULL_DETAIL_TEXT_LIMIT);
         let diffs = |count: usize| {
             (0..count)
-                .map(|index| AgentEventFileDiff::new(format!("/w/{index}.rs"), None, side.clone()).0)
+                .map(|index| {
+                    AgentEventFileDiff::new(format!("/w/{index}.rs"), None, side.clone()).0
+                })
                 .collect::<Vec<_>>()
         };
         let detail = AgentEventFullDetail::new(None, Some(side.clone()), None, diffs(10), false);
@@ -3698,8 +3704,13 @@ mod tests {
         assert_eq!(fits.diffs.len(), 7);
 
         // Each side fits; folded together they would not.
-        let mut merged =
-            AgentEventFullDetail::new(Some(side.clone()), Some(side.clone()), None, Vec::new(), false);
+        let mut merged = AgentEventFullDetail::new(
+            Some(side.clone()),
+            Some(side.clone()),
+            None,
+            Vec::new(),
+            false,
+        );
         merged.merge(fits);
         assert!(merged.truncated);
         assert!(merged.text_bytes() <= FULL_DETAIL_TOTAL_LIMIT);

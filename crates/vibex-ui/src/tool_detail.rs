@@ -1062,7 +1062,16 @@ mod tests {
         let file = file_operation(&tool).expect("an edit");
         assert_eq!(file.path, "/w/a.rs");
         let patch = file.canonical_patch().unwrap().text;
-        for line in ["-a", "+A", "-y", "+Y", "--- /w/b.rs", "+++ /w/b.rs", "-b", "+B"] {
+        for line in [
+            "-a",
+            "+A",
+            "-y",
+            "+Y",
+            "--- /w/b.rs",
+            "+++ /w/b.rs",
+            "-b",
+            "+B",
+        ] {
             assert!(
                 patch.lines().any(|patch_line| patch_line == line),
                 "{line}: {patch}"

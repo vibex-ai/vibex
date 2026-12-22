@@ -3947,7 +3947,9 @@ impl ToolCallSnapshot {
         }
         let start = ceil_char_boundary(
             fragment,
-            fragment.len().saturating_sub(ACP_TERMINAL_OUTPUT_TAIL_LIMIT),
+            fragment
+                .len()
+                .saturating_sub(ACP_TERMINAL_OUTPUT_TAIL_LIMIT),
         );
         self.terminal_output_tail.push_str(&fragment[start..]);
         // Trimmed in steps of the limit, so a chunk costs its own size.
@@ -8399,19 +8401,26 @@ fn retain_finished_patch_call(
 /// What precedes the cut is unchanged, so a row that keeps the first few
 /// kilobytes of the input as JSON text reads the same.
 fn trim_long_strings(value: &mut Value, limit: usize) -> bool {
+    let mut cut = false;
     match value {
         Value::String(text) if text.len() > limit => {
             text.truncate(floor_char_boundary(text, limit));
-            true
+            cut = true;
         }
-        Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |cut, item| trim_long_strings(item, limit) || cut),
-        Value::Object(fields) => fields
-            .values_mut()
-            .fold(false, |cut, field| trim_long_strings(field, limit) || cut),
-        _ => false,
+        // Every string is cut, so no short-circuit.
+        Value::Array(items) => {
+            for item in items {
+                cut |= trim_long_strings(item, limit);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                cut |= trim_long_strings(field, limit);
+            }
+        }
+        _ => {}
     }
+    cut
 }
 
 /// Leaves the input of an event's full detail out, so the stored whole one
@@ -32676,7 +32685,10 @@ mod tests {
         drop_full_detail_input(&mut events);
         let patched = tool_call_of(&events).raw_extension.clone().unwrap();
         let original = tool_call_of(&settled).raw_extension.clone().unwrap();
-        assert_eq!(patched.raw_input, original.raw_input, "the row reads the same");
+        assert_eq!(
+            patched.raw_input, original.raw_input,
+            "the row reads the same"
+        );
         let detail = patched.full_detail.expect("the final diff is kept");
         assert!(detail.raw_input.is_none(), "the stored whole input stays");
         assert_eq!(detail.diffs[0].new_text, "final");

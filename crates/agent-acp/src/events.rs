@@ -2158,7 +2158,10 @@ mod tests {
             );
             assert_eq!(payload.take_full_detail(), Some(detail.clone()), "{kind}");
             let stored = payload.raw_extension().unwrap();
-            assert!(stored.has_full_detail && stored.full_detail.is_none(), "{kind}");
+            assert!(
+                stored.has_full_detail && stored.full_detail.is_none(),
+                "{kind}"
+            );
             assert!(payload.withholds_full_detail(), "{kind}");
             assert!(
                 payload.carries_tool_detail(),

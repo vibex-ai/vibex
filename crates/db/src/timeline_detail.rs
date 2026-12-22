@@ -140,7 +140,9 @@ impl TimelineDetailRepository {
         conn: &Connection,
         item_id: &TimelineItemId,
     ) -> VibexResult<Option<AgentEventFullDetail>> {
-        Self::fetch_json(conn, item_id)?.map(Self::decode).transpose()
+        Self::fetch_json(conn, item_id)?
+            .map(Self::decode)
+            .transpose()
     }
 
     /// The stored text of an item's full detail, still encoded.

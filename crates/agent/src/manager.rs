@@ -3453,14 +3453,16 @@ impl AgentManager {
         // is given back, and off the async worker.
         let detail = match detail_json {
             Some(json) => Some(
-                tokio::task::spawn_blocking(move || vibex_db::TimelineDetailRepository::decode(json))
-                    .await
-                    .map_err(|error| {
-                        VibexError::storage(
-                            "timeline_detail_decode_failed",
-                            format!("decoding the tool call's full detail did not finish: {error}"),
-                        )
-                    })??,
+                tokio::task::spawn_blocking(move || {
+                    vibex_db::TimelineDetailRepository::decode(json)
+                })
+                .await
+                .map_err(|error| {
+                    VibexError::storage(
+                        "timeline_detail_decode_failed",
+                        format!("decoding the tool call's full detail did not finish: {error}"),
+                    )
+                })??,
             ),
             None => None,
         };
@@ -11552,12 +11554,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let manager = AgentManager::new(directory.path().join("full-detail.db")).unwrap();
         let mut conn = manager.open_migrated().unwrap();
-        let (project, workspace) = WorkspaceRepository::ensure(
-            &conn,
-            directory.path(),
-            WorkspaceMode::CurrentCheckout,
-        )
-        .unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, directory.path(), WorkspaceMode::CurrentCheckout)
+                .unwrap();
         let session_id = VibexSessionId::new();
         SessionRepository::insert(
             &conn,
