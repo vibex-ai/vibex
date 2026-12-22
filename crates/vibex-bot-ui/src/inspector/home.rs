@@ -6,12 +6,12 @@ use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_bot::{build_smart_snooze_presets, is_item_stale, partition_bot_items};
+use vibex_bot::build_smart_snooze_presets;
 use vibex_core::{
-    BotHomeSessionSummary, BotItemFilter, BotItemId, BotItemStatus, BotManagedSessionOrigin,
-    BotManagedSessionState, BotRemoteDelegationKind, BotRemoteDelegationStatus, BotStatusSnapshot,
-    BotSuggestionStatus, BotTodayDigest, BotWait, BotWaitId, BotWaitKind, ScheduledTaskStatus,
-    VibexSessionId, WorkspaceMode, unix_timestamp_ms,
+    BotHomeSessionSummary, BotItemId, BotManagedSessionOrigin, BotManagedSessionState,
+    BotRemoteDelegationKind, BotRemoteDelegationStatus, BotStatusSnapshot, BotSuggestionStatus,
+    BotTodayDigest, BotWait, BotWaitId, BotWaitKind, ScheduledTaskStatus, VibexSessionId,
+    WorkspaceMode, unix_timestamp_ms,
 };
 
 use crate::{
@@ -49,22 +49,19 @@ pub(crate) fn render_bot_activity_tab(
     let active_session_id = snap.active_session_id_for(&bot.id);
     let home_sessions = snap.topics_for_bot(&bot.id);
 
-    let items_expanded = sig.items_expanded.get();
     let waits_expanded = sig.waits_expanded.get();
 
-    let items_section = render_bot_items_card_with_limit(
+    let items_section = super::items::render_bot_items_section(
+        snap,
         status,
         &code_family,
+        pal,
         theme,
         &bridge,
-        locale,
+        sig,
         now_ms,
         local_tz_offset_minutes,
         true,
-        if items_expanded { None } else { Some(3) },
-        Some(Rc::new(move || {
-            sig.items_expanded.set(!sig.items_expanded.get())
-        })),
     );
 
     let active_work_section =
@@ -1393,11 +1390,6 @@ pub(crate) fn build_localized_snooze_presets(
         .collect()
 }
 
-/// Snooze quick buttons are only meaningful on items currently waiting on user input.
-pub(crate) fn should_show_item_snooze_actions(status: BotItemStatus) -> bool {
-    matches!(status, BotItemStatus::NeedsYou)
-}
-
 pub(crate) fn format_item_number_badge(number: u64) -> Option<String> {
     (number > 0).then(|| format!("#{number}"))
 }
@@ -1634,363 +1626,6 @@ pub(crate) fn build_wait_display_rows(
             }
         })
         .collect()
-}
-
-/// Renders the flat Follow-ups (`bot_items`) section. Returns `None` when empty.
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_bot_items_card(
-    status: &BotStatusSnapshot,
-    code_family: &SharedString,
-    theme: SpaceTheme,
-    bridge: &Arc<BotSpaceBridge>,
-    locale: BotSpaceLocale,
-    now_ms: i64,
-    tz_offset_minutes: i32,
-    recompute_snooze_on_press: bool,
-) -> Option<View> {
-    render_bot_items_card_with_limit(
-        status,
-        code_family,
-        theme,
-        bridge,
-        locale,
-        now_ms,
-        tz_offset_minutes,
-        recompute_snooze_on_press,
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_bot_items_card_with_limit(
-    status: &BotStatusSnapshot,
-    code_family: &SharedString,
-    theme: SpaceTheme,
-    bridge: &Arc<BotSpaceBridge>,
-    locale: BotSpaceLocale,
-    now_ms: i64,
-    tz_offset_minutes: i32,
-    recompute_snooze_on_press: bool,
-    display_limit: Option<usize>,
-    on_toggle_expand: Option<Rc<dyn Fn()>>,
-) -> Option<View> {
-    if status.open_items.is_empty() {
-        return None;
-    }
-
-    let bot_id = &status.bot.id;
-    let partitioned = partition_bot_items(&status.open_items, BotItemFilter::All, now_ms);
-    let snooze_presets = build_localized_snooze_presets(now_ms, tz_offset_minutes, locale);
-    let total_count = status.open_items.len();
-    let needs_you_count = status
-        .open_items
-        .iter()
-        .filter(|item| item.status == BotItemStatus::NeedsYou)
-        .count();
-
-    let trailing_badges = if needs_you_count > 0 {
-        Some(
-            badge_pill(
-                locale.tr_fmt(
-                    "{count} need you",
-                    "{count} 待确认",
-                    "{count} 待確認",
-                    &[("count", needs_you_count.to_string())],
-                ),
-                with_alpha(theme.warning, 0.14),
-                theme.warning,
-            )
-            .into_element(),
-        )
-    } else {
-        None
-    };
-
-    let mut section = flat_section_box().child(flat_section_static_header(
-        locale.tr("Follow-ups", "跟进事项", "跟進事項"),
-        Some(total_count.to_string()),
-        trailing_badges,
-        theme,
-    ));
-
-    let ordered_items: Vec<_> = partitioned
-        .active
-        .into_iter()
-        .chain(partitioned.stale)
-        .collect();
-    let max_items = display_limit.unwrap_or(8).min(ordered_items.len());
-    for item in ordered_items.iter().take(max_items) {
-        let stale = is_item_stale(item, now_ms);
-        let snoozed = item.snoozed_until_ms.is_some_and(|until| until > now_ms);
-        let (status_label, status_bg, status_fg) = match item.status {
-            BotItemStatus::NeedsYou => (
-                locale.tr("Needs you", "待确认", "待確認"),
-                with_alpha(theme.warning, 0.15),
-                theme.warning,
-            ),
-            BotItemStatus::Working => (
-                locale.tr("Working", "进行中", "進行中"),
-                with_alpha(theme.primary, 0.11),
-                theme.primary,
-            ),
-            BotItemStatus::Waiting => (
-                locale.tr("Waiting", "等待中", "等待中"),
-                theme.surface_subtle,
-                theme.fg_secondary,
-            ),
-            BotItemStatus::Planned => (
-                locale.tr("Planned", "已计划", "已規劃"),
-                theme.surface_subtle,
-                theme.fg_secondary,
-            ),
-            BotItemStatus::Done => (
-                locale.tr("Done", "已完成", "已完成"),
-                with_alpha(theme.success, 0.14),
-                theme.success,
-            ),
-            BotItemStatus::Canceled => (
-                locale.tr("Canceled", "已取消", "已取消"),
-                theme.surface_subtle,
-                theme.fg_muted,
-            ),
-        };
-
-        let mut title_row = view().w_full().flex_row().items_center().gap(px(5.0));
-        if let Some(num_label) = format_item_number_badge(item.number) {
-            title_row = title_row.child(item_number_chip(num_label, code_family.clone(), theme));
-        }
-        title_row = title_row.child(
-            text(item.title.clone())
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg)
-                .truncate(),
-        );
-
-        let b_done = bridge.clone();
-        let bid_done = bot_id.clone();
-        let iid_done = item.id.clone();
-        let b_cancel = bridge.clone();
-        let bid_cancel = bot_id.clone();
-        let iid_cancel = item.id.clone();
-
-        let mut meta_badges = view()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .child(badge_pill(status_label, status_bg, status_fg));
-        for pr in item
-            .linked_pr_refs
-            .iter()
-            .filter(|pr| pr.number > 0)
-            .take(3)
-        {
-            let pr_label = format_pr_ref_badge(pr.number);
-            if let Some(url) = pr
-                .url
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| {
-                    !u.is_empty()
-                        && matches!(
-                            vibex_ui::markdown::markdown_link_kind(u),
-                            vibex_ui::markdown::MarkdownLinkKind::Web
-                        )
-                })
-                .map(ToOwned::to_owned)
-            {
-                let b_pr = bridge.clone();
-                meta_badges = meta_badges.child(
-                    button()
-                        .on_press(move || {
-                            b_pr.send(BotSpaceCommand::OpenExternalUrl(url.clone()));
-                        })
-                        .px(px(6.5))
-                        .py(px(1.5))
-                        .rounded_full()
-                        .bg(with_alpha(theme.primary, 0.11))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .transition_colors()
-                        .duration(120.0)
-                        .hover(move |s| s.bg(with_alpha(theme.primary, 0.20)))
-                        .child(
-                            text(pr_label)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.primary),
-                        ),
-                );
-            } else {
-                meta_badges = meta_badges.child(badge_pill(
-                    pr_label,
-                    with_alpha(theme.primary, 0.11),
-                    theme.primary,
-                ));
-            }
-        }
-        if stale {
-            meta_badges = meta_badges.child(badge_pill(
-                locale.tr("Stale >5d", "已滞留 >5天", "已滯留 >5天"),
-                with_alpha(theme.warning, 0.15),
-                theme.warning,
-            ));
-        }
-        if snoozed {
-            meta_badges = meta_badges.child(badge_pill(
-                locale.tr("Snoozed", "已延后", "已延後"),
-                theme.surface_subtle,
-                theme.fg_muted,
-            ));
-        }
-
-        let compact_actions = view()
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .gap(px(3.0))
-            .child(icon_btn(
-                icons::check(),
-                22.0,
-                12.0,
-                theme.success,
-                with_alpha(theme.success, 0.16),
-                None,
-                move || {
-                    b_done.send(BotSpaceCommand::UpdateItemStatus {
-                        bot_id: bid_done.clone(),
-                        item_id: iid_done.clone(),
-                        status: BotItemStatus::Done,
-                    })
-                },
-            ))
-            .child(icon_btn(
-                icons::x_mark(),
-                22.0,
-                11.5,
-                theme.fg_muted,
-                with_alpha(theme.danger, 0.14),
-                None,
-                move || {
-                    b_cancel.send(BotSpaceCommand::UpdateItemStatus {
-                        bot_id: bid_cancel.clone(),
-                        item_id: iid_cancel.clone(),
-                        status: BotItemStatus::Canceled,
-                    })
-                },
-            ));
-
-        let meta_and_actions = view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(meta_badges)
-            .child(compact_actions);
-
-        let mut row_box = view()
-            .w_full()
-            .px(px(6.0))
-            .py(px(6.5))
-            .rounded(px(8.0))
-            .gap(px(5.0))
-            .hover(move |s| s.bg(theme.surface_hover))
-            .child(title_row)
-            .child(meta_and_actions);
-
-        if should_show_item_snooze_actions(item.status) && !snooze_presets.is_empty() {
-            let mut snooze_row = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(3.0))
-                        .pr(px(2.0))
-                        .child(
-                            svg(icons::clock())
-                                .size(px(10.5))
-                                .text_color(theme.fg_muted),
-                        )
-                        .child(
-                            text(locale.tr("Snooze", "稍后提醒", "稍後提醒"))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg_muted),
-                        ),
-                );
-            for preset in snooze_presets.iter().take(2) {
-                let b_snz = bridge.clone();
-                let bid_snz = bot_id.clone();
-                let iid_snz = item.id.clone();
-                let preset_key = preset.key.clone();
-                let until_ms = preset.until_ms;
-                snooze_row = snooze_row.child(pill_button(
-                    preset.label.clone(),
-                    None,
-                    theme.surface_subtle,
-                    theme.surface_hover,
-                    theme.fg_secondary,
-                    None,
-                    move || {
-                        let effective_until_ms = if recompute_snooze_on_press {
-                            let press_now_ms = unix_timestamp_ms();
-                            let press_tz = local_tz_offset_minutes_at(press_now_ms);
-                            build_smart_snooze_presets(press_now_ms, press_tz)
-                                .into_iter()
-                                .find(|p| p.key == preset_key)
-                                .map(|p| p.until_ms)
-                                .unwrap_or_else(|| until_ms.max(press_now_ms + 3 * 3_600_000))
-                        } else {
-                            until_ms
-                        };
-                        b_snz.send(BotSpaceCommand::SnoozeItem {
-                            bot_id: bid_snz.clone(),
-                            item_id: iid_snz.clone(),
-                            until_ms: effective_until_ms,
-                        })
-                    },
-                ));
-            }
-            row_box = row_box.child(snooze_row);
-        }
-
-        section = section.child(row_box);
-    }
-
-    if let Some(on_toggle) = on_toggle_expand
-        && ordered_items.len() > 3
-    {
-        let is_collapsed = display_limit.is_some_and(|limit| ordered_items.len() > limit);
-        let toggle_label = if is_collapsed {
-            locale.tr_fmt(
-                "Show all ({count})",
-                "展开全部（{count}）",
-                "展開全部（{count}）",
-                &[("count", ordered_items.len().to_string())],
-            )
-        } else {
-            locale.tr("Show less", "收起", "收合").to_string()
-        };
-        section = section.child(expand_list_toggle_btn(toggle_label, theme, move || {
-            on_toggle()
-        }));
-    }
-
-    Some(section)
 }
 
 /// Renders the flat Pending watches (`bot_waits`) section. Returns `None` when empty.

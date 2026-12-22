@@ -688,6 +688,8 @@ pub struct BotSpaceSnapshot {
     pub direct_dream_report: Option<BotDreamReport>,
     pub direct_suggestions: Vec<BotUpNextSuggestion>,
     pub direct_today_digest: Option<BotTodayDigest>,
+    pub direct_closed_items: Vec<vibex_core::BotItem>,
+    pub direct_closed_items_loaded: bool,
     pub direct_btw: Option<BotBtwResponse>,
 
     pub workspace_dir: String,
@@ -1070,6 +1072,8 @@ impl BotSpaceSnapshot {
             direct_dream_report: self.direct_dream_report.clone(),
             direct_suggestions: self.direct_suggestions.clone(),
             direct_today_digest: self.direct_today_digest.clone(),
+            direct_closed_items: self.direct_closed_items.clone(),
+            direct_closed_items_loaded: self.direct_closed_items_loaded,
             workspace_dir: self.workspace_dir.clone(),
             workspace_files: self.workspace_files.clone(),
             file_preview: self.file_preview.clone(),
@@ -1462,6 +1466,7 @@ pub enum BotSpaceCommand {
         item_id: BotItemId,
         until_ms: i64,
     },
+    LoadClosedItems(BotId),
     CancelWait {
         bot_id: BotId,
         wait_id: BotWaitId,

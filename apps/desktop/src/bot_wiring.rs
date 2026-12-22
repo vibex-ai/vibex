@@ -374,6 +374,9 @@ pub(super) struct BotShellState {
     pub selected_routines: Vec<ScheduledTask>,
     pub selected_suggestions: Vec<BotUpNextSuggestion>,
     pub selected_today_digest: Option<BotTodayDigest>,
+    pub selected_closed_items_bot_id: Option<BotId>,
+    pub selected_closed_items: Vec<vibex_core::BotItem>,
+    pub closed_items_task: Option<Task<()>>,
     pub peer_instances: Vec<vibex_core::PeerInstanceSummary>,
     pub selected_remote_grants: Vec<vibex_core::BotRemoteGrant>,
     pub selected_remote_delegations: Vec<vibex_core::BotRemoteDelegationRecord>,
@@ -3818,7 +3821,10 @@ impl VibexWorkbench {
                     }
                 }
                 this.refresh_bots_snapshot(cx);
-                this.refresh_bot_detail(bid, cx);
+                this.refresh_bot_detail(bid.clone(), cx);
+                if this.bot_shell.selected_closed_items_bot_id.as_ref() == Some(&bid) {
+                    this.load_bot_closed_items_from_ui(bid, cx);
+                }
                 cx.notify();
             });
         });
@@ -3874,7 +3880,10 @@ impl VibexWorkbench {
                     }
                 }
                 this.refresh_bots_snapshot(cx);
-                this.refresh_bot_detail(bid, cx);
+                this.refresh_bot_detail(bid.clone(), cx);
+                if this.bot_shell.selected_closed_items_bot_id.as_ref() == Some(&bid) {
+                    this.load_bot_closed_items_from_ui(bid, cx);
+                }
                 cx.notify();
             });
         });
@@ -5349,7 +5358,10 @@ impl VibexWorkbench {
                     }
                 }
                 this.refresh_bots_snapshot(cx);
-                this.refresh_bot_detail(bid, cx);
+                this.refresh_bot_detail(bid.clone(), cx);
+                if this.bot_shell.selected_closed_items_bot_id.as_ref() == Some(&bid) {
+                    this.load_bot_closed_items_from_ui(bid, cx);
+                }
                 cx.notify();
             });
         });
@@ -5403,7 +5415,10 @@ impl VibexWorkbench {
                     }
                 }
                 this.refresh_bots_snapshot(cx);
-                this.refresh_bot_detail(bid, cx);
+                this.refresh_bot_detail(bid.clone(), cx);
+                if this.bot_shell.selected_closed_items_bot_id.as_ref() == Some(&bid) {
+                    this.load_bot_closed_items_from_ui(bid, cx);
+                }
                 cx.notify();
             });
         });
@@ -5536,6 +5551,49 @@ impl VibexWorkbench {
                     Ok(Ok(_)) => {
                         this.refresh_bots_snapshot(cx);
                         this.refresh_bot_detail(bid, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn load_bot_closed_items_from_ui(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let requested_id = bot_id.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.bot().list_items(bot_id, true).await },
+            );
+        self.bot_shell.closed_items_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(items)) => {
+                        if this.bot_shell.selected_bot_id.as_ref() == Some(&requested_id) {
+                            let mut closed: Vec<vibex_core::BotItem> = items
+                                .into_iter()
+                                .filter(|item| !item.status.is_open())
+                                .collect();
+                            closed.sort_by(|a, b| {
+                                b.updated_at_ms
+                                    .cmp(&a.updated_at_ms)
+                                    .then_with(|| b.number.cmp(&a.number))
+                            });
+                            closed.truncate(50);
+                            this.bot_shell.selected_closed_items = closed;
+                            this.bot_shell.selected_closed_items_bot_id = Some(requested_id);
+                        }
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);

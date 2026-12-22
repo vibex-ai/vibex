@@ -971,6 +971,14 @@ impl VibexWorkbench {
             .filter(|d| d.bot_id.as_ref() == active_bot_id.as_ref())
             .cloned();
 
+        let direct_closed_items_loaded =
+            active_bot_id.is_some() && self.bot_shell.selected_closed_items_bot_id == active_bot_id;
+        let direct_closed_items = if direct_closed_items_loaded {
+            self.bot_shell.selected_closed_items.clone()
+        } else {
+            Vec::new()
+        };
+
         let direct_btw = active_session_id
             .as_ref()
             .and_then(|sid| self.bot_shell.selected_btw_by_session.get(sid))
@@ -1317,6 +1325,8 @@ impl VibexWorkbench {
             direct_dream_report,
             direct_suggestions,
             direct_today_digest,
+            direct_closed_items,
+            direct_closed_items_loaded,
             direct_btw,
             workspace_dir: self.bot_shell.nsh_workspace_dir.clone(),
             workspace_files: self.bot_shell.nsh_workspace_files.clone(),
@@ -2230,6 +2240,9 @@ impl VibexWorkbench {
                 until_ms,
             } => {
                 self.snooze_bot_item_from_ui(bot_id, item_id, until_ms, cx);
+            }
+            BotSpaceCommand::LoadClosedItems(bot_id) => {
+                self.load_bot_closed_items_from_ui(bot_id, cx);
             }
             BotSpaceCommand::CancelWait { bot_id, wait_id } => {
                 self.cancel_bot_wait_from_ui(bot_id, wait_id, cx);

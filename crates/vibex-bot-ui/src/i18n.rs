@@ -4119,6 +4119,326 @@ const ROWS: &[TranslationRow] = &[
         "Tarefa remota",
         "Удалённая задача"
     ),
+    row!(
+        "Allow",
+        "許可",
+        "허용",
+        "Erlauben",
+        "Autoriser",
+        "Permitir",
+        "Permitir",
+        "Разрешить"
+    ),
+    row!(
+        "Always",
+        "常に許可",
+        "항상 허용",
+        "Immer",
+        "Toujours",
+        "Siempre",
+        "Sempre",
+        "Всегда"
+    ),
+    row!(
+        "Back to Activity",
+        "アクティビティへ戻る",
+        "활동으로 돌아가기",
+        "Zurück zur Aktivität",
+        "Retour à l'activité",
+        "Volver a Actividad",
+        "Voltar para Atividade",
+        "Назад к активности"
+    ),
+    row!(
+        "Cancel all",
+        "すべてキャンセル",
+        "모두 취소",
+        "Alle abbrechen",
+        "Tout annuler",
+        "Cancelar todo",
+        "Cancelar tudo",
+        "Отменить все"
+    ),
+    row!(
+        "Cancel all {count} stale items?",
+        "滞留中の {count} 件をすべてキャンセルしますか？",
+        "오래된 항목 {count}개를 모두 취소할까요?",
+        "Alle {count} veralteten Einträge abbrechen?",
+        "Annuler les {count} éléments inactifs ?",
+        "¿Cancelar los {count} elementos inactivos?",
+        "Cancelar todos os {count} itens parados?",
+        "Отменить все устаревшие задачи ({count})?"
+    ),
+    row!(
+        "Cancel items",
+        "項目をキャンセル",
+        "항목 취소",
+        "Einträge abbrechen",
+        "Annuler les éléments",
+        "Cancelar elementos",
+        "Cancelar itens",
+        "Отменить задачи"
+    ),
+    row!(
+        "Canceled",
+        "キャンセル済み",
+        "취소됨",
+        "Abgebrochen",
+        "Annulé",
+        "Cancelado",
+        "Cancelado",
+        "Отменено"
+    ),
+    row!(
+        "Closed",
+        "クローズ済み",
+        "종료됨",
+        "Geschlossen",
+        "Fermés",
+        "Cerrados",
+        "Fechados",
+        "Закрытые"
+    ),
+    row!(
+        "Deny",
+        "拒否",
+        "거부",
+        "Ablehnen",
+        "Refuser",
+        "Denegar",
+        "Negar",
+        "Запретить"
+    ),
+    row!(
+        "In Progress",
+        "進行中",
+        "진행 중",
+        "In Bearbeitung",
+        "En cours",
+        "En curso",
+        "Em andamento",
+        "В работе"
+    ),
+    row!(
+        "Item",
+        "項目",
+        "항목",
+        "Eintrag",
+        "Élément",
+        "Elemento",
+        "Item",
+        "Задача"
+    ),
+    row!(
+        "Loading closed items",
+        "クローズ済み項目を読み込み中",
+        "종료된 항목을 불러오는 중",
+        "Geschlossene Einträge werden geladen",
+        "Chargement des éléments fermés",
+        "Cargando elementos cerrados",
+        "Carregando itens fechados",
+        "Загрузка закрытых задач"
+    ),
+    row!(
+        "Main",
+        "メイン",
+        "메인",
+        "Hauptthema",
+        "Principal",
+        "Principal",
+        "Principal",
+        "Основная"
+    ),
+    row!(
+        "No additional summary recorded yet.",
+        "追加の要約はまだ記録されていません。",
+        "기록된 추가 요약이 아직 없습니다.",
+        "Noch keine zusätzliche Zusammenfassung vorhanden.",
+        "Aucun résumé supplémentaire enregistré.",
+        "Aún no hay un resumen adicional.",
+        "Nenhum resumo adicional registrado ainda.",
+        "Дополнительное описание пока отсутствует."
+    ),
+    row!(
+        "No closed items yet.",
+        "クローズ済みの項目はまだありません。",
+        "종료된 항목이 아직 없습니다.",
+        "Noch keine geschlossenen Einträge.",
+        "Aucun élément fermé pour le moment.",
+        "Aún no hay elementos cerrados.",
+        "Nenhum item fechado ainda.",
+        "Закрытых задач пока нет."
+    ),
+    row!(
+        "No items waiting on you.",
+        "確認待ちの項目はありません。",
+        "확인이 필요한 항목이 없습니다.",
+        "Keine Einträge warten auf dich.",
+        "Aucun élément n'attend votre réponse.",
+        "No hay elementos esperando tu respuesta.",
+        "Nenhum item aguardando você.",
+        "Нет задач, ожидающих вашего ответа."
+    ),
+    row!(
+        "No matching items.",
+        "一致する項目がありません。",
+        "일치하는 항목이 없습니다.",
+        "Keine passenden Einträge.",
+        "Aucun élément correspondant.",
+        "No hay elementos coincidentes.",
+        "Nenhum item correspondente.",
+        "Подходящих задач не найдено."
+    ),
+    row!(
+        "Open details",
+        "詳細を開く",
+        "상세 보기",
+        "Details öffnen",
+        "Ouvrir les détails",
+        "Abrir detalles",
+        "Abrir detalhes",
+        "Открыть детали"
+    ),
+    row!(
+        "Planned",
+        "予定",
+        "계획됨",
+        "Geplant",
+        "Planifié",
+        "Planificado",
+        "Planejado",
+        "Запланировано"
+    ),
+    row!(
+        "Reply about #{number}",
+        "#{number} について返信",
+        "#{number}에 대해 답장",
+        "Zu #{number} antworten",
+        "Répondre à propos de #{number}",
+        "Responder sobre #{number}",
+        "Responder sobre #{number}",
+        "Ответить по #{number}"
+    ),
+    row!(
+        "Search items",
+        "項目を検索",
+        "항목 검색",
+        "Einträge durchsuchen",
+        "Rechercher des éléments",
+        "Buscar elementos",
+        "Buscar itens",
+        "Поиск задач"
+    ),
+    row!(
+        "Snooze",
+        "スヌーズ",
+        "다시 알림",
+        "Schlummern",
+        "Reporter",
+        "Posponer",
+        "Adiar",
+        "Отложить"
+    ),
+    row!(
+        "Snooze until",
+        "次の時刻まで保留",
+        "다시 알림 시점",
+        "Erinnern bis",
+        "Reporter jusqu'à",
+        "Posponer hasta",
+        "Adiar até",
+        "Отложить до"
+    ),
+    row!(
+        "Snoozed",
+        "スヌーズ中",
+        "보류됨",
+        "Verschoben",
+        "Reporté",
+        "Pospuesto",
+        "Adiado",
+        "Отложено"
+    ),
+    row!(
+        "Snoozed · {time}",
+        "スヌーズ · {time}",
+        "보류 · {time}",
+        "Verschoben · {time}",
+        "Reporté · {time}",
+        "Pospuesto · {time}",
+        "Adiado · {time}",
+        "Отложено · {time}"
+    ),
+    row!(
+        "Stale",
+        "滞留中",
+        "오래됨",
+        "Veraltet",
+        "Inactif",
+        "Inactivo",
+        "Parado",
+        "Устарело"
+    ),
+    row!(
+        "Stale >5d",
+        "5日以上滞留",
+        "5일 이상 정체",
+        "Veraltet >5T",
+        "Inactif >5j",
+        "Inactivo >5d",
+        "Parado >5d",
+        "Без движения >5д"
+    ),
+    row!(
+        "Summary",
+        "要約",
+        "요약",
+        "Zusammenfassung",
+        "Résumé",
+        "Resumen",
+        "Resumo",
+        "Сводка"
+    ),
+    row!(
+        "This item is no longer open.",
+        "この項目はすでにクローズされています。",
+        "이 항목은 더 이상 열려 있지 않습니다.",
+        "Dieser Eintrag ist nicht mehr offen.",
+        "Cet élément n'est plus ouvert.",
+        "Este elemento ya no está abierto.",
+        "Este item não está mais aberto.",
+        "Эта задача больше не открыта."
+    ),
+    row!(
+        "Topic · {name}",
+        "トピック · {name}",
+        "토픽 · {name}",
+        "Thema · {name}",
+        "Sujet · {name}",
+        "Tema · {name}",
+        "Tópico · {name}",
+        "Тема · {name}"
+    ),
+    row!(
+        "Updated {time}",
+        "更新: {time}",
+        "업데이트: {time}",
+        "Aktualisiert: {time}",
+        "Mis à jour : {time}",
+        "Actualizado: {time}",
+        "Atualizado: {time}",
+        "Обновлено: {time}"
+    ),
+    row!(
+        "Waiting on your decision",
+        "あなたの確認を待っています",
+        "결정을 기다리는 중",
+        "Wartet auf deine Entscheidung",
+        "En attente de votre décision",
+        "Esperando tu decisión",
+        "Aguardando sua decisão",
+        "Ожидает вашего решения"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

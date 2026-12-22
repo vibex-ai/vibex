@@ -3,6 +3,8 @@
 
 mod hero;
 mod home;
+mod item_detail;
+mod items;
 mod library;
 mod primitives;
 mod room;
@@ -14,7 +16,8 @@ use std::{collections::HashSet, sync::Arc};
 use nsh_core::prelude::*;
 use vibex_core::{
     BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExecutionPolicy, BotId,
-    BotPeerMessageKind, BotReplyStyle, BotRoomRecord, BotSilhouetteSpec, BotStatusSnapshot,
+    BotItemId, BotPeerMessageKind, BotReplyStyle, BotRoomRecord, BotSilhouetteSpec,
+    BotStatusSnapshot, unix_timestamp_ms,
 };
 use vibex_ui::bot_avatar::to_silhouette_json;
 
@@ -31,12 +34,13 @@ pub use primitives::styled_input;
 pub use room::render_room_inspector;
 
 /// Active screen inside the Direct Bot Right Inspector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum BotInspectorRoute {
     #[default]
     WorkTabs,
     SettingsRoot,
     SettingsSubpage(BotSettingsPage),
+    ItemDetail(BotItemId),
 }
 
 /// Drill-down subpages reachable from the Bot Settings root view.
@@ -103,6 +107,18 @@ pub struct BotInspectorSignals {
     pub live_endpoint_draft: Signal<String>,
     pub live_model_draft: Signal<String>,
     pub items_expanded: Signal<bool>,
+    pub items_search_open: Signal<bool>,
+    pub items_search_query: Signal<String>,
+    pub items_needs_you_only: Signal<bool>,
+    pub items_groups_expanded: Signal<HashSet<&'static str>>,
+    pub items_needs_you_expanded: Signal<bool>,
+    pub items_snooze_picker: Signal<Option<BotItemId>>,
+    pub items_cancel_stale_armed: Signal<bool>,
+    pub items_hover_preview: Signal<Option<BotItemId>>,
+    pub items_hover_seq: Signal<u64>,
+    pub item_detail_reply_draft: Signal<String>,
+    pub item_detail_status_menu_open: Signal<bool>,
+    pub item_detail_snooze_menu_open: Signal<bool>,
     pub waits_expanded: Signal<bool>,
     pub today_expanded: Signal<bool>,
     pub org_edit_open: Signal<bool>,
@@ -123,6 +139,9 @@ impl BotInspectorSignals {
         // Topics list in the right inspector starts collapsed when the left
         // sidebar already lists topics, keeping Activity focused on live work.
         initial_collapsed.insert("activity_topics");
+        let mut initial_item_groups = HashSet::new();
+        initial_item_groups.insert("needs_you");
+        initial_item_groups.insert("working");
         Self {
             route: signal(BotInspectorRoute::WorkTabs),
             tab: signal(0usize),
@@ -173,6 +192,18 @@ impl BotInspectorSignals {
             live_endpoint_draft: signal(String::new()),
             live_model_draft: signal(String::new()),
             items_expanded: signal(false),
+            items_search_open: signal(false),
+            items_search_query: signal(String::new()),
+            items_needs_you_only: signal(false),
+            items_groups_expanded: signal(initial_item_groups),
+            items_needs_you_expanded: signal(false),
+            items_snooze_picker: signal(None),
+            items_cancel_stale_armed: signal(false),
+            items_hover_preview: signal(None),
+            items_hover_seq: signal(0u64),
+            item_detail_reply_draft: signal(String::new()),
+            item_detail_status_menu_open: signal(false),
+            item_detail_snooze_menu_open: signal(false),
             waits_expanded: signal(false),
             today_expanded: signal(false),
             org_edit_open: signal(false),
@@ -202,12 +233,25 @@ impl BotInspectorSignals {
         });
     }
 
+    pub(crate) fn toggle_items_group(&self, key: &'static str) {
+        self.items_groups_expanded.update(|set| {
+            if !set.remove(key) {
+                set.insert(key);
+            }
+        });
+    }
+
     /// Resets transient inspector chrome when switching stages or closing.
     pub fn reset_transient_overlays(&self) {
         self.runtime_edit_open.set(false);
         self.more_menu_open.set(false);
         self.compact_header.set(false);
         self.work_scroll_y.set(0.0);
+        self.items_snooze_picker.set(None);
+        self.items_hover_preview.set(None);
+        self.items_cancel_stale_armed.set(false);
+        self.item_detail_status_menu_open.set(false);
+        self.item_detail_snooze_menu_open.set(false);
     }
 
     /// Navigates back to the Work-mode tab view (e.g. when a chat shortcut
@@ -215,6 +259,11 @@ impl BotInspectorSignals {
     pub fn open_work_tab(&self, tab: usize) {
         self.more_menu_open.set(false);
         self.runtime_edit_open.set(false);
+        self.items_snooze_picker.set(None);
+        self.items_hover_preview.set(None);
+        self.items_cancel_stale_armed.set(false);
+        self.item_detail_status_menu_open.set(false);
+        self.item_detail_snooze_menu_open.set(false);
         self.route.set(BotInspectorRoute::WorkTabs);
         self.tab.set(tab.min(2));
         self.compact_header.set(false);
@@ -271,6 +320,20 @@ impl BotInspectorSignals {
             self.new_group_draft.set(String::new());
             self.live_advanced_open.set(false);
             self.items_expanded.set(false);
+            self.items_search_open.set(false);
+            self.items_search_query.set(String::new());
+            self.items_needs_you_only.set(false);
+            let mut default_groups = HashSet::new();
+            default_groups.insert("needs_you");
+            default_groups.insert("working");
+            self.items_groups_expanded.set(default_groups);
+            self.items_needs_you_expanded.set(false);
+            self.items_snooze_picker.set(None);
+            self.items_cancel_stale_armed.set(false);
+            self.items_hover_preview.set(None);
+            self.item_detail_reply_draft.set(String::new());
+            self.item_detail_status_menu_open.set(false);
+            self.item_detail_snooze_menu_open.set(false);
             self.waits_expanded.set(false);
             self.today_expanded.set(false);
             self.org_edit_open.set(false);
@@ -345,6 +408,14 @@ pub fn render_bot_inspector(
             avatar_clock,
         )
         .into_element(),
+        BotInspectorRoute::ItemDetail(item_id) => {
+            let now_ms = unix_timestamp_ms();
+            let tz_offset = home::local_tz_offset_minutes_at(now_ms);
+            item_detail::render_bot_item_detail_view(
+                snap, status, &item_id, theme, bridge, sig, now_ms, tz_offset, true,
+            )
+            .into_element()
+        }
         BotInspectorRoute::WorkTabs => {
             let active_tab = sig.tab.get().min(2);
             let hero_avatar = hero::resolve_hero_avatar(status, sig);
@@ -529,7 +600,7 @@ mod live_copilot_inspector_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    use std::{cell::RefCell, collections::HashMap};
 
     use chrono::{TimeZone as _, Utc};
     use nsh_core::{
@@ -556,9 +627,10 @@ mod tests {
         home::{
             build_item_number_index, build_localized_snooze_presets, build_wait_display_rows,
             format_item_number_badge, format_pr_ref_badge, format_wait_due_label_with_offset,
-            render_bot_items_card, render_bot_items_card_with_limit, render_bot_waits_card,
-            should_show_item_snooze_actions,
+            render_bot_waits_card,
         },
+        item_detail::render_bot_item_detail_view,
+        items::{group_bot_items_for_display, render_bot_items_section},
         primitives::{clean_journal_summary, humanize_memory_journal_action, shorten_display_path},
         settings::settings_page_title,
         *,
@@ -704,22 +776,64 @@ mod tests {
         now_ms: i64,
         tz_offset_minutes: i32,
     ) -> Option<MountedSnapshot> {
+        let mut snap = BotSpaceSnapshot {
+            locale,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
         let status = status.clone();
         let bridge = bridge.clone();
         mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
+            let pal = bot_palette(status.bot.avatar.tile_color, false);
             let code_family = SharedString::from("monospace");
-            render_bot_items_card(
+            let sig = BotInspectorSignals::new();
+            render_bot_items_section(
+                &snap,
                 &status,
                 &code_family,
+                pal,
                 theme,
                 &bridge,
-                locale,
+                sig,
                 now_ms,
                 tz_offset_minutes,
                 false,
             )
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_item_detail(
+        snap: &BotSpaceSnapshot,
+        status: &BotStatusSnapshot,
+        item_id: &BotItemId,
+        bridge: &Arc<BotSpaceBridge>,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+        configure_sig: impl FnOnce(BotInspectorSignals) + 'static,
+    ) -> MountedSnapshot {
+        let snap = snap.clone();
+        let status = status.clone();
+        let item_id = item_id.clone();
+        let bridge = bridge.clone();
+        mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            configure_sig(sig);
+            Some(view().child(render_bot_item_detail_view(
+                &snap,
+                &status,
+                &item_id,
+                theme,
+                bridge,
+                sig,
+                now_ms,
+                tz_offset_minutes,
+                false,
+            )))
+        })
+        .expect("item detail should mount")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1207,32 +1321,41 @@ mod tests {
             url: Some("https://github.com/vibex-ai/vibex/pull/108".to_string()),
             state: Some("open".to_string()),
         });
-        status.open_items.push(item);
+        status.open_items.push(item.clone());
 
         assert_eq!(format_item_number_badge(7), Some("#7".to_string()));
         assert_eq!(format_item_number_badge(0), None);
         assert_eq!(format_pr_ref_badge(108), "PR #108");
 
-        let (bridge, mut rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
-        let mut mounted =
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::En,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        // Dense list shows #7 cleanly aligned before title.
+        let mounted_list =
             mount_items_card(&status, &bridge, BotSpaceLocale::En, now_ms, 8 * 60).unwrap();
-        let texts = mounted.all_texts();
-        let item_num_pos = texts
+        let list_texts = mounted_list.all_texts();
+        let item_num_pos = list_texts
             .iter()
             .position(|t| t == "#7")
             .expect("item number #7 rendered");
-        let title_pos = texts
+        let title_pos = list_texts
             .iter()
             .position(|t| t == "Ship Inspector card split")
             .expect("item title rendered");
-        let pr_pos = texts
-            .iter()
-            .position(|t| t == "PR #108")
-            .expect("PR #108 badge rendered");
         assert!(item_num_pos < title_pos);
-        assert!(title_pos < pr_pos);
 
-        mounted.press_text("PR #108");
+        // Item detail renders PR #108 distinct from #7 and opens external web URL.
+        let mut mounted_detail =
+            mount_item_detail(&snap, &status, &item.id, &bridge, now_ms, 8 * 60, |_| {});
+        let detail_texts = mounted_detail.all_texts();
+        assert!(detail_texts.iter().any(|t| t == "#7"));
+        assert!(detail_texts.iter().any(|t| t == "PR #108"));
+
+        mounted_detail.press_text("PR #108");
         match rx.try_recv().ok() {
             Some(BotSpaceCommand::OpenExternalUrl(url)) => {
                 assert_eq!(url, "https://github.com/vibex-ai/vibex/pull/108");
@@ -1499,93 +1622,51 @@ mod tests {
     }
 
     #[test]
-    fn snooze_quick_buttons_only_appear_for_needs_you_items_and_emit_local_until_ms() {
-        assert!(should_show_item_snooze_actions(BotItemStatus::NeedsYou));
-        assert!(!should_show_item_snooze_actions(BotItemStatus::Planned));
-        assert!(!should_show_item_snooze_actions(BotItemStatus::Working));
-        assert!(!should_show_item_snooze_actions(BotItemStatus::Waiting));
-        assert!(!should_show_item_snooze_actions(BotItemStatus::Done));
-        assert!(!should_show_item_snooze_actions(BotItemStatus::Canceled));
-
+    fn snooze_picker_emits_local_until_ms_from_item_detail() {
         let home_sid = VibexSessionId::parse("session_home").unwrap();
         let now_ms = Utc
             .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
             .unwrap()
             .timestamp_millis();
 
-        let mut status_no_snooze = make_bot_status(home_sid.clone());
-        status_no_snooze.open_items = vec![
-            make_item(
-                &status_no_snooze.bot.id,
-                "bot_item_p",
-                1,
-                "Planned task",
-                BotItemStatus::Planned,
-                now_ms,
-            ),
-            make_item(
-                &status_no_snooze.bot.id,
-                "bot_item_w",
-                2,
-                "Working task",
-                BotItemStatus::Working,
-                now_ms,
-            ),
-            make_item(
-                &status_no_snooze.bot.id,
-                "bot_item_wt",
-                3,
-                "Waiting task",
-                BotItemStatus::Waiting,
-                now_ms,
-            ),
-        ];
-        let (bridge_no, _rx_no) = BotSpaceBridge::new(BotSpaceSnapshot::default());
-        let no_snooze_texts = mount_items_card(
-            &status_no_snooze,
-            &bridge_no,
-            BotSpaceLocale::ZhCn,
-            now_ms,
-            8 * 60,
-        )
-        .unwrap()
-        .all_texts();
-        assert!(!no_snooze_texts.iter().any(|t| t == "稍后提醒"));
-        assert!(!no_snooze_texts.iter().any(|t| t == "今天 18:00"));
-        assert!(!no_snooze_texts.iter().any(|t| t == "明天 09:00"));
-
-        let mut status_needs_you = make_bot_status(home_sid);
+        let mut status = make_bot_status(home_sid);
         let needs_you_item = make_item(
-            &status_needs_you.bot.id,
+            &status.bot.id,
             "bot_item_ny",
             4,
             "Approve schema migration",
             BotItemStatus::NeedsYou,
             now_ms,
         );
-        status_needs_you.open_items.push(needs_you_item.clone());
-        let (bridge_yes, mut rx_yes) = BotSpaceBridge::new(BotSpaceSnapshot::default());
-        let mut mounted = mount_items_card(
-            &status_needs_you,
-            &bridge_yes,
-            BotSpaceLocale::ZhCn,
+        status.open_items.push(needs_you_item.clone());
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        let mut mounted = mount_item_detail(
+            &snap,
+            &status,
+            &needs_you_item.id,
+            &bridge,
             now_ms,
             8 * 60,
-        )
-        .unwrap();
+            |sig| sig.item_detail_snooze_menu_open.set(true),
+        );
         let texts = mounted.all_texts();
-        assert!(texts.iter().any(|t| t == "稍后提醒"));
         assert!(texts.iter().any(|t| t == "今天 18:00"));
         assert!(texts.iter().any(|t| t == "明天 09:00"));
 
         mounted.press_text("今天 18:00");
-        match rx_yes.try_recv().ok() {
+        match rx.try_recv().ok() {
             Some(BotSpaceCommand::SnoozeItem {
                 bot_id,
                 item_id,
                 until_ms,
             }) => {
-                assert_eq!(bot_id, status_needs_you.bot.id);
+                assert_eq!(bot_id, status.bot.id);
                 assert_eq!(item_id, needs_you_item.id);
                 let expected = Utc
                     .with_ymd_and_hms(2026, 12, 7, 10, 0, 0)
@@ -1629,15 +1710,20 @@ mod tests {
                 state: Some("open".to_string()),
             },
         ];
-        status.open_items.push(item);
+        status.open_items.push(item.clone());
 
-        let (bridge_items, mut rx_items) = BotSpaceBridge::new(BotSpaceSnapshot::default());
-        let mounted_items =
-            mount_items_card(&status, &bridge_items, BotSpaceLocale::En, now_ms, 0).unwrap();
-        let item_texts = mounted_items.all_texts();
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::En,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge_items, mut rx_items) = BotSpaceBridge::new(snap.clone());
+        let mounted_detail =
+            mount_item_detail(&snap, &status, &item.id, &bridge_items, now_ms, 0, |_| {});
+        let item_texts = mounted_detail.all_texts();
         assert!(!item_texts.iter().any(|t| t == "PR #0"));
         assert!(item_texts.iter().any(|t| t == "PR #42"));
-        assert!(mounted_items.find_clickable_ancestor("PR #42").is_none());
+        assert!(mounted_detail.find_clickable_ancestor("PR #42").is_none());
         assert!(rx_items.try_recv().is_err());
 
         status.pending_waits.push(make_wait(
@@ -1703,7 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn items_card_collapses_overflow_behind_expand_toggle_when_limited() {
+    fn needs_you_group_caps_overflow_at_five_and_toggles_expansion() {
         let home_sid = VibexSessionId::parse("session_home").unwrap();
         let mut status = make_bot_status(home_sid);
         let now_ms = Utc
@@ -1711,45 +1797,377 @@ mod tests {
             .unwrap()
             .timestamp_millis();
 
-        for idx in 1..=5 {
+        for idx in 1..=7 {
             status.open_items.push(make_item(
                 &status.bot.id,
                 &format!("bot_item_{idx}"),
                 idx,
-                &format!("Follow-up item {idx}"),
-                BotItemStatus::Working,
+                &format!("Decision item {idx}"),
+                BotItemStatus::NeedsYou,
                 now_ms + (idx as i64) * 1_000,
             ));
         }
 
-        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
-        let toggled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let toggled_cb = toggled.clone();
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+        let expanded_mirror = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expanded_w = expanded_mirror.clone();
         let status_clone = status.clone();
+        let snap_clone = snap.clone();
         let bridge_clone = bridge.clone();
         let mut mounted = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
+            let pal = bot_palette(status_clone.bot.avatar.tile_color, false);
             let code_family = SharedString::from("monospace");
-            render_bot_items_card_with_limit(
+            let sig = BotInspectorSignals::new();
+            effect(move || {
+                expanded_w.store(
+                    sig.items_needs_you_expanded.get(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            });
+            render_bot_items_section(
+                &snap_clone,
                 &status_clone,
                 &code_family,
+                pal,
                 theme,
                 &bridge_clone,
-                BotSpaceLocale::ZhCn,
+                sig,
                 now_ms,
                 8 * 60,
                 false,
-                Some(3),
-                Some(Rc::new(move || {
-                    toggled_cb.store(true, std::sync::atomic::Ordering::SeqCst);
-                })),
             )
         })
         .unwrap();
 
         let texts = mounted.all_texts();
-        assert!(texts.iter().any(|t| t == "展开全部（5）"));
-        mounted.press_text("展开全部（5）");
-        assert!(toggled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(texts.iter().any(|t| t == "展开全部（7）"));
+        assert!(!texts.iter().any(|t| t == "Decision item 1"));
+        mounted.press_text("展开全部（7）");
+        assert!(expanded_mirror.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn grouped_items_partitions_semantic_buckets_and_applies_search_and_needs_you_filter() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid.clone());
+        let now_ms = 20 * 86_400 * 1000_i64;
+        let stale_ts = now_ms - 6 * 86_400 * 1000;
+
+        let ny_item = make_item(
+            &status.bot.id,
+            "bot_item_ny",
+            1,
+            "Confirm API schema",
+            BotItemStatus::NeedsYou,
+            now_ms - 1_000,
+        );
+        let work_item = make_item(
+            &status.bot.id,
+            "bot_item_work",
+            2,
+            "Refactor sidebar",
+            BotItemStatus::Working,
+            now_ms - 2_000,
+        );
+        let wait_item = make_item(
+            &status.bot.id,
+            "bot_item_wait",
+            3,
+            "Await CI pipeline",
+            BotItemStatus::Waiting,
+            now_ms - 3_000,
+        );
+        let plan_item = make_item(
+            &status.bot.id,
+            "bot_item_plan",
+            4,
+            "Draft changelog",
+            BotItemStatus::Planned,
+            now_ms - 4_000,
+        );
+        let mut snoozed_item = make_item(
+            &status.bot.id,
+            "bot_item_snz",
+            5,
+            "Revisit cache",
+            BotItemStatus::NeedsYou,
+            now_ms - 5_000,
+        );
+        snoozed_item.snoozed_until_ms = Some(now_ms + 3_600_000);
+        let stale_item = make_item(
+            &status.bot.id,
+            "bot_item_stale",
+            6,
+            "Old migration",
+            BotItemStatus::Waiting,
+            stale_ts,
+        );
+        let closed_item = make_item(
+            &status.bot.id,
+            "bot_item_done",
+            7,
+            "Shipped telemetry",
+            BotItemStatus::Done,
+            now_ms - 10_000,
+        );
+
+        status.open_items = vec![
+            ny_item,
+            work_item,
+            wait_item,
+            plan_item,
+            snoozed_item,
+            stale_item,
+        ];
+
+        let all = group_bot_items_for_display(
+            &status,
+            std::slice::from_ref(&closed_item),
+            "",
+            false,
+            now_ms,
+        );
+        assert_eq!(all.needs_you_items.len(), 1);
+        assert_eq!(all.working_items.len(), 1);
+        assert_eq!(all.waiting_items.len(), 1);
+        assert_eq!(all.planned_items.len(), 1);
+        assert_eq!(all.snoozed_items.len(), 1);
+        assert_eq!(all.stale_items.len(), 1);
+        assert_eq!(all.closed_items.len(), 1);
+        assert_eq!(all.ordered_item_ids.len(), 7);
+
+        let ny_only = group_bot_items_for_display(
+            &status,
+            std::slice::from_ref(&closed_item),
+            "",
+            true,
+            now_ms,
+        );
+        assert_eq!(ny_only.needs_you_items.len(), 1);
+        assert!(ny_only.working_items.is_empty());
+        assert!(ny_only.snoozed_items.is_empty());
+        assert!(ny_only.closed_items.is_empty());
+
+        let search_hit = group_bot_items_for_display(&status, &[closed_item], "#2", false, now_ms);
+        assert_eq!(search_hit.working_items.len(), 1);
+        assert_eq!(search_hit.working_items[0].number, 2);
+        assert!(search_hit.needs_you_items.is_empty());
+    }
+
+    #[test]
+    fn items_section_default_collapses_secondary_groups_and_loads_closed_on_demand() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid);
+        let now_ms = 20 * 86_400 * 1000_i64;
+        status.open_items.push(make_item(
+            &status.bot.id,
+            "bot_item_work",
+            10,
+            "Active build",
+            BotItemStatus::Working,
+            now_ms,
+        ));
+        status.open_items.push(make_item(
+            &status.bot.id,
+            "bot_item_plan",
+            11,
+            "Future cleanup",
+            BotItemStatus::Planned,
+            now_ms,
+        ));
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            direct_closed_items_loaded: false,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        let mut mounted =
+            mount_items_card(&status, &bridge, BotSpaceLocale::ZhCn, now_ms, 8 * 60).unwrap();
+        let texts = mounted.all_texts();
+        // Working is expanded by default; Planned is collapsed by default
+        assert!(texts.iter().any(|t| t == "Active build"));
+        assert!(texts.iter().any(|t| t == "已计划"));
+        assert!(!texts.iter().any(|t| t == "Future cleanup"));
+        assert!(texts.iter().any(|t| t == "已关闭"));
+
+        // Expanding "已关闭" emits on-demand LoadClosedItems(bot_id)
+        mounted.press_text("已关闭");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::LoadClosedItems(bot_id)) => {
+                assert_eq!(bot_id, status.bot.id);
+            }
+            other => panic!("expected LoadClosedItems command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn items_section_stale_cancel_all_confirms_and_cancels_all_stale_items() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid);
+        let now_ms = 20 * 86_400 * 1000_i64;
+        let stale_ts = now_ms - 7 * 86_400 * 1000;
+        let s1 = make_item(
+            &status.bot.id,
+            "bot_item_s1",
+            21,
+            "Stale task one",
+            BotItemStatus::Waiting,
+            stale_ts,
+        );
+        let s2 = make_item(
+            &status.bot.id,
+            "bot_item_s2",
+            22,
+            "Stale task two",
+            BotItemStatus::Planned,
+            stale_ts,
+        );
+        status.open_items = vec![s1.clone(), s2.clone()];
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        let status_c = status.clone();
+        let snap_c = snap.clone();
+        let bridge_c = bridge.clone();
+        let mut mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let pal = bot_palette(status_c.bot.avatar.tile_color, false);
+            let code_family = SharedString::from("monospace");
+            let sig = BotInspectorSignals::new();
+            sig.items_cancel_stale_armed.set(true);
+            render_bot_items_section(
+                &snap_c,
+                &status_c,
+                &code_family,
+                pal,
+                theme,
+                &bridge_c,
+                sig,
+                now_ms,
+                8 * 60,
+                false,
+            )
+        })
+        .unwrap();
+
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "取消全部 2 条滞留事项？"));
+        mounted.press_text("确认取消");
+
+        let mut canceled_ids = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::UpdateItemStatus {
+                item_id, status, ..
+            } = cmd
+            {
+                assert_eq!(status, BotItemStatus::Canceled);
+                canceled_ids.push(item_id);
+            }
+        }
+        assert_eq!(canceled_ids.len(), 2);
+        assert!(canceled_ids.contains(&s1.id));
+        assert!(canceled_ids.contains(&s2.id));
+    }
+
+    #[test]
+    fn item_detail_quick_option_and_reply_emit_reply_needs_you_item() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let topic_sid = VibexSessionId::parse("session_topic_41").unwrap();
+        let mut status = make_bot_status(home_sid.clone());
+        let now_ms = 20 * 86_400 * 1000_i64;
+
+        let mut item = make_item(
+            &status.bot.id,
+            "bot_item_41",
+            41,
+            "Choose release target",
+            BotItemStatus::NeedsYou,
+            now_ms,
+        );
+        item.origin_session_id = Some(topic_sid.clone());
+        item.summary = Some("Ready to tag v0.1.18 once confirmed.".to_string());
+        item.question = Some(vibex_core::BotItemQuestion {
+            prompt: "Should we include the mobile patch?".to_string(),
+            detail: Some("All CI checks are green.".to_string()),
+            worker_session_id: None,
+            approval_request_id: None,
+            options: vec!["Include mobile".to_string(), "Desktop only".to_string()],
+        });
+        status.open_items.push(item.clone());
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        snap.bot_topics.insert(
+            status.bot.id.clone(),
+            vec![make_topic(
+                &status.bot.id,
+                &topic_sid,
+                "Release 0.1.18",
+                false,
+            )],
+        );
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+
+        let mut mounted =
+            mount_item_detail(&snap, &status, &item.id, &bridge, now_ms, 8 * 60, |_| {});
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "#41"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Should we include the mobile patch?")
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Ready to tag v0.1.18 once confirmed.")
+        );
+        assert!(texts.iter().any(|t| t == "来源话题 · Release 0.1.18"));
+
+        // Clicking a recommended quick option dispatches ReplyNeedsYouItem directly
+        mounted.press_text("Include mobile");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::ReplyNeedsYouItem {
+                bot_id,
+                item_id,
+                session_id,
+                item_title,
+                reply_text,
+            }) => {
+                assert_eq!(bot_id, status.bot.id);
+                assert_eq!(item_id, item.id);
+                assert_eq!(session_id, topic_sid);
+                assert_eq!(item_title, "Choose release target");
+                assert_eq!(reply_text, "Include mobile");
+            }
+            other => panic!("expected ReplyNeedsYouItem command, got {other:?}"),
+        }
+
+        // Clicking source topic chip jumps directly to origin topic
+        mounted.press_text("来源话题 · Release 0.1.18");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::SelectBotTopic { bot_id, session_id }) => {
+                assert_eq!(bot_id, status.bot.id);
+                assert_eq!(session_id, topic_sid);
+            }
+            other => panic!("expected SelectBotTopic command, got {other:?}"),
+        }
     }
 }

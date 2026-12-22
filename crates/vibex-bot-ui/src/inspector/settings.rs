@@ -98,7 +98,7 @@ pub(crate) fn render_bot_settings_view(
                 sig.restore_settings_scroll.set(true);
                 sig.route.set(BotInspectorRoute::SettingsRoot);
             }
-            BotInspectorRoute::SettingsRoot => {
+            BotInspectorRoute::SettingsRoot | BotInspectorRoute::ItemDetail(_) => {
                 sig.route.set(BotInspectorRoute::WorkTabs);
             }
             BotInspectorRoute::WorkTabs => {}
