@@ -6638,19 +6638,33 @@ fn permission_card(
             button.disabled(move || resolving.get())
         }
     });
+    let (headline, full_title) = permission_headline(&request.title);
+    let caption = |line: String| {
+        text(line)
+            .text_size(px(theme::font_caption()))
+            .line_height(theme::line_height_for(theme::font_caption()))
+            .text_color(theme::text_secondary)
+    };
     view()
         .w_full()
         .flex_shrink_0()
         .px(px(theme::SPACING_MD))
         .pb(px(theme::SPACING_XS))
         .child(
-            waiting_card(request.title)
-                .children(request.details.into_iter().map(|detail| {
-                    text(detail)
-                        .text_size(px(theme::font_caption()))
-                        .line_height(theme::line_height_for(theme::font_caption()))
-                        .text_color(theme::text_secondary)
-                }))
+            waiting_card(headline)
+                // A command, plan or diff can run to thousands of lines. It
+                // scrolls in a bounded box, so the answers under it stay on
+                // screen however long it is.
+                .child(
+                    scroll().max_h(px(280.0)).w_full().child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(theme::SPACING_XS))
+                            .children(full_title.into_iter().map(caption))
+                            .children(request.details.into_iter().map(caption)),
+                    ),
+                )
                 .child(
                     view()
                         .w_full()
@@ -6661,6 +6675,28 @@ fn permission_card(
                         .children(buttons),
                 ),
         )
+}
+
+/// How much of a permission title the card's heading shows.
+const PERMISSION_HEADLINE_CHARS: usize = 160;
+
+/// A permission title as a heading: its first line, cut to
+/// [`PERMISSION_HEADLINE_CHARS`]. When that cuts anything, the whole title
+/// comes back too, to be shown in the card's scrolling body.
+fn permission_headline(title: &str) -> (String, Option<String>) {
+    let title = title.trim();
+    let mut headline: String = title
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(PERMISSION_HEADLINE_CHARS)
+        .collect();
+    if headline.len() == title.len() {
+        return (headline, None);
+    }
+    headline.push('…');
+    (headline, Some(title.to_string()))
 }
 
 /// The question card, above the composer.
@@ -13288,6 +13324,27 @@ fn icon(markup: &'static str) -> ImageSrc {
 
 #[cfg(test)]
 mod tests {
+    /// A long title is a short heading over the whole text, so the card's
+    /// answers are never pushed down by it.
+    #[test]
+    fn a_long_permission_title_becomes_a_heading_and_a_body() {
+        assert_eq!(
+            super::permission_headline("  Run tests  "),
+            ("Run tests".to_string(), None)
+        );
+        let plan = format!("Ready to code?\n{}", "Step.\n".repeat(2_000));
+        let (headline, body) = super::permission_headline(&plan);
+        assert_eq!(headline, "Ready to code?…");
+        assert_eq!(body.as_deref(), Some(plan.trim()));
+        let command = "x".repeat(10_000);
+        let (headline, body) = super::permission_headline(&command);
+        assert_eq!(
+            headline.chars().count(),
+            super::PERMISSION_HEADLINE_CHARS + 1
+        );
+        assert_eq!(body.as_deref(), Some(command.as_str()));
+    }
+
     /// The composer's chip wears the selected model's own brand mark.
     ///
     /// It used to fall back to the generic sparkle for every model, because
