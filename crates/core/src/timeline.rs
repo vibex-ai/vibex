@@ -1193,6 +1193,27 @@ impl AgentEventRawExtension {
         self
     }
 
+    /// Whether this extension holds, or storage keeps beside its row, a
+    /// tool's full detail.
+    pub fn carries_full_detail(&self) -> bool {
+        self.full_detail.is_some() || self.has_full_detail
+    }
+
+    /// Storage keeps a full detail for this row that the extension does not
+    /// hold: a reader that wants it has to ask for it.
+    pub fn withholds_full_detail(&self) -> bool {
+        self.has_full_detail && self.full_detail.is_none()
+    }
+
+    /// Drops the full detail and keeps the rest of the row.
+    ///
+    /// For a collaboration or todo update, whose collapsed row reads its
+    /// bounded output and metadata, so only the unbounded text goes.
+    pub fn without_full_detail(mut self) -> Self {
+        self.full_detail = None;
+        self
+    }
+
     pub fn new(
         content_blocks: Vec<AgentEventContentBlock>,
         raw_input: Option<String>,
@@ -1936,6 +1957,16 @@ impl TimelinePayload {
                 .raw_extension
                 .as_ref()
                 .is_some_and(AgentEventRawExtension::carries_tool_detail),
+            // Their collapsed rows read the bounded output and metadata, so
+            // only a full detail is withheld from them.
+            Self::Collaboration(collaboration) => collaboration
+                .raw_extension
+                .as_ref()
+                .is_some_and(AgentEventRawExtension::carries_full_detail),
+            Self::TodoUpdate(todo) => todo
+                .raw_extension
+                .as_ref()
+                .is_some_and(AgentEventRawExtension::carries_full_detail),
             _ => false,
         }
     }
@@ -1948,6 +1979,8 @@ impl TimelinePayload {
             Self::FileOperation(file) => file.raw_extension.as_ref(),
             Self::WebSearch(search) => search.raw_extension.as_ref(),
             Self::ImageGeneration(image) => image.raw_extension.as_ref(),
+            Self::Collaboration(collaboration) => collaboration.raw_extension.as_ref(),
+            Self::TodoUpdate(todo) => todo.raw_extension.as_ref(),
             _ => None,
         }
     }
@@ -1960,6 +1993,8 @@ impl TimelinePayload {
             Self::FileOperation(file) => file.raw_extension.as_mut(),
             Self::WebSearch(search) => search.raw_extension.as_mut(),
             Self::ImageGeneration(image) => image.raw_extension.as_mut(),
+            Self::Collaboration(collaboration) => collaboration.raw_extension.as_mut(),
+            Self::TodoUpdate(todo) => todo.raw_extension.as_mut(),
             _ => None,
         }
     }
@@ -1970,6 +2005,13 @@ impl TimelinePayload {
     /// sent at the row's own small size.
     pub fn take_full_detail(&mut self) -> Option<AgentEventFullDetail> {
         self.raw_extension_mut()?.take_full_detail()
+    }
+
+    /// Storage keeps a full detail for this payload's row that the payload
+    /// does not hold.
+    pub fn withholds_full_detail(&self) -> bool {
+        self.raw_extension()
+            .is_some_and(AgentEventRawExtension::withholds_full_detail)
     }
 
     /// Removes the unbounded tool detail from this payload.
@@ -2008,6 +2050,18 @@ impl TimelinePayload {
                 file.patch = None;
                 file.raw_extension = file.raw_extension.map(AgentEventRawExtension::into_summary);
                 Self::FileOperation(file)
+            }
+            Self::Collaboration(mut collaboration) => {
+                collaboration.raw_extension = collaboration
+                    .raw_extension
+                    .map(AgentEventRawExtension::without_full_detail);
+                Self::Collaboration(collaboration)
+            }
+            Self::TodoUpdate(mut todo) => {
+                todo.raw_extension = todo
+                    .raw_extension
+                    .map(AgentEventRawExtension::without_full_detail);
+                Self::TodoUpdate(todo)
             }
             other => other,
         }
