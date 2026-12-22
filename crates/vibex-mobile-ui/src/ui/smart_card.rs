@@ -1133,9 +1133,9 @@ fn html_entry_card(
                     .child(
                         action::solid(
                             if has_inline_html {
-                                copy::text("Full Screen", "全屏预览", "全螢幕預覽")
+                                copy::text("Full Screen", "全屏画布", "全螢幕畫布")
                             } else {
-                                copy::text("Open Preview", "打开预览", "開啟預覽")
+                                copy::text("Open Canvas", "打开画布", "開啟畫布")
                             },
                             move || {
                                 on_action(SmartCardActionEvent::OpenHtml {

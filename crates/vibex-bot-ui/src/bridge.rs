@@ -581,6 +581,58 @@ pub fn clamp_bot_inspector_width(desired: f32, stage_width: f32) -> f32 {
     )
 }
 
+/// Modality hosted inside the desktop `Bot Live Stage` right companion pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotStageModality {
+    Canvas,
+    Browser,
+    Computer,
+    Phone,
+}
+
+/// Urgency/attention level for an active Bot device control session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotDeviceAttentionState {
+    /// Bot is driving the device normally in the background.
+    Active,
+    /// Paused by the user or awaiting manual resume.
+    Paused,
+    /// Requires immediate human intervention (browser help, dialog, file chooser,
+    /// blocked download, phone handoff, or high-risk computer approval).
+    NeedsHuman,
+}
+
+/// Compact summary of one active device control session owned by the currently
+/// viewed Bot, projected into the in-chat Live Control Bar and stage switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotLiveDeviceControl {
+    pub modality: BotStageModality,
+    /// Stable target identifier (`tab_id`, `computer_session_id`, `device_id`,
+    /// or `surface_id`).
+    pub target_id: String,
+    /// Short user-facing title (e.g. `"github.com"`, `"Figma"`, `"Pixel 8 Pro"`).
+    pub title: String,
+    /// Optional concise explanation when `attention == NeedsHuman`.
+    pub attention_reason: Option<String>,
+    pub attention: BotDeviceAttentionState,
+    /// True when the user can hand control back to the Bot directly.
+    pub can_hand_back: bool,
+    /// True when this modality is currently visible in `Bot Live Stage`.
+    pub stage_open: bool,
+}
+
+/// Host readiness summary for proactively launching device stages from Bot Space
+/// (`+` quick menu and Inspector -> `This computer` tab).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotDeviceStageCapabilities {
+    pub browser_available: bool,
+    pub computer_available: bool,
+    /// Connected paired phone devices `(device_id, display_name)`.
+    pub connected_phones: Vec<(String, String)>,
+    /// Whether `Bot Live Stage` auto-opens when a Bot starts driving a device.
+    pub auto_open_stage_on_control: bool,
+}
+
 /// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH Bot roots.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BotSpaceSnapshot {
@@ -734,6 +786,13 @@ pub struct BotSpaceSnapshot {
     /// Surface ID currently open in the dedicated Bot Canvas Side Panel
     /// (if any), used to reflect active side-panel state on the chat card.
     pub active_canvas_surface_id: Option<String>,
+    /// Active Embedded Browser, Computer Use, and Phone Control sessions owned
+    /// by the currently viewed Bot, projected into the in-chat Live Control Bar.
+    pub active_device_controls: Vec<BotLiveDeviceControl>,
+    /// Modality currently visible inside the desktop `Bot Live Stage` pane.
+    pub active_stage_modality: Option<BotStageModality>,
+    /// Host availability & preference summary for proactive Bot Live Stage launch.
+    pub device_stage_capabilities: BotDeviceStageCapabilities,
     /// Monotonic one-shot quote payload `(seq, scope_key, sender_title, excerpt)`
     /// pushed when the user clicks Quote inside the desktop Preview Panel while
     /// in Bot mode.
@@ -1030,6 +1089,9 @@ impl BotSpaceSnapshot {
             active_live_copilot: self.active_live_copilot.clone(),
             returning_live_bot_id: self.returning_live_bot_id.clone(),
             live_avatar_landed: self.live_avatar_landed.clone(),
+            active_device_controls: self.active_device_controls.clone(),
+            active_stage_modality: self.active_stage_modality,
+            device_stage_capabilities: self.device_stage_capabilities.clone(),
             bot_live_configs: self.bot_live_configs.clone(),
             live_platform_capabilities: self.live_platform_capabilities.clone(),
             live_provider_profiles: self.live_provider_profiles.clone(),
@@ -1263,6 +1325,44 @@ pub enum BotSpaceCommand {
     RefreshBotLiveCapabilities,
     /// Opens the desktop Computer panel / action audit ledger window.
     OpenComputerPanel,
+    /// Opens or focuses a modality inside the desktop `Bot Live Stage` pane.
+    OpenBotStage {
+        bot_id: BotId,
+        modality: BotStageModality,
+        target_id: Option<String>,
+    },
+    /// Collapses the desktop `Bot Live Stage` pane without stopping active device
+    /// control sessions.
+    CloseBotStage {
+        bot_id: BotId,
+    },
+    /// Hands human-taken-over Browser or Phone control back to the Bot.
+    HandBackBotDeviceControl {
+        bot_id: BotId,
+        modality: BotStageModality,
+        target_id: String,
+    },
+    /// Pauses or resumes the active Bot Computer Use session.
+    PauseBotComputer {
+        bot_id: BotId,
+        paused: bool,
+    },
+    /// Immediately triggers Computer Use emergency stop for the active Bot.
+    EmergencyStopBotComputer {
+        bot_id: BotId,
+    },
+    /// Releases the active Phone virtual-screen lease for `device_id`.
+    ReleaseBotPhone {
+        bot_id: BotId,
+        device_id: String,
+    },
+    /// Closes one Embedded Browser tab inside the Bot Live Stage.
+    CloseBotBrowserTab {
+        bot_id: BotId,
+        tab_id: String,
+    },
+    /// Toggles whether `Bot Live Stage` automatically opens on device control.
+    SetBotAutoOpenLiveStage(bool),
     /// Opens the desktop Settings dialog directly to the Speech input page.
     OpenSpeechSettings,
     /// Starts or stops composer voice dictation for the given Bot/Room scope key.

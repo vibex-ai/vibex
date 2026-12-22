@@ -8355,7 +8355,11 @@ impl SessionService {
                 .then(|| {
                     let mut card = smart_card_from_row(row, items)?;
                     if card.is_rich_surface() {
-                        let key = format!("{}:{}", card.surface_id, card.revision);
+                        let key = ui_surface_html_cache_key(
+                            &card.surface_id,
+                            card.revision,
+                            nsh_core::element::dark(),
+                        );
                         card.inline_html = self.ui_surface_html_cache.borrow().get(&key).cloned();
                     }
                     Some(card)
@@ -8661,7 +8665,8 @@ impl SessionService {
 
     /// Prefetches sandboxed HTML for an inline timeline card and republishes once ready.
     fn prefetch_inline_ui_surface_html(&self, session_id: &str, surface_id: String, revision: u32) {
-        let cache_key = format!("{surface_id}:{revision}");
+        let dark_mode = nsh_core::element::dark();
+        let cache_key = ui_surface_html_cache_key(&surface_id, revision, dark_mode);
         if self.ui_surface_html_cache.borrow().contains_key(&cache_key)
             || !self
                 .ui_surface_html_loading
@@ -8689,7 +8694,7 @@ impl SessionService {
                             session_id: parsed_session,
                             surface_id: parsed_surface,
                             revision: Some(revision),
-                            dark_mode: None,
+                            dark_mode: Some(dark_mode),
                         })
                         .await
                 })
@@ -8779,6 +8784,7 @@ impl SessionService {
             event,
             vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::OpenHtml { .. }
         );
+        let dark_mode = nsh_core::element::dark();
         self.resolving.set(true);
         self.error.set(None);
         let service = self.clone();
@@ -8851,7 +8857,7 @@ impl SessionService {
                                         session_id: request_session,
                                         surface_id: parsed_id,
                                         revision: Some(revision),
-                                        dark_mode: None,
+                                        dark_mode: Some(dark_mode),
                                     })
                                     .await?;
                                 crate::host::request_html_sheet(crate::host::HtmlSheetRequest {
@@ -18510,7 +18516,11 @@ fn project_bot_timeline_entries(
                 {
                     let mut card = smart_card_from_resolved(resolved);
                     if card.is_rich_surface() {
-                        let key = format!("{}:{}", card.surface_id, card.revision);
+                        let key = ui_surface_html_cache_key(
+                            &card.surface_id,
+                            card.revision,
+                            nsh_core::element::dark(),
+                        );
                         card.inline_html = ui_surface_html_cache.get(&key).cloned();
                     }
                     entries.push(TimelineEntry {
@@ -18703,6 +18713,13 @@ fn entry_kind(kind: vibex_desktop_model::TimelineRowKind) -> EntryKind {
         Row::UiSurface | Row::UiSurfaceAction => EntryKind::UiSurface,
         Row::GitNotice | Row::SystemNotice => EntryKind::Notice,
     }
+}
+
+fn ui_surface_html_cache_key(surface_id: &str, revision: u32, dark_mode: bool) -> String {
+    format!(
+        "{surface_id}:{revision}:{}",
+        if dark_mode { "dark" } else { "light" }
+    )
 }
 
 fn smart_card_from_row(

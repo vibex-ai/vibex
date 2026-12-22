@@ -4352,6 +4352,8 @@ fn render_bot_computer_tab(
 
     let live_copilot_card = render_bot_live_copilot_card(snap, status, theme, bridge.clone(), sig);
 
+    let device_stage_card = render_bot_device_stage_card(snap, bot, theme, bridge.clone());
+
     container = container
         .child(inspector_group_eyebrow(
             locale.tr(
@@ -4362,6 +4364,7 @@ fn render_bot_computer_tab(
             theme,
         ))
         .child(live_copilot_card)
+        .child(device_stage_card)
         .child(host_env_card)
         .child(inspector_group_eyebrow(
             locale.tr(
@@ -7073,6 +7076,234 @@ fn readiness_row(
                         .text_color(badge_fg),
                 ),
         )
+}
+
+fn render_bot_device_stage_card(
+    snap: &BotSpaceSnapshot,
+    bot: &vibex_core::BotRecord,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let caps = &snap.device_stage_capabilities;
+    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+
+    let active_browser = snap
+        .active_device_controls
+        .iter()
+        .any(|c| c.modality == crate::bridge::BotStageModality::Browser);
+    let active_computer = snap
+        .active_device_controls
+        .iter()
+        .any(|c| c.modality == crate::bridge::BotStageModality::Computer);
+    let active_phone = snap
+        .active_device_controls
+        .iter()
+        .any(|c| c.modality == crate::bridge::BotStageModality::Phone);
+
+    let mut card = card_box(theme).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        svg(icons::layers())
+                            .size(px(13.0))
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(section_header(
+                        locale.tr("Device Live Stage", "设备伴随舞台", "裝置伴隨舞台"),
+                        theme,
+                    )),
+            )
+            .child(badge_pill(
+                if active_browser || active_computer || active_phone {
+                    locale.tr("Active", "运行中", "執行中")
+                } else {
+                    locale.tr("On demand", "按需展开", "按需展開")
+                },
+                if active_browser || active_computer || active_phone {
+                    with_alpha(theme.success, 0.14)
+                } else {
+                    theme.surface_subtle
+                },
+                if active_browser || active_computer || active_phone {
+                    theme.success
+                } else {
+                    theme.fg_muted
+                },
+            )),
+    );
+
+    // Quick-launch row for Embedded Browser, Computer Use, and connected Phones.
+    let mut launch_row = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+
+    if caps.browser_available || active_browser {
+        let b = bridge.clone();
+        let bid = bot.id.clone();
+        launch_row = launch_row.child(pill_button(
+            locale.tr("Open browser", "打开浏览器", "開啟瀏覽器"),
+            Some(icons::globe()),
+            if active_browser {
+                pal.soft_tint
+            } else {
+                theme.surface_subtle
+            },
+            theme.surface_hover,
+            if active_browser {
+                pal.accent
+            } else {
+                theme.fg_secondary
+            },
+            None,
+            move || {
+                b.send(BotSpaceCommand::OpenBotStage {
+                    bot_id: bid.clone(),
+                    modality: crate::bridge::BotStageModality::Browser,
+                    target_id: None,
+                });
+            },
+        ));
+    }
+
+    if caps.computer_available || active_computer {
+        let b = bridge.clone();
+        let bid = bot.id.clone();
+        launch_row = launch_row.child(pill_button(
+            locale.tr("View desktop", "查看桌面", "查看桌面"),
+            Some(icons::monitor()),
+            if active_computer {
+                pal.soft_tint
+            } else {
+                theme.surface_subtle
+            },
+            theme.surface_hover,
+            if active_computer {
+                pal.accent
+            } else {
+                theme.fg_secondary
+            },
+            None,
+            move || {
+                b.send(BotSpaceCommand::OpenBotStage {
+                    bot_id: bid.clone(),
+                    modality: crate::bridge::BotStageModality::Computer,
+                    target_id: None,
+                });
+            },
+        ));
+    }
+
+    for (device_id, display_name) in &caps.connected_phones {
+        let b = bridge.clone();
+        let bid = bot.id.clone();
+        let did = device_id.clone();
+        let label = locale.tr_fmt(
+            "Phone · {name}",
+            "手机 · {name}",
+            "手機 · {name}",
+            &[("name", display_name.clone())],
+        );
+        launch_row = launch_row.child(pill_button(
+            &label,
+            Some(icons::smartphone()),
+            if active_phone {
+                pal.soft_tint
+            } else {
+                theme.surface_subtle
+            },
+            theme.surface_hover,
+            if active_phone {
+                pal.accent
+            } else {
+                theme.fg_secondary
+            },
+            None,
+            move || {
+                b.send(BotSpaceCommand::OpenBotStage {
+                    bot_id: bid.clone(),
+                    modality: crate::bridge::BotStageModality::Phone,
+                    target_id: Some(did.clone()),
+                });
+            },
+        ));
+    }
+
+    if !caps.browser_available
+        && !caps.computer_available
+        && caps.connected_phones.is_empty()
+        && !active_browser
+        && !active_computer
+        && !active_phone
+    {
+        card = card.child(
+            text(locale.tr(
+                "Connect a browser, desktop driver, or phone to preview and take over directly alongside chat.",
+                "就绪浏览器、桌面驱动或配对手机后，可直接在对话旁按需展开实时画面并人工接管。",
+                "就緒瀏覽器、桌面驅動或配對手機後，可直接在對話旁按需展開即時畫面並人工接管。",
+            ))
+            .text_size(px(11.5))
+            .text_color(theme.fg_muted),
+        );
+    } else {
+        card = card.child(launch_row);
+    }
+
+    // Quiet auto-open toggle (defaults to off per spec §3.2.C).
+    let auto_open = caps.auto_open_stage_on_control;
+    let b_toggle = bridge.clone();
+    card = card.child(
+        view()
+            .w_full()
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(1.0))
+                    .child(
+                        text(locale.tr(
+                            "Auto-open stage on device control",
+                            "控制设备时自动展开舞台",
+                            "控制裝置時自動展開舞台",
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg),
+                    )
+                    .child(
+                        text(locale.tr(
+                            "Off keeps routine runs quiet in the bottom bar; handoffs always prompt",
+                            "关闭时后台运行仅显示底部状态条，需人工接管时仍会提示",
+                            "關閉時後台執行僅顯示底部狀態列，需人工接管時仍會提示",
+                        ))
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(toggle_switch(auto_open, pal.accent, theme, move || {
+                b_toggle.send(BotSpaceCommand::SetBotAutoOpenLiveStage(!auto_open));
+            })),
+    );
+
+    card
 }
 
 fn render_bot_host_environment_card(

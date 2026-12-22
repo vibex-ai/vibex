@@ -41,9 +41,10 @@ use crate::{
         bot_avatar_live_passive_motion, bot_group_avatar,
     },
     bridge::{
-        BotBrandIcon, BotComposerQueueItem, BotRoomStreamingReply, BotSpaceAppearance,
-        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotUiSurfaceInlineState,
-        BotUiSurfaceSnapshotState, OverlayDismissScope,
+        BotBrandIcon, BotComposerQueueItem, BotDeviceAttentionState, BotLiveDeviceControl,
+        BotRoomStreamingReply, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
+        BotSpaceSnapshot, BotStageModality, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState,
+        OverlayDismissScope,
     },
     composer_extras::{
         BotComposerInlineAttachmentState, BotMentionCandidate, BotSlashCommandKind,
@@ -7902,6 +7903,11 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
+                let tech_mentions_computer = tech_ref.as_deref().is_some_and(|t| {
+                    let lower = t.to_ascii_lowercase();
+                    lower.contains("computer_") || lower.contains("computer-use")
+                });
+
                 if let Some(tech) = tech_ref {
                     let toggle_key = tech_key.clone();
                     let label = if show_tech {
@@ -7957,15 +7963,47 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
+                let is_computer_approval = !is_remote
+                    && (tech_mentions_computer
+                        || entry.title.to_ascii_lowercase().contains("computer")
+                        || entry.title.contains("电脑")
+                        || entry.title.contains("桌面")
+                        || snapshot.with_untracked(|s| {
+                            s.active_device_controls
+                                .iter()
+                                .any(|c| c.modality == BotStageModality::Computer)
+                        }));
+
+                let mut approval_actions = view()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0));
+                if is_computer_approval {
+                    let b_view_desktop = bridge.clone();
+                    let bid_view_desktop = memo.bot_id.clone();
+                    approval_actions = approval_actions.child(pill_button(
+                        locale.tr("View desktop", "查看桌面", "查看桌面"),
+                        Some(icons::monitor()),
+                        theme.surface_subtle,
+                        theme.surface_hover,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            b_view_desktop.send(BotSpaceCommand::OpenBotStage {
+                                bot_id: bid_view_desktop.clone(),
+                                modality: BotStageModality::Computer,
+                                target_id: None,
+                            });
+                        },
+                    ));
+                }
+
                 card = card.child(
-                    view()
-                        .w_full()
-                        .pt(px(2.0))
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(6.0))
+                    approval_actions
                         .child(pill_button(
                             locale.tr("Deny", "拒绝", "拒絕"),
                             Some(icons::x_mark()),
@@ -8855,6 +8893,409 @@ pub fn render_direct_chat_stage(
 
         stack.into_element()
     });
+
+    // 3b. Layer 1 Live Control Bar docked directly above the composer whenever
+    //     this Bot actively controls Embedded Browser, Computer Use, or Phone.
+    //     Zero height / zero chrome when idle.
+    #[derive(Clone, PartialEq)]
+    struct DirectLiveControlBarMemo {
+        bot_id: BotId,
+        controls: Vec<BotLiveDeviceControl>,
+        content_max_w: Length,
+        locale: BotSpaceLocale,
+        theme: SpaceTheme,
+    }
+    let direct_live_control_bar_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            snapshot.with(|snap| {
+                if snap.active_device_controls.is_empty() {
+                    return None;
+                }
+                Some(DirectLiveControlBarMemo {
+                    bot_id: bot_id.clone(),
+                    controls: snap.active_device_controls.clone(),
+                    content_max_w: content_max_w_length(&snap.appearance),
+                    locale: snap.locale,
+                    theme,
+                })
+            })
+        })
+    };
+    let direct_live_control_bar = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            let Some(memo) = direct_live_control_bar_memo.get() else {
+                return view().into_element();
+            };
+            let theme = memo.theme;
+            let locale = memo.locale;
+            let bot_id = memo.bot_id;
+            let controls = memo.controls;
+
+            // Pick the primary control to highlight in the single-row strip:
+            // prioritize NeedsHuman -> stage_open -> first active device.
+            let primary_idx = controls
+                .iter()
+                .position(|c| c.attention == BotDeviceAttentionState::NeedsHuman)
+                .or_else(|| controls.iter().position(|c| c.stage_open))
+                .unwrap_or(0);
+            let primary = &controls[primary_idx];
+            let is_urgent = primary.attention == BotDeviceAttentionState::NeedsHuman;
+            let is_paused = primary.attention == BotDeviceAttentionState::Paused;
+            let dot_color = if is_urgent {
+                theme.warning
+            } else if is_paused {
+                theme.fg_muted
+            } else {
+                theme.success
+            };
+            let modality_icon = |modality: BotStageModality| match modality {
+                BotStageModality::Browser => icons::globe(),
+                BotStageModality::Computer => icons::monitor(),
+                BotStageModality::Phone => icons::smartphone(),
+                BotStageModality::Canvas => icons::layers(),
+            };
+            let modality_short = |modality: BotStageModality| match modality {
+                BotStageModality::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
+                BotStageModality::Computer => locale.tr("Computer", "电脑", "電腦"),
+                BotStageModality::Phone => locale.tr("Phone", "手机", "手機"),
+                BotStageModality::Canvas => locale.tr("Canvas", "画布", "畫布"),
+            };
+
+            let mut container = view()
+                .w_full()
+                .max_w(memo.content_max_w)
+                .mb(px(6.0))
+                .px(px(10.0))
+                .py(px(6.5))
+                .rounded(px(12.0))
+                .bg(if is_urgent {
+                    with_alpha(theme.warning, 0.10)
+                } else {
+                    with_alpha(theme.surface_elevated, 0.96)
+                })
+                .border_1()
+                .border_color(if is_urgent {
+                    with_alpha(theme.warning, 0.36)
+                } else {
+                    theme.border_subtle
+                })
+                .shadow_sm()
+                .gap(px(5.0));
+
+            // Multi-device switcher chips when 2+ devices are active at once.
+            if controls.len() > 1 {
+                let mut chip_row = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0));
+                for ctrl in &controls {
+                    let b_chip = bridge.clone();
+                    let bid_chip = bot_id.clone();
+                    let mod_chip = ctrl.modality;
+                    let tid_chip = ctrl.target_id.clone();
+                    let chip_urgent = ctrl.attention == BotDeviceAttentionState::NeedsHuman;
+                    let chip_dot = if chip_urgent {
+                        theme.warning
+                    } else if ctrl.attention == BotDeviceAttentionState::Paused {
+                        theme.fg_muted
+                    } else {
+                        theme.success
+                    };
+                    let chip_bg = if ctrl.stage_open {
+                        with_alpha(theme.primary, 0.14)
+                    } else if chip_urgent {
+                        with_alpha(theme.warning, 0.15)
+                    } else {
+                        theme.surface_subtle
+                    };
+                    let chip_fg = if ctrl.stage_open {
+                        theme.primary
+                    } else if chip_urgent {
+                        theme.warning
+                    } else {
+                        theme.fg_secondary
+                    };
+                    chip_row = chip_row.child(
+                        button()
+                            .on_press(move || {
+                                b_chip.send(BotSpaceCommand::OpenBotStage {
+                                    bot_id: bid_chip.clone(),
+                                    modality: mod_chip,
+                                    target_id: Some(tid_chip.clone()),
+                                });
+                            })
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(chip_bg)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.5))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(view().size(px(5.5)).rounded_full().bg(chip_dot))
+                            .child(
+                                svg(modality_icon(mod_chip))
+                                    .size(px(11.0))
+                                    .text_color(chip_fg),
+                            )
+                            .child(
+                                text(modality_short(mod_chip))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(chip_fg),
+                            ),
+                    );
+                }
+                container = container.child(chip_row);
+            }
+
+            let status_headline = if let Some(reason) = primary
+                .attention_reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+            {
+                format!(
+                    "{} · {} · {}",
+                    modality_short(primary.modality),
+                    primary.title,
+                    reason.trim()
+                )
+            } else if !primary.title.trim().is_empty() {
+                format!("{} · {}", modality_short(primary.modality), primary.title)
+            } else {
+                modality_short(primary.modality).to_string()
+            };
+
+            let mut dot = view()
+                .flex_shrink_0()
+                .size(px(6.5))
+                .rounded_full()
+                .bg(dot_color);
+            if !is_paused && !crate::effective_reduce_motion() {
+                dot = dot.animate_pulse();
+            }
+
+            let mut actions = view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0));
+
+            // Primary stage toggle / takeover CTA.
+            let b_stage = bridge.clone();
+            let bid_stage = bot_id.clone();
+            let mod_stage = primary.modality;
+            let tid_stage = primary.target_id.clone();
+            let stage_open = primary.stage_open;
+            let stage_label = if stage_open {
+                locale.tr("Hide view", "收起画面", "收起畫面")
+            } else if is_urgent {
+                match mod_stage {
+                    BotStageModality::Browser => {
+                        locale.tr("Take over browser", "接管浏览器", "接管瀏覽器")
+                    }
+                    BotStageModality::Phone => locale.tr("Handle on phone", "处理手机", "處理手機"),
+                    BotStageModality::Computer => locale.tr("View desktop", "查看桌面", "查看桌面"),
+                    BotStageModality::Canvas => locale.tr("Open canvas", "打开画布", "開啟畫布"),
+                }
+            } else {
+                match mod_stage {
+                    BotStageModality::Browser => locale.tr("View browser", "查看画面", "查看畫面"),
+                    BotStageModality::Computer | BotStageModality::Phone => {
+                        locale.tr("Live view", "实时画面", "即時畫面")
+                    }
+                    BotStageModality::Canvas => locale.tr("Open canvas", "打开画布", "開啟畫布"),
+                }
+            };
+            actions = actions.child(pill_button(
+                stage_label,
+                None,
+                if is_urgent && !stage_open {
+                    with_alpha(theme.warning, 0.22)
+                } else if !stage_open {
+                    with_alpha(theme.primary, 0.14)
+                } else {
+                    theme.surface_subtle
+                },
+                theme.surface_hover,
+                if is_urgent && !stage_open {
+                    theme.warning
+                } else if !stage_open {
+                    theme.primary
+                } else {
+                    theme.fg_secondary
+                },
+                None,
+                move || {
+                    if stage_open {
+                        b_stage.send(BotSpaceCommand::CloseBotStage {
+                            bot_id: bid_stage.clone(),
+                        });
+                    } else {
+                        b_stage.send(BotSpaceCommand::OpenBotStage {
+                            bot_id: bid_stage.clone(),
+                            modality: mod_stage,
+                            target_id: Some(tid_stage.clone()),
+                        });
+                    }
+                },
+            ));
+
+            // Direct hand-back button when human takeover / help is active.
+            if primary.can_hand_back {
+                let b_hb = bridge.clone();
+                let bid_hb = bot_id.clone();
+                let mod_hb = primary.modality;
+                let tid_hb = primary.target_id.clone();
+                actions = actions.child(pill_button(
+                    locale.tr("Hand back to Bot", "交还 Bot", "交還 Bot"),
+                    None,
+                    with_alpha(theme.success, 0.16),
+                    with_alpha(theme.success, 0.24),
+                    theme.success,
+                    None,
+                    move || {
+                        b_hb.send(BotSpaceCommand::HandBackBotDeviceControl {
+                            bot_id: bid_hb.clone(),
+                            modality: mod_hb,
+                            target_id: tid_hb.clone(),
+                        });
+                    },
+                ));
+            }
+
+            // Modality-specific safety / lifecycle buttons.
+            match primary.modality {
+                BotStageModality::Browser => {
+                    if !primary.can_hand_back && !primary.target_id.is_empty() {
+                        let b_close = bridge.clone();
+                        let bid_close = bot_id.clone();
+                        let tid_close = primary.target_id.clone();
+                        actions = actions.child(pill_button(
+                            locale.tr("Close tab", "关闭标签", "關閉分頁"),
+                            None,
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                b_close.send(BotSpaceCommand::CloseBotBrowserTab {
+                                    bot_id: bid_close.clone(),
+                                    tab_id: tid_close.clone(),
+                                });
+                            },
+                        ));
+                    }
+                }
+                BotStageModality::Computer => {
+                    let b_pause = bridge.clone();
+                    let bid_pause = bot_id.clone();
+                    let next_paused = !is_paused;
+                    actions = actions.child(pill_button(
+                        if is_paused {
+                            locale.tr("Resume", "恢复", "恢復")
+                        } else {
+                            locale.tr("Pause", "暂停", "暫停")
+                        },
+                        None,
+                        theme.surface_subtle,
+                        theme.surface_hover,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            b_pause.send(BotSpaceCommand::PauseBotComputer {
+                                bot_id: bid_pause.clone(),
+                                paused: next_paused,
+                            });
+                        },
+                    ));
+                    let b_stop = bridge.clone();
+                    let bid_stop = bot_id.clone();
+                    actions = actions.child(pill_button(
+                        locale.tr("Emergency stop", "紧急停止", "緊急停止"),
+                        Some(icons::stop_square()),
+                        with_alpha(theme.danger, 0.14),
+                        with_alpha(theme.danger, 0.22),
+                        theme.danger,
+                        None,
+                        move || {
+                            b_stop.send(BotSpaceCommand::EmergencyStopBotComputer {
+                                bot_id: bid_stop.clone(),
+                            });
+                        },
+                    ));
+                }
+                BotStageModality::Phone => {
+                    let b_rel = bridge.clone();
+                    let bid_rel = bot_id.clone();
+                    let did_rel = primary.target_id.clone();
+                    actions = actions.child(pill_button(
+                        locale.tr("Release phone", "释放手机", "釋放手機"),
+                        None,
+                        theme.surface_subtle,
+                        theme.surface_hover,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            b_rel.send(BotSpaceCommand::ReleaseBotPhone {
+                                bot_id: bid_rel.clone(),
+                                device_id: did_rel.clone(),
+                            });
+                        },
+                    ));
+                }
+                BotStageModality::Canvas => {}
+            }
+
+            let main_row = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.5))
+                        .child(dot)
+                        .child(
+                            svg(modality_icon(primary.modality))
+                                .size(px(13.0))
+                                .text_color(if is_urgent {
+                                    theme.warning
+                                } else {
+                                    theme.fg_secondary
+                                }),
+                        )
+                        .child(
+                            text(status_headline)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        ),
+                )
+                .child(actions);
+
+            view()
+                .w_full()
+                .items_center()
+                .child(container.child(main_row))
+                .into_element()
+        })
+    };
 
     // Independent fine-grained memo slot for the pre-send queue tray so streaming
     // timeline/tool updates never unmount or rebuild its Send Now / Edit / Delete buttons.
@@ -10501,6 +10942,7 @@ pub fn render_direct_chat_stage(
             }
         })
         .child(composer_top)
+        .child(direct_live_control_bar)
         .child(composer_queue_tray)
         .child(composer_reply_quote)
         .child(archived_topic_banner)
@@ -10804,147 +11246,226 @@ pub fn render_direct_chat_stage(
                         let sk_attach = direct_scope_key_memo.get();
                         let b_fresh = bridge.clone();
                         let bid_fresh = bot.id.clone();
+                        let stage_caps = snap.device_stage_capabilities.clone();
+                        let has_device_launchers = stage_caps.browser_available
+                            || stage_caps.computer_available
+                            || !stage_caps.connected_phones.is_empty();
+
+                        let mut menu_card = view()
+                            .w(px(300.0))
+                            .p(px(6.0))
+                            .rounded(px(16.0))
+                            .bg(theme.surface_elevated)
+                            .shadow_xl()
+                            .gap(px(2.0))
+                            .on_press(|| {})
+                            .child(render_quick_action_row(
+                                icons::paperclip(),
+                                locale.tr(
+                                    "Attach file or image",
+                                    "添加附件或图片",
+                                    "新增附件或圖片",
+                                ),
+                                locale.tr(
+                                    "Pick local files, or paste / drag into chat",
+                                    "选择本地文件，也支持粘贴图片或直接拖入",
+                                    "選擇本機檔案，也支援貼上圖片或直接拖入",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    quick_menu_open.set(false);
+                                    b_attach.send(BotSpaceCommand::PickComposerAttachments {
+                                        scope_key: sk_attach.clone(),
+                                    });
+                                },
+                            ))
+                            .child(render_quick_action_row(
+                                icons::clock(),
+                                locale.tr("New routine prompt", "创建例行任务", "建立例行任務"),
+                                locale.tr(
+                                    "Schedule a recurring check-in in chat",
+                                    "用自然语言设定定时巡检或早报",
+                                    "用自然語言設定定時巡檢或早報",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    composer_text.set(routine_seed.clone());
+                                    quick_menu_open.set(false);
+                                },
+                            ))
+                            .child(render_quick_action_row(
+                                icons::sparkles(),
+                                locale.tr("Spawn specialist Bot", "创建协作 Bot", "建立協作 Bot"),
+                                locale.tr(
+                                    "Ask this Bot to spin up a teammate",
+                                    "让当前 Bot 帮你孵化一位专职队友",
+                                    "讓目前 Bot 幫你孵化一位專職隊友",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    composer_text.set(delegate_seed.clone());
+                                    quick_menu_open.set(false);
+                                },
+                            ))
+                            .child(render_quick_action_row(
+                                icons::book_open(),
+                                locale.tr("Memory & DREAM", "记忆与蒸馏", "記憶與蒸餾"),
+                                locale.tr(
+                                    "Inspect MEMORY.md, SOUL.md & topic notes",
+                                    "查看长期记忆、人格文档与主题笔记",
+                                    "查看長期記憶、人格文件與主題筆記",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    inspector_tab.set(1);
+                                    inspector_open.set(true);
+                                    quick_menu_open.set(false);
+                                },
+                            ))
+                            .child(render_quick_action_row(
+                                icons::laptop(),
+                                locale.tr("Computer & workspace", "电脑与工作区", "電腦與工作區"),
+                                locale.tr(
+                                    "Browse home files & project permissions",
+                                    "浏览工作区文件与代码仓库授权",
+                                    "瀏覽工作區檔案與程式碼倉庫授權",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    inspector_tab.set(2);
+                                    inspector_open.set(true);
+                                    quick_menu_open.set(false);
+                                },
+                            ));
+
+                        if has_device_launchers {
+                            menu_card = menu_card.child(
+                                view()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .my(px(3.0))
+                                    .bg(theme.border_subtle),
+                            );
+                            if stage_caps.browser_available {
+                                let b_br = bridge.clone();
+                                let bid_br = bot.id.clone();
+                                menu_card = menu_card.child(render_quick_action_row(
+                                    icons::globe(),
+                                    locale.tr("Open browser", "打开浏览器", "開啟瀏覽器"),
+                                    locale.tr(
+                                        "Sign in or browse beside chat, then hand off to Bot",
+                                        "在对话旁打开内置浏览器，可先登录再交由 Bot 操作",
+                                        "在對話旁開啟內建瀏覽器，可先登入再交由 Bot 操作",
+                                    ),
+                                    theme.fg_secondary,
+                                    theme,
+                                    move || {
+                                        quick_menu_open.set(false);
+                                        b_br.send(BotSpaceCommand::OpenBotStage {
+                                            bot_id: bid_br.clone(),
+                                            modality: BotStageModality::Browser,
+                                            target_id: None,
+                                        });
+                                    },
+                                ));
+                            }
+                            if stage_caps.computer_available {
+                                let b_pc = bridge.clone();
+                                let bid_pc = bot.id.clone();
+                                menu_card = menu_card.child(render_quick_action_row(
+                                    icons::monitor(),
+                                    locale.tr("Open computer view", "打开电脑画面", "開啟電腦畫面"),
+                                    locale.tr(
+                                        "Watch or take over desktop control beside chat",
+                                        "在伴随舞台查看实时桌面并随时接管或急停",
+                                        "在伴隨舞台查看即時桌面並隨時接管或急停",
+                                    ),
+                                    theme.fg_secondary,
+                                    theme,
+                                    move || {
+                                        quick_menu_open.set(false);
+                                        b_pc.send(BotSpaceCommand::OpenBotStage {
+                                            bot_id: bid_pc.clone(),
+                                            modality: BotStageModality::Computer,
+                                            target_id: None,
+                                        });
+                                    },
+                                ));
+                            }
+                            if let Some((device_id, display_name)) =
+                                stage_caps.connected_phones.first().cloned()
+                            {
+                                let b_ph = bridge.clone();
+                                let bid_ph = bot.id.clone();
+                                let phone_title = locale.tr_fmt(
+                                    "Preview phone · {name}",
+                                    "预览手机 · {name}",
+                                    "預覽手機 · {name}",
+                                    &[("name", display_name)],
+                                );
+                                menu_card = menu_card.child(render_quick_action_row(
+                                    icons::smartphone(),
+                                    &phone_title,
+                                    locale.tr(
+                                        "Open live virtual phone screen beside chat",
+                                        "在右侧竖屏舞台打开实时手机画面并支持点按接管",
+                                        "在右側直式舞台開啟即時手機畫面並支援點按接管",
+                                    ),
+                                    theme.fg_secondary,
+                                    theme,
+                                    move || {
+                                        quick_menu_open.set(false);
+                                        b_ph.send(BotSpaceCommand::OpenBotStage {
+                                            bot_id: bid_ph.clone(),
+                                            modality: BotStageModality::Phone,
+                                            target_id: Some(device_id.clone()),
+                                        });
+                                    },
+                                ));
+                            }
+                        }
+
+                        menu_card = menu_card
+                            .child(
+                                view()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .my(px(3.0))
+                                    .bg(theme.border_subtle),
+                            )
+                            .child(render_quick_action_row(
+                                icons::message_plus(),
+                                locale.tr("New topic", "新建话题", "新建話題"),
+                                locale.tr(
+                                    "Open a parallel thread while keeping main chat intact",
+                                    "开启并行子话题，不影响主话题上下文",
+                                    "開啟並行子話題，不影響主話題上下文",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    quick_menu_open.set(false);
+                                    reply_quote.set(None);
+                                    reply_quote_item.set(None);
+                                    pending_outgoing.update(PendingOutgoingState::clear);
+                                    b_fresh.send(BotSpaceCommand::CreateDirectTopic {
+                                        bot_id: bid_fresh.clone(),
+                                        title: None,
+                                    });
+                                },
+                            ));
 
                         return view()
                             .w_full()
                             .max_w(content_max_w)
                             .flex_row()
                             .justify_start()
-                            .child(
-                                view()
-                                    .w(px(300.0))
-                                    .p(px(6.0))
-                                    .rounded(px(16.0))
-                                    .bg(theme.surface_elevated)
-                                    .shadow_xl()
-                                    .gap(px(2.0))
-                                    .on_press(|| {})
-                                    .child(render_quick_action_row(
-                                        icons::paperclip(),
-                                        locale.tr(
-                                            "Attach file or image",
-                                            "添加附件或图片",
-                                            "新增附件或圖片",
-                                        ),
-                                        locale.tr(
-                                            "Pick local files, or paste / drag into chat",
-                                            "选择本地文件，也支持粘贴图片或直接拖入",
-                                            "選擇本機檔案，也支援貼上圖片或直接拖入",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            quick_menu_open.set(false);
-                                            b_attach.send(
-                                                BotSpaceCommand::PickComposerAttachments {
-                                                    scope_key: sk_attach.clone(),
-                                                },
-                                            );
-                                        },
-                                    ))
-                                    .child(render_quick_action_row(
-                                        icons::clock(),
-                                        locale.tr(
-                                            "New routine prompt",
-                                            "创建例行任务",
-                                            "建立例行任務",
-                                        ),
-                                        locale.tr(
-                                            "Schedule a recurring check-in in chat",
-                                            "用自然语言设定定时巡检或早报",
-                                            "用自然語言設定定時巡檢或早報",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            composer_text.set(routine_seed.clone());
-                                            quick_menu_open.set(false);
-                                        },
-                                    ))
-                                    .child(render_quick_action_row(
-                                        icons::sparkles(),
-                                        locale.tr(
-                                            "Spawn specialist Bot",
-                                            "创建协作 Bot",
-                                            "建立協作 Bot",
-                                        ),
-                                        locale.tr(
-                                            "Ask this Bot to spin up a teammate",
-                                            "让当前 Bot 帮你孵化一位专职队友",
-                                            "讓目前 Bot 幫你孵化一位專職隊友",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            composer_text.set(delegate_seed.clone());
-                                            quick_menu_open.set(false);
-                                        },
-                                    ))
-                                    .child(render_quick_action_row(
-                                        icons::book_open(),
-                                        locale.tr("Memory & DREAM", "记忆与蒸馏", "記憶與蒸餾"),
-                                        locale.tr(
-                                            "Inspect MEMORY.md, SOUL.md & topic notes",
-                                            "查看长期记忆、人格文档与主题笔记",
-                                            "查看長期記憶、人格文件與主題筆記",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            inspector_tab.set(1);
-                                            inspector_open.set(true);
-                                            quick_menu_open.set(false);
-                                        },
-                                    ))
-                                    .child(render_quick_action_row(
-                                        icons::laptop(),
-                                        locale.tr(
-                                            "Computer & workspace",
-                                            "电脑与工作区",
-                                            "電腦與工作區",
-                                        ),
-                                        locale.tr(
-                                            "Browse home files & project permissions",
-                                            "浏览工作区文件与代码仓库授权",
-                                            "瀏覽工作區檔案與程式碼倉庫授權",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            inspector_tab.set(2);
-                                            inspector_open.set(true);
-                                            quick_menu_open.set(false);
-                                        },
-                                    ))
-                                    .child(
-                                        view()
-                                            .w_full()
-                                            .h(px(1.0))
-                                            .my(px(3.0))
-                                            .bg(theme.border_subtle),
-                                    )
-                                    .child(render_quick_action_row(
-                                        icons::message_plus(),
-                                        locale.tr("New topic", "新建话题", "新建話題"),
-                                        locale.tr(
-                                            "Open a parallel thread while keeping main chat intact",
-                                            "开启并行子话题，不影响主话题上下文",
-                                            "開啟並行子話題，不影響主話題上下文",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            quick_menu_open.set(false);
-                                            reply_quote.set(None);
-                                            reply_quote_item.set(None);
-                                            pending_outgoing.update(PendingOutgoingState::clear);
-                                            b_fresh.send(BotSpaceCommand::CreateDirectTopic {
-                                                bot_id: bid_fresh.clone(),
-                                                title: None,
-                                            });
-                                        },
-                                    )),
-                            )
+                            .child(menu_card)
                             .into_element();
                     }
 
@@ -18223,6 +18744,220 @@ mod tests {
             inspect_capsule_opacity(Root::new::<ActiveOtherStage>(|| ())),
             1.0
         );
+    }
+
+    #[test]
+    fn direct_chat_live_control_bar_renders_device_actions_and_hides_when_idle() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{
+                BotDeviceAttentionState, BotLiveDeviceControl, BotSpaceBridge, BotSpaceSnapshot,
+                BotStageModality,
+            },
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        fn build_stage(controls: Vec<BotLiveDeviceControl>) -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-live-stage".into(),
+                name: "StageBot".into(),
+                description: "Helper".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let mut snap = BotSpaceSnapshot {
+                active_device_controls: controls,
+                ..Default::default()
+            };
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Working,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            snap.direct_timeline.push(make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "check PR".into(),
+                    ..Default::default()
+                }),
+            ));
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[component]
+        fn IdleStage() -> impl IntoElement {
+            build_stage(Vec::new())
+        }
+
+        #[component]
+        fn BrowserHandoffStage() -> impl IntoElement {
+            build_stage(vec![
+                BotLiveDeviceControl {
+                    modality: BotStageModality::Browser,
+                    target_id: "tab-1".into(),
+                    title: "github.com".into(),
+                    attention_reason: Some("Sign in required".into()),
+                    attention: BotDeviceAttentionState::NeedsHuman,
+                    can_hand_back: true,
+                    stage_open: false,
+                },
+                BotLiveDeviceControl {
+                    modality: BotStageModality::Phone,
+                    target_id: "dev-1".into(),
+                    title: "Pixel 8".into(),
+                    attention_reason: None,
+                    attention: BotDeviceAttentionState::Active,
+                    can_hand_back: false,
+                    stage_open: false,
+                },
+            ])
+        }
+
+        #[component]
+        fn ComputerStage() -> impl IntoElement {
+            build_stage(vec![BotLiveDeviceControl {
+                modality: BotStageModality::Computer,
+                target_id: "comp-1".into(),
+                title: "Figma".into(),
+                attention_reason: None,
+                attention: BotDeviceAttentionState::Active,
+                can_hand_back: false,
+                stage_open: false,
+            }])
+        }
+
+        let collect_texts = |root: Root| -> Vec<String> {
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(960.0),
+                    height: Points(680.0),
+                },
+            );
+            core.mount_root(&root);
+            let batch = core.commit().expect("commit stage");
+            batch
+                .items
+                .into_iter()
+                .filter_map(|item| match item {
+                    MountItem::Text { text, .. } => Some(text.text.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let idle_texts = collect_texts(Root::new::<IdleStage>(|| ()));
+        assert!(!idle_texts.iter().any(|t| t.contains("Emergency stop")));
+        assert!(!idle_texts.iter().any(|t| t.contains("Take over browser")));
+
+        let browser_texts = collect_texts(Root::new::<BrowserHandoffStage>(|| ()));
+        assert!(browser_texts.iter().any(|t| t.contains("github.com")));
+        assert!(browser_texts.iter().any(|t| t == "Take over browser"));
+        assert!(browser_texts.iter().any(|t| t == "Hand back to Bot"));
+        assert!(browser_texts.iter().any(|t| t == "Phone"));
+
+        let computer_texts = collect_texts(Root::new::<ComputerStage>(|| ()));
+        assert!(computer_texts.iter().any(|t| t.contains("Figma")));
+        assert!(computer_texts.iter().any(|t| t == "Emergency stop"));
+        assert!(computer_texts.iter().any(|t| t == "Live view"));
     }
 
     #[test]

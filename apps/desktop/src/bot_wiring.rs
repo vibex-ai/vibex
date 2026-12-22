@@ -5,6 +5,9 @@
 //! `Projects | Bots` mode switch, and actions dispatched from the embedded
 //! Native Shell (`nsh`) Bot host (`bot_nsh_host.rs`).
 
+#[path = "bot_stage.rs"]
+pub(super) mod bot_stage;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -338,6 +341,9 @@ pub(super) struct BotShellState {
     /// Dedicated Bot Agent Canvas manager (live inline NSH components + pure
     /// Bot Canvas Side Panel, completely decoupled from `CodeWorkbench`).
     pub canvas_manager: super::bot_canvas::BotCanvasManager,
+    /// Unified desktop `Bot Live Stage` manager coordinating Embedded Browser,
+    /// Computer Use, Phone Control, and Agent Canvas beside `bot-nsh-main`.
+    pub stage_manager: bot_stage::BotStageManager,
     /// Monotonic render frame counter incremented once at the start of
     /// `VibexWorkbench::render`, used to ensure `ensure_bot_nsh_host` syncs at
     /// most once per frame when both Bot sidebar and Bot main stage render.
@@ -1091,6 +1097,7 @@ impl BotShellState {
         self.home_session_tasks.clear();
         self.returning_live_bot_id = None;
         self.live_avatar_landed = None;
+        self.stage_manager.reset_for_backend_switch();
         self.home_sessions_refresh_task = None;
         self.btw_tasks.clear();
         self.topic_mutation_task = None;

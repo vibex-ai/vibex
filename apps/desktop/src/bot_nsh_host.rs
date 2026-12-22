@@ -593,6 +593,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_bot_nsh_host(window, cx);
+        self.ensure_bot_device_event_bridges(window, cx);
         let main_view = self
             .bot_shell
             .nsh_host
@@ -600,8 +601,8 @@ impl VibexWorkbench {
             .expect("nsh_host initialized")
             .main_view
             .clone();
-        let side_fullscreen = self.bot_shell.canvas_manager.side_panel_is_fullscreen();
-        let side_canvas = self.render_bot_canvas_side_panel(cx);
+        let side_fullscreen = self.bot_stage_is_fullscreen();
+        let side_canvas = self.render_bot_live_stage(window, cx);
 
         let stage_geom_slot = self.bot_shell.nsh_main_stage_geometry.clone();
         let main_stage_with_probe = div()
@@ -1266,6 +1267,9 @@ impl VibexWorkbench {
 
         let (multi_instance_mode, selected_runtime_id, runtime_sections) =
             self.build_bot_sidebar_multi_instance_state();
+        let active_direct_session_id = self.active_bot_direct_session_id();
+        let (active_device_controls, active_stage_modality, device_stage_capabilities) =
+            self.build_bot_stage_snapshot_state(active_direct_session_id.as_ref());
 
         BotSpaceSnapshot {
             revision: 0,
@@ -1369,6 +1373,9 @@ impl VibexWorkbench {
             ui_surface_inline_states,
             inline_canvas_capable,
             active_canvas_surface_id,
+            active_device_controls,
+            active_stage_modality,
+            device_stage_capabilities,
             pending_reply_quote: self.bot_shell.pending_reply_quote.clone(),
             multi_instance_mode,
             selected_runtime_id,
@@ -2005,6 +2012,39 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::OpenComputerPanel => {
                 self.open_computer_panel(cx);
+            }
+            BotSpaceCommand::OpenBotStage {
+                bot_id,
+                modality,
+                target_id,
+            } => {
+                self.open_bot_stage_from_ui(bot_id, modality, target_id, cx);
+            }
+            BotSpaceCommand::CloseBotStage { .. } => {
+                self.close_bot_stage_from_ui(cx);
+            }
+            BotSpaceCommand::HandBackBotDeviceControl {
+                modality,
+                target_id,
+                ..
+            } => {
+                self.hand_back_bot_device_control_from_ui(modality, target_id, cx);
+            }
+            BotSpaceCommand::PauseBotComputer { paused, .. } => {
+                self.pause_bot_computer_from_ui(paused, cx);
+            }
+            BotSpaceCommand::EmergencyStopBotComputer { .. } => {
+                self.emergency_stop_bot_computer_from_ui(cx);
+            }
+            BotSpaceCommand::ReleaseBotPhone { device_id, .. } => {
+                self.release_bot_phone_from_ui(device_id, cx);
+            }
+            BotSpaceCommand::CloseBotBrowserTab { tab_id, .. } => {
+                self.close_bot_browser_tab_from_ui(tab_id, cx);
+            }
+            BotSpaceCommand::SetBotAutoOpenLiveStage(enabled) => {
+                self.bot_shell.stage_manager.auto_open_on_control = enabled;
+                cx.notify();
             }
             BotSpaceCommand::OpenSpeechSettings => {
                 if let Some(handle) = self.window_handle {
@@ -6315,7 +6355,7 @@ impl VibexWorkbench {
     ) -> Option<crate::bot_live_pill::BotLiveFlightAnchor> {
         if !self.bot_shell.bot_mode
             || self.bot_shell.nsh_subview.is_some()
-            || self.bot_shell.canvas_manager.side_panel_is_fullscreen()
+            || self.bot_stage_is_fullscreen()
             || crate::motion::reduced_motion(cx)
         {
             return None;

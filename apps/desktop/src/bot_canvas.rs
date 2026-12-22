@@ -387,6 +387,10 @@ impl BotCanvasManager {
             .is_some_and(|panel| panel.fullscreen)
     }
 
+    pub(super) fn owns_browser_tab(&self, tab_id: &BrowserTabId) -> bool {
+        self.slots.values().any(|slot| &slot.tab_id == tab_id)
+    }
+
     pub(super) fn reset_transport_cache(&mut self) {
         self.cached_local_transport = None;
         self.cached_remote_transport = None;
@@ -807,6 +811,9 @@ impl VibexWorkbench {
                 .side_panel
                 .as_ref()
                 .is_some_and(|p| p.surface_id == surface_id_str && p.fullscreen);
+            self.bot_shell
+                .stage_manager
+                .activate_canvas_for_bot(&bot_id);
             self.bot_shell.canvas_manager.side_panel = Some(BotCanvasSidePanelState {
                 surface_id: surface_id_str.clone(),
                 meta: meta.clone(),
@@ -1222,6 +1229,13 @@ impl VibexWorkbench {
         if self.bot_shell.canvas_manager.side_panel.take().is_none() {
             return;
         }
+        if self.bot_shell.stage_manager.active_modality
+            == Some(vibex_bot_ui::BotStageModality::Canvas)
+        {
+            self.bot_shell.stage_manager.open = false;
+            self.bot_shell.stage_manager.fullscreen = false;
+            self.bot_shell.stage_manager.active_modality = None;
+        }
         self.bot_shell.canvas_manager.sync_native_registry();
         cx.notify();
     }
@@ -1232,6 +1246,7 @@ impl VibexWorkbench {
             slot.surface.update(cx, |s, cx| s.set_active(false, cx));
         }
         self.bot_shell.canvas_manager.sync_native_registry();
+        self.pause_bot_live_stage_streams(cx);
     }
 
     pub(super) fn reclaim_bot_canvases_outside_session(
@@ -1239,6 +1254,7 @@ impl VibexWorkbench {
         keep_session_id: Option<&VibexSessionId>,
         cx: &mut Context<Self>,
     ) {
+        self.sync_bot_live_stage_for_session(keep_session_id, cx);
         let mut changed = false;
         if let Some(panel) = self.bot_shell.canvas_manager.side_panel.as_ref()
             && keep_session_id != Some(&panel.meta.session_id)
