@@ -32,12 +32,13 @@ use base64::Engine as _;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use vibex_core::{VibexError, VibexResult};
+use vibex_core::{AgentManagedInstallActivity, AgentManagedInstallStage, VibexError, VibexResult};
 
 use super::{
-    AgentInstallService, DEEPSEEK_HARNESS_ACP_PACKAGE, DOWNLOAD_MAX_BYTES, NPM_REGISTRY_BASE_URL,
-    StagingGuard, TEMP_COUNTER, extract_tar_gz, extract_tar_gz_strip, open_archive,
-    package_directory, remove_path, safe_relative_path, sha256_file, storage_error,
+    AgentInstallService, DEEPSEEK_HARNESS_ACP_PACKAGE, DOWNLOAD_MAX_BYTES, ExtractProgressCallback,
+    InstallProgressReporter, NPM_REGISTRY_BASE_URL, StagingGuard, TEMP_COUNTER,
+    extract_tar_gz_strip, extract_tar_gz_with_progress, open_archive, package_directory,
+    remove_path, safe_relative_path, sha256_file, storage_error,
     validate_canonical_npm_tarball_source, validate_npm_version, validate_safe_segment,
     validate_sha256, write_private_file,
 };
@@ -93,7 +94,11 @@ impl AgentInstallService {
     /// If a future adapter release removes `vendor/runtime.json`, this returns
     /// `Ok(())` so `run_trusted_npm_setup` can fall back to the adapter's own
     /// `--prefetch-runtime` command.
-    pub(super) async fn prepare_deepseek_harness_runtime(&self, staging: &Path) -> VibexResult<()> {
+    pub(super) async fn prepare_deepseek_harness_runtime(
+        &self,
+        staging: &Path,
+        progress: Option<&InstallProgressReporter>,
+    ) -> VibexResult<()> {
         let package_root = package_directory(staging, DEEPSEEK_HARNESS_ACP_PACKAGE)?;
         let metadata_path = package_root.join("vendor").join("runtime.json");
         if !metadata_path.is_file() {
@@ -121,9 +126,21 @@ impl AgentInstallService {
         }
 
         let (archive_path, _pack_staging_guard) = self
-            .acquire_runtime_archive(&package_root, &metadata, &archive_rel, &expected_sha256)
+            .acquire_runtime_archive(
+                &package_root,
+                &metadata,
+                &archive_rel,
+                &expected_sha256,
+                progress,
+            )
             .await?;
 
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                AgentManagedInstallActivity::ExtractingAndVerifying,
+            );
+        }
         fs::create_dir_all(&cache_root).map_err(|error| {
             storage_error(
                 "agent_deepseek_runtime_cache_create_failed",
@@ -148,11 +165,18 @@ impl AgentInstallService {
         let archive_for_extract = archive_path.clone();
         let expected_sha256_for_extract = expected_sha256.clone();
         let extract_dir_for_task = extract_dir.clone();
+        let extract_progress = progress.map(|reporter| {
+            reporter.extract_callback(
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                AgentManagedInstallActivity::ExtractingAndVerifying,
+            )
+        });
         tokio::task::spawn_blocking(move || {
             extract_runtime_archive_to_staging(
                 &archive_for_extract,
                 &expected_sha256_for_extract,
                 &extract_dir_for_task,
+                extract_progress,
             )
         })
         .await
@@ -179,6 +203,7 @@ impl AgentInstallService {
         metadata: &DeepSeekHarnessRuntimeMetadata,
         archive_rel: &Path,
         expected_sha256: &str,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<(PathBuf, Option<StagingGuard>)> {
         if let Some(local) = env_non_empty_path("DSH_ACP_RUNTIME_TARBALL") {
             if !local.is_file() {
@@ -214,7 +239,19 @@ impl AgentInstallService {
                 "DeepSeek Harness runtime package metadata has no tarball source",
             )
         })?;
-        let pack_path = self.download_verified(tarball_url, None).await?;
+        let pack_path = self
+            .download_verified_with_progress(
+                tarball_url,
+                None,
+                progress.map(|reporter| {
+                    (
+                        reporter,
+                        AgentManagedInstallStage::DownloadingPackage,
+                        AgentManagedInstallActivity::DownloadingPackage,
+                    )
+                }),
+            )
+            .await?;
         if let Some(integrity) = runtime_meta.dist.integrity.clone() {
             let verify_path = pack_path.clone();
             tokio::task::spawn_blocking(move || {
@@ -760,6 +797,7 @@ fn extract_runtime_archive_to_staging(
     archive: &Path,
     expected_sha256: &str,
     extract_dir: &Path,
+    on_progress: Option<ExtractProgressCallback>,
 ) -> VibexResult<()> {
     let actual_sha256 = sha256_file(archive)?;
     if actual_sha256 != expected_sha256 {
@@ -771,7 +809,7 @@ fn extract_runtime_archive_to_staging(
         .with_diagnostic("actualSha256", actual_sha256));
     }
 
-    extract_tar_gz(archive, extract_dir)?;
+    extract_tar_gz_with_progress(archive, extract_dir, on_progress)?;
 
     let anchor = extract_dir
         .join("node_modules")
@@ -1045,7 +1083,7 @@ mod tests {
         let extract_dir = cache_root.join(".extract-test");
         fs::create_dir_all(&extract_dir).unwrap();
 
-        extract_runtime_archive_to_staging(&archive, &expected_sha256, &extract_dir).unwrap();
+        extract_runtime_archive_to_staging(&archive, &expected_sha256, &extract_dir, None).unwrap();
         let target = cache_root.join(runtime_cache_dir_name("0.2.2-rc.5", &expected_sha256));
         publish_materialized_runtime(&extract_dir, &target, "0.2.2-rc.5").unwrap();
 

@@ -72,6 +72,13 @@ impl ProviderManagementFacade {
         self.service.list_agents_cached(request)
     }
 
+    pub fn managed_install_progress(
+        &self,
+        agent_id: &vibex_core::AgentId,
+    ) -> Option<vibex_core::AgentManagedInstallProgress> {
+        self.service.managed_install_progress(agent_id)
+    }
+
     pub fn create_custom_agent(
         &self,
         request: vibex_core::CustomAgentCreateRequest,

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -19,8 +20,9 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use vibex_core::{
     AgentAuthContextStatus, AgentAuthMethodEffect, AgentAuthMethodKind, AgentBuiltinTool,
-    AgentInstallStatus, AgentManagedInstallStatus, AgentSnapshotEntry, AgentSourceKind,
-    BrowserToolDelivery, ComputerUseDelivery,
+    AgentInstallStatus, AgentManagedInstallActivity, AgentManagedInstallProgress,
+    AgentManagedInstallStage, AgentManagedInstallStatus, AgentSnapshotEntry, AgentSourceKind,
+    BrowserToolDelivery, ComputerUseDelivery, unix_timestamp_ms,
 };
 use vibex_desktop_model::{AgentOrderEntry, ManagementSection, ordered_agent_ids};
 use vibex_management_ui::{
@@ -1062,7 +1064,21 @@ impl ManagementCenter {
                 let show_install_prompt =
                     agent.added && !managed && agent.install_status == AgentInstallStatus::Missing;
                 let pending = self.agent_mutations.contains_key(&id)
-                    || management_agent_installation_pending(agent.added, &agent.managed_install);
+                    || management_agent_installation_pending(agent.added, &agent.managed_install)
+                    || agent.managed_install.progress.is_some()
+                    || matches!(
+                        agent.managed_install.status,
+                        AgentManagedInstallStatus::Installing
+                            | AgentManagedInstallStatus::Upgrading
+                    )
+                    || self.runtime.as_ref().is_some_and(|runtime| {
+                        runtime
+                            .management()
+                            .providers()
+                            .management()
+                            .managed_install_progress(&agent.id)
+                            .is_some()
+                    });
                 let supports_model_providers = self.model_provider_agent_ids.contains(&id);
                 let provider_profile_count = self.visible_provider_profiles_for_agent(&id).len();
                 let tools = self.build_agent_builtin_tools(&id);
@@ -1236,19 +1252,49 @@ impl ManagementCenter {
         let id = agent.id.as_str().to_string();
         let state = &agent.managed_install;
         let mutation = self.agent_mutations.get(&id);
+        let live_progress = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| {
+                runtime
+                    .management()
+                    .providers()
+                    .management()
+                    .managed_install_progress(&agent.id)
+            })
+            .or_else(|| state.progress.clone());
 
-        let installation_pending = management_agent_installation_pending(agent.added, state)
-            || matches!(
-                mutation,
-                Some(ManagementMutation::AgentInstall(active_id))
-                    | Some(ManagementMutation::AgentRollback(active_id))
-                    if active_id == &id
-            );
-        let is_upgrading = matches!(
-            state.status,
-            AgentManagedInstallStatus::UpdateAvailable | AgentManagedInstallStatus::Upgrading
+        let is_agent_install_mutation = matches!(
+            mutation,
+            Some(ManagementMutation::AgentInstall(active_id))
+                | Some(ManagementMutation::AgentRollback(active_id))
+                if active_id == &id
         );
-        let installation_pending_title = if is_upgrading {
+        let installation_pending = management_agent_installation_pending(agent.added, state)
+            || is_agent_install_mutation
+            || live_progress.is_some()
+            || matches!(
+                state.status,
+                AgentManagedInstallStatus::Installing | AgentManagedInstallStatus::Upgrading
+            );
+        let is_rolling_back = matches!(
+            mutation,
+            Some(ManagementMutation::AgentRollback(active_id)) if active_id == &id
+        );
+        let is_upgrading = !is_rolling_back
+            && matches!(
+                state.status,
+                AgentManagedInstallStatus::UpdateAvailable | AgentManagedInstallStatus::Upgrading
+            );
+        let installation_pending_title = if is_rolling_back {
+            locale
+                .tr(
+                    "Rolling back Agent runtime",
+                    "正在回滚 Agent 运行时",
+                    "正在回滾 Agent 執行階段",
+                )
+                .to_string()
+        } else if is_upgrading {
             locale
                 .tr(
                     "Upgrading Agent runtime",
@@ -1272,6 +1318,44 @@ impl ManagementCenter {
                 "Vibex 正在拉取並驗證託管安裝套件，完成後將自動重新整理。",
             )
             .to_string();
+        let install_progress = if !installation_pending {
+            None
+        } else if let Some(progress) = live_progress {
+            Some(progress)
+        } else if let Some(tracker) = self.agent_install_trackers.get(&id) {
+            let now_ms = unix_timestamp_ms();
+            let (stage, activity) = if tracker.post_install_probing.load(Ordering::Acquire) {
+                (
+                    AgentManagedInstallStage::ProbingRuntime,
+                    AgentManagedInstallActivity::ProbingRuntime,
+                )
+            } else {
+                (
+                    AgentManagedInstallStage::ResolvingRelease,
+                    AgentManagedInstallActivity::ResolvingRelease,
+                )
+            };
+            Some(AgentManagedInstallProgress {
+                stage,
+                activity: Some(activity),
+                percent: None,
+                downloaded_bytes: None,
+                total_bytes: None,
+                started_at_ms: tracker.started_at_ms,
+                updated_at_ms: now_ms,
+            })
+        } else {
+            let now_ms = unix_timestamp_ms();
+            Some(AgentManagedInstallProgress {
+                stage: AgentManagedInstallStage::ResolvingRelease,
+                activity: Some(AgentManagedInstallActivity::ResolvingRelease),
+                percent: None,
+                downloaded_bytes: None,
+                total_bytes: None,
+                started_at_ms: state.updated_at_ms.unwrap_or(now_ms),
+                updated_at_ms: now_ms,
+            })
+        };
 
         let install = self.build_agent_install_view(agent, locale);
         let auth = self.build_agent_auth_view(&id);
@@ -1297,6 +1381,7 @@ impl ManagementCenter {
             installation_pending,
             installation_pending_title,
             installation_pending_subtitle,
+            install_progress,
             tools,
             install,
             auth,

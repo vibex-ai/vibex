@@ -566,6 +566,7 @@ mod tests {
                         last_error_code: None,
                         last_error_message: None,
                         updated_at_ms: Some(vibex_core::unix_timestamp_ms()),
+                        progress: None,
                     },
                     command: Some(vibex_core::AgentCommandConfig {
                         command: node.to_string_lossy().into_owned(),
@@ -678,6 +679,7 @@ mod tests {
                         last_error_code: None,
                         last_error_message: None,
                         updated_at_ms: Some(vibex_core::unix_timestamp_ms()),
+                        progress: None,
                     },
                     command: Some(vibex_core::AgentCommandConfig {
                         command: node.to_string_lossy().into_owned(),

@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bzip2::read::BzDecoder;
@@ -30,6 +30,7 @@ use vibex_agent_acp::{
 use vibex_config_switch::ProviderConfigService;
 use vibex_core::{
     AgentCommandConfig, AgentId, AgentListRequest, AgentManagedDistributionKind,
+    AgentManagedInstallActivity, AgentManagedInstallProgress, AgentManagedInstallStage,
     AgentManagedInstallState, AgentManagedInstallStatus, AgentUpdateConfigRequest, TerminalCli,
     VibexError, VibexResult, acp_agent_verified_version, acp_registry_agent_id, unix_timestamp_ms,
 };
@@ -166,6 +167,214 @@ impl AgentUvRuntimeOptions {
         Self {
             uv_path: nonempty_environment_path(AGENT_UV_PATH_ENV),
         }
+    }
+}
+
+const DOWNLOAD_PROGRESS_EMIT_MIN_BYTES: u64 = 128 * 1024;
+const DOWNLOAD_PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(120);
+
+type ExtractProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct LastProgressEmit {
+    stage: AgentManagedInstallStage,
+    activity: AgentManagedInstallActivity,
+    percent: Option<u8>,
+    downloaded_bytes: Option<u64>,
+    emitted_at: Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct InstallProgressReporter {
+    config_service: ProviderConfigService,
+    agent_id: AgentId,
+    started_at_ms: i64,
+    last_emit: Arc<std::sync::Mutex<Option<LastProgressEmit>>>,
+}
+
+impl InstallProgressReporter {
+    fn new(config_service: ProviderConfigService, agent_id: AgentId) -> Self {
+        Self {
+            config_service,
+            agent_id,
+            started_at_ms: unix_timestamp_ms(),
+            last_emit: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn set_stage(
+        &self,
+        stage: AgentManagedInstallStage,
+        activity: AgentManagedInstallActivity,
+    ) {
+        self.emit(stage, activity, None, None, None, true);
+    }
+
+    pub(crate) fn set_percent(
+        &self,
+        stage: AgentManagedInstallStage,
+        activity: AgentManagedInstallActivity,
+        percent: u8,
+    ) {
+        self.emit(stage, activity, Some(percent.min(100)), None, None, false);
+    }
+
+    pub(crate) fn set_download(
+        &self,
+        stage: AgentManagedInstallStage,
+        activity: AgentManagedInstallActivity,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        force: bool,
+    ) {
+        let percent = total_bytes.and_then(|total| {
+            downloaded_bytes
+                .saturating_mul(100)
+                .checked_div(total)
+                .map(|value| value.min(100) as u8)
+        });
+        self.emit(
+            stage,
+            activity,
+            percent,
+            Some(downloaded_bytes),
+            total_bytes.filter(|&total| total > 0),
+            force,
+        );
+    }
+
+    pub(crate) fn extract_callback(
+        &self,
+        stage: AgentManagedInstallStage,
+        activity: AgentManagedInstallActivity,
+    ) -> ExtractProgressCallback {
+        let reporter = self.clone();
+        Arc::new(move |done, total| {
+            if let Some(percent) = done
+                .saturating_mul(100)
+                .checked_div(total)
+                .map(|value| value.min(100) as u8)
+            {
+                reporter.set_percent(stage, activity, percent);
+            }
+        })
+    }
+
+    fn emit(
+        &self,
+        stage: AgentManagedInstallStage,
+        activity: AgentManagedInstallActivity,
+        percent: Option<u8>,
+        downloaded_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+        force: bool,
+    ) {
+        let now_instant = Instant::now();
+        if !force
+            && let Ok(guard) = self.last_emit.lock()
+            && let Some(prev) = *guard
+        {
+            let same_phase = prev.stage == stage && prev.activity == activity;
+            let same_pct = prev.percent == percent;
+            let bytes_delta = match (downloaded_bytes, prev.downloaded_bytes) {
+                (Some(curr), Some(prev_bytes)) => curr.saturating_sub(prev_bytes),
+                _ => 0,
+            };
+            if same_phase
+                && same_pct
+                && bytes_delta < DOWNLOAD_PROGRESS_EMIT_MIN_BYTES
+                && now_instant.duration_since(prev.emitted_at) < DOWNLOAD_PROGRESS_EMIT_MIN_INTERVAL
+            {
+                return;
+            }
+        }
+        if let Ok(mut guard) = self.last_emit.lock() {
+            *guard = Some(LastProgressEmit {
+                stage,
+                activity,
+                percent,
+                downloaded_bytes,
+                emitted_at: now_instant,
+            });
+        }
+        let now_ms = unix_timestamp_ms();
+        self.config_service.set_managed_install_progress(
+            &self.agent_id,
+            AgentManagedInstallProgress {
+                stage,
+                activity: Some(activity),
+                percent,
+                downloaded_bytes,
+                total_bytes,
+                started_at_ms: self.started_at_ms,
+                updated_at_ms: now_ms,
+            },
+        );
+    }
+
+    fn clear(&self) {
+        self.config_service
+            .clear_managed_install_progress(&self.agent_id);
+    }
+}
+
+pub(crate) struct InstallProgressGuard {
+    reporter: InstallProgressReporter,
+}
+
+impl InstallProgressGuard {
+    pub(crate) fn reporter(&self) -> &InstallProgressReporter {
+        &self.reporter
+    }
+}
+
+impl Drop for InstallProgressGuard {
+    fn drop(&mut self) {
+        self.reporter.clear();
+    }
+}
+
+struct ProgressReader<R> {
+    inner: R,
+    read_bytes: u64,
+    total_bytes: u64,
+    last_reported_pct: Option<u8>,
+    on_progress: Option<ExtractProgressCallback>,
+}
+
+impl<R: Read> ProgressReader<R> {
+    fn new(inner: R, total_bytes: u64, on_progress: Option<ExtractProgressCallback>) -> Self {
+        Self {
+            inner,
+            read_bytes: 0,
+            total_bytes,
+            last_reported_pct: None,
+            on_progress,
+        }
+    }
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            self.read_bytes = self.read_bytes.saturating_add(count as u64);
+            if let Some(callback) = self.on_progress.as_ref()
+                && let Some(pct) = self
+                    .read_bytes
+                    .min(self.total_bytes)
+                    .saturating_mul(100)
+                    .checked_div(self.total_bytes)
+                    .map(|value| value.min(100) as u8)
+            {
+                let clamped = self.read_bytes.min(self.total_bytes);
+                if self.last_reported_pct != Some(pct) {
+                    self.last_reported_pct = Some(pct);
+                    callback(clamped, self.total_bytes);
+                }
+            }
+        }
+        Ok(count)
     }
 }
 
@@ -441,8 +650,26 @@ impl AgentInstallService {
             })
     }
 
+    pub(crate) fn begin_install_progress(&self, agent_id: AgentId) -> InstallProgressGuard {
+        let reporter = InstallProgressReporter::new(self.config_service.clone(), agent_id);
+        reporter.set_stage(
+            AgentManagedInstallStage::ResolvingRelease,
+            AgentManagedInstallActivity::ResolvingRelease,
+        );
+        InstallProgressGuard { reporter }
+    }
+
     pub async fn install(&self, agent_id: AgentId) -> VibexResult<AgentManagedInstallState> {
         self.install_target(agent_id, ManagedInstallTarget::Latest)
+            .await
+    }
+
+    pub(crate) async fn install_with_progress(
+        &self,
+        agent_id: AgentId,
+        progress: &InstallProgressReporter,
+    ) -> VibexResult<AgentManagedInstallState> {
+        self.install_target_with_progress(agent_id, ManagedInstallTarget::Latest, progress)
             .await
     }
 
@@ -451,8 +678,19 @@ impl AgentInstallService {
         agent_id: AgentId,
         target: ManagedInstallTarget,
     ) -> VibexResult<AgentManagedInstallState> {
+        let guard = self.begin_install_progress(agent_id.clone());
+        self.install_target_with_progress(agent_id, target, guard.reporter())
+            .await
+    }
+
+    async fn install_target_with_progress(
+        &self,
+        agent_id: AgentId,
+        target: ManagedInstallTarget,
+        progress: &InstallProgressReporter,
+    ) -> VibexResult<AgentManagedInstallState> {
         let _guard = self.acquire_agent_operation(&agent_id).await;
-        self.install_locked(agent_id, target).await
+        self.install_locked(agent_id, target, Some(progress)).await
     }
 
     /// Installs the Adapter version Vibex verified for this Agent, replacing a
@@ -462,6 +700,15 @@ impl AgentInstallService {
     /// and it is deliberately explicit: nothing calls it on the user's behalf.
     pub async fn rollback(&self, agent_id: AgentId) -> VibexResult<AgentManagedInstallState> {
         self.install_target(agent_id, ManagedInstallTarget::Verified)
+            .await
+    }
+
+    pub(crate) async fn rollback_with_progress(
+        &self,
+        agent_id: AgentId,
+        progress: &InstallProgressReporter,
+    ) -> VibexResult<AgentManagedInstallState> {
+        self.install_target_with_progress(agent_id, ManagedInstallTarget::Verified, progress)
             .await
     }
 
@@ -488,8 +735,13 @@ impl AgentInstallService {
             )?;
             return Ok(record.state);
         }
-        self.install_locked(agent_id, ManagedInstallTarget::Latest)
-            .await
+        let progress = self.begin_install_progress(agent_id.clone());
+        self.install_locked(
+            agent_id,
+            ManagedInstallTarget::Latest,
+            Some(progress.reporter()),
+        )
+        .await
     }
 
     pub async fn check_update(&self, agent_id: AgentId) -> VibexResult<AgentManagedInstallState> {
@@ -602,6 +854,7 @@ impl AgentInstallService {
             last_error_code: None,
             last_error_message: None,
             updated_at_ms: Some(now),
+            progress: None,
         };
         self.write_record(&AgentManagedInstallationRecord {
             agent_id,
@@ -787,7 +1040,14 @@ impl AgentInstallService {
         &self,
         agent_id: AgentId,
         target: ManagedInstallTarget,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<AgentManagedInstallState> {
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::ResolvingRelease,
+                AgentManagedInstallActivity::ResolvingRelease,
+            );
+        }
         let (registry_id, entry) = self.load_install_entry(&agent_id, false, target).await?;
         let distribution = resolve_distribution(&entry)?;
         let distribution_kind = distribution.kind();
@@ -811,7 +1071,7 @@ impl AgentInstallService {
         let (node_runtime, uv_runtime) = match &distribution {
             ResolvedDistribution::Npm(_) => (
                 Some(
-                    self.select_node_runtime(&minimum_node_version(&agent_id))
+                    self.select_node_runtime(&minimum_node_version(&agent_id), progress)
                         .await?,
                 ),
                 None,
@@ -819,13 +1079,13 @@ impl AgentInstallService {
             ResolvedDistribution::Uvx(_) => (
                 None,
                 Some(
-                    self.select_uv_runtime_with_minimum(&minimum_uv_version(&agent_id))
+                    self.select_uv_runtime_with_minimum(&minimum_uv_version(&agent_id), progress)
                         .await?,
                 ),
             ),
             ResolvedDistribution::Binary(_) if latest_npm_companion(&agent_id).is_some() => (
                 Some(
-                    self.select_node_runtime(&minimum_node_version(&agent_id))
+                    self.select_node_runtime(&minimum_node_version(&agent_id), progress)
                         .await?,
                 ),
                 None,
@@ -901,6 +1161,7 @@ impl AgentInstallService {
             last_error_code: None,
             last_error_message: None,
             updated_at_ms: Some(now),
+            progress: None,
         };
         self.write_record(&AgentManagedInstallationRecord {
             agent_id: agent_id.clone(),
@@ -914,11 +1175,24 @@ impl AgentInstallService {
         })?;
 
         let installed = self
-            .install_distribution(&agent_id, &entry, distribution, node_runtime, uv_runtime)
+            .install_distribution(
+                &agent_id,
+                &entry,
+                distribution,
+                node_runtime,
+                uv_runtime,
+                progress,
+            )
             .await;
 
         match installed {
             Ok(installed) => {
+                if let Some(reporter) = progress {
+                    reporter.set_stage(
+                        AgentManagedInstallStage::ProbingRuntime,
+                        AgentManagedInstallActivity::ConfiguringRuntime,
+                    );
+                }
                 let now = unix_timestamp_ms();
                 let install_root = installed.root.to_string_lossy().into_owned();
                 let candidate_state = AgentManagedInstallState {
@@ -934,6 +1208,7 @@ impl AgentInstallService {
                     last_error_code: None,
                     last_error_message: None,
                     updated_at_ms: Some(now),
+                    progress: None,
                 };
                 self.write_record(&AgentManagedInstallationRecord {
                     agent_id: agent_id.clone(),
@@ -992,6 +1267,7 @@ impl AgentInstallService {
                                 last_error_code: Some(error.code.clone()),
                                 last_error_message: Some(error.message.clone()),
                                 updated_at_ms: Some(now),
+                                progress: None,
                             },
                             command: Some(installed.command.clone()),
                             install_root: Some(install_root),
@@ -1009,6 +1285,7 @@ impl AgentInstallService {
                     last_error_code: None,
                     last_error_message: None,
                     updated_at_ms: Some(now),
+                    progress: None,
                 };
                 self.write_record(&AgentManagedInstallationRecord {
                     agent_id: agent_id.clone(),
@@ -1051,6 +1328,7 @@ impl AgentInstallService {
                     last_error_code: Some(error.code.clone()),
                     last_error_message: Some(error.message.clone()),
                     updated_at_ms: Some(now),
+                    progress: None,
                 };
                 let _ = self.write_record(&AgentManagedInstallationRecord {
                     agent_id,
@@ -1072,10 +1350,11 @@ impl AgentInstallService {
         distribution: ResolvedDistribution,
         node_runtime: Option<NodeRuntime>,
         uv_runtime: Option<UvRuntime>,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<InstalledAgent> {
         match distribution {
             ResolvedDistribution::Binary(target) => {
-                self.install_binary(agent_id, entry, target, node_runtime)
+                self.install_binary(agent_id, entry, target, node_runtime, progress)
                     .await
             }
             ResolvedDistribution::Npm(npx) => {
@@ -1085,7 +1364,8 @@ impl AgentInstallService {
                         "npm Agent installation has no selected Node.js runtime",
                     )
                 })?;
-                self.install_npm(agent_id, entry, npx, node_runtime).await
+                self.install_npm(agent_id, entry, npx, node_runtime, progress)
+                    .await
             }
             ResolvedDistribution::Uvx(uvx) => {
                 let uv_runtime = uv_runtime.ok_or_else(|| {
@@ -1094,9 +1374,12 @@ impl AgentInstallService {
                         "uvx Agent installation has no selected uv runtime",
                     )
                 })?;
-                self.install_uvx(agent_id, entry, uvx, uv_runtime).await
+                self.install_uvx(agent_id, entry, uvx, uv_runtime, progress)
+                    .await
             }
-            ResolvedDistribution::Kiro(kiro) => self.install_kiro(agent_id, entry, kiro).await,
+            ResolvedDistribution::Kiro(kiro) => {
+                self.install_kiro(agent_id, entry, kiro, progress).await
+            }
         }
     }
 
@@ -1330,6 +1613,7 @@ impl AgentInstallService {
         entry: &RegistryEntry,
         target: RegistryBinaryTarget,
         node: Option<NodeRuntime>,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<InstalledAgent> {
         validate_https_url(&target.archive, "Agent binary")?;
         let sha256 = optional_sha256(target.sha256.as_deref())?;
@@ -1390,20 +1674,43 @@ impl AgentInstallService {
         }
 
         let archive = self
-            .download_verified(&target.archive, sha256.as_deref())
+            .download_verified_with_progress(
+                &target.archive,
+                sha256.as_deref(),
+                progress.map(|reporter| {
+                    (
+                        reporter,
+                        AgentManagedInstallStage::DownloadingPackage,
+                        AgentManagedInstallActivity::DownloadingPackage,
+                    )
+                }),
+            )
             .await?;
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                AgentManagedInstallActivity::ExtractingAndVerifying,
+            );
+        }
         let staging = self.create_staging(agent_id)?;
         let mut staging_guard = StagingGuard::new(staging.clone());
         let archive_url = target.archive.clone();
         let archive_for_extract = archive.clone();
         let staging_for_extract = staging.clone();
         let raw_target_rel = command_rel.clone();
+        let extract_progress = progress.map(|reporter| {
+            reporter.extract_callback(
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                AgentManagedInstallActivity::ExtractingAndVerifying,
+            )
+        });
         tokio::task::spawn_blocking(move || {
-            extract_archive_with_raw_target(
+            extract_archive_with_raw_target_with_progress(
                 &archive_for_extract,
                 &archive_url,
                 &staging_for_extract,
                 Some(&raw_target_rel),
+                extract_progress,
             )
         })
         .await
@@ -1423,8 +1730,15 @@ impl AgentInstallService {
             companion_launcher.as_deref(),
             node.as_ref(),
         ) {
-            self.install_verified_npm_packages(agent_id, &staging, node, &[runtime_package])
-                .await?;
+            self.install_verified_npm_packages(
+                agent_id,
+                &staging,
+                node,
+                &[runtime_package],
+                progress,
+                AgentManagedInstallStage::ExtractingAndVerifying,
+            )
+            .await?;
             let runtime_script = staging.join(npm_package_bin_relative_path(runtime_package)?);
             ensure_regular_file(&staging, &runtime_script, "agent_npm_runtime_bin_missing")?;
             let runtime_command = npm_command_path(
@@ -1474,6 +1788,7 @@ impl AgentInstallService {
         agent_id: &AgentId,
         entry: &RegistryEntry,
         kiro: RegistryKiroDistribution,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<InstalledAgent> {
         validate_https_url(&kiro.archive, "Kiro CLI archive")?;
         let fingerprint = distribution_fingerprint(&[
@@ -1490,8 +1805,24 @@ impl AgentInstallService {
         }
 
         let archive = self
-            .download_verified(&kiro.archive, Some(kiro.sha256.as_str()))
+            .download_verified_with_progress(
+                &kiro.archive,
+                Some(kiro.sha256.as_str()),
+                progress.map(|reporter| {
+                    (
+                        reporter,
+                        AgentManagedInstallStage::DownloadingPackage,
+                        AgentManagedInstallActivity::DownloadingPackage,
+                    )
+                }),
+            )
             .await?;
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                AgentManagedInstallActivity::ExtractingAndVerifying,
+            );
+        }
         let staging = self.create_staging(agent_id)?;
         let mut staging_guard = StagingGuard::new(staging.clone());
 
@@ -1506,8 +1837,19 @@ impl AgentInstallService {
             let archive_url = kiro.archive.clone();
             let archive_for_extract = archive.clone();
             let staging_for_extract = staging.clone();
+            let extract_progress = progress.map(|reporter| {
+                reporter.extract_callback(
+                    AgentManagedInstallStage::ExtractingAndVerifying,
+                    AgentManagedInstallActivity::ExtractingAndVerifying,
+                )
+            });
             tokio::task::spawn_blocking(move || {
-                extract_archive(&archive_for_extract, &archive_url, &staging_for_extract)
+                extract_archive_with_progress(
+                    &archive_for_extract,
+                    &archive_url,
+                    &staging_for_extract,
+                    extract_progress,
+                )
             })
             .await
             .map_err(|error| {
@@ -1517,6 +1859,12 @@ impl AgentInstallService {
                 )
                 .with_diagnostic("error", error.to_string())
             })??;
+            if let Some(reporter) = progress {
+                reporter.set_stage(
+                    AgentManagedInstallStage::ExtractingAndVerifying,
+                    AgentManagedInstallActivity::ExtractingAndVerifying,
+                );
+            }
 
             let package_root = staging.join("kirocli");
             let install_script = package_root.join("install.sh");
@@ -1604,6 +1952,7 @@ impl AgentInstallService {
         entry: &RegistryEntry,
         npx: RegistryNpxDistribution,
         node: NodeRuntime,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<InstalledAgent> {
         let (package, package_version) = parse_exact_npm_spec(&npx.package, &entry.version)?;
         let package = self
@@ -1680,8 +2029,15 @@ impl AgentInstallService {
         if let Some(runtime_package) = runtime_package.as_ref() {
             packages.push(runtime_package);
         }
-        self.install_verified_npm_packages(agent_id, &staging, &node, &packages)
-            .await?;
+        self.install_verified_npm_packages(
+            agent_id,
+            &staging,
+            &node,
+            &packages,
+            progress,
+            AgentManagedInstallStage::DownloadingPackage,
+        )
+        .await?;
         let adapter_script = staging.join(&adapter_script_rel);
         ensure_regular_file(&staging, &adapter_script, "agent_npm_bin_missing")?;
         let script = if let Some(companion_launcher) = companion_launcher.as_deref() {
@@ -1749,12 +2105,20 @@ impl AgentInstallService {
         staging: &Path,
         node: &NodeRuntime,
         packages: &[&VerifiedNpmPackage],
+        progress: Option<&InstallProgressReporter>,
+        install_stage: AgentManagedInstallStage,
     ) -> VibexResult<()> {
         if packages.is_empty() {
             return Err(VibexError::validation(
                 "agent_npm_packages_missing",
                 "managed npm installation did not specify any packages",
             ));
+        }
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                install_stage,
+                AgentManagedInstallActivity::InstallingNpmPackages,
+            );
         }
         let dependencies =
             packages
@@ -1816,7 +2180,14 @@ impl AgentInstallService {
         .await?;
 
         if agent_id.as_str() == "deepseek-harness" {
-            self.prepare_deepseek_harness_runtime(staging).await?;
+            self.prepare_deepseek_harness_runtime(staging, progress)
+                .await?;
+        }
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                AgentManagedInstallActivity::ExtractingAndVerifying,
+            );
         }
         run_trusted_npm_setup(agent_id, staging, node, &npm_config).await?;
         for package in packages {
@@ -1837,6 +2208,7 @@ impl AgentInstallService {
         entry: &RegistryEntry,
         uvx: RegistryUvxDistribution,
         uv: UvRuntime,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<InstalledAgent> {
         let package = parse_exact_uvx_spec(&uvx.package, &entry.version)?;
         let runtime_dependencies = managed_uvx_runtime_dependencies(agent_id);
@@ -1885,6 +2257,12 @@ impl AgentInstallService {
         let python_dir = self.root.join("runtimes/python");
         ensure_uv_cache_directories(&cache_dir, &python_dir)?;
 
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::DownloadingPackage,
+                AgentManagedInstallActivity::CreatingPythonEnvironment,
+            );
+        }
         let venv = staging.join("venv");
         let mut venv_command = uv.command();
         configure_isolated_uv_command(&mut venv_command, &cache_dir, &python_dir);
@@ -1909,6 +2287,12 @@ impl AgentInstallService {
         )
         .await?;
 
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::DownloadingPackage,
+                AgentManagedInstallActivity::InstallingPythonPackages,
+            );
+        }
         let python = uv_venv_python(&venv);
         ensure_managed_uv_python(&self.root, &staging, &python)?;
         let mut install_command = uv.command();
@@ -1948,6 +2332,12 @@ impl AgentInstallService {
         )
         .await?;
 
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                AgentManagedInstallActivity::ExtractingAndVerifying,
+            );
+        }
         let installed_package = inspect_uvx_package(&python, &package.name).await?;
         if installed_package.version != package.version {
             return Err(VibexError::validation(
@@ -2446,7 +2836,24 @@ impl AgentInstallService {
         url: &str,
         expected_sha256: Option<&str>,
     ) -> VibexResult<PathBuf> {
+        self.download_verified_with_progress(url, expected_sha256, None)
+            .await
+    }
+
+    pub(super) async fn download_verified_with_progress(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+        progress: Option<(
+            &InstallProgressReporter,
+            AgentManagedInstallStage,
+            AgentManagedInstallActivity,
+        )>,
+    ) -> VibexResult<PathBuf> {
         validate_https_url(url, "Agent archive")?;
+        if let Some((reporter, stage, activity)) = progress {
+            reporter.set_download(stage, activity, 0, None, true);
+        }
         let cache_dir = self.root.join("cache/downloads");
         fs::create_dir_all(&cache_dir).map_err(|error| {
             storage_error(
@@ -2466,6 +2873,10 @@ impl AgentInstallService {
             && expected_sha256
                 .is_none_or(|expected| sha256_file(&cached).is_ok_and(|actual| actual == expected))
         {
+            if let Some((reporter, stage, activity)) = progress {
+                let len = fs::metadata(&cached).map(|meta| meta.len()).unwrap_or(0);
+                reporter.set_download(stage, activity, len, (len > 0).then_some(len), true);
+            }
             return Ok(cached);
         }
         if fs::symlink_metadata(&cached).is_ok() {
@@ -2483,14 +2894,15 @@ impl AgentInstallService {
             )
             .with_diagnostic("status", response.status().as_u16().to_string()));
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > DOWNLOAD_MAX_BYTES)
-        {
+        let total_bytes = response.content_length().filter(|&length| length > 0);
+        if total_bytes.is_some_and(|length| length > DOWNLOAD_MAX_BYTES) {
             return Err(VibexError::validation(
                 "agent_download_too_large",
                 "Agent archive exceeded the allowed size",
             ));
+        }
+        if let Some((reporter, stage, activity)) = progress {
+            reporter.set_download(stage, activity, 0, total_bytes, true);
         }
         let temp = cache_dir.join(format!(
             ".download-{}-{}",
@@ -2532,6 +2944,18 @@ impl AgentInstallService {
                     error,
                 )
             })?;
+            if let Some((reporter, stage, activity)) = progress {
+                reporter.set_download(stage, activity, written, total_bytes, false);
+            }
+        }
+        if let Some((reporter, stage, activity)) = progress {
+            reporter.set_download(
+                stage,
+                activity,
+                written,
+                total_bytes.or((written > 0).then_some(written)),
+                true,
+            );
         }
         file.flush().await.map_err(|error| {
             storage_error(
@@ -2568,12 +2992,15 @@ impl AgentInstallService {
     async fn select_node_runtime(
         &self,
         minimum_version: &semver::Version,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<NodeRuntime> {
         if let Some(runtime) = self.select_external_node_runtime(minimum_version).await {
             return Ok(self.pin_external_node_runtime(runtime));
         }
         let _guard = self.acquire_operation("shared:runtime:node".into()).await;
-        let runtime = self.ensure_managed_node_runtime(minimum_version).await?;
+        let runtime = self
+            .ensure_managed_node_runtime(minimum_version, progress)
+            .await?;
         validate_minimum_node_version(&runtime.version, minimum_version)?;
         Ok(runtime)
     }
@@ -2615,6 +3042,7 @@ impl AgentInstallService {
     async fn ensure_managed_node_runtime(
         &self,
         minimum_version: &semver::Version,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<NodeRuntime> {
         let index_url = if minimum_version.major >= 24 {
             NODE_RELEASE_INDEX_V24_URL
@@ -2673,7 +3101,25 @@ impl AgentInstallService {
         }
 
         let url = format!("https://nodejs.org/dist/v{version}/{filename}");
-        let archive = self.download_verified(&url, Some(&sha256)).await?;
+        let archive = self
+            .download_verified_with_progress(
+                &url,
+                Some(&sha256),
+                progress.map(|reporter| {
+                    (
+                        reporter,
+                        AgentManagedInstallStage::DownloadingPackage,
+                        AgentManagedInstallActivity::DownloadingNodeRuntime,
+                    )
+                }),
+            )
+            .await?;
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::DownloadingPackage,
+                AgentManagedInstallActivity::ExtractingNodeRuntime,
+            );
+        }
         let staging_parent = self.root.join("runtimes/node/.staging");
         fs::create_dir_all(&staging_parent).map_err(|error| {
             storage_error(
@@ -2699,8 +3145,19 @@ impl AgentInstallService {
         let archive_for_extract = archive.clone();
         let url_for_extract = url.clone();
         let staging_for_extract = staging.clone();
+        let extract_progress = progress.map(|reporter| {
+            reporter.extract_callback(
+                AgentManagedInstallStage::DownloadingPackage,
+                AgentManagedInstallActivity::ExtractingNodeRuntime,
+            )
+        });
         tokio::task::spawn_blocking(move || {
-            extract_archive(&archive_for_extract, &url_for_extract, &staging_for_extract)
+            extract_archive_with_progress(
+                &archive_for_extract,
+                &url_for_extract,
+                &staging_for_extract,
+                extract_progress,
+            )
         })
         .await
         .map_err(|error| {
@@ -2744,6 +3201,7 @@ impl AgentInstallService {
     async fn select_uv_runtime_with_minimum(
         &self,
         minimum_version: &semver::Version,
+        progress: Option<&InstallProgressReporter>,
     ) -> VibexResult<UvRuntime> {
         if let Some(runtime) = self.select_external_uv_runtime().await
             && &runtime.version >= minimum_version
@@ -2751,7 +3209,7 @@ impl AgentInstallService {
             return Ok(runtime);
         }
         let _guard = self.acquire_operation("shared:runtime:uv".into()).await;
-        let runtime = self.ensure_managed_uv_runtime().await?;
+        let runtime = self.ensure_managed_uv_runtime(progress).await?;
         if &runtime.version < minimum_version {
             return Err(VibexError::capability(
                 "agent_uv_version_unsupported",
@@ -2771,7 +3229,10 @@ impl AgentInstallService {
         uv_runtime_candidates(&self.uv_runtime_options, resolve_system_binary("uv"))
     }
 
-    async fn ensure_managed_uv_runtime(&self) -> VibexResult<UvRuntime> {
+    async fn ensure_managed_uv_runtime(
+        &self,
+        progress: Option<&InstallProgressReporter>,
+    ) -> VibexResult<UvRuntime> {
         let filename = uv_archive_filename()?;
         let checksum_url = format!("{UV_RELEASE_DOWNLOAD_BASE}/{filename}.sha256");
         let checksum = parse_uv_release_checksum(
@@ -2780,8 +3241,24 @@ impl AgentInstallService {
         )?;
         let archive_url = format!("{UV_RELEASE_DOWNLOAD_BASE}/{filename}");
         let archive = self
-            .download_verified(&archive_url, Some(&checksum))
+            .download_verified_with_progress(
+                &archive_url,
+                Some(&checksum),
+                progress.map(|reporter| {
+                    (
+                        reporter,
+                        AgentManagedInstallStage::DownloadingPackage,
+                        AgentManagedInstallActivity::DownloadingUvRuntime,
+                    )
+                }),
+            )
             .await?;
+        if let Some(reporter) = progress {
+            reporter.set_stage(
+                AgentManagedInstallStage::DownloadingPackage,
+                AgentManagedInstallActivity::ExtractingUvRuntime,
+            );
+        }
         let staging_parent = self.root.join("runtimes/uv/.staging");
         fs::create_dir_all(&staging_parent).map_err(|error| {
             storage_error(
@@ -2806,11 +3283,18 @@ impl AgentInstallService {
         let archive_for_extract = archive.clone();
         let archive_url_for_extract = archive_url.clone();
         let staging_for_extract = staging.clone();
+        let extract_progress = progress.map(|reporter| {
+            reporter.extract_callback(
+                AgentManagedInstallStage::DownloadingPackage,
+                AgentManagedInstallActivity::ExtractingUvRuntime,
+            )
+        });
         tokio::task::spawn_blocking(move || {
-            extract_archive(
+            extract_archive_with_progress(
                 &archive_for_extract,
                 &archive_url_for_extract,
                 &staging_for_extract,
+                extract_progress,
             )
         })
         .await
@@ -6074,15 +6558,32 @@ fn publish_staging(staging: &Path, target: &Path) -> VibexResult<()> {
     })
 }
 
+#[cfg(test)]
 fn extract_archive(archive: &Path, source_url: &str, destination: &Path) -> VibexResult<()> {
-    extract_archive_with_raw_target(archive, source_url, destination, None)
+    extract_archive_with_raw_target_with_progress(archive, source_url, destination, None, None)
 }
 
-fn extract_archive_with_raw_target(
+fn extract_archive_with_progress(
+    archive: &Path,
+    source_url: &str,
+    destination: &Path,
+    on_progress: Option<ExtractProgressCallback>,
+) -> VibexResult<()> {
+    extract_archive_with_raw_target_with_progress(
+        archive,
+        source_url,
+        destination,
+        None,
+        on_progress,
+    )
+}
+
+fn extract_archive_with_raw_target_with_progress(
     archive: &Path,
     source_url: &str,
     destination: &Path,
     raw_target_rel: Option<&Path>,
+    on_progress: Option<ExtractProgressCallback>,
 ) -> VibexResult<()> {
     let url = Url::parse(source_url).map_err(|error| {
         VibexError::validation("agent_archive_url_invalid", "Agent archive URL was invalid")
@@ -6090,11 +6591,11 @@ fn extract_archive_with_raw_target(
     })?;
     let path = url.path().to_ascii_lowercase();
     if path.ends_with(".tar.gz") || path.ends_with(".tgz") {
-        extract_tar_gz(archive, destination)
+        extract_tar_gz_with_progress(archive, destination, on_progress)
     } else if path.ends_with(".tar.bz2") || path.ends_with(".tbz2") {
-        extract_tar_bz2(archive, destination)
+        extract_tar_bz2_with_progress(archive, destination, on_progress)
     } else if path.ends_with(".zip") {
-        extract_zip(archive, destination)
+        extract_zip_with_progress(archive, destination, on_progress)
     } else if [
         ".dmg",
         ".pkg",
@@ -6154,9 +6655,15 @@ fn extract_archive_with_raw_target(
     }
 }
 
-fn extract_tar_gz(archive: &Path, destination: &Path) -> VibexResult<()> {
+pub(super) fn extract_tar_gz_with_progress(
+    archive: &Path,
+    destination: &Path,
+    on_progress: Option<ExtractProgressCallback>,
+) -> VibexResult<()> {
     let file = open_archive(archive)?;
-    extract_tar(GzDecoder::new(file), destination)
+    let total_bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let reader = ProgressReader::new(file, total_bytes, on_progress);
+    extract_tar(GzDecoder::new(reader), destination)
 }
 
 fn extract_tar_gz_strip(
@@ -6168,9 +6675,15 @@ fn extract_tar_gz_strip(
     extract_tar_with_strip(GzDecoder::new(file), destination, strip_components)
 }
 
-fn extract_tar_bz2(archive: &Path, destination: &Path) -> VibexResult<()> {
+fn extract_tar_bz2_with_progress(
+    archive: &Path,
+    destination: &Path,
+    on_progress: Option<ExtractProgressCallback>,
+) -> VibexResult<()> {
     let file = open_archive(archive)?;
-    extract_tar(BzDecoder::new(file), destination)
+    let total_bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let reader = ProgressReader::new(file, total_bytes, on_progress);
+    extract_tar(BzDecoder::new(reader), destination)
 }
 
 fn open_archive(archive: &Path) -> VibexResult<File> {
@@ -6300,12 +6813,17 @@ fn extract_tar_with_strip(
     Ok(())
 }
 
-fn extract_zip(archive: &Path, destination: &Path) -> VibexResult<()> {
+fn extract_zip_with_progress(
+    archive: &Path,
+    destination: &Path,
+    on_progress: Option<ExtractProgressCallback>,
+) -> VibexResult<()> {
     let file = open_archive(archive)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| {
         VibexError::validation("agent_zip_invalid", "Agent zip archive was invalid")
             .with_diagnostic("error", error.to_string())
     })?;
+    let total_entries = archive.len() as u64;
     let mut unpacked_bytes = 0_u64;
     for index in 0..archive.len() {
         check_archive_budget(index.saturating_add(1), unpacked_bytes)?;
@@ -6317,6 +6835,9 @@ fn extract_zip(archive: &Path, destination: &Path) -> VibexResult<()> {
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
         {
+            if let Some(callback) = on_progress.as_ref() {
+                callback((index + 1) as u64, total_entries);
+            }
             continue;
         }
         let relative = entry.enclosed_name().ok_or_else(|| {
@@ -6334,6 +6855,9 @@ fn extract_zip(archive: &Path, destination: &Path) -> VibexResult<()> {
                     error,
                 )
             })?;
+            if let Some(callback) = on_progress.as_ref() {
+                callback((index + 1) as u64, total_entries);
+            }
             continue;
         }
         unpacked_bytes = unpacked_bytes.checked_add(entry.size()).ok_or_else(|| {
@@ -6378,6 +6902,9 @@ fn extract_zip(archive: &Path, destination: &Path) -> VibexResult<()> {
                     )
                 },
             )?;
+        }
+        if let Some(callback) = on_progress.as_ref() {
+            callback((index + 1) as u64, total_entries);
         }
     }
     Ok(())
@@ -7983,6 +8510,7 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                 last_error_code: None,
                 last_error_message: None,
                 updated_at_ms: Some(1),
+                progress: None,
             },
             command: Some(AgentCommandConfig {
                 command: command.to_string_lossy().into_owned(),
@@ -8037,6 +8565,7 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                 last_error_code: None,
                 last_error_message: None,
                 updated_at_ms: Some(1),
+                progress: None,
             },
             command: Some(AgentCommandConfig {
                 command: command.to_string_lossy().into_owned(),
@@ -8083,6 +8612,7 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                 last_error_code: None,
                 last_error_message: None,
                 updated_at_ms: Some(1),
+                progress: None,
             },
             command: Some(AgentCommandConfig {
                 command: node.to_string_lossy().into_owned(),
@@ -8132,6 +8662,7 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                 last_error_code: None,
                 last_error_message: None,
                 updated_at_ms: Some(1),
+                progress: None,
             },
             command: Some(AgentCommandConfig {
                 command: python.to_string_lossy().into_owned(),
@@ -8242,6 +8773,7 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                     last_error_code: None,
                     last_error_message: None,
                     updated_at_ms: Some(1),
+                    progress: None,
                 },
                 command: Some(command.clone()),
                 install_root: Some(install_root.to_string_lossy().into_owned()),
@@ -8379,6 +8911,7 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                     last_error_code: None,
                     last_error_message: None,
                     updated_at_ms: Some(unix_timestamp_ms()),
+                    progress: None,
                 },
                 command: Some(command),
                 install_root: Some(install_root.to_string_lossy().into_owned()),
@@ -8963,6 +9496,82 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
         assert!(
             !production.contains("command.status()"),
             "production installers must not bypass spawn_agent_install_command via command.status()"
+        );
+    }
+
+    #[test]
+    fn install_progress_guard_emits_real_stages_download_bytes_and_clears_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("vibex.db");
+        let root = temp.path().join("managed-agents");
+        let config_service = ProviderConfigService::new(&db_path);
+        let service = AgentInstallService::new(&db_path, &root, config_service.clone()).unwrap();
+        let omp = AgentId::parse("omp").unwrap();
+
+        {
+            let guard = service.begin_install_progress(omp.clone());
+            let initial = config_service
+                .managed_install_progress(&omp)
+                .expect("guard should immediately publish resolving stage");
+            assert_eq!(initial.stage, AgentManagedInstallStage::ResolvingRelease);
+            assert_eq!(initial.percent, None);
+
+            guard.reporter().set_download(
+                AgentManagedInstallStage::DownloadingPackage,
+                AgentManagedInstallActivity::DownloadingPackage,
+                25 * 1024 * 1024,
+                Some(100 * 1024 * 1024),
+                true,
+            );
+            let downloading = config_service
+                .managed_install_progress(&omp)
+                .expect("download progress should be recorded");
+            assert_eq!(
+                downloading.stage,
+                AgentManagedInstallStage::DownloadingPackage
+            );
+            assert_eq!(downloading.percent, Some(25));
+            assert_eq!(downloading.downloaded_bytes, Some(25 * 1024 * 1024));
+            assert_eq!(downloading.total_bytes, Some(100 * 1024 * 1024));
+            assert_eq!(downloading.started_at_ms, initial.started_at_ms);
+
+            // Real tar.gz extraction reports progress through ProgressReader.
+            let archive_path = temp.path().join("fixture.tar.gz");
+            let extract_dir = temp.path().join("extracted");
+            fs::create_dir_all(&extract_dir).unwrap();
+            {
+                let file = File::create(&archive_path).unwrap();
+                let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+                let mut builder = tar::Builder::new(encoder);
+                let payload = vec![b'x'; 64 * 1024];
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "bin/omp", payload.as_slice())
+                    .unwrap();
+                builder.into_inner().unwrap().finish().unwrap();
+            }
+            let callback = guard.reporter().extract_callback(
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                AgentManagedInstallActivity::ExtractingAndVerifying,
+            );
+            extract_tar_gz_with_progress(&archive_path, &extract_dir, Some(callback)).unwrap();
+            let extracted = config_service
+                .managed_install_progress(&omp)
+                .expect("extraction progress should be recorded");
+            assert_eq!(
+                extracted.stage,
+                AgentManagedInstallStage::ExtractingAndVerifying
+            );
+            assert_eq!(extracted.percent, Some(100));
+            assert!(extract_dir.join("bin/omp").is_file());
+        }
+
+        assert!(
+            config_service.managed_install_progress(&omp).is_none(),
+            "dropping InstallProgressGuard must clear live progress"
         );
     }
 }

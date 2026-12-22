@@ -1009,7 +1009,17 @@ impl AgentHandle {
         &self,
         agent_id: vibex_core::AgentId,
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
-        let state = self.install_service.install(agent_id.clone()).await?;
+        let progress = self
+            .install_service
+            .begin_install_progress(agent_id.clone());
+        let state = self
+            .install_service
+            .install_with_progress(agent_id.clone(), progress.reporter())
+            .await?;
+        progress.reporter().set_stage(
+            vibex_core::AgentManagedInstallStage::ProbingRuntime,
+            vibex_core::AgentManagedInstallActivity::ProbingRuntime,
+        );
         self.refresh_agent_model_catalog(&agent_id).await;
         self.notify_update_monitor(&agent_id);
         Ok(state)
@@ -1021,7 +1031,17 @@ impl AgentHandle {
         &self,
         agent_id: vibex_core::AgentId,
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
-        let state = self.install_service.rollback(agent_id.clone()).await?;
+        let progress = self
+            .install_service
+            .begin_install_progress(agent_id.clone());
+        let state = self
+            .install_service
+            .rollback_with_progress(agent_id.clone(), progress.reporter())
+            .await?;
+        progress.reporter().set_stage(
+            vibex_core::AgentManagedInstallStage::ProbingRuntime,
+            vibex_core::AgentManagedInstallActivity::ProbingRuntime,
+        );
         self.refresh_agent_model_catalog(&agent_id).await;
         self.notify_update_monitor(&agent_id);
         Ok(state)

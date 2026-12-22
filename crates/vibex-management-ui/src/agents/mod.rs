@@ -14,12 +14,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nsh_core::prelude::*;
-use vibex_core::{AgentBuiltinTool, AgentManagedInstallStatus};
+use vibex_core::{
+    AgentBuiltinTool, AgentManagedInstallActivity, AgentManagedInstallProgress,
+    AgentManagedInstallStage, AgentManagedInstallStatus, unix_timestamp_ms,
+};
 use vibex_nsh_ui::{
     FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
     brand_mark_slot, card_grid, card_grid_columns, card_grid_from, centered_stage,
-    clamp_card_summary, danger_btn, empty_state, grouped_list_card, icons, muted_pill,
-    outline_action_btn, pill_filter_bar, search_bar, secondary_btn, section_heading,
+    clamp_card_summary, danger_btn, empty_state, format_bytes, grouped_list_card, icons,
+    muted_pill, outline_action_btn, pill_filter_bar, search_bar, secondary_btn, section_heading,
     segmented_control, skeleton_bar, status_badge, status_pill, toggle_switch, tonal_card,
     tonal_tile, workbench_breadcrumb_bar, workbench_card,
 };
@@ -89,8 +92,9 @@ pub struct AgentsLocalState {
     pub auth_env_values: Signal<BTreeMap<String, String>>,
     pub callback_nonce: Signal<u64>,
     pub callback_url: Signal<String>,
-    pub install_progress_key: Signal<Option<String>>,
-    pub install_progress_ticks: Signal<u32>,
+    pub install_clock_active: Signal<bool>,
+    pub install_clock_indeterminate: Signal<bool>,
+    pub install_clock_ms: Signal<i64>,
     pub install_timer_running: Signal<bool>,
     pub install_track_width: Signal<f32>,
 }
@@ -112,8 +116,9 @@ impl AgentsLocalState {
             auth_env_values: signal(BTreeMap::new()),
             callback_nonce: signal(0),
             callback_url: signal(String::new()),
-            install_progress_key: signal(None),
-            install_progress_ticks: signal(0),
+            install_clock_active: signal(false),
+            install_clock_indeterminate: signal(true),
+            install_clock_ms: signal(unix_timestamp_ms()),
             install_timer_running: signal(false),
             install_track_width: signal(640.0),
         }
@@ -153,28 +158,41 @@ impl AgentsLocalState {
             self.category_filter.set(AgentCategoryFilter::All);
         }
 
-        let active_install_key = agents
+        let active_install = agents
             .selected_detail
             .as_ref()
-            .filter(|d| agents.detail_open && d.installation_pending)
-            .map(|d| format!("{}:{}", d.id, d.installation_pending_title));
+            .filter(|d| agents.detail_open && d.installation_pending);
+        let is_active = active_install.is_some();
+        let is_indeterminate = active_install
+            .and_then(|d| d.install_progress.as_ref())
+            .is_none_or(|p| p.percent.is_none());
 
-        if self.install_progress_key.get_untracked() != active_install_key {
-            self.install_progress_key.set(active_install_key.clone());
-            self.install_progress_ticks.set(0);
-            if active_install_key.is_some() && !self.install_timer_running.get_untracked() {
+        if self.install_clock_active.get_untracked() != is_active {
+            self.install_clock_active.set(is_active);
+        }
+        if self.install_clock_indeterminate.get_untracked() != is_indeterminate {
+            self.install_clock_indeterminate.set(is_indeterminate);
+        }
+        if is_active {
+            self.install_clock_ms.set(unix_timestamp_ms());
+            if !self.install_timer_running.get_untracked() {
                 self.install_timer_running.set(true);
-                let key_sig = self.install_progress_key;
-                let ticks_sig = self.install_progress_ticks;
+                let active_sig = self.install_clock_active;
+                let indeterminate_sig = self.install_clock_indeterminate;
+                let clock_sig = self.install_clock_ms;
                 let running_sig = self.install_timer_running;
                 spawn(async move {
                     loop {
-                        timer(Duration::from_millis(250)).await;
-                        if key_sig.get_untracked().is_none() {
+                        let delay = if indeterminate_sig.get_untracked() {
+                            Duration::from_millis(120)
+                        } else {
+                            Duration::from_millis(500)
+                        };
+                        timer(delay).await;
+                        if !active_sig.get_untracked() {
                             break;
                         }
-                        let next = ticks_sig.get_untracked().saturating_add(1);
-                        ticks_sig.set(next);
+                        clock_sig.set(unix_timestamp_ms());
                     }
                     running_sig.set(false);
                 });
@@ -183,22 +201,194 @@ impl AgentsLocalState {
     }
 }
 
-/// Compute staged progress `(percentage, active_stage_idx, elapsed_secs)` for
-/// an active Agent install/upgrade operation driven by 250ms ticks.
-pub fn compute_agent_install_progress(ticks: u32) -> (u8, usize, u32) {
-    let elapsed_secs = (ticks as f32) * 0.25;
-    let raw = 8.0 + 87.0 * (1.0 - (-elapsed_secs / 14.0).exp());
-    let pct = (raw.round() as i32).clamp(8, 95) as u8;
-    let stage_idx = if pct < 20 {
-        0
-    } else if pct < 58 {
-        1
-    } else if pct < 82 {
-        2
+/// View projection derived strictly from the authoritative runtime's live
+/// [`AgentManagedInstallProgress`] snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInstallProgressDisplay {
+    pub active_stage: usize,
+    pub percent: Option<u8>,
+    pub primary_label: String,
+    pub secondary_label: String,
+    pub subtitle: String,
+}
+
+/// Format elapsed install duration concisely (`12s`, `1m 05s`).
+pub fn format_agent_install_elapsed(elapsed_secs: u64) -> String {
+    if elapsed_secs >= 60 {
+        let mins = elapsed_secs / 60;
+        let secs = elapsed_secs % 60;
+        format!("{mins}m {secs:02}s")
     } else {
-        3
+        format!("{elapsed_secs}s")
+    }
+}
+
+/// Derive honest progress presentation from authoritative runtime install
+/// progress. Never fabricates a percentage when the current step is
+/// indeterminate.
+pub fn present_agent_install_progress(
+    progress: Option<&AgentManagedInstallProgress>,
+    fallback_subtitle: &str,
+    now_ms: i64,
+    locale: NshLocale,
+) -> AgentInstallProgressDisplay {
+    let stage = progress.map_or(AgentManagedInstallStage::ResolvingRelease, |p| p.stage);
+    let activity = progress.and_then(|p| p.activity);
+    let percent = progress.and_then(|p| p.percent.map(|v| v.min(100)));
+    let downloaded_bytes = progress.and_then(|p| p.downloaded_bytes);
+    let total_bytes = progress.and_then(|p| p.total_bytes).filter(|&b| b > 0);
+    let elapsed_secs = progress
+        .map(|p| now_ms.saturating_sub(p.started_at_ms).max(0) as u64 / 1000)
+        .unwrap_or(0);
+    let elapsed_label = format_agent_install_elapsed(elapsed_secs);
+
+    let transfer_label = match (downloaded_bytes, total_bytes) {
+        (Some(dl), Some(total)) => Some(format!("{} / {}", format_bytes(dl), format_bytes(total))),
+        (Some(dl), None) if dl > 0 => Some(format_bytes(dl)),
+        _ => None,
     };
-    (pct, stage_idx, ticks / 4)
+
+    let primary_label = if let Some(pct) = percent {
+        format!("{pct}%")
+    } else if let Some(dl) = downloaded_bytes.filter(|&b| b > 0) {
+        format_bytes(dl)
+    } else {
+        match (stage, activity) {
+            (AgentManagedInstallStage::ResolvingRelease, _) => {
+                locale.tr("Resolving", "解析中", "解析中")
+            }
+            (
+                AgentManagedInstallStage::DownloadingPackage,
+                Some(
+                    AgentManagedInstallActivity::InstallingNpmPackages
+                    | AgentManagedInstallActivity::CreatingPythonEnvironment
+                    | AgentManagedInstallActivity::InstallingPythonPackages,
+                ),
+            ) => locale.tr("Installing", "安装中", "安裝中"),
+            (
+                AgentManagedInstallStage::DownloadingPackage,
+                Some(
+                    AgentManagedInstallActivity::ExtractingNodeRuntime
+                    | AgentManagedInstallActivity::ExtractingUvRuntime,
+                ),
+            ) => locale.tr("Extracting", "解压中", "解壓中"),
+            (AgentManagedInstallStage::DownloadingPackage, _) => {
+                locale.tr("Downloading", "下载中", "下載中")
+            }
+            (
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                Some(AgentManagedInstallActivity::InstallingNpmPackages),
+            ) => locale.tr("Installing", "安装中", "安裝中"),
+            (AgentManagedInstallStage::ExtractingAndVerifying, _) => {
+                locale.tr("Verifying", "校验中", "驗證中")
+            }
+            (AgentManagedInstallStage::ProbingRuntime, _) => {
+                locale.tr("Probing", "探测中", "探測中")
+            }
+        }
+        .to_string()
+    };
+
+    let secondary_label = match (percent.is_some(), transfer_label) {
+        (true, Some(transfer)) => format!("{transfer} · {elapsed_label}"),
+        _ => elapsed_label,
+    };
+
+    let subtitle = match activity {
+        Some(AgentManagedInstallActivity::ResolvingRelease) => locale
+            .tr(
+                "Resolving release metadata and package manifest.",
+                "正在解析最新版本与托管安装包清单。",
+                "正在解析最新版本與託管安裝套件清單。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::DownloadingNodeRuntime) => locale
+            .tr(
+                "Downloading managed Node.js runtime required by this Agent.",
+                "正在下载此 Agent 所需的托管 Node.js 运行时。",
+                "正在下載此 Agent 所需的託管 Node.js 執行階段。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ExtractingNodeRuntime) => locale
+            .tr(
+                "Extracting managed Node.js runtime.",
+                "正在解压托管 Node.js 运行时。",
+                "正在解壓託管 Node.js 執行階段。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::DownloadingUvRuntime) => locale
+            .tr(
+                "Downloading managed uv runtime required by this Agent.",
+                "正在下载此 Agent 所需的托管 uv 运行时。",
+                "正在下載此 Agent 所需的託管 uv 執行階段。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ExtractingUvRuntime) => locale
+            .tr(
+                "Extracting managed uv runtime.",
+                "正在解压托管 uv 运行时。",
+                "正在解壓託管 uv 執行階段。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::DownloadingPackage) => locale
+            .tr(
+                "Downloading managed package and verifying stream integrity.",
+                "正在下载托管安装包并实时校验数据。",
+                "正在下載託管安裝套件並即時驗證資料。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::InstallingNpmPackages) => locale
+            .tr(
+                "Installing managed npm packages and dependencies.",
+                "正在通过 npm 拉取并安装托管依赖包。",
+                "正在透過 npm 拉取並安裝託管相依套件。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::CreatingPythonEnvironment) => locale
+            .tr(
+                "Preparing isolated Python environment via uv.",
+                "正在通过 uv 准备独立的 Python 运行环境。",
+                "正在透過 uv 準備獨立的 Python 執行環境。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::InstallingPythonPackages) => locale
+            .tr(
+                "Installing Python packages and dependencies via uv.",
+                "正在通过 uv 拉取并安装 Python 依赖包。",
+                "正在透過 uv 拉取並安裝 Python 相依套件。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ExtractingAndVerifying) => locale
+            .tr(
+                "Verifying checksums and extracting installation files.",
+                "正在校验完整性并解压安装文件。",
+                "正在驗證完整性並解壓安裝檔案。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ConfiguringRuntime) => locale
+            .tr(
+                "Registering managed ACP runtime configuration.",
+                "正在写入并关联托管 ACP 运行时配置。",
+                "正在寫入並關聯託管 ACP 執行階段設定。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ProbingRuntime) => locale
+            .tr(
+                "Probing runtime capabilities, models, and authentication methods.",
+                "正在探测运行时能力、模型列表与认证方式。",
+                "正在探測執行階段能力、模型清單與驗證方式。",
+            )
+            .to_string(),
+        None => fallback_subtitle.to_string(),
+    };
+
+    AgentInstallProgressDisplay {
+        active_stage: stage.step_index(),
+        percent,
+        primary_label,
+        secondary_label,
+        subtitle,
+    }
 }
 
 /// Returns true when an Agent belongs to the pinned "Enabled" group on the
@@ -1405,7 +1595,8 @@ fn render_install_loading_card(
     theme: NshTheme,
 ) -> AnyElement {
     let title = detail.installation_pending_title.clone();
-    let subtitle = detail.installation_pending_subtitle.clone();
+    let fallback_subtitle = detail.installation_pending_subtitle.clone();
+    let progress = detail.install_progress.clone();
     let version_transition = match (
         detail.install.current_version.as_deref(),
         detail.install.latest_version.as_deref(),
@@ -1423,10 +1614,10 @@ fn render_install_loading_card(
     ];
 
     dynamic(move || {
-        let ticks = local.install_progress_ticks.get();
+        let now_ms = local.install_clock_ms.get();
         let track_w = local.install_track_width.get().max(120.0);
-        let (pct, active_stage, elapsed_secs) = compute_agent_install_progress(ticks);
-        let fill_w = (track_w * (pct as f32 / 100.0)).clamp(14.0, track_w);
+        let display =
+            present_agent_install_progress(progress.as_ref(), &fallback_subtitle, now_ms, locale);
 
         let mut title_row = view()
             .w_full()
@@ -1476,7 +1667,7 @@ fn render_install_loading_card(
                             .gap(px(3.0))
                             .child(title_row)
                             .child(
-                                text(subtitle.clone())
+                                text(display.subtitle.clone())
                                     .w_full()
                                     .min_w(px(0.0))
                                     .text_size(px(12.0))
@@ -1492,21 +1683,60 @@ fn render_install_loading_card(
                     .items_end()
                     .gap(px(1.0))
                     .child(
-                        text(format!("{pct}%"))
-                            .text_size(px(14.5))
+                        text(display.primary_label.clone())
+                            .text_size(if display.percent.is_some() {
+                                px(14.5)
+                            } else {
+                                px(12.5)
+                            })
                             .font_weight(FontWeight::SEMIBOLD)
                             .tabular_nums()
                             .text_color(theme.info),
                     )
                     .child(
-                        text(format!("{elapsed_secs}s"))
+                        text(display.secondary_label.clone())
                             .text_size(px(11.0))
                             .tabular_nums()
                             .text_color(theme.fg_muted),
                     ),
             );
 
+        let bar_child = if let Some(pct) = display.percent {
+            let fill_w = if pct == 0 {
+                0.0
+            } else {
+                (track_w * (pct as f32 / 100.0)).clamp(6.0, track_w)
+            };
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .h(px(6.0))
+                .w(px(fill_w))
+                .rounded_full()
+                .bg(theme.info)
+                .transition_all()
+                .duration(180.0)
+        } else {
+            let seg_w = (track_w * 0.28).clamp(40.0, 140.0).min(track_w);
+            let travel = (track_w - seg_w).max(0.0);
+            let phase = (now_ms.rem_euclid(1800) as f32) / 1800.0;
+            let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+            let left = travel * wave;
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(left))
+                .h(px(6.0))
+                .w(px(seg_w))
+                .rounded_full()
+                .bg(theme.info)
+                .transition_all()
+                .duration(120.0)
+        };
+
         let progress_track = view()
+            .relative()
             .w_full()
             .h(px(6.0))
             .rounded_full()
@@ -1521,15 +1751,7 @@ fn render_install_loading_card(
                     local.install_track_width.set(w);
                 }
             })
-            .child(
-                view()
-                    .h_full()
-                    .w(px(fill_w))
-                    .rounded_full()
-                    .bg(theme.info)
-                    .transition_all()
-                    .duration(240.0),
-            );
+            .child(bar_child);
 
         let mut steps_row = view()
             .w_full()
@@ -1541,8 +1763,8 @@ fn render_install_loading_card(
             .gap_y(px(6.0));
 
         for (idx, stage_label) in stages.iter().enumerate() {
-            let done = idx < active_stage;
-            let active = idx == active_stage;
+            let done = idx < display.active_stage;
+            let active = idx == display.active_stage;
             let indicator: AnyElement = if done {
                 svg(icons::check())
                     .size(px(12.0))

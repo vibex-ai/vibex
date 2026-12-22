@@ -23926,6 +23926,7 @@ mod tests {
             last_error_code: None,
             last_error_message: None,
             updated_at_ms: Some(now),
+            progress: None,
         };
         conn.execute(
             "INSERT INTO agent_managed_installations (agent_id, registry_agent_id, state_json, command_json, install_root, updated_at_ms)
@@ -25024,6 +25025,7 @@ mod tests {
             last_error_code: None,
             last_error_message: None,
             updated_at_ms: Some(100),
+            progress: None,
         };
         let record = AgentManagedInstallationRecord {
             agent_id: agent_id.clone(),

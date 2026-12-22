@@ -118,6 +118,59 @@ pub enum AgentManagedInstallStatus {
     Uninstalling,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentManagedInstallStage {
+    ResolvingRelease,
+    DownloadingPackage,
+    ExtractingAndVerifying,
+    ProbingRuntime,
+}
+
+impl AgentManagedInstallStage {
+    pub fn step_index(self) -> usize {
+        match self {
+            Self::ResolvingRelease => 0,
+            Self::DownloadingPackage => 1,
+            Self::ExtractingAndVerifying => 2,
+            Self::ProbingRuntime => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentManagedInstallActivity {
+    ResolvingRelease,
+    DownloadingNodeRuntime,
+    ExtractingNodeRuntime,
+    DownloadingUvRuntime,
+    ExtractingUvRuntime,
+    DownloadingPackage,
+    InstallingNpmPackages,
+    CreatingPythonEnvironment,
+    InstallingPythonPackages,
+    ExtractingAndVerifying,
+    ConfiguringRuntime,
+    ProbingRuntime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentManagedInstallProgress {
+    pub stage: AgentManagedInstallStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<AgentManagedInstallActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentManagedInstallState {
@@ -129,6 +182,8 @@ pub struct AgentManagedInstallState {
     pub last_error_code: Option<String>,
     pub last_error_message: Option<String>,
     pub updated_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<AgentManagedInstallProgress>,
 }
 
 impl AgentManagedInstallState {
@@ -142,6 +197,7 @@ impl AgentManagedInstallState {
             last_error_code: None,
             last_error_message: None,
             updated_at_ms: None,
+            progress: None,
         }
     }
 
@@ -155,6 +211,7 @@ impl AgentManagedInstallState {
             last_error_code: None,
             last_error_message: None,
             updated_at_ms: None,
+            progress: None,
         }
     }
 
@@ -1477,6 +1534,7 @@ mod tests {
                 last_error_code: None,
                 last_error_message: None,
                 updated_at_ms: None,
+                progress: None,
             };
 
         assert_eq!(

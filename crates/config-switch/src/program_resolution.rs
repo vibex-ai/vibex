@@ -948,6 +948,7 @@ mod tests {
                 last_error_code: None,
                 last_error_message: None,
                 updated_at_ms: Some(1),
+                progress: None,
             },
             command: Some(AgentCommandConfig {
                 command: command.to_string(),

@@ -1350,10 +1350,11 @@ mod tests {
         assert!(!mcp_src.contains("validation_result_banner("));
         assert!(!skills_src.contains("validation_result_banner("));
 
-        // Agent version controls integrate into the top identity plate with live upgrade progress
+        // Agent version controls integrate into the top identity plate with real runtime install progress
         assert!(agents_src.contains("detail_identity_plate_with_extras("));
         assert!(agents_install.contains("pub fn render_agent_install_actions("));
-        assert!(agents_src.contains("compute_agent_install_progress("));
+        assert!(agents_src.contains("present_agent_install_progress("));
+        assert!(!agents_src.contains("compute_agent_install_progress("));
 
         // Skill catalog cards only show loading skeletons while summary fetch is pending
         assert!(skills_market.contains("market_summary_pending.contains("));
@@ -1406,31 +1407,118 @@ mod tests {
     }
 
     #[test]
-    fn agent_install_progress_advances_monotonically_through_four_stages() {
-        let (p0, s0, t0) = agents::compute_agent_install_progress(0);
-        assert_eq!(p0, 8);
-        assert_eq!(s0, 0);
-        assert_eq!(t0, 0);
+    fn agent_install_progress_reflects_real_runtime_state_without_fake_percentages() {
+        use vibex_core::{
+            AgentManagedInstallActivity, AgentManagedInstallProgress, AgentManagedInstallStage,
+        };
+        use vibex_nsh_ui::NshLocale;
 
-        let (p1, s1, t1) = agents::compute_agent_install_progress(12); // 3s
-        assert!((20..58).contains(&p1));
-        assert_eq!(s1, 1);
-        assert_eq!(t1, 3);
+        let started = 1_700_000_000_000_i64;
 
-        let (p2, s2, t2) = agents::compute_agent_install_progress(52); // 13s
-        assert!((58..82).contains(&p2));
-        assert_eq!(s2, 2);
-        assert_eq!(t2, 13);
+        // 1) Resolving release is indeterminate (never fabricates 8%)
+        let resolving = AgentManagedInstallProgress {
+            stage: AgentManagedInstallStage::ResolvingRelease,
+            activity: Some(AgentManagedInstallActivity::ResolvingRelease),
+            percent: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            started_at_ms: started,
+            updated_at_ms: started + 1_200,
+        };
+        let d0 = agents::present_agent_install_progress(
+            Some(&resolving),
+            "fallback",
+            started + 1_500,
+            NshLocale::En,
+        );
+        assert_eq!(d0.active_stage, 0);
+        assert_eq!(d0.percent, None);
+        assert_eq!(d0.primary_label, "Resolving");
+        assert_eq!(d0.secondary_label, "1s");
 
-        let (p3, s3, t3) = agents::compute_agent_install_progress(160); // 40s
-        assert!((82..=95).contains(&p3));
-        assert_eq!(s3, 3);
-        assert_eq!(t3, 40);
+        // 2) Downloading package with Content-Length shows exact percent, bytes, and real elapsed time
+        let downloading = AgentManagedInstallProgress {
+            stage: AgentManagedInstallStage::DownloadingPackage,
+            activity: Some(AgentManagedInstallActivity::DownloadingPackage),
+            percent: Some(42),
+            downloaded_bytes: Some(21 * 1024 * 1024),
+            total_bytes: Some(50 * 1024 * 1024),
+            started_at_ms: started,
+            updated_at_ms: started + 12_000,
+        };
+        let d1 = agents::present_agent_install_progress(
+            Some(&downloading),
+            "fallback",
+            started + 15_000,
+            NshLocale::ZhCn,
+        );
+        assert_eq!(d1.active_stage, 1);
+        assert_eq!(d1.percent, Some(42));
+        assert_eq!(d1.primary_label, "42%");
+        assert_eq!(d1.secondary_label, "21.0 MB / 50.0 MB · 15s");
 
-        // Long stalls stay capped at 95% until backend signals completion
-        let (p_cap, s_cap, _) = agents::compute_agent_install_progress(10_000);
-        assert_eq!(p_cap, 95);
-        assert_eq!(s_cap, 3);
+        // 3) Chunked download without Content-Length shows real downloaded bytes instead of fake %
+        let chunked = AgentManagedInstallProgress {
+            stage: AgentManagedInstallStage::DownloadingPackage,
+            activity: Some(AgentManagedInstallActivity::DownloadingPackage),
+            percent: None,
+            downloaded_bytes: Some(8 * 1024 * 1024),
+            total_bytes: None,
+            started_at_ms: started,
+            updated_at_ms: started + 8_000,
+        };
+        let d_chunked = agents::present_agent_install_progress(
+            Some(&chunked),
+            "fallback",
+            started + 8_000,
+            NshLocale::En,
+        );
+        assert_eq!(d_chunked.active_stage, 1);
+        assert_eq!(d_chunked.percent, None);
+        assert_eq!(d_chunked.primary_label, "8.0 MB");
+        assert_eq!(d_chunked.secondary_label, "8s");
+
+        // 4) Extracting & verifying with measured archive progress shows exact extraction percent
+        let extracting = AgentManagedInstallProgress {
+            stage: AgentManagedInstallStage::ExtractingAndVerifying,
+            activity: Some(AgentManagedInstallActivity::ExtractingAndVerifying),
+            percent: Some(75),
+            downloaded_bytes: None,
+            total_bytes: None,
+            started_at_ms: started,
+            updated_at_ms: started + 20_000,
+        };
+        let d2 = agents::present_agent_install_progress(
+            Some(&extracting),
+            "fallback",
+            started + 20_000,
+            NshLocale::En,
+        );
+        assert_eq!(d2.active_stage, 2);
+        assert_eq!(d2.percent, Some(75));
+        assert_eq!(d2.primary_label, "75%");
+        assert_eq!(d2.secondary_label, "20s");
+
+        // 5) Probing runtime stays indeterminate and formats elapsed time past 1 minute cleanly
+        let probing = AgentManagedInstallProgress {
+            stage: AgentManagedInstallStage::ProbingRuntime,
+            activity: Some(AgentManagedInstallActivity::ProbingRuntime),
+            percent: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            started_at_ms: started,
+            updated_at_ms: started + 65_000,
+        };
+        let d3 = agents::present_agent_install_progress(
+            Some(&probing),
+            "fallback",
+            started + 65_000,
+            NshLocale::En,
+        );
+        assert_eq!(d3.active_stage, 3);
+        assert_eq!(d3.percent, None);
+        assert_eq!(d3.primary_label, "Probing");
+        assert_eq!(d3.secondary_label, "1m 05s");
     }
 
     #[test]

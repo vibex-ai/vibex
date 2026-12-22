@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use semver::Version;
@@ -14,17 +14,17 @@ use vibex_core::{
     AcpProviderProfileCreateRequest, AcpProviderProfileUpdateRequest,
     AgentAuthEnvironmentUpdateRequest, AgentCatalogListResponse, AgentCommandConfig, AgentConfig,
     AgentConfigStatus, AgentDefinition, AgentDiscoveryRecord, AgentId, AgentInstallStatus,
-    AgentListRequest, AgentListResponse, AgentModelProviderDefaultRequest,
-    AgentModelProviderDefaultSelection, AgentModelProviderDisplayOrderEntry,
-    AgentModelProviderDisplayOrderSetRequest, AgentModelProviderDisplayOrderSetResponse,
-    AgentModelProviderDraftFetchModelsRequest, AgentModelProviderDraftFetchModelsResponse,
-    AgentModelProviderFailoverEntry, AgentModelProviderFailoverListRequest,
-    AgentModelProviderFailoverListResponse, AgentModelProviderFailoverSetRequest,
-    AgentModelProviderProfile, AgentModelProviderProfileCreateRequest,
-    AgentModelProviderProfileDeleteRequest, AgentModelProviderProfileFetchModelsRequest,
-    AgentModelProviderProfileFetchModelsResponse, AgentModelProviderProfileListRequest,
-    AgentModelProviderProfileListResponse, AgentModelProviderProfileSecretValueRequest,
-    AgentModelProviderProfileSecretValueResponse,
+    AgentListRequest, AgentListResponse, AgentManagedInstallProgress, AgentManagedInstallStatus,
+    AgentModelProviderDefaultRequest, AgentModelProviderDefaultSelection,
+    AgentModelProviderDisplayOrderEntry, AgentModelProviderDisplayOrderSetRequest,
+    AgentModelProviderDisplayOrderSetResponse, AgentModelProviderDraftFetchModelsRequest,
+    AgentModelProviderDraftFetchModelsResponse, AgentModelProviderFailoverEntry,
+    AgentModelProviderFailoverListRequest, AgentModelProviderFailoverListResponse,
+    AgentModelProviderFailoverSetRequest, AgentModelProviderProfile,
+    AgentModelProviderProfileCreateRequest, AgentModelProviderProfileDeleteRequest,
+    AgentModelProviderProfileFetchModelsRequest, AgentModelProviderProfileFetchModelsResponse,
+    AgentModelProviderProfileListRequest, AgentModelProviderProfileListResponse,
+    AgentModelProviderProfileSecretValueRequest, AgentModelProviderProfileSecretValueResponse,
     AgentModelProviderProfileSecretValueUpdateRequest, AgentModelProviderProfileTestRequest,
     AgentModelProviderProfileTestResult, AgentModelProviderProfileUpdateRequest,
     AgentModelProviderSetDefaultRequest, AgentModelProviderTestStatus, AgentProgramPreference,
@@ -148,6 +148,7 @@ pub struct LocalBuiltinAgentCandidate {
 pub struct ProviderConfigService {
     db_path: PathBuf,
     profile_change_listeners: Vec<Arc<dyn ProviderProfileChangeListener>>,
+    managed_install_progress: Arc<Mutex<BTreeMap<AgentId, AgentManagedInstallProgress>>>,
 }
 
 impl std::fmt::Debug for ProviderConfigService {
@@ -168,7 +169,41 @@ impl ProviderConfigService {
         Self {
             db_path: db_path.into(),
             profile_change_listeners: Vec::new(),
+            managed_install_progress: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    pub fn set_managed_install_progress(
+        &self,
+        agent_id: &AgentId,
+        progress: AgentManagedInstallProgress,
+    ) {
+        if let Ok(mut guard) = self.managed_install_progress.lock() {
+            guard.insert(agent_id.clone(), progress);
+        }
+    }
+
+    pub fn clear_managed_install_progress(&self, agent_id: &AgentId) {
+        if let Ok(mut guard) = self.managed_install_progress.lock() {
+            guard.remove(agent_id);
+        }
+    }
+
+    pub fn managed_install_progress(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<AgentManagedInstallProgress> {
+        self.managed_install_progress
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(agent_id).cloned())
+    }
+
+    fn all_managed_install_progress(&self) -> BTreeMap<AgentId, AgentManagedInstallProgress> {
+        self.managed_install_progress
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     pub fn with_profile_change_listener(
@@ -232,8 +267,16 @@ impl ProviderConfigService {
             );
             refresh_changed_agent_discoveries(&conn, &snapshots, &mut discoveries)?;
         }
-        let snapshots =
+        let mut snapshots =
             build_agent_snapshots(definitions, configs, discoveries, &managed_installations);
+        let active_progress = self.all_managed_install_progress();
+        if !active_progress.is_empty() {
+            for snapshot in &mut snapshots {
+                if let Some(progress) = active_progress.get(&snapshot.id) {
+                    apply_live_managed_install_progress(snapshot, progress.clone());
+                }
+            }
+        }
         let agents = if request.include_disabled {
             snapshots
         } else {
@@ -1041,6 +1084,9 @@ impl ProviderConfigService {
             managed_record.as_ref(),
             Some(&discovery),
         );
+        if let Some(progress) = self.managed_install_progress(&agent.id) {
+            apply_live_managed_install_progress(&mut agent, progress);
+        }
         // Version discovery is normally idempotent. Only publish a profile
         // event when reconciling the detected identity actually changed the
         // effective projection; otherwise Config Center refresh would call
@@ -5581,6 +5627,23 @@ fn apply_bridge_env_to_acp_config(
             secret_lookup_key: None,
             redacted_hint: "Resolved user CLI executable path".to_string(),
         });
+    }
+}
+
+fn apply_live_managed_install_progress(
+    snapshot: &mut AgentSnapshotEntry,
+    progress: AgentManagedInstallProgress,
+) {
+    snapshot.managed_install.progress = Some(progress);
+    if !matches!(
+        snapshot.managed_install.status,
+        AgentManagedInstallStatus::Installing | AgentManagedInstallStatus::Upgrading
+    ) {
+        snapshot.managed_install.status = if snapshot.managed_install.has_usable_installation() {
+            AgentManagedInstallStatus::Upgrading
+        } else {
+            AgentManagedInstallStatus::Installing
+        };
     }
 }
 
@@ -13364,6 +13427,7 @@ mod tests {
                     last_error_code: None,
                     last_error_message: None,
                     updated_at_ms: Some(100),
+                    progress: None,
                 },
                 command: Some(command.clone()),
                 install_root: Some("/managed/claude".to_string()),
@@ -15429,6 +15493,7 @@ Authorization = "Bearer should-not-be-stored"
                         last_error_code: None,
                         last_error_message: None,
                         updated_at_ms: Some(unix_timestamp_ms()),
+                        progress: None,
                     },
                     command: Some(AgentCommandConfig {
                         command: managed_bin.to_string_lossy().into_owned(),
@@ -15486,6 +15551,7 @@ Authorization = "Bearer should-not-be-stored"
                         last_error_code: None,
                         last_error_message: None,
                         updated_at_ms: Some(unix_timestamp_ms()),
+                        progress: None,
                     },
                     command: Some(AgentCommandConfig {
                         command: managed_bin.to_string_lossy().into_owned(),
@@ -16081,6 +16147,7 @@ mod shared_provider_probe_tests {
                         last_error_code: None,
                         last_error_message: None,
                         updated_at_ms: Some(vibex_core::unix_timestamp_ms()),
+                        progress: None,
                     },
                     command: Some(AgentCommandConfig {
                         command: managed_bin.to_string_lossy().into_owned(),
@@ -16259,5 +16326,56 @@ mod shared_provider_probe_tests {
                 .is_none(),
             "auto_register must never re-enable a disabled agent"
         );
+    }
+
+    #[test]
+    fn live_managed_install_progress_is_shared_across_clones_and_overlaid_on_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let writer = ProviderConfigService::new(&db_path);
+        let reader = writer.clone();
+        let omp = AgentId::parse("omp").unwrap();
+
+        let started_at_ms = unix_timestamp_ms() - 4_000;
+        let progress = AgentManagedInstallProgress {
+            stage: vibex_core::AgentManagedInstallStage::DownloadingPackage,
+            activity: Some(vibex_core::AgentManagedInstallActivity::DownloadingPackage),
+            percent: Some(38),
+            downloaded_bytes: Some(19 * 1024 * 1024),
+            total_bytes: Some(50 * 1024 * 1024),
+            started_at_ms,
+            updated_at_ms: started_at_ms + 4_000,
+        };
+        writer.set_managed_install_progress(&omp, progress.clone());
+
+        let agents = reader
+            .list_agents_cached(AgentListRequest {
+                include_disabled: true,
+            })
+            .unwrap()
+            .agents;
+        let entry = agents
+            .iter()
+            .find(|agent| agent.id == omp)
+            .expect("omp should appear in cached agent list");
+        assert_eq!(
+            entry.managed_install.status,
+            AgentManagedInstallStatus::Installing
+        );
+        assert_eq!(entry.managed_install.progress, Some(progress));
+
+        writer.clear_managed_install_progress(&omp);
+        assert!(reader.managed_install_progress(&omp).is_none());
+        let cleared = reader
+            .list_agents_cached(AgentListRequest {
+                include_disabled: true,
+            })
+            .unwrap()
+            .agents;
+        let entry = cleared
+            .iter()
+            .find(|agent| agent.id == omp)
+            .expect("omp should still appear after clearing progress");
+        assert!(entry.managed_install.progress.is_none());
     }
 }

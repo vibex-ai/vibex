@@ -6109,6 +6109,7 @@ mod tests {
                 last_error_code: None,
                 last_error_message: None,
                 updated_at_ms: None,
+                progress: None,
             },
             config_status: if configured {
                 AgentConfigStatus::Configured

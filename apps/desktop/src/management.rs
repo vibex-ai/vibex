@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::IntErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
@@ -30,8 +31,9 @@ use vibex_core::{
     AgentAuthEnvironmentUpdateRequest, AgentAuthEnvironmentValue, AgentAuthMethodEffect,
     AgentAuthMethodKind, AgentAuthModelCatalogSnapshot, AgentAuthStatus, AgentAuthenticateRequest,
     AgentAuthenticationCancelRequest, AgentAuthenticationOperationId, AgentId, AgentListRequest,
-    AgentRuntimeOptionProbeRequest, AgentSnapshotEntry, AgentUpdateConfigRequest,
-    TerminalAuthActionDescriptor, VibexError, VibexResult, unix_timestamp_ms,
+    AgentManagedInstallStatus, AgentRuntimeOptionProbeRequest, AgentSnapshotEntry,
+    AgentUpdateConfigRequest, TerminalAuthActionDescriptor, VibexError, VibexResult,
+    unix_timestamp_ms,
 };
 #[cfg(test)]
 use vibex_core::{ProviderKind, ProviderSecretBackend, ProviderSecretSetupState};
@@ -67,7 +69,8 @@ const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT: f32 = 260.0;
 /// Releasing the drag below this closes the drawer, the way the changed-files
 /// drawer does, so a suggestion panel can be thrown away with the seam alone.
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_CLOSE_THRESHOLD: f32 = 172.0;
-const MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+const MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+const MANAGEMENT_AGENT_INSTALL_REMOTE_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a market query waits after the last keystroke before it searches.
 ///
 /// The field is a live search, but the registry is a network read: the pause
@@ -432,6 +435,12 @@ enum ManagementRefreshStage {
 
 /// The editable state of the Providers page's new-route-group form.
 ///
+#[derive(Clone)]
+struct AgentInstallTracker {
+    started_at_ms: i64,
+    post_install_probing: Arc<AtomicBool>,
+}
+
 pub struct ManagementCenter {
     runtime: Option<Arc<DesktopRuntime>>,
     /// Authority-agnostic handle for the sections whose Remote v2 contract is
@@ -648,6 +657,7 @@ pub struct ManagementCenter {
     details_ready: bool,
     mutation: Option<ManagementMutation>,
     agent_mutations: BTreeMap<String, ManagementMutation>,
+    agent_install_trackers: BTreeMap<String, AgentInstallTracker>,
     error: Option<String>,
     notice: Option<String>,
     generation: u64,
@@ -1056,6 +1066,7 @@ impl ManagementCenter {
             details_ready: false,
             mutation: None,
             agent_mutations: BTreeMap::new(),
+            agent_install_trackers: BTreeMap::new(),
             error: None,
             notice: None,
             generation: 0,
@@ -1496,6 +1507,7 @@ impl ManagementCenter {
         self.pending_provider_unbinds.clear();
         self.pending_provider_deletes.clear();
         self.agent_install_refresh_task = None;
+        self.agent_install_trackers.clear();
         self.agent_auth_generation = self.agent_auth_generation.saturating_add(1);
         self.agent_auth_loading = false;
         self.agent_auth_scope = None;
@@ -1578,6 +1590,7 @@ impl ManagementCenter {
 
     fn select_management_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
         if self.selected_agent_id.as_deref() == Some(agent_id.as_str()) {
+            self.schedule_agent_install_refresh(cx);
             return;
         }
         self.custom_agent_editor_open = false;
@@ -4097,13 +4110,37 @@ impl ManagementCenter {
         }
     }
 
-    fn selected_agent_installation_pending(&self) -> bool {
-        self.selected_agent_id.as_deref().is_some_and(|agent_id| {
-            self.snapshot.agents.iter().any(|agent| {
-                agent.id.as_str() == agent_id
-                    && management_agent_installation_pending(agent.added, &agent.managed_install)
+    fn is_agent_installation_pending(&self, agent_id: &str) -> bool {
+        matches!(
+            self.agent_mutations.get(agent_id),
+            Some(ManagementMutation::AgentInstall(active_id))
+                | Some(ManagementMutation::AgentRollback(active_id))
+                if active_id == agent_id
+        ) || self.snapshot.agents.iter().any(|agent| {
+            agent.id.as_str() == agent_id
+                && (management_agent_installation_pending(agent.added, &agent.managed_install)
+                    || agent.managed_install.progress.is_some()
+                    || matches!(
+                        agent.managed_install.status,
+                        AgentManagedInstallStatus::Installing
+                            | AgentManagedInstallStatus::Upgrading
+                    ))
+        }) || self.runtime.as_ref().is_some_and(|runtime| {
+            AgentId::parse(agent_id.to_string()).ok().is_some_and(|id| {
+                runtime
+                    .management()
+                    .providers()
+                    .management()
+                    .managed_install_progress(&id)
+                    .is_some()
             })
         })
+    }
+
+    fn selected_agent_installation_pending(&self) -> bool {
+        self.selected_agent_id
+            .as_deref()
+            .is_some_and(|agent_id| self.is_agent_installation_pending(agent_id))
     }
 
     fn schedule_agent_install_refresh(&mut self, cx: &mut Context<Self>) {
@@ -4111,21 +4148,51 @@ impl ManagementCenter {
         {
             return;
         }
-        let Some(backend) = self.backend.clone() else {
+        let runtime = self.runtime.clone();
+        let backend = self.backend.clone();
+        if runtime.is_none() && backend.is_none() {
             return;
-        };
+        }
         let background = cx.background_executor().clone();
+        let interval = if runtime.is_some() {
+            MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL
+        } else {
+            MANAGEMENT_AGENT_INSTALL_REMOTE_REFRESH_INTERVAL
+        };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            background
-                .timer(MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL)
-                .await;
-            backend
-                .management()
-                .list_agents(AgentListRequest {
-                    include_disabled: true,
+            background.timer(interval).await;
+            if let Some(runtime) = runtime {
+                tokio::task::spawn_blocking(move || {
+                    runtime
+                        .management()
+                        .providers()
+                        .management()
+                        .list_agents_cached(AgentListRequest {
+                            include_disabled: true,
+                        })
                 })
                 .await
-                .map_err(crate::app::remote_error_into_vibex)
+                .map_err(|error| {
+                    VibexError::process(
+                        "management_agent_install_refresh_join_failed",
+                        "Agent installation progress refresh task failed",
+                    )
+                    .with_diagnostic("error", error.to_string())
+                })?
+            } else if let Some(backend) = backend {
+                backend
+                    .management()
+                    .list_agents(AgentListRequest {
+                        include_disabled: true,
+                    })
+                    .await
+                    .map_err(crate::app::remote_error_into_vibex)
+            } else {
+                Err(VibexError::process(
+                    "management_backend_unavailable",
+                    "management backend is unavailable",
+                ))
+            }
         });
         self.agent_install_refresh_task = Some(cx.spawn(async move |entity, cx| {
             let outcome = runner.await;
@@ -4137,6 +4204,15 @@ impl ManagementCenter {
                         .into_iter()
                         .filter(AgentSnapshotEntry::is_user_visible)
                         .collect();
+                    for agent in &this.snapshot.agents {
+                        if let Some(progress) = agent.managed_install.progress.as_ref()
+                            && let Some(tracker) =
+                                this.agent_install_trackers.get_mut(agent.id.as_str())
+                        {
+                            tracker.started_at_ms = progress.started_at_ms;
+                        }
+                    }
+                    cx.notify();
                 }
                 if this.selected_agent_installation_pending() {
                     this.schedule_agent_install_refresh(cx);
@@ -4554,6 +4630,16 @@ impl ManagementCenter {
             return;
         };
         self.selected_agent_id = Some(agent_id.clone());
+        let post_install_probing = Arc::new(AtomicBool::new(false));
+        if !self.agent_mutations.contains_key(&agent_id) {
+            self.agent_install_trackers.insert(
+                agent_id.clone(),
+                AgentInstallTracker {
+                    started_at_ms: unix_timestamp_ms(),
+                    post_install_probing: post_install_probing.clone(),
+                },
+            );
+        }
         let active_locale = locale::current_locale();
         self.begin_simple_task(
             ManagementMutation::AgentRollback(agent_id),
@@ -4564,6 +4650,7 @@ impl ManagementCenter {
                     .rollback_managed_agent(MutationRequest::new(parsed_agent_id.clone()))
                     .await
                     .map_err(crate::app::remote_error_into_vibex)?;
+                post_install_probing.store(true, Ordering::Release);
                 backend
                     .management()
                     .refresh_agent_snapshot(vibex_core::AgentRefreshSnapshotRequest {
@@ -4598,6 +4685,7 @@ impl ManagementCenter {
                 ))
             },
         );
+        self.schedule_agent_install_refresh(cx);
     }
 
     fn install_managed_agent(&mut self, agent_id: String, upgrading: bool, cx: &mut Context<Self>) {
@@ -4613,6 +4701,16 @@ impl ManagementCenter {
             return;
         };
         self.selected_agent_id = Some(agent_id.clone());
+        let post_install_probing = Arc::new(AtomicBool::new(false));
+        if !self.agent_mutations.contains_key(&agent_id) {
+            self.agent_install_trackers.insert(
+                agent_id.clone(),
+                AgentInstallTracker {
+                    started_at_ms: unix_timestamp_ms(),
+                    post_install_probing: post_install_probing.clone(),
+                },
+            );
+        }
         let active_locale = locale::current_locale();
         self.begin_simple_task(ManagementMutation::AgentInstall(agent_id), cx, async move {
             backend
@@ -4620,6 +4718,7 @@ impl ManagementCenter {
                 .install_managed_agent(MutationRequest::new(parsed_agent_id.clone()))
                 .await
                 .map_err(crate::app::remote_error_into_vibex)?;
+            post_install_probing.store(true, Ordering::Release);
             backend
                 .management()
                 .update_agent_config(MutationRequest::new(AgentUpdateConfigRequest {
@@ -4709,6 +4808,7 @@ impl ManagementCenter {
             }
             Ok(message)
         });
+        self.schedule_agent_install_refresh(cx);
     }
 
     fn check_managed_agent_update(&mut self, agent_id: String, cx: &mut Context<Self>) {
@@ -5365,6 +5465,7 @@ impl ManagementCenter {
             let _ = entity.update(cx, |this, cx| {
                 if let Some(agent_id) = completed_mutation.concurrent_agent_id() {
                     this.agent_mutations.remove(agent_id);
+                    this.agent_install_trackers.remove(agent_id);
                 } else {
                     this.mutation = None;
                 }

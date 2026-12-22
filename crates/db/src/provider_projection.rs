@@ -3590,6 +3590,7 @@ mod tests {
                     last_error_code: None,
                     last_error_message: None,
                     updated_at_ms: Some(100),
+                    progress: None,
                 },
                 command: Some(vibex_core::AgentCommandConfig {
                     command: command.to_string(),

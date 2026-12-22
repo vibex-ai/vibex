@@ -113,7 +113,8 @@ pub use agent_auth::{
 pub use agent_config::{
     AgentCatalogListResponse, AgentCommandConfig, AgentConfig, AgentConfigStatus, AgentDefinition,
     AgentDiscoveryRecord, AgentId, AgentInstallStatus, AgentLaunchClass, AgentListRequest,
-    AgentListResponse, AgentManagedDistributionKind, AgentManagedInstallState,
+    AgentListResponse, AgentManagedDistributionKind, AgentManagedInstallActivity,
+    AgentManagedInstallProgress, AgentManagedInstallStage, AgentManagedInstallState,
     AgentManagedInstallStatus, AgentProgramPreference, AgentRefreshSnapshotRequest,
     AgentRefreshSnapshotResponse, AgentRuntimeKind, AgentRuntimeOptionProbeRequest,
     AgentRuntimeOptionProbeResult, AgentRuntimeStatus, AgentSnapshotEntry, AgentSourceKind,

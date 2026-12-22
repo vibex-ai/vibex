@@ -4723,6 +4723,7 @@ done
                         last_error_code: None,
                         last_error_message: None,
                         updated_at_ms: Some(1),
+                        progress: None,
                     },
                     install_root: Some(install_root.to_string_lossy().into_owned()),
                     command: Some(vibex_core::AgentCommandConfig {
@@ -4838,6 +4839,7 @@ exit 1
                         last_error_code: None,
                         last_error_message: None,
                         updated_at_ms: Some(1),
+                        progress: None,
                     },
                     install_root: Some(install_root.to_string_lossy().into_owned()),
                     command: Some(vibex_core::AgentCommandConfig {

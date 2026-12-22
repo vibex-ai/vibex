@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use vibex_core::{
     AgentAuthMethodKind, AgentAutoUpdateMode, AgentBuiltinTool, AgentInstallStatus,
-    AgentManagedInstallStatus, AgentPerAgentUpdatePolicy, AgentProgramPreference, GatewayKeyState,
-    GatewayTokenWindow, MarketEnvRequirement, McpMarketEntry, McpMarketTransportFilter, McpServer,
-    McpServerDiscoveryResponse, McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind,
-    McpServerTransportKind, ModelCatalogAvailability, Prompt, PromptStatus, ProviderKind,
-    ProviderModelWireApi, ProviderReasoningEffortLevel, RouteStrategy, Skill,
-    SkillDiscoveryResponse, SkillMarketDocument, SkillMarketEntry, SkillMarketSort,
+    AgentManagedInstallProgress, AgentManagedInstallStatus, AgentPerAgentUpdatePolicy,
+    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, MarketEnvRequirement,
+    McpMarketEntry, McpMarketTransportFilter, McpServer, McpServerDiscoveryResponse,
+    McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind, McpServerTransportKind,
+    ModelCatalogAvailability, Prompt, PromptStatus, ProviderKind, ProviderModelWireApi,
+    ProviderReasoningEffortLevel, RouteStrategy, Skill, SkillDiscoveryResponse,
+    SkillMarketDocument, SkillMarketEntry, SkillMarketSort,
 };
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance, format_bytes};
@@ -470,6 +471,7 @@ pub struct SelectedAgentDetailView {
     pub installation_pending: bool,
     pub installation_pending_title: String,
     pub installation_pending_subtitle: String,
+    pub install_progress: Option<AgentManagedInstallProgress>,
     pub tools: Vec<AgentBuiltinToolState>,
     pub install: AgentInstallView,
     pub auth: AgentAuthView,
