@@ -1835,19 +1835,21 @@ impl BotItemRepository {
                     title = ?2,
                     summary = ?3,
                     status = ?4,
-                    linked_delegation_ids_json = ?5,
-                    linked_pr_refs_json = ?6,
-                    linked_issue_refs_json = ?7,
-                    question_json = ?8,
-                    snoozed_until_ms = ?9,
-                    dismissed_at_ms = ?10,
-                    updated_at_ms = ?11
+                    origin_session_id = ?5,
+                    linked_delegation_ids_json = ?6,
+                    linked_pr_refs_json = ?7,
+                    linked_issue_refs_json = ?8,
+                    question_json = ?9,
+                    snoozed_until_ms = ?10,
+                    dismissed_at_ms = ?11,
+                    updated_at_ms = ?12
                  WHERE id = ?1",
                 params![
                     item.id.as_str(),
                     item.title,
                     item.summary,
                     enum_to_db(&item.status)?,
+                    item.origin_session_id.as_ref().map(VibexSessionId::as_str),
                     json_to_db(&item.linked_delegation_ids)?,
                     json_to_db(&item.linked_pr_refs)?,
                     json_to_db(&item.linked_issue_refs)?,
@@ -1870,6 +1872,54 @@ impl BotItemRepository {
         Ok(())
     }
 
+    /// Atomically updates an existing bot item only when its `bot_id` matches
+    /// `item.bot_id` and its current persisted `status` matches `expected_status`.
+    /// Returns `Ok(true)` if the row was updated, or `Ok(false)` if no row
+    /// matched the precondition (leaving the persisted row untouched).
+    pub fn update_if_status(
+        conn: &Connection,
+        item: &BotItem,
+        expected_status: BotItemStatus,
+    ) -> VibexResult<bool> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_items SET
+                    title = ?3,
+                    summary = ?4,
+                    status = ?5,
+                    origin_session_id = ?6,
+                    linked_delegation_ids_json = ?7,
+                    linked_pr_refs_json = ?8,
+                    linked_issue_refs_json = ?9,
+                    question_json = ?10,
+                    snoozed_until_ms = ?11,
+                    dismissed_at_ms = ?12,
+                    updated_at_ms = ?13
+                 WHERE id = ?1 AND bot_id = ?2 AND status = ?14",
+                params![
+                    item.id.as_str(),
+                    item.bot_id.as_str(),
+                    item.title,
+                    item.summary,
+                    enum_to_db(&item.status)?,
+                    item.origin_session_id.as_ref().map(VibexSessionId::as_str),
+                    json_to_db(&item.linked_delegation_ids)?,
+                    json_to_db(&item.linked_pr_refs)?,
+                    json_to_db(&item.linked_issue_refs)?,
+                    item.question.as_ref().map(json_to_db).transpose()?,
+                    item.snoozed_until_ms,
+                    item.dismissed_at_ms,
+                    item.updated_at_ms,
+                    enum_to_db(&expected_status)?,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_item_update_failed",
+                "failed to conditionally update bot item",
+            ))?;
+        Ok(updated > 0)
+    }
+
     pub fn get(conn: &Connection, item_id: &BotItemId) -> VibexResult<Option<BotItem>> {
         conn.query_row(
             "SELECT * FROM bot_items WHERE id = ?1",
@@ -1880,6 +1930,26 @@ impl BotItemRepository {
         .map_err(storage_err(
             "bot_item_get_failed",
             "failed to load bot item",
+        ))
+    }
+
+    pub fn get_by_number(
+        conn: &Connection,
+        bot_id: &BotId,
+        number: u64,
+    ) -> VibexResult<Option<BotItem>> {
+        let Ok(number_i64) = i64::try_from(number) else {
+            return Ok(None);
+        };
+        conn.query_row(
+            "SELECT * FROM bot_items WHERE bot_id = ?1 AND number = ?2",
+            params![bot_id.as_str(), number_i64],
+            map_bot_item_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_item_get_failed",
+            "failed to load bot item by number",
         ))
     }
 
@@ -1909,6 +1979,70 @@ impl BotItemRepository {
                 "bot_item_list_failed",
                 "failed to map bot item row",
             ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_by_bot_filtered(
+        conn: &Connection,
+        bot_id: &BotId,
+        status: Option<BotItemStatus>,
+        limit: usize,
+    ) -> VibexResult<Vec<BotItem>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        if let Some(status) = status {
+            let status_db = enum_to_db(&status)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT * FROM bot_items
+                     WHERE bot_id = ?1 AND status = ?2
+                     ORDER BY updated_at_ms DESC, number DESC
+                     LIMIT ?3",
+                )
+                .map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to prepare filtered item list",
+                ))?;
+            let rows = stmt
+                .query_map(
+                    params![bot_id.as_str(), status_db, limit_i64],
+                    map_bot_item_row,
+                )
+                .map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to query filtered item list",
+                ))?;
+            for row in rows {
+                out.push(row.map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to map bot item row",
+                ))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT * FROM bot_items
+                     WHERE bot_id = ?1
+                     ORDER BY updated_at_ms DESC, number DESC
+                     LIMIT ?2",
+                )
+                .map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to prepare filtered item list",
+                ))?;
+            let rows = stmt
+                .query_map(params![bot_id.as_str(), limit_i64], map_bot_item_row)
+                .map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to query filtered item list",
+                ))?;
+            for row in rows {
+                out.push(row.map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to map bot item row",
+                ))?);
+            }
         }
         Ok(out)
     }
@@ -3658,6 +3792,209 @@ mod tests {
                 .is_none(),
             "already-fired wait must not be overwritten"
         );
+    }
+
+    #[test]
+    fn bot_item_update_persists_origin_session_id() {
+        let mut conn = migrated_conn();
+        let bot = sample_bot("item-origin-bot");
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let initial_session = VibexSessionId::new();
+        let mut item = BotItemRepository::create(
+            &mut conn,
+            &bot.id,
+            "Initial item",
+            None,
+            BotItemStatus::Planned,
+            Some(initial_session.clone()),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(item.origin_session_id, Some(initial_session));
+
+        let next_session = VibexSessionId::new();
+        item.origin_session_id = Some(next_session.clone());
+        item.status = BotItemStatus::Working;
+        item.updated_at_ms += 10;
+        BotItemRepository::update(&conn, &item).unwrap();
+
+        let reloaded = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(reloaded.origin_session_id, Some(next_session));
+        assert_eq!(reloaded.status, BotItemStatus::Working);
+
+        // Clearing origin_session_id back to None also persists.
+        let mut cleared = reloaded;
+        cleared.origin_session_id = None;
+        cleared.updated_at_ms += 10;
+        BotItemRepository::update(&conn, &cleared).unwrap();
+
+        let reloaded_cleared = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(reloaded_cleared.origin_session_id, None);
+    }
+
+    #[test]
+    fn bot_item_update_if_status_enforces_atomic_cas_and_bot_ownership() {
+        let mut conn = migrated_conn();
+        let bot_a = sample_bot("cas-bot-a");
+        let bot_b = sample_bot("cas-bot-b");
+        BotRepository::insert(&conn, &bot_a).unwrap();
+        BotRepository::insert(&conn, &bot_b).unwrap();
+
+        let mut item = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "Claimable task",
+            Some("queued".to_string()),
+            BotItemStatus::Planned,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+
+        // Wrong bot_id must fail CAS without modifying the row.
+        let mut wrong_bot_item = item.clone();
+        wrong_bot_item.bot_id = bot_b.id.clone();
+        wrong_bot_item.status = BotItemStatus::Working;
+        wrong_bot_item.title = "Hijacked".to_string();
+        assert!(
+            !BotItemRepository::update_if_status(&conn, &wrong_bot_item, BotItemStatus::Planned)
+                .unwrap()
+        );
+        let unchanged = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(unchanged.status, BotItemStatus::Planned);
+        assert_eq!(unchanged.title, "Claimable task");
+
+        // Matching expected status succeeds and persists all fields including origin_session_id.
+        let worker_session = VibexSessionId::new();
+        let delegation_id = AgentDelegationId::new();
+        item.status = BotItemStatus::Working;
+        item.summary = Some("claimed by worker 1".to_string());
+        item.origin_session_id = Some(worker_session.clone());
+        item.linked_delegation_ids.push(delegation_id.clone());
+        item.updated_at_ms += 10;
+        assert!(BotItemRepository::update_if_status(&conn, &item, BotItemStatus::Planned).unwrap());
+
+        let claimed = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(claimed.status, BotItemStatus::Working);
+        assert_eq!(claimed.summary.as_deref(), Some("claimed by worker 1"));
+        assert_eq!(claimed.origin_session_id, Some(worker_session));
+        assert_eq!(claimed.linked_delegation_ids, vec![delegation_id.clone()]);
+
+        // Stale second claim expecting Planned must fail and leave the claimed row untouched.
+        let mut stale_claim = claimed.clone();
+        stale_claim.title = "Stale overwrite".to_string();
+        stale_claim.summary = Some("claimed by worker 2".to_string());
+        stale_claim.status = BotItemStatus::Waiting;
+        stale_claim.updated_at_ms += 10;
+        assert!(
+            !BotItemRepository::update_if_status(&conn, &stale_claim, BotItemStatus::Planned)
+                .unwrap()
+        );
+
+        let after_conflict = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(after_conflict.title, "Claimable task");
+        assert_eq!(
+            after_conflict.summary.as_deref(),
+            Some("claimed by worker 1")
+        );
+        assert_eq!(after_conflict.status, BotItemStatus::Working);
+        assert_eq!(after_conflict.linked_delegation_ids, vec![delegation_id]);
+    }
+
+    #[test]
+    fn bot_item_get_by_number_and_list_filtered_isolate_bots() {
+        let mut conn = migrated_conn();
+        let bot_a = sample_bot("list-bot-a");
+        let bot_b = sample_bot("list-bot-b");
+        BotRepository::insert(&conn, &bot_a).unwrap();
+        BotRepository::insert(&conn, &bot_b).unwrap();
+
+        let a1 = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "A1 planned",
+            None,
+            BotItemStatus::Planned,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let a2 = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "A2 working",
+            None,
+            BotItemStatus::Working,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let a3 = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "A3 done",
+            None,
+            BotItemStatus::Done,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let b1 = BotItemRepository::create(
+            &mut conn,
+            &bot_b.id,
+            "B1 planned",
+            None,
+            BotItemStatus::Planned,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            BotItemRepository::get_by_number(&conn, &bot_a.id, 1)
+                .unwrap()
+                .map(|i| i.id),
+            Some(a1.id.clone())
+        );
+        assert_eq!(
+            BotItemRepository::get_by_number(&conn, &bot_b.id, 1)
+                .unwrap()
+                .map(|i| i.id),
+            Some(b1.id.clone())
+        );
+        assert!(
+            BotItemRepository::get_by_number(&conn, &bot_b.id, 2)
+                .unwrap()
+                .is_none()
+        );
+
+        let a_planned = BotItemRepository::list_by_bot_filtered(
+            &conn,
+            &bot_a.id,
+            Some(BotItemStatus::Planned),
+            50,
+        )
+        .unwrap();
+        assert_eq!(a_planned.len(), 1);
+        assert_eq!(a_planned[0].id, a1.id);
+
+        let a_limited = BotItemRepository::list_by_bot_filtered(&conn, &bot_a.id, None, 2).unwrap();
+        assert_eq!(a_limited.len(), 2);
+        assert!(a_limited.iter().all(|i| i.bot_id == bot_a.id));
+        assert!(a_limited.iter().any(|i| i.id == a3.id || i.id == a2.id));
     }
 
     #[test]

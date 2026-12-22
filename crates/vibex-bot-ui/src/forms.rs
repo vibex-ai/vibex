@@ -224,6 +224,34 @@ pub(crate) fn humanize_tool_activity(
                 "已與其他協作 Bot 溝通",
             )
         }
+    } else if lower.contains("bot_item_list") {
+        if running {
+            locale.tr(
+                "Checking your work items…",
+                "正在查看工作事项列表…",
+                "正在檢視工作事項清單…",
+            )
+        } else {
+            locale.tr(
+                "Checked work items",
+                "已查看工作事项列表",
+                "已檢視工作事項清單",
+            )
+        }
+    } else if lower.contains("bot_item_get") {
+        if running {
+            locale.tr(
+                "Checking work item details…",
+                "正在查看工作事项详情…",
+                "正在檢視工作事項詳情…",
+            )
+        } else {
+            locale.tr(
+                "Checked work item details",
+                "已查看工作事项详情",
+                "已檢視工作事項詳情",
+            )
+        }
     } else if lower.contains("bot_item_upsert") {
         if running {
             locale.tr(
@@ -503,6 +531,48 @@ pub(crate) fn humanize_permission_card(
                     "{bot} wants to save a preference or note to its durable memory.",
                     "{bot} 想把刚才的约定或偏好写进长期记忆，下次继续记住。",
                     "{bot} 想把剛才的約定或偏好寫進長期記憶，下次繼續記住。",
+                    &[("bot", bot_name.to_string())],
+                )
+            } else {
+                detail_trimmed.to_string()
+            },
+            Some(title_trimmed.to_string()),
+        )
+    } else if lower.contains("bot_item_list") {
+        (
+            locale
+                .tr(
+                    "List work items?",
+                    "想查看工作事项列表",
+                    "想檢視工作事項清單",
+                )
+                .to_string(),
+            if is_generic_approval_detail {
+                locale.tr_fmt(
+                    "{bot} wants to inspect the current work items.",
+                    "{bot} 想查看当前的工作事项列表。",
+                    "{bot} 想檢視目前的工作事項清單。",
+                    &[("bot", bot_name.to_string())],
+                )
+            } else {
+                detail_trimmed.to_string()
+            },
+            Some(title_trimmed.to_string()),
+        )
+    } else if lower.contains("bot_item_get") {
+        (
+            locale
+                .tr(
+                    "Inspect a work item?",
+                    "想查看工作事项详情",
+                    "想檢視工作事項詳情",
+                )
+                .to_string(),
+            if is_generic_approval_detail {
+                locale.tr_fmt(
+                    "{bot} wants to inspect the latest details of a work item.",
+                    "{bot} 想查看一条工作事项的最新详情。",
+                    "{bot} 想檢視一條工作事項的最新詳情。",
                     &[("bot", bot_name.to_string())],
                 )
             } else {
@@ -3382,6 +3452,19 @@ mod tests {
             humanize_tool_activity("vibex_bot_routine_create", "", true, BotSpaceLocale::En)
                 .expect("routine create label");
         assert!(routine_create.contains("Scheduling a routine reminder"));
+
+        let item_list = humanize_tool_activity("vibex_bot_item_list", "", true, BotSpaceLocale::En)
+            .expect("item list label");
+        assert!(item_list.contains("Checking your work items"));
+
+        let item_get = humanize_tool_activity(
+            "Agent-delegation_vibex_bot_item_get",
+            "",
+            false,
+            BotSpaceLocale::ZhCn,
+        )
+        .expect("item get label");
+        assert!(item_get.contains("已查看工作事项详情"));
     }
 
     #[test]
@@ -3419,6 +3502,22 @@ mod tests {
             BotSpaceLocale::ZhCn,
         );
         assert!(delete_title.contains("删除"));
+
+        let (item_list_title, _, _) = humanize_permission_card(
+            "圆宝",
+            "vibex_bot_item_list",
+            "Approval required (CustomTool)",
+            BotSpaceLocale::En,
+        );
+        assert!(item_list_title.contains("List work items"));
+
+        let (item_get_title, _, _) = humanize_permission_card(
+            "圆宝",
+            "vibex_bot_item_get",
+            "Approval required (CustomTool)",
+            BotSpaceLocale::ZhCn,
+        );
+        assert!(item_get_title.contains("工作事项详情"));
     }
 
     #[test]

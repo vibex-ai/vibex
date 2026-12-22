@@ -1025,6 +1025,8 @@ pub enum VibexUseTool {
     RenderHtml,
     BotMemorySave,
     BotMemoryForget,
+    BotItemList,
+    BotItemGet,
     BotItemUpsert,
     BotCheckBack,
     BotWatchPr,
@@ -1074,7 +1076,7 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 79] = [
+    pub const ALL: [Self; 81] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1108,6 +1110,8 @@ impl VibexUseTool {
         Self::RenderHtml,
         Self::BotMemorySave,
         Self::BotMemoryForget,
+        Self::BotItemList,
+        Self::BotItemGet,
         Self::BotItemUpsert,
         Self::BotCheckBack,
         Self::BotWatchPr,
@@ -1191,6 +1195,8 @@ impl VibexUseTool {
             Self::RenderHtml => "vibex_render_html",
             Self::BotMemorySave => "vibex_bot_memory_save",
             Self::BotMemoryForget => "vibex_bot_memory_forget",
+            Self::BotItemList => "vibex_bot_item_list",
+            Self::BotItemGet => "vibex_bot_item_get",
             Self::BotItemUpsert => "vibex_bot_item_upsert",
             Self::BotCheckBack => "vibex_bot_check_back",
             Self::BotWatchPr => "vibex_bot_watch_pr",
@@ -1250,6 +1256,8 @@ impl VibexUseTool {
             self,
             Self::BotMemorySave
                 | Self::BotMemoryForget
+                | Self::BotItemList
+                | Self::BotItemGet
                 | Self::BotItemUpsert
                 | Self::BotCheckBack
                 | Self::BotWatchPr
@@ -1332,6 +1340,8 @@ impl VibexUseTool {
                 | Self::ListGroups
                 | Self::ReadApprovals
                 | Self::BotNoop
+                | Self::BotItemList
+                | Self::BotItemGet
                 | Self::BotRoutineList
                 | Self::BotTopicList
                 | Self::ForgeGetStatus
@@ -1659,9 +1669,19 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
             "Explicitly forget an outdated or incorrect line from this Bot's managed Markdown \
              memory and record an undoable audit entry."
         }
+        VibexUseTool::BotItemList => {
+            "List work items owned by this Bot, optionally filtered by status (planned, working, \
+             waiting, needs_you, done, canceled) and capped by limit."
+        }
+        VibexUseTool::BotItemGet => {
+            "Fetch the latest details of a single work item owned by this Bot by itemId or \
+             sequential item number, including status, linkedDelegationIds, linkedPrRefs, and \
+             originSessionId."
+        }
         VibexUseTool::BotItemUpsert => {
             "Create or update a human-facing Bot work item (status: planned, working, waiting, \
-             needs_you, done, canceled) linked to workers, pull requests, or blocking questions."
+             needs_you, done, canceled) linked to workers, pull requests, or blocking questions. \
+             Pass expectedStatus with itemId to perform an atomic status compare-and-swap."
         }
         VibexUseTool::BotCheckBack => {
             "Schedule a one-shot follow-up check in this conversation between 1 minute and 90 \
@@ -2412,6 +2432,33 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             },
             "required": ["query"]
         }),
+        VibexUseTool::BotItemList => json!({
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"],
+                    "description": "Optional status filter. Omit to list items across all statuses."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "Optional maximum number of items to return (default 50, max 200)."
+                }
+            }
+        }),
+        VibexUseTool::BotItemGet => json!({
+            "type": "object",
+            "properties": {
+                "itemId": string("Optional BotItemId (or '#N' / numeric string) to fetch. Provide itemId or number."),
+                "number": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional Bot-scoped sequential item number (for example 3 for #3). Provide itemId or number."
+                }
+            }
+        }),
         VibexUseTool::BotItemUpsert => json!({
             "type": "object",
             "properties": {
@@ -2421,6 +2468,11 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "status": {
                     "type": "string",
                     "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"]
+                },
+                "expectedStatus": {
+                    "type": "string",
+                    "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"],
+                    "description": "Optional optimistic-lock precondition for updating an existing item (requires itemId). Returns bot_item_conflict with the current status and linkedDelegationIds if the item's status has changed."
                 },
                 "delegationId": string("Optional AgentDelegationId to link."),
                 "prRepo": string("Optional repository identifier for a linked pull request."),
@@ -4647,6 +4699,9 @@ mod tests {
         assert!(names.contains(&"vibex_update_ui"));
         assert!(names.contains(&"vibex_render_html"));
         assert!(!names.contains(&"vibex_bot_memory_save"));
+        assert!(!names.contains(&"vibex_bot_item_list"));
+        assert!(!names.contains(&"vibex_bot_item_get"));
+        assert!(!names.contains(&"vibex_bot_item_upsert"));
         assert!(!names.contains(&"vibex_bot_routine_list"));
         assert!(!names.contains(&"vibex_bot_routine_create"));
         assert!(!names.contains(&"vibex_bot_routine_update"));
@@ -4712,6 +4767,9 @@ mod tests {
             .map(|t| t.name)
             .collect();
         assert!(bot_names.iter().any(|n| n == "vibex_bot_memory_save"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_item_list"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_item_get"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_item_upsert"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_noop"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_routine_list"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_routine_create"));
@@ -4906,6 +4964,53 @@ mod tests {
         assert_eq!(delete_schema["properties"]["taskId"]["type"], "string");
         assert_eq!(delete_schema["properties"]["targetBot"]["type"], "string");
         assert_eq!(delete_schema["required"], json!(["taskId"]));
+    }
+
+    #[test]
+    fn bot_item_tool_schemas_and_classifiers_match_contract() {
+        for tool in [
+            VibexUseTool::BotItemList,
+            VibexUseTool::BotItemGet,
+            VibexUseTool::BotItemUpsert,
+        ] {
+            assert!(tool.is_bot_only());
+            assert!(!tool.is_bot_home_only());
+        }
+        assert!(VibexUseTool::BotItemList.is_read_only());
+        assert!(VibexUseTool::BotItemGet.is_read_only());
+        assert!(!VibexUseTool::BotItemUpsert.is_read_only());
+
+        let list_schema = tool_input_schema(VibexUseTool::BotItemList);
+        assert_eq!(
+            list_schema["properties"]["status"]["enum"],
+            json!([
+                "planned",
+                "working",
+                "waiting",
+                "needs_you",
+                "done",
+                "canceled"
+            ])
+        );
+        assert_eq!(list_schema["properties"]["limit"]["type"], "integer");
+
+        let get_schema = tool_input_schema(VibexUseTool::BotItemGet);
+        assert_eq!(get_schema["properties"]["itemId"]["type"], "string");
+        assert_eq!(get_schema["properties"]["number"]["type"], "integer");
+
+        let upsert_schema = tool_input_schema(VibexUseTool::BotItemUpsert);
+        assert_eq!(
+            upsert_schema["properties"]["expectedStatus"]["enum"],
+            json!([
+                "planned",
+                "working",
+                "waiting",
+                "needs_you",
+                "done",
+                "canceled"
+            ])
+        );
+        assert_eq!(upsert_schema["required"], json!(["title", "status"]));
     }
 
     #[test]
