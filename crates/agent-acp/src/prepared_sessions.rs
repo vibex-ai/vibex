@@ -348,12 +348,18 @@ pub fn locate_native_probe_transcript(
             find_named_file_bounded(&projects_dir, &expected_name, 2)
         }
         "codex" => {
+            // Require a non-trivial session ID length and exact stem / `-<id>.jsonl`
+            // suffix match (matching Codex's `rollout-<ts>-<uuid>.jsonl` naming) so
+            // short or unrelated IDs can never match another session's transcript.
+            if trimmed.len() < 8 {
+                return None;
+            }
             let codex_home = std::env::var_os("CODEX_HOME")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir.join(".codex"));
             let sessions_dir = codex_home.join("sessions");
-            find_file_containing_bounded(&sessions_dir, trimmed, ".jsonl", 4)
+            find_codex_transcript_bounded(&sessions_dir, trimmed, 4)
         }
         _ => None,
     }
@@ -377,23 +383,24 @@ fn find_named_file_bounded(dir: &Path, expected_name: &str, max_depth: usize) ->
     None
 }
 
-fn find_file_containing_bounded(
+fn find_codex_transcript_bounded(
     dir: &Path,
-    needle: &str,
-    suffix: &str,
+    session_id: &str,
     max_depth: usize,
 ) -> Option<PathBuf> {
+    let exact_name = format!("{session_id}.jsonl");
+    let suffixed_name = format!("-{session_id}.jsonl");
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
         if entry.file_type().is_ok_and(|ft| ft.is_file()) {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.ends_with(suffix) && name.contains(needle) {
+            if name == exact_name || name.ends_with(&suffixed_name) {
                 return Some(path);
             }
         } else if max_depth > 0
             && entry.file_type().is_ok_and(|ft| ft.is_dir())
-            && let Some(found) = find_file_containing_bounded(&path, needle, suffix, max_depth - 1)
+            && let Some(found) = find_codex_transcript_bounded(&path, session_id, max_depth - 1)
         {
             return Some(found);
         }
@@ -514,5 +521,80 @@ mod tests {
             transcript.exists(),
             "unregister must preserve the claimed session transcript on disk"
         );
+    }
+
+    #[test]
+    fn cleanup_unregistered_transcript_deletes_safe_files_and_guards_codex_and_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = PreparedSessionLedger::new(dir.path().join("prepared-sessions.json"));
+        let fake_home = dir.path().join("home");
+
+        // 1. Unregistered Claude transcript is removed cleanly.
+        let claude_transcript = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-proj")
+            .join("unreg-claude-1234.jsonl");
+        fs::create_dir_all(claude_transcript.parent().unwrap()).expect("mkdir");
+        fs::write(&claude_transcript, "{\"type\":\"system\"}\n").expect("write");
+        assert!(ledger.cleanup_unregistered_transcript(
+            "claude",
+            "unreg-claude-1234",
+            Some(&fake_home)
+        ));
+        assert!(!claude_transcript.exists());
+
+        // 2. Also removes matching ledger entry when present.
+        let claude_registered = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-proj")
+            .join("reg-claude-5678.jsonl");
+        fs::write(&claude_registered, "{}\n").expect("write");
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "reg-claude-5678".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 1_000,
+        });
+        assert!(ledger.cleanup_unregistered_transcript(
+            "claude",
+            "reg-claude-5678",
+            Some(&fake_home)
+        ));
+        assert!(!claude_registered.exists());
+        assert!(ledger.entries().is_empty());
+
+        // 3. Codex matching requires `-<id>.jsonl` suffix / non-trivial length (not arbitrary substring).
+        let codex_dir = fake_home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12");
+        fs::create_dir_all(&codex_dir).expect("mkdir codex");
+        let codex_target = codex_dir.join("rollout-2026-12-22-019b1234-5678-7000.jsonl");
+        let codex_other = codex_dir.join("rollout-2026-12-22-019b1234-5678-7000-extra.jsonl");
+        fs::write(&codex_target, "{}\n").expect("write target");
+        fs::write(&codex_other, "{}\n").expect("write other");
+
+        assert!(
+            !ledger.cleanup_unregistered_transcript("codex", "2026", Some(&fake_home)),
+            "short IDs must never match Codex transcripts"
+        );
+        assert!(codex_target.exists() && codex_other.exists());
+
+        assert!(ledger.cleanup_unregistered_transcript(
+            "codex",
+            "019b1234-5678-7000",
+            Some(&fake_home)
+        ));
+        assert!(!codex_target.exists());
+        assert!(
+            codex_other.exists(),
+            "suffix match must not delete unrelated Codex transcript with extra suffix"
+        );
+
+        // 4. Path traversal IDs are refused.
+        assert!(!ledger.cleanup_unregistered_transcript("claude", "../escape", Some(&fake_home)));
     }
 }

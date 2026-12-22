@@ -1093,7 +1093,8 @@ impl RuntimeSwitchCoordinator {
             }
             if matches!(
                 current.status,
-                RuntimeSwitchStatus::WaitingForIdle
+                RuntimeSwitchStatus::Reserved
+                    | RuntimeSwitchStatus::WaitingForIdle
                     | RuntimeSwitchStatus::Preparing
                     | RuntimeSwitchStatus::Prepared
                     | RuntimeSwitchStatus::Committing

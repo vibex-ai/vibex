@@ -2280,6 +2280,8 @@ struct BotService {
     standby_pool: Mutex<HashMap<BotId, StandbySlotEntry>>,
     standby_gate: tokio::sync::Mutex<()>,
     standby_pressure_override: Mutex<Option<vibex_agent_acp::memory_pressure::MemoryPressureLevel>>,
+    #[cfg(test)]
+    standby_home_dir_override: Mutex<Option<PathBuf>>,
     standby_started_at_ms: i64,
     standby_shutting_down: std::sync::atomic::AtomicBool,
     forge: Mutex<Option<crate::ForgeHandle>>,
@@ -2436,6 +2438,8 @@ impl BotService {
             standby_pool: Mutex::new(HashMap::new()),
             standby_gate: tokio::sync::Mutex::new(()),
             standby_pressure_override: Mutex::new(None),
+            #[cfg(test)]
+            standby_home_dir_override: Mutex::new(None),
             standby_started_at_ms: unix_timestamp_ms(),
             standby_shutting_down: std::sync::atomic::AtomicBool::new(false),
             forge: Mutex::new(None),
@@ -4110,13 +4114,47 @@ impl BotService {
         sha256_hex(&bytes)
     }
 
+    fn standby_home_dir(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(override_dir) = self
+            .standby_home_dir_override
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            return Some(override_dir);
+        }
+        vibex_agent_acp::prepared_sessions::user_home_dir()
+    }
+
+    #[cfg(test)]
+    fn set_standby_home_dir_override(&self, dir: Option<PathBuf>) {
+        if let Ok(mut guard) = self.standby_home_dir_override.lock() {
+            *guard = dir;
+        }
+    }
+
     fn lookup_session_native_id(&self, session_id: &VibexSessionId) -> Option<String> {
         let conn = self.open().ok()?;
-        let state = vibex_db::AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)
-            .ok()??;
-        let binding_id = state.current_binding_id?;
-        let binding = vibex_db::RuntimeBindingRepository::get(&conn, &binding_id).ok()??;
-        binding.native_session_id.filter(|id| !id.trim().is_empty())
+        if let Some(state) =
+            vibex_db::AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)
+                .ok()
+                .flatten()
+            && let Some(binding_id) = state.current_binding_id
+            && let Some(binding) = vibex_db::RuntimeBindingRepository::get(&conn, &binding_id)
+                .ok()
+                .flatten()
+            && let Some(native_id) = binding.native_session_id.filter(|id| !id.trim().is_empty())
+        {
+            return Some(native_id);
+        }
+        // Fallback: check bindings attached to this session (e.g. a `Preparing`
+        // binding whose native session was just created before `commit_prepared`).
+        vibex_db::RuntimeBindingRepository::list_by_session(&conn, session_id)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find_map(|binding| binding.native_session_id.filter(|id| !id.trim().is_empty()))
     }
 
     fn is_session_still_standby_in_db(&self, session_id: &VibexSessionId) -> bool {
@@ -4197,13 +4235,20 @@ impl BotService {
                 if now >= deadline {
                     return;
                 }
-                let wait = (deadline - now).min(Duration::from_millis(250));
-                match tokio::time::timeout(wait, runtime_events.recv()).await {
-                    Ok(Ok(ev)) if ev.session_id == session_id => continue,
-                    Ok(Ok(_)) => continue,
-                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                    Ok(Err(broadcast::error::RecvError::Closed)) => return,
-                    Err(_) => continue,
+                let poll_deadline = (now + Duration::from_millis(250)).min(deadline);
+                loop {
+                    let remaining =
+                        poll_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, runtime_events.recv()).await {
+                        Ok(Ok(ev)) if ev.session_id == session_id => break,
+                        Ok(Ok(_)) => continue,
+                        Ok(Err(broadcast::error::RecvError::Lagged(_))) => break,
+                        Ok(Err(broadcast::error::RecvError::Closed)) => return,
+                        Err(_) => break,
+                    }
                 }
             }
         });
@@ -4227,30 +4272,30 @@ impl BotService {
 
     fn finish_and_cleanup_standby_prepared_ledger(
         &self,
-        session_id: &VibexSessionId,
         agent_id: Option<&str>,
         recorded_native_id: Option<&str>,
+        live_native_id: Option<&str>,
     ) {
         let ledger = self.prepared_session_ledger();
-        let home_dir = vibex_agent_acp::prepared_sessions::user_home_dir();
-        if let Some(native_id) = recorded_native_id {
-            let deleted = ledger.finish_and_cleanup(native_id, home_dir.as_deref());
-            if !deleted && let Some(agent) = agent_id {
+        let home_dir = self.standby_home_dir();
+        let cleanup_one = |native_id: &str| {
+            if let Some(agent) = agent_id {
+                // Single pass: removes any matching ledger entry if present and
+                // deletes the transcript file (covering both registered and
+                // unregistered empty standbys without a redundant second scan).
                 let _ =
                     ledger.cleanup_unregistered_transcript(agent, native_id, home_dir.as_deref());
+            } else {
+                let _ = ledger.finish_and_cleanup(native_id, home_dir.as_deref());
             }
+        };
+        if let Some(native_id) = recorded_native_id {
+            cleanup_one(native_id);
         }
-        if let Some(live_native_id) = self.lookup_session_native_id(session_id)
-            && Some(live_native_id.as_str()) != recorded_native_id
+        if let Some(native_id) = live_native_id
+            && Some(native_id) != recorded_native_id
         {
-            let deleted = ledger.finish_and_cleanup(&live_native_id, home_dir.as_deref());
-            if !deleted && let Some(agent) = agent_id {
-                let _ = ledger.cleanup_unregistered_transcript(
-                    agent,
-                    &live_native_id,
-                    home_dir.as_deref(),
-                );
-            }
+            cleanup_one(native_id);
         }
     }
 
@@ -4345,35 +4390,53 @@ impl BotService {
         {
             fallback_agent_id = Some(removed.agent_id);
         }
-        let (live_native_id, session_agent_id) = {
+        let (live_native_id, session_agent_id, removed_standby_link, still_claimed_visible) = {
+            let Ok(conn) = self.open() else {
+                // Fail closed on transient SQLite error: never delete a session
+                // or native transcript without confirming it was not claimed.
+                tracing::warn!(
+                    target: "vibex_bot",
+                    bot_id = %bot_id.as_str(),
+                    session_id = %session_id.as_str(),
+                    "skipping standby disposal because database could not be opened"
+                );
+                return;
+            };
             let native_id = self.lookup_session_native_id(session_id);
             let agent = fallback_agent_id.or_else(|| {
-                self.open()
+                SessionRepository::get(&conn, session_id)
                     .ok()
-                    .and_then(|conn| SessionRepository::get(&conn, session_id).ok().flatten())
+                    .flatten()
                     .map(|s| s.agent_id.as_str().to_string())
             });
-            (native_id, agent)
+            let Ok(removed) = BotSessionRepository::delete_standby_link(&conn, bot_id, session_id)
+            else {
+                tracing::warn!(
+                    target: "vibex_bot",
+                    bot_id = %bot_id.as_str(),
+                    session_id = %session_id.as_str(),
+                    "skipping standby disposal because standby link check failed"
+                );
+                return;
+            };
+            let claimed_visible = if removed {
+                false
+            } else {
+                let Ok(existing_link) = BotSessionRepository::get_by_session(&conn, session_id)
+                else {
+                    tracing::warn!(
+                        target: "vibex_bot",
+                        bot_id = %bot_id.as_str(),
+                        session_id = %session_id.as_str(),
+                        "skipping standby disposal because session link lookup failed"
+                    );
+                    return;
+                };
+                existing_link.is_some_and(|link| link.kind != BotSessionKind::StandbyTopic)
+            };
+            (native_id, agent, removed, claimed_visible)
         };
-        let removed_standby_link = self
-            .open()
-            .ok()
-            .and_then(|conn| {
-                BotSessionRepository::delete_standby_link(&conn, bot_id, session_id).ok()
-            })
-            .unwrap_or(false);
-        // Only terminate the underlying session if it was still a standby row
-        // (or no longer linked in bot_sessions). If another caller already
-        // promoted it to `home`, we must NOT kill the promoted user topic —
-        // and we must unregister any prepared-session ledger entry so its
-        // native transcript is preserved.
-        let still_claimed_visible = !removed_standby_link
-            && self
-                .open()
-                .ok()
-                .and_then(|conn| BotSessionRepository::get_by_session(&conn, session_id).ok())
-                .flatten()
-                .is_some_and(|link| link.kind != BotSessionKind::StandbyTopic);
+        let _ = removed_standby_link;
         if still_claimed_visible {
             self.unregister_standby_prepared_ledger(
                 session_id,
@@ -4391,11 +4454,10 @@ impl BotService {
         // landed just before cancellation finished.
         let final_native_id = self.lookup_session_native_id(session_id).or(live_native_id);
         let _ = self.manager.delete_session_silent(session_id).await;
-        let effective_native = recorded_native_id.or(final_native_id.as_deref());
         self.finish_and_cleanup_standby_prepared_ledger(
-            session_id,
             session_agent_id.as_deref(),
-            effective_native,
+            recorded_native_id,
+            final_native_id.as_deref(),
         );
     }
 
@@ -4589,6 +4651,15 @@ impl BotService {
         {
             Ok(session) => session,
             Err(err) => {
+                // `create_owned_session_with_id_unlocked_title` inserts the
+                // `agent_sessions` row before deferred initialization; clean it
+                // up so failed pre-warms never leak orphaned Error rows into
+                // session listings or catalog counts.
+                let _ = self
+                    .runtime_selection
+                    .cancel_non_terminal_switches_for_session(&session_id)
+                    .await;
+                let _ = self.manager.delete_session_silent(&session_id).await;
                 tracing::debug!(
                     target: "vibex_bot",
                     bot_id = %bot.id.as_str(),
@@ -4598,6 +4669,18 @@ impl BotService {
                 return Ok(false);
             }
         };
+
+        if self
+            .standby_shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _ = self
+                .runtime_selection
+                .cancel_non_terminal_switches_for_session(&session.id)
+                .await;
+            let _ = self.manager.delete_session_silent(&session.id).await;
+            return Ok(false);
+        }
 
         let link = BotSessionLink {
             bot_id: bot.id.clone(),
@@ -19340,6 +19423,12 @@ mod tests {
                 selection: &SessionRuntimeSelection,
                 preferred_adapter_id: Option<&AcpAdapterId>,
             ) -> VibexResult<ResolvedRuntimeSelection> {
+                if selection.model_id() == Some("__test_fail_resolve__") {
+                    return Err(VibexError::validation(
+                        "test_resolve_failed",
+                        "simulated deferred runtime initialization failure",
+                    ));
+                }
                 Ok(ResolvedRuntimeSelection {
                     adapter_id: preferred_adapter_id
                         .cloned()
@@ -25083,10 +25172,14 @@ mod tests {
         .await
         .expect("single prepare_standby_topic should auto-register native_session_id in ledger");
 
+        // Redirect transcript home directory into the isolated test tempdir
+        // so unit tests never touch or pollute the real host `$HOME`.
+        bots.service
+            .set_standby_home_dir_override(Some(_home.path().to_path_buf()));
+
         // Simulate a native transcript file on disk inside a known native agent state dir.
-        let home_dir = vibex_agent_acp::prepared_sessions::user_home_dir()
-            .expect("test environment has HOME/USERPROFILE");
-        let fake_transcript = home_dir
+        let fake_transcript = _home
+            .path()
             .join(".claude")
             .join("projects")
             .join("-vibex-standby-unit-test")
@@ -25113,8 +25206,42 @@ mod tests {
             "evicted standby topic must be removed from PreparedSessionLedger"
         );
 
-        // Graceful shutdown must clean up bot_b's remaining standby and block new pre-warms.
+        // Also exercise the unregistered transcript fallback path directly:
+        // remove bot_b's entry from the ledger while leaving its transcript on
+        // disk, then verify shutdown still deletes the empty native transcript.
+        let standby_b = {
+            let conn = bots.service.open().expect("open db");
+            BotSessionRepository::list_standby_for_bot(&conn, &bot_b.id).unwrap()[0]
+                .session_id
+                .clone()
+        };
+        let native_b = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(nid) = bots.service.lookup_session_native_id(&standby_b) {
+                    break nid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("standby_b should materialize native_session_id");
+        let _ = bots.service.prepared_session_ledger().unregister(&native_b);
+        let unregistered_transcript = _home
+            .path()
+            .join(".claude")
+            .join("projects")
+            .join("-vibex-standby-unit-test")
+            .join(format!("{native_b}.jsonl"));
+        std::fs::write(&unregistered_transcript, "{\"type\":\"system\"}\n")
+            .expect("write unregistered transcript");
+
+        // Graceful shutdown must clean up bot_b's remaining standby (including
+        // its unregistered transcript) and block new pre-warms.
         bots.shutdown().await;
+        assert!(
+            !unregistered_transcript.exists(),
+            "unregistered standby transcript fallback must delete the empty transcript"
+        );
         {
             let conn = bots.service.open().expect("open db");
             assert!(
@@ -25130,6 +25257,60 @@ mod tests {
                 .await
                 .expect("post-shutdown prepare"),
             "prepare_standby_topic must be a no-op after shutdown"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_standby_prewarm_cleans_up_orphaned_session_row() {
+        let MockDeliveryBotFixture {
+            _home, bots, bot, ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let mut broken_runtime = bot.default_runtime.clone().expect("default runtime");
+        broken_runtime.model = vibex_core::RuntimeModelSelection::Explicit {
+            model_id: "__test_fail_resolve__".to_string(),
+        };
+        bots.update_bot(UpdateBotRequest {
+            bot_id: bot.id.clone(),
+            name: None,
+            description: None,
+            avatar: None,
+            reply_style: None,
+            soul: None,
+            default_runtime: Some(broken_runtime),
+            autonomy_preset: None,
+            execution_policy: None,
+            allowed_project_ids: None,
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: None,
+        })
+        .expect("configure failing default runtime");
+
+        let sessions_before = {
+            let conn = bots.service.open().expect("open db");
+            SessionRepository::list(&conn, true).unwrap().len()
+        };
+
+        assert!(
+            !bots
+                .prepare_standby_topic(&bot.id)
+                .await
+                .expect("failed prewarm returns Ok(false)"),
+            "failed deferred init should skip standby creation cleanly"
+        );
+
+        let conn = bots.service.open().expect("open db");
+        let sessions_after = SessionRepository::list(&conn, true).unwrap();
+        assert_eq!(
+            sessions_after.len(),
+            sessions_before,
+            "failed standby pre-warm must not leave orphaned Error rows in agent_sessions"
+        );
+        assert!(
+            BotSessionRepository::list_all_standby(&conn)
+                .unwrap()
+                .is_empty()
         );
     }
 
