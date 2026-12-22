@@ -27,7 +27,7 @@ use vibex_realtime::{
     LiveToolResult, LocalVadConfig, RealtimeError, RealtimeResult, pcm16_rms, transcribe_utterance,
     validate_loopback_base_url,
 };
-use vibex_speech::{SpeechService, SpeechTranscriptionSource};
+use vibex_speech::{SpeechEvent, SpeechService, SpeechTranscriptionSource, find_speech_model};
 
 use crate::BotHandle;
 
@@ -77,6 +77,7 @@ pub(crate) struct BotAgentLiveBackend {
     event_tx: Option<mpsc::Sender<LiveCortexEvent>>,
     state: Arc<Mutex<BotAgentLiveState>>,
     in_flight_turn: Option<JoinHandle<()>>,
+    download_watcher_task: Option<JoinHandle<()>>,
 }
 
 impl BotAgentLiveBackend {
@@ -105,6 +106,7 @@ impl BotAgentLiveBackend {
             event_tx: None,
             state: Arc::new(Mutex::new(BotAgentLiveState::default())),
             in_flight_turn: None,
+            download_watcher_task: None,
         })
     }
 
@@ -146,6 +148,18 @@ impl BotAgentLiveBackend {
 
     fn spawn_stt_then_agent(&mut self, utterance_pcm: Vec<i16>) -> RealtimeResult<()> {
         if matches!(self.stt, BotAgentSttMode::Off) {
+            return Ok(());
+        }
+        // While the built-in offline speech model is still downloading in the
+        // background, skip transcribing silently (the session already surfaced
+        // a background-download notice on startup) instead of emitting repeated
+        // errors on every spoken syllable. Once installation completes, the
+        // very next utterance automatically transcribes without restarting.
+        if let BotAgentSttMode::Builtin {
+            speech, model_id, ..
+        } = &self.stt
+            && !speech.is_builtin_model_ready(model_id)
+        {
             return Ok(());
         }
         let Some(event_tx) = self.event_tx.clone() else {
@@ -226,6 +240,9 @@ impl BotAgentLiveBackend {
 impl Drop for BotAgentLiveBackend {
     fn drop(&mut self) {
         self.cancel_in_flight();
+        if let Some(watcher) = self.download_watcher_task.take() {
+            watcher.abort();
+        }
         if let Ok(mut st) = self.state.try_lock() {
             let sid = st.session_id.take();
             let paths = std::mem::take(&mut st.temp_frame_paths);
@@ -281,7 +298,99 @@ impl LiveCortexBackend for BotAgentLiveBackend {
         let system_prompt = build_agent_live_prompt(&init.instructions, &tool_names);
 
         let (tx, rx) = mpsc::channel(256);
-        self.event_tx = Some(tx);
+        self.event_tx = Some(tx.clone());
+
+        if let Some(prev) = self.download_watcher_task.take() {
+            prev.abort();
+        }
+        if let BotAgentSttMode::Builtin {
+            speech, model_id, ..
+        } = &self.stt
+            && !speech.is_builtin_model_ready(model_id)
+        {
+            let speech_dl = Arc::clone(speech);
+            let mid = model_id.clone();
+            let model_name = find_speech_model(&mid)
+                .map(|m| m.name)
+                .unwrap_or_else(|| mid.clone());
+            let _ = speech_dl.start_model_download(mid.clone()).await;
+            let _ = tx
+                .send(LiveCortexEvent::Error {
+                    code: "stt_downloading".to_string(),
+                    message: format!(
+                        "正在后台下载离线语音识别模型（{model_name}），下载安装完成后即可直接语音对话；下载期间可先通过文字输入协同。"
+                    ),
+                    fatal: false,
+                })
+                .await;
+
+            let mut sub = speech_dl.subscribe_events();
+            let tx_watch = tx;
+            self.download_watcher_task = Some(tokio::spawn(async move {
+                loop {
+                    match sub.recv().await {
+                        Ok(SpeechEvent::StatusChanged(snap)) => {
+                            let installed = snap.runtime_installed
+                                && snap.models.iter().any(|m| m.entry.id == mid && m.installed);
+                            if installed && snap.download.is_none() {
+                                speech_dl
+                                    .prepare_model_if_installed(
+                                        &mid,
+                                        SpeechAcceleration::Auto,
+                                        SpeechService::default_idle_unload_secs(),
+                                    )
+                                    .await;
+                                let _ = tx_watch
+                                    .send(LiveCortexEvent::Error {
+                                        code: "stt_ready".to_string(),
+                                        message: format!(
+                                            "语音识别模型（{model_name}）下载安装完成，现在可以直接说话进行实时协同对话。"
+                                        ),
+                                        fatal: false,
+                                    })
+                                    .await;
+                                break;
+                            }
+                            if snap.download.is_none()
+                                && let Some(err) = snap.last_error
+                            {
+                                let _ = tx_watch
+                                    .send(LiveCortexEvent::Error {
+                                        code: "stt_download_failed".to_string(),
+                                        message: format!("离线语音模型下载失败：{err}"),
+                                        fatal: false,
+                                    })
+                                    .await;
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if speech_dl.is_builtin_model_ready(&mid) {
+                                speech_dl
+                                    .prepare_model_if_installed(
+                                        &mid,
+                                        SpeechAcceleration::Auto,
+                                        SpeechService::default_idle_unload_secs(),
+                                    )
+                                    .await;
+                                let _ = tx_watch
+                                    .send(LiveCortexEvent::Error {
+                                        code: "stt_ready".to_string(),
+                                        message: format!(
+                                            "语音识别模型（{model_name}）下载安装完成，现在可以直接说话进行实时协同对话。"
+                                        ),
+                                        fatal: false,
+                                    })
+                                    .await;
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
+        }
 
         let mut st = self.state.lock().await;
         st.session_id = Some(ephemeral.id);

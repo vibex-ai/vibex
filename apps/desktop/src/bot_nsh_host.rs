@@ -5834,6 +5834,26 @@ impl VibexWorkbench {
             .bot_live_config_for(&bot.id, bot.autonomy_preset);
         let idle_timeout_secs = saved_cfg.clamped_idle_timeout_secs();
         let pointer_copilot_enabled = saved_cfg.pointer_copilot_enabled;
+
+        // Auto-enable built-in offline STT (SenseVoice Small) and start the
+        // background download when Live Co-Pilot will rely on global STT and
+        // no STT engine/model is ready yet.
+        let uses_global_stt = match &saved_cfg.backend {
+            None | Some(vibex_core::BotLiveBackendSelection::BotDefault { .. }) => {
+                std::env::var("VIBEX_BOT_LIVE_REALTIME_URL")
+                    .ok()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+            }
+            Some(vibex_core::BotLiveBackendSelection::Composed { stt, .. }) => {
+                matches!(stt, vibex_core::BotLiveSttConfig::Off)
+            }
+            Some(vibex_core::BotLiveBackendSelection::NativeRealtime { .. }) => false,
+        };
+        if uses_global_stt {
+            self.ensure_speech_ready_for_bot_live(cx);
+        }
+
         let global_stt = self.ui_state.speech.to_bot_live_stt_config();
         let backend_selection = match saved_cfg.backend {
             None | Some(vibex_core::BotLiveBackendSelection::BotDefault { .. }) => {

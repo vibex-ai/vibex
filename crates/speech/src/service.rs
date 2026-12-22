@@ -229,6 +229,21 @@ impl SpeechService {
         self.events.subscribe()
     }
 
+    /// Returns `true` when both the `transcribe.cpp` native runtime and the
+    /// requested curated built-in GGUF model are installed and verified on disk.
+    pub fn is_builtin_model_ready(&self, model_id: &str) -> bool {
+        if self.store.resolve_installed_runtime().is_none() {
+            return false;
+        }
+        let Some(entry) = find_speech_model(model_id) else {
+            return false;
+        };
+        matches!(
+            self.store.model_state(&entry),
+            ModelInstallState::Installed { .. }
+        )
+    }
+
     /// Computes a fresh authoritative status snapshot of models, runtime, worker,
     /// microphone availability, and dictation state.
     pub async fn status_snapshot(&self) -> SpeechStatusSnapshot {
