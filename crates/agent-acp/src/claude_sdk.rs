@@ -10,7 +10,7 @@
 //! needs decodes to `None` and is ignored, so an older or newer SDK that
 //! reshapes a message degrades to the behaviour Vibex had without the stream.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -40,6 +40,9 @@ pub(crate) enum ClaudeSdkSystemMessage {
     TaskUpdated {
         task_id: String,
         status: Option<String>,
+        /// The patch moved the task to (`true`) or from (`false`) the
+        /// background; `None` when it did not say.
+        backgrounded: Option<bool>,
     },
     TaskNotification {
         task_id: String,
@@ -134,10 +137,16 @@ pub(crate) fn decode_sdk_system_message(message: &Value) -> Option<ClaudeSdkSyst
         "api_retry" => Some(ClaudeSdkSystemMessage::ApiRetry(decode_api_retry(message))),
         "task_started" => task_report(message).map(ClaudeSdkSystemMessage::TaskStarted),
         "task_progress" => task_report(message).map(ClaudeSdkSystemMessage::TaskProgress),
-        "task_updated" => Some(ClaudeSdkSystemMessage::TaskUpdated {
-            task_id: text(message, "task_id")?,
-            status: message.get("patch").and_then(|patch| text(patch, "status")),
-        }),
+        "task_updated" => {
+            let patch = message.get("patch");
+            Some(ClaudeSdkSystemMessage::TaskUpdated {
+                task_id: text(message, "task_id")?,
+                status: patch.and_then(|patch| text(patch, "status")),
+                backgrounded: patch
+                    .and_then(|patch| patch.get("is_backgrounded"))
+                    .and_then(Value::as_bool),
+            })
+        }
         "task_notification" => Some(ClaudeSdkSystemMessage::TaskNotification {
             task_id: text(message, "task_id")?,
             status: text(message, "status"),
@@ -252,9 +261,15 @@ struct HeldWork {
 /// Fed by the SDK task lifecycle (`task_*`, `background_tasks_changed`) and by
 /// `ScheduleWakeup` calls. Every entry carries a deadline, so the hold is
 /// bounded even when the message that would end it never arrives.
+///
+/// A task Claude Code runs in the foreground (`is_backgrounded: false`, such
+/// as a subagent the turn waits on) is the turn's own work, not background
+/// work: it is remembered so its later progress does not hold the process,
+/// and is held only once an update moves it to the background.
 #[derive(Debug, Default)]
 pub(crate) struct ClaudeBackgroundWorkHolds {
     work: BTreeMap<String, HeldWork>,
+    foreground: BTreeSet<String>,
 }
 
 impl ClaudeBackgroundWorkHolds {
@@ -266,22 +281,47 @@ impl ClaudeBackgroundWorkHolds {
                 if task.ambient {
                     return false;
                 }
-                self.hold_task(&task.task_id, now)
+                match task.backgrounded {
+                    Some(false) => self.move_to_foreground(&task.task_id),
+                    Some(true) => self.move_to_background(&task.task_id, now),
+                    // Progress rarely restates where the task runs, so a task
+                    // known to be in the foreground stays there.
+                    None if self.foreground.contains(&task.task_id) => false,
+                    None => self.hold_task(&task.task_id, now),
+                }
             }
-            ClaudeSdkSystemMessage::TaskUpdated { task_id, status } => match status.as_deref() {
-                Some(status) if task_status_is_terminal(status) => self.release(task_id),
-                Some(status) if task_status_is_active(status) => self.hold_task(task_id, now),
-                // No status, or one this build does not know: renew a task
-                // already held, never start holding a new one.
-                _ => self.renew(task_id, now),
-            },
-            ClaudeSdkSystemMessage::TaskNotification { task_id, .. } => self.release(task_id),
+            ClaudeSdkSystemMessage::TaskUpdated {
+                task_id,
+                status,
+                backgrounded,
+            } => {
+                let status = status.as_deref();
+                if status.is_some_and(task_status_is_terminal) {
+                    self.foreground.remove(task_id);
+                    return self.release(task_id);
+                }
+                match backgrounded {
+                    Some(false) => self.move_to_foreground(task_id),
+                    Some(true) => self.move_to_background(task_id, now),
+                    None if self.foreground.contains(task_id) => false,
+                    None if status.is_some_and(task_status_is_active) => {
+                        self.hold_task(task_id, now)
+                    }
+                    // No status, or one this build does not know: renew a
+                    // task already held, never start holding a new one.
+                    None => self.renew(task_id, now),
+                }
+            }
+            ClaudeSdkSystemMessage::TaskNotification { task_id, .. } => {
+                self.foreground.remove(task_id);
+                self.release(task_id)
+            }
             ClaudeSdkSystemMessage::BackgroundTasksChanged(tasks) => {
                 // A level signal: the list replaces every task held before.
                 let before = self.work.len();
                 self.work.retain(|_, held| !held.task);
                 for task in tasks.iter().filter(|task| !task.ambient) {
-                    self.hold_task(&task.task_id, now);
+                    self.move_to_background(&task.task_id, now);
                 }
                 before != self.work.len() || !tasks.is_empty()
             }
@@ -317,6 +357,24 @@ impl ClaudeBackgroundWorkHolds {
 
     pub fn clear(&mut self) {
         self.work.clear();
+        self.foreground.clear();
+    }
+
+    /// The task runs in the foreground: it no longer holds the process.
+    fn move_to_foreground(&mut self, task_id: &str) -> bool {
+        if !self.foreground.contains(task_id)
+            && self.foreground.len() >= CLAUDE_BACKGROUND_WORK_LIMIT
+        {
+            self.foreground.pop_first();
+        }
+        self.foreground.insert(task_id.to_string());
+        self.release(task_id)
+    }
+
+    /// The task runs in the background: it holds the process.
+    fn move_to_background(&mut self, task_id: &str, now: Instant) -> bool {
+        self.foreground.remove(task_id);
+        self.hold_task(task_id, now)
     }
 
     fn hold_task(&mut self, task_id: &str, now: Instant) -> bool {
@@ -512,6 +570,63 @@ mod tests {
         let mut holds = ClaudeBackgroundWorkHolds::default();
         holds.apply(&update("something_new"), now);
         assert!(!holds.holds(now), "an unknown status starts no hold");
+    }
+
+    #[test]
+    fn a_foreground_task_is_held_only_once_it_moves_to_the_background() {
+        let now = Instant::now();
+        let mut holds = ClaudeBackgroundWorkHolds::default();
+        holds.apply(
+            &decode(json!({
+                "type": "system", "subtype": "task_started", "task_id": "a1",
+                "description": "review", "task_type": "local_agent", "is_backgrounded": false
+            })),
+            now,
+        );
+        holds.apply(
+            &decode(json!({
+                "type": "system", "subtype": "task_progress", "task_id": "a1",
+                "description": "review", "last_tool_name": "Read"
+            })),
+            now,
+        );
+        holds.apply(
+            &decode(json!({
+                "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "patch": { "status": "running" }
+            })),
+            now,
+        );
+        assert!(!holds.holds(now), "foreground work is the turn's own");
+        assert_eq!(holds.task_count(now), 0);
+
+        let ClaudeSdkSystemMessage::TaskUpdated { backgrounded, .. } = decode(json!({
+            "type": "system", "subtype": "task_updated", "task_id": "a1",
+            "patch": { "is_backgrounded": true }
+        })) else {
+            panic!("a task update");
+        };
+        assert_eq!(backgrounded, Some(true));
+        holds.apply(
+            &decode(json!({
+                "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "patch": { "is_backgrounded": true }
+            })),
+            now,
+        );
+        assert_eq!(holds.task_count(now), 1, "backgrounded mid-run, it holds");
+
+        holds.apply(
+            &decode(json!({
+                "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "patch": { "is_backgrounded": false }
+            })),
+            now,
+        );
+        assert!(
+            !holds.holds(now),
+            "brought back to the foreground, it releases"
+        );
     }
 
     #[test]

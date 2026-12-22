@@ -5202,9 +5202,13 @@ impl AcpSessionAttachment {
         }
     }
 
+    /// Forgets the background work this attachment holds the process for:
+    /// backgrounded commands and the work Claude Code reported over its SDK
+    /// stream. Work that is still running announces itself again.
     fn clear_background_commands(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.background_commands.clear();
+            state.claude_sdk_holds.clear();
         }
     }
 
@@ -13719,6 +13723,7 @@ impl ActiveWorkGate for AcpRuntimeSwitchBridge {
                     state.active_turn = None;
                     state.tool_calls.clear();
                     state.background_commands.clear();
+                    state.claude_sdk_holds.clear();
                     agent_turn
                 } else {
                     None
@@ -28024,7 +28029,10 @@ fn prefer_all_model_usage(
     if !covers(main_loop.input_tokens, all_models.input_tokens)
         || !covers(main_loop.output_tokens, all_models.output_tokens)
         || !covers(main_loop.cached_read_tokens, all_models.cached_read_tokens)
-        || !covers(main_loop.cached_write_tokens, all_models.cached_write_tokens)
+        || !covers(
+            main_loop.cached_write_tokens,
+            all_models.cached_write_tokens,
+        )
     {
         return;
     }
@@ -29577,6 +29585,37 @@ mod tests {
             payload.has_background_command_hold(),
             "the scheduled wakeup still holds"
         );
+
+        // A foreground subagent is the turn's own work: it neither holds the
+        // process nor counts as background work, even while it reports
+        // progress.
+        let background_count = || {
+            payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap()
+                .active_background_work_count
+        };
+        assert_eq!(background_count(), 0);
+        sdk(json!({
+            "type": "system", "subtype": "task_started", "task_id": "agent-1",
+            "description": "review the diff", "task_type": "local_agent",
+            "is_backgrounded": false
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "task_progress", "task_id": "agent-1",
+            "description": "review the diff", "last_tool_name": "Read"
+        }));
+        assert_eq!(background_count(), 0);
+        sdk(json!({
+            "type": "system", "subtype": "task_updated", "task_id": "agent-1",
+            "patch": { "is_backgrounded": true }
+        }));
+        assert_eq!(background_count(), 1, "moved to the background, it counts");
+
+        // Stopping the turn releases every hold the SDK stream set.
+        client.interrupt(&binding).await.unwrap();
+        assert!(!payload.has_background_command_hold());
+        assert_eq!(background_count(), 0);
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
@@ -32029,7 +32068,9 @@ mod tests {
             },
         );
         assert_eq!(kept.total_tokens, Some(2_000));
-        assert!(decode_quota_model_usage_total(&json!({ "usage": {} }), &mut diagnostics).is_none());
+        assert!(
+            decode_quota_model_usage_total(&json!({ "usage": {} }), &mut diagnostics).is_none()
+        );
     }
 
     /// The all-model reading replaces the main loop's only when it covers it:
