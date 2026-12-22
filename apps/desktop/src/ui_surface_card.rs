@@ -48,6 +48,7 @@ pub(super) enum UiSurfaceSnapshotEntry {
     Ready {
         image: Arc<Image>,
         png_bytes: Vec<u8>,
+        cache_path: Option<String>,
     },
     Failed,
 }
@@ -474,8 +475,67 @@ impl VibexWorkbench {
         self.ui_surface_snapshots.insert(cache_key, entry);
     }
 
+    fn write_ui_surface_snapshot_cache_png(
+        &self,
+        surface_id: &str,
+        revision: u32,
+        png_bytes: &[u8],
+    ) -> Option<String> {
+        let dir = self.ui_surface_preview_dir().join("snapshots");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(format!(
+            "{}-r{revision}.png",
+            Self::ui_surface_safe_filename(surface_id)
+        ));
+        std::fs::write(&path, png_bytes).ok()?;
+        Some(path.to_string_lossy().to_string())
+    }
+
+    fn record_ui_surface_error(&mut self, for_bot: bool, message: String) {
+        if for_bot {
+            self.bot_shell.set_action_error(message);
+        } else {
+            self.agent_error = Some(message);
+        }
+    }
+
+    fn resolve_ui_surface_workspace_id(
+        &self,
+        session_id: &vibex_core::VibexSessionId,
+        bot_id: Option<&vibex_core::BotId>,
+    ) -> Option<vibex_core::WorkspaceId> {
+        self.registered_session(session_id.as_str())
+            .map(|session| session.workspace_id.clone())
+            .or_else(|| {
+                bot_id.and_then(|bid| {
+                    self.bot_shell
+                        .bots
+                        .iter()
+                        .find(|bot| &bot.id == bid)
+                        .map(|bot| bot.home_workspace_id.clone())
+                })
+            })
+            .or_else(|| {
+                self.selected_session()
+                    .map(|session| session.workspace_id.clone())
+            })
+            .or_else(|| self.workspaces.first().map(|(_, ws)| ws.id.clone()))
+    }
+
     fn ensure_ui_surface_snapshot_loaded(
         &mut self,
+        surface: &UiSurfacePayload,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        self.ensure_ui_surface_snapshot_loaded_for(&session_id, surface, cx);
+    }
+
+    pub(super) fn ensure_ui_surface_snapshot_loaded_for(
+        &mut self,
+        session_id: &vibex_core::VibexSessionId,
         surface: &UiSurfacePayload,
         cx: &mut Context<Self>,
     ) {
@@ -494,17 +554,15 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let Some(session_id) = self.selected_session_id.clone() else {
-            return;
-        };
         self.insert_ui_surface_snapshot_cache(cache_key.clone(), UiSurfaceSnapshotEntry::Loading);
 
+        let surface_id_str = surface.surface_id.to_string();
+        let revision = surface.revision;
         let request = ReadUiSurfaceSnapshotRequest {
-            session_id,
+            session_id: session_id.clone(),
             surface_id: surface.surface_id.clone(),
-            revision: Some(surface.revision),
+            revision: Some(revision),
         };
-        let generation = self.session_generation;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.agent().read_ui_surface_snapshot(request).await
         });
@@ -512,20 +570,26 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.session_generation != generation {
-                        return;
-                    }
                     let entry = match outcome {
                         Ok(Ok(response)) => BASE64_STANDARD
                             .decode(response.png_base64.as_bytes())
                             .ok()
                             .filter(|bytes| !bytes.is_empty())
                             .map(|png_bytes| {
+                                let cache_path = this.write_ui_surface_snapshot_cache_png(
+                                    &surface_id_str,
+                                    revision,
+                                    &png_bytes,
+                                );
                                 let image = Arc::new(Image::from_bytes(
                                     ImageFormat::Png,
                                     png_bytes.clone(),
                                 ));
-                                UiSurfaceSnapshotEntry::Ready { image, png_bytes }
+                                UiSurfaceSnapshotEntry::Ready {
+                                    image,
+                                    png_bytes,
+                                    cache_path,
+                                }
                             })
                             .unwrap_or(UiSurfaceSnapshotEntry::Failed),
                         _ => UiSurfaceSnapshotEntry::Failed,
@@ -544,14 +608,28 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
+        self.open_ui_surface_in_preview_for(session_id, surface, None, window, cx);
+    }
+
+    pub(super) fn open_ui_surface_in_preview_for(
+        &mut self,
+        session_id: vibex_core::VibexSessionId,
+        surface: UiSurfacePayload,
+        bot_id: Option<vibex_core::BotId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let for_bot = bot_id.is_some();
+        let workspace_id = self.resolve_ui_surface_workspace_id(&session_id, bot_id.as_ref());
         let preview_meta = UiSurfacePreviewMeta {
             session_id: session_id.clone(),
+            workspace_id,
             surface_id: surface.surface_id.clone(),
             revision: surface.revision,
             mode: surface.mode,
@@ -574,14 +652,21 @@ impl VibexWorkbench {
             fallback_markdown: surface.fallback_markdown.clone(),
         };
         let is_dark = cx.theme().is_dark();
+        let surface_id_str = surface.surface_id.to_string();
+        let revision = surface.revision;
+        if for_bot {
+            self.bot_shell.active_canvas_surface_id = Some(surface_id_str.clone());
+            self.bot_shell.active_canvas_revision = Some(revision);
+            self.bot_shell.active_canvas_dark = Some(is_dark);
+        }
         let cache_key = format!(
             "{}:{}:{}",
-            surface.surface_id,
-            surface.revision,
+            surface_id_str,
+            revision,
             if is_dark { "dark" } else { "light" }
         );
         if let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
-            match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &html) {
+            match self.write_ui_surface_preview_html(&surface_id_str, &html) {
                 Ok(path) => {
                     self.code_workbench.update(cx, |workbench, cx| {
                         workbench.open_ui_surface_html_preview(path, preview_meta, window, cx);
@@ -589,18 +674,18 @@ impl VibexWorkbench {
                     self.reveal_code_preview(cx);
                 }
                 Err(error) => {
-                    self.agent_error = Some(error);
+                    self.record_ui_surface_error(for_bot, error);
                     cx.notify();
                 }
             }
             return;
         }
 
-        let surface_id_str = surface.surface_id.to_string();
+        let expected_session_id = session_id.clone();
         let request = ReadUiSurfaceHtmlRequest {
             session_id,
             surface_id: surface.surface_id.clone(),
-            revision: Some(surface.revision),
+            revision: Some(revision),
             dark_mode: Some(is_dark),
         };
         let generation = self.session_generation;
@@ -610,7 +695,14 @@ impl VibexWorkbench {
         cx.spawn_in(window, async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
-                if this.session_generation != generation {
+                let still_active = if for_bot {
+                    this.bot_shell.bot_mode
+                        && this.active_bot_direct_session_id().as_ref()
+                            == Some(&expected_session_id)
+                } else {
+                    this.session_generation == generation
+                };
+                if !still_active {
                     return;
                 }
                 match outcome {
@@ -618,6 +710,12 @@ impl VibexWorkbench {
                         this.insert_ui_surface_html_cache(cache_key, response.html.clone());
                         match this.write_ui_surface_preview_html(&surface_id_str, &response.html) {
                             Ok(path) => {
+                                if for_bot {
+                                    this.bot_shell.active_canvas_surface_id =
+                                        Some(surface_id_str.clone());
+                                    this.bot_shell.active_canvas_revision = Some(revision);
+                                    this.bot_shell.active_canvas_dark = Some(is_dark);
+                                }
                                 this.code_workbench.update(cx, |workbench, cx| {
                                     workbench.open_ui_surface_html_preview(
                                         path,
@@ -629,15 +727,18 @@ impl VibexWorkbench {
                                 this.reveal_code_preview(cx);
                             }
                             Err(error) => {
-                                this.agent_error = Some(error);
+                                this.record_ui_surface_error(for_bot, error);
                             }
                         }
                     }
                     Ok(Err(error)) => {
-                        this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        this.record_ui_surface_error(
+                            for_bot,
+                            format!("{}: {}", error.code, error.message),
+                        );
                     }
                     Err(error) => {
-                        this.agent_error = Some(error.to_string());
+                        this.record_ui_surface_error(for_bot, error.to_string());
                     }
                 }
                 cx.notify();
@@ -652,12 +753,25 @@ impl VibexWorkbench {
         pinned: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
+        self.toggle_ui_surface_pin_for(session_id, surface, pinned, None, cx);
+    }
+
+    pub(super) fn toggle_ui_surface_pin_for(
+        &mut self,
+        session_id: vibex_core::VibexSessionId,
+        surface: UiSurfacePayload,
+        pinned: bool,
+        bot_id: Option<vibex_core::BotId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let for_bot = bot_id.is_some();
+        let expected_session_id = session_id.clone();
         let request = SetUiSurfacePinnedRequest {
             session_id,
             surface_id: surface.surface_id,
@@ -675,16 +789,30 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.session_generation != generation {
+                    let still_active = if for_bot {
+                        this.bot_shell.bot_mode
+                            && this.active_bot_direct_session_id().as_ref()
+                                == Some(&expected_session_id)
+                    } else {
+                        this.session_generation == generation
+                    };
+                    if !still_active {
                         return;
                     }
                     match outcome {
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(_)) => {
+                            if let Some(bid) = bot_id.clone() {
+                                this.refresh_bot_detail(bid, cx);
+                            }
+                        }
                         Ok(Err(error)) => {
-                            this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                            this.record_ui_surface_error(
+                                for_bot,
+                                format!("{}: {}", error.code, error.message),
+                            );
                         }
                         Err(error) => {
-                            this.agent_error = Some(error.to_string());
+                            this.record_ui_surface_error(for_bot, error.to_string());
                         }
                     }
                     cx.notify();
@@ -700,6 +828,22 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bot_shell.bot_mode
+            && let Some(scope_key) = self.active_bot_composer_scope_key()
+        {
+            let excerpt = reference
+                .selected_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&reference.title)
+                .to_string();
+            self.bot_shell.reply_quote_seq = self.bot_shell.reply_quote_seq.wrapping_add(1).max(1);
+            let seq = self.bot_shell.reply_quote_seq;
+            self.bot_shell.pending_reply_quote = Some((seq, scope_key, reference.title, excerpt));
+            cx.notify();
+            return;
+        }
         let attachment = format_ui_surface_quote_attachment(&reference);
         self.composer_attachment_serial = self.composer_attachment_serial.saturating_add(1);
         let serial = self.composer_attachment_serial;
@@ -906,6 +1050,19 @@ impl VibexWorkbench {
     }
 
     fn copy_ui_surface_html_source(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        self.copy_ui_surface_html_source_for(session_id, surface, false, cx);
+    }
+
+    pub(super) fn copy_ui_surface_html_source_for(
+        &mut self,
+        session_id: vibex_core::VibexSessionId,
+        surface: UiSurfacePayload,
+        for_bot: bool,
+        cx: &mut Context<Self>,
+    ) {
         let is_dark = cx.theme().is_dark();
         let cache_key = format!(
             "{}:{}:{}",
@@ -915,12 +1072,20 @@ impl VibexWorkbench {
         );
         if let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
             cx.write_to_clipboard(ClipboardItem::new_string(html));
+            if for_bot {
+                self.bot_shell.copy_notice = Some(
+                    locale::text(
+                        "Copied HTML source",
+                        "已复制 HTML 源码",
+                        "已複製 HTML 原始碼",
+                    )
+                    .to_string(),
+                );
+                cx.notify();
+            }
             return;
         }
         let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
         let request = ReadUiSurfaceHtmlRequest {
@@ -939,13 +1104,27 @@ impl VibexWorkbench {
                     Ok(Ok(response)) => {
                         this.insert_ui_surface_html_cache(cache_key, response.html.clone());
                         cx.write_to_clipboard(ClipboardItem::new_string(response.html));
+                        if for_bot {
+                            this.bot_shell.copy_notice = Some(
+                                locale::text(
+                                    "Copied HTML source",
+                                    "已复制 HTML 源码",
+                                    "已複製 HTML 原始碼",
+                                )
+                                .to_string(),
+                            );
+                            cx.notify();
+                        }
                     }
                     Ok(Err(error)) => {
-                        this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        this.record_ui_surface_error(
+                            for_bot,
+                            format!("{}: {}", error.code, error.message),
+                        );
                         cx.notify();
                     }
                     Err(error) => {
-                        this.agent_error = Some(error.to_string());
+                        this.record_ui_surface_error(for_bot, error.to_string());
                         cx.notify();
                     }
                 });
@@ -959,11 +1138,15 @@ impl VibexWorkbench {
         surface_id: &str,
         revision: u32,
         png_bytes: &[u8],
+        for_bot: bool,
         cx: &mut Context<Self>,
     ) {
         let exports_dir = self.ui_surface_preview_dir().join("exports");
         if let Err(error) = std::fs::create_dir_all(&exports_dir) {
-            self.agent_error = Some(format!("failed to create export directory: {error}"));
+            self.record_ui_surface_error(
+                for_bot,
+                format!("failed to create export directory: {error}"),
+            );
             cx.notify();
             return;
         }
@@ -974,14 +1157,41 @@ impl VibexWorkbench {
         );
         let export_path = exports_dir.join(filename);
         if let Err(error) = std::fs::write(&export_path, png_bytes) {
-            self.agent_error = Some(format!("failed to export PNG snapshot: {error}"));
+            self.record_ui_surface_error(
+                for_bot,
+                format!("failed to export PNG snapshot: {error}"),
+            );
             cx.notify();
             return;
         }
         let _ = crate::platform::reveal_path_in_file_manager(&export_path);
+        if for_bot {
+            self.bot_shell.export_notice = Some(
+                locale::text(
+                    "Exported PNG snapshot",
+                    "已导出 PNG 快照",
+                    "已匯出 PNG 快照",
+                )
+                .to_string(),
+            );
+            cx.notify();
+        }
     }
 
     fn export_ui_surface_png(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        self.export_ui_surface_png_for(session_id, surface, false, cx);
+    }
+
+    pub(super) fn export_ui_surface_png_for(
+        &mut self,
+        session_id: vibex_core::VibexSessionId,
+        surface: UiSurfacePayload,
+        for_bot: bool,
+        cx: &mut Context<Self>,
+    ) {
         let cache_key = format!("{}:{}", surface.surface_id, surface.revision);
         if let Some(UiSurfaceSnapshotEntry::Ready { png_bytes, .. }) =
             self.ui_surface_snapshots.get(&cache_key).cloned()
@@ -990,14 +1200,12 @@ impl VibexWorkbench {
                 surface.surface_id.as_str(),
                 surface.revision,
                 &png_bytes,
+                for_bot,
                 cx,
             );
             return;
         }
         let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
         let surface_id_str = surface.surface_id.to_string();
@@ -1023,20 +1231,26 @@ impl VibexWorkbench {
                                 &surface_id_str,
                                 revision,
                                 &png_bytes,
+                                for_bot,
                                 cx,
                             );
                         } else {
-                            this.agent_error =
-                                Some("failed to decode UI surface PNG snapshot".to_string());
+                            this.record_ui_surface_error(
+                                for_bot,
+                                "failed to decode UI surface PNG snapshot".to_string(),
+                            );
                             cx.notify();
                         }
                     }
                     Ok(Err(error)) => {
-                        this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        this.record_ui_surface_error(
+                            for_bot,
+                            format!("{}: {}", error.code, error.message),
+                        );
                         cx.notify();
                     }
                     Err(error) => {
-                        this.agent_error = Some(error.to_string());
+                        this.record_ui_surface_error(for_bot, error.to_string());
                         cx.notify();
                     }
                 });
@@ -1046,6 +1260,19 @@ impl VibexWorkbench {
     }
 
     fn open_ui_surface_external(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        self.open_ui_surface_external_for(session_id, surface, false, cx);
+    }
+
+    pub(super) fn open_ui_surface_external_for(
+        &mut self,
+        session_id: vibex_core::VibexSessionId,
+        surface: UiSurfacePayload,
+        for_bot: bool,
+        cx: &mut Context<Self>,
+    ) {
         let is_dark = cx.theme().is_dark();
         let cache_key = format!(
             "{}:{}:{}",
@@ -1057,21 +1284,21 @@ impl VibexWorkbench {
             match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &html) {
                 Ok(path) => {
                     if let Err(error) = crate::platform::open_path_with_default_app(&path) {
-                        self.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        self.record_ui_surface_error(
+                            for_bot,
+                            format!("{}: {}", error.code, error.message),
+                        );
                         cx.notify();
                     }
                 }
                 Err(error) => {
-                    self.agent_error = Some(error);
+                    self.record_ui_surface_error(for_bot, error);
                     cx.notify();
                 }
             }
             return;
         }
         let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
         let surface_id_str = surface.surface_id.to_string();
@@ -1098,20 +1325,25 @@ impl VibexWorkbench {
                                     if let Err(error) =
                                         crate::platform::open_path_with_default_app(&path)
                                     {
-                                        this.agent_error =
-                                            Some(format!("{}: {}", error.code, error.message));
+                                        this.record_ui_surface_error(
+                                            for_bot,
+                                            format!("{}: {}", error.code, error.message),
+                                        );
                                     }
                                 }
                                 Err(error) => {
-                                    this.agent_error = Some(error);
+                                    this.record_ui_surface_error(for_bot, error);
                                 }
                             }
                         }
                         Ok(Err(error)) => {
-                            this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                            this.record_ui_surface_error(
+                                for_bot,
+                                format!("{}: {}", error.code, error.message),
+                            );
                         }
                         Err(error) => {
-                            this.agent_error = Some(error.to_string());
+                            this.record_ui_surface_error(for_bot, error.to_string());
                         }
                     }
                     cx.notify();
@@ -1154,6 +1386,7 @@ impl VibexWorkbench {
         };
         let preview_meta = UiSurfacePreviewMeta {
             session_id: session_id.clone(),
+            workspace_id: self.resolve_ui_surface_workspace_id(&session_id, None),
             surface_id: surface.surface_id.clone(),
             revision: surface.revision,
             mode: surface.mode,

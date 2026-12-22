@@ -35,9 +35,9 @@ pub use crate::bridge::{
     BotRoomStreamingReply, BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot,
     BotSidebarGroup, BotSidebarMultiInstanceMode, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotWorkspaceChoice, BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
-    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
-    clamp_bot_inspector_width,
+    BotUiSurfaceSnapshotState, BotWorkspaceChoice, BotWorkspaceFileItem,
+    DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH, MIN_BOT_CHAT_PANE_WIDTH,
+    MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba, clamp_bot_inspector_width,
 };
 pub use crate::live_pill::{
     BotLiveDockEdge, BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,

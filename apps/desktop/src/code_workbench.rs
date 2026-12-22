@@ -765,6 +765,7 @@ struct InlineUiBrowserEntry {
 #[derive(Debug, Clone)]
 pub(crate) struct UiSurfacePreviewMeta {
     pub session_id: vibex_core::VibexSessionId,
+    pub workspace_id: Option<WorkspaceId>,
     pub surface_id: vibex_core::UiSurfaceId,
     pub revision: u32,
     pub mode: vibex_core::UiSurfaceMode,
@@ -8074,6 +8075,7 @@ impl CodeWorkbench {
             .workspace
             .as_ref()
             .map(|workspace| workspace.id.clone())
+            .or_else(|| meta.workspace_id.clone())
         else {
             return;
         };
@@ -9805,6 +9807,12 @@ impl CodeWorkbench {
             .workspace
             .as_ref()
             .map(|workspace| workspace.id.clone())
+            .or_else(|| {
+                preview_path
+                    .as_deref()
+                    .and_then(|path| self.ui_surface_previews.get(path))
+                    .and_then(|meta| meta.workspace_id.clone())
+            })
         else {
             self.pending_error = Some(
                 locale::text(
@@ -38297,6 +38305,7 @@ mod tests {
         let preview_path = "/virtual/ui-surface-preview/surface-1.html".to_string();
         let meta = UiSurfacePreviewMeta {
             session_id: vibex_core::VibexSessionId::new(),
+            workspace_id: None,
             surface_id: vibex_core::UiSurfaceId::new(),
             revision: 1,
             mode: vibex_core::UiSurfaceMode::Html,

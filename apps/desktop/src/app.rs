@@ -74705,6 +74705,15 @@ impl VibexWorkbench {
     /// decided where the panel lives, and re-reading the preference there would
     /// undo the move they are in the middle of.
     fn show_code_preview_inline(&mut self, cx: &mut Context<Self>) {
+        if self.bot_shell.bot_mode {
+            self.bot_shell.canvas_preview_open = true;
+            if !self.last_visibility.preview_docked {
+                self.preview_overlay_open = true;
+                self.right_rail_overlay_open = false;
+            }
+            cx.notify();
+            return;
+        }
         let visibility_changed = !self.ui_state.workbench.preview_visible;
         self.ui_state.workbench.preview_visible = true;
         if !self.last_visibility.preview_docked {
@@ -74727,6 +74736,11 @@ impl VibexWorkbench {
     /// handle first so the window teardown does not read as "dock it back".
     pub(crate) fn collapse_code_preview(&mut self, cx: &mut Context<Self>) {
         if !self.preview_panel_open() {
+            return;
+        }
+        if self.bot_shell.bot_mode {
+            self.close_bot_canvas_preview(cx);
+            cx.notify();
             return;
         }
         if self.last_visibility.preview_docked {
@@ -74957,6 +74971,12 @@ impl VibexWorkbench {
     /// A docked panel follows its visibility flag; a window too narrow to dock
     /// it shows the same choice as an overlay, exactly like the right rail.
     fn preview_panel_open(&self) -> bool {
+        if self.bot_shell.bot_mode {
+            return self.bot_shell.canvas_preview_open
+                && (self.last_visibility.preview_docked
+                    || self.preview_overlay_open
+                    || self.preview_window.is_some());
+        }
         if self.last_visibility.preview_docked {
             self.ui_state.workbench.preview_visible
         } else {
@@ -119439,14 +119459,19 @@ impl VibexWorkbench {
             }
         }
         let agent_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
+        let bot_preview_open = bot_mode && self.bot_shell.canvas_preview_open;
         let sidebar_docked = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
         let new_session_open = !bot_mode && self.new_session_open;
         let placement = preview_panel_placement(
             self.preview_window.is_some(),
-            agent_open,
+            agent_open || bot_preview_open,
             new_session_open,
             visibility.preview_docked,
-            self.ui_state.workbench.preview_visible,
+            if bot_mode {
+                self.bot_shell.canvas_preview_open
+            } else {
+                self.ui_state.workbench.preview_visible
+            },
             self.preview_overlay_open,
             self.preview_fullscreen_active,
         );
@@ -119562,7 +119587,7 @@ impl VibexWorkbench {
         if management_open || usage_open || forge_open || !new_session_open {
             self.new_session_agent_tabs_revealed = None;
         }
-        let center_content: AnyElement = if bot_mode {
+        let center_content: AnyElement = if bot_mode && !preview_fullscreen {
             self.render_bot_nsh_main(window, cx)
         } else if management_open {
             let picker = self.build_instance_scope_picker_snapshot();
@@ -119704,7 +119729,11 @@ impl VibexWorkbench {
                 ))
                 .into_any_element()
         } else if page_in_panel_slot && preview_travelling {
-            swept_page = Some(self.render_column_page(cx));
+            if bot_mode {
+                swept_page = Some(self.render_bot_nsh_main(window, cx));
+            } else {
+                swept_page = Some(self.render_column_page(cx));
+            }
             empty_center_content()
         } else if page_in_panel_slot {
             empty_center_content()
@@ -119881,7 +119910,11 @@ impl VibexWorkbench {
                         .absolute()
                         .top(px(TITLE_BAR_HEIGHT))
                         .bottom_0()
-                        .right(px(RIGHT_ACTIVITY_BAR_WIDTH))
+                        .right(if agent_open && !new_session_open {
+                            px(RIGHT_ACTIVITY_BAR_WIDTH)
+                        } else {
+                            px(0.0)
+                        })
                         .w(px(visibility.layout.preview_min_width.max(280.0)))
                         .max_w_full()
                         .flex()

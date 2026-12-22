@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -42,7 +42,8 @@ use crate::{
     },
     bridge::{
         BotBrandIcon, BotComposerQueueItem, BotRoomStreamingReply, BotSpaceAppearance,
-        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, OverlayDismissScope,
+        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+        BotUiSurfaceSnapshotState, OverlayDismissScope,
     },
     composer_extras::{
         BotComposerInlineAttachmentState, BotMentionCandidate, BotSlashCommandKind,
@@ -3997,6 +3998,8 @@ struct DirectStreamMemo {
     empty_hero: Option<DirectEmptyHeroMemo>,
     known_entities: Vec<KnownInlineEntity>,
     bot_visuals: Vec<BotTokenVisual>,
+    ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState>,
+    active_canvas_surface_id: Option<String>,
     appearance: BotSpaceAppearance,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
@@ -4246,6 +4249,31 @@ fn direct_stream_memo(
             ),
     );
 
+    let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
+    for surface in resolved_ui_surfaces.values() {
+        if matches!(
+            surface.payload.mode,
+            vibex_core::UiSurfaceMode::Html | vibex_core::UiSurfaceMode::McpApp
+        ) {
+            let snap_key = format!(
+                "{}:{}",
+                surface.payload.surface_id, surface.payload.revision
+            );
+            if let Some(state) = snap.ui_surface_snapshots.get(&snap_key) {
+                ui_surface_snapshots.insert(snap_key, state.clone());
+            }
+        }
+    }
+    let active_canvas_surface_id = snap
+        .active_canvas_surface_id
+        .as_ref()
+        .filter(|active_id| {
+            resolved_ui_surfaces
+                .keys()
+                .any(|sid| sid.as_str() == active_id.as_str())
+        })
+        .cloned();
+
     Some(DirectStreamMemo {
         bot_id: bot.id.clone(),
         bot_name: bot.name.clone(),
@@ -4261,6 +4289,8 @@ fn direct_stream_memo(
         empty_hero,
         known_entities,
         bot_visuals,
+        ui_surface_snapshots,
+        active_canvas_surface_id,
         appearance: snap.appearance.clone(),
         locale: snap.locale,
         theme,
@@ -6526,6 +6556,13 @@ pub fn render_direct_chat_stage(
 
                 match entry {
                     DirectStreamEntry::UiSurface { surface, .. } => {
+                        let snap_key = format!(
+                            "{}:{}",
+                            surface.payload.surface_id, surface.payload.revision
+                        );
+                        let snapshot_state = memo.ui_surface_snapshots.get(&snap_key);
+                        let is_canvas_active = memo.active_canvas_surface_id.as_deref()
+                            == Some(surface.payload.surface_id.as_str());
                         stream = stream.child(
                             view()
                                 .w_full()
@@ -6545,6 +6582,8 @@ pub fn render_direct_chat_stage(
                                     bridge.clone(),
                                     ui_surface_forms,
                                     reply_quote,
+                                    snapshot_state,
+                                    is_canvas_active,
                                 )),
                         );
                     }
@@ -9327,6 +9366,25 @@ pub fn render_direct_chat_stage(
         snapshot,
         bridge.clone(),
     );
+
+    // Consume one-shot quote payloads dispatched from the desktop Preview Panel
+    // (for example clicking "Quote" inside an open Agent Canvas tab).
+    let last_pending_quote_seq = signal(0u64);
+    effect(move || {
+        let payload = snapshot.with(|snap| snap.pending_reply_quote.clone());
+        let Some((seq, scope_key, sender, excerpt)) = payload else {
+            return;
+        };
+        if seq == 0 || seq == last_pending_quote_seq.get_untracked() {
+            return;
+        }
+        if scope_key != direct_scope_key_memo.get_untracked() {
+            return;
+        }
+        last_pending_quote_seq.set(seq);
+        reply_quote.set(Some((sender, excerpt)));
+        reply_quote_item.set(None);
+    });
 
     // Consume completed speech dictation transcripts for the current Bot direct scope.
     let last_speech_insert_seq = signal(0u64);

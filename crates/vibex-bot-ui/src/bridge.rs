@@ -23,7 +23,7 @@ use vibex_core::{
     RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
     ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
     SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
-    VibexSessionId, WorkspaceId,
+    UiSurfacePayload, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -400,6 +400,15 @@ pub struct BotFavoriteRuntimeModel {
     pub model_key: String,
 }
 
+/// Host-side PNG snapshot thumbnail state for a Tier-2 HTML / MCP App
+/// `UiSurface` card rendered inside Bot direct chats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotUiSurfaceSnapshotState {
+    Loading,
+    Ready { path: String },
+    Failed,
+}
+
 /// Active Bot creation progress snapshot shown while the backend initializes
 /// a newly adopted Bot's workspace and home session.
 #[derive(Debug, Clone, PartialEq)]
@@ -689,6 +698,16 @@ pub struct BotSpaceSnapshot {
     /// Monotonic dictation completion payload `(seq, scope_key, text, auto_send)`
     /// consumed once by the active Bot composer to append/send transcribed text.
     pub speech_dictation_insert: Option<(u64, String, String, bool)>,
+    /// Cached PNG snapshot preview state for Tier-2 HTML / MCP App `UiSurface`
+    /// cards in the active direct Bot timeline, keyed by `"{surface_id}:{revision}"`.
+    pub ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState>,
+    /// Surface ID currently open in the desktop side Preview Panel while in Bot
+    /// mode (if any), used to reflect active canvas state on the chat card.
+    pub active_canvas_surface_id: Option<String>,
+    /// Monotonic one-shot quote payload `(seq, scope_key, sender_title, excerpt)`
+    /// pushed when the user clicks Quote inside the desktop Preview Panel while
+    /// in Bot mode.
+    pub pending_reply_quote: Option<(u64, String, String, String)>,
     /// Unified desktop sidebar multi-instance layout mode (`Single`, `Tabs`, or `Grouped`).
     pub multi_instance_mode: BotSidebarMultiInstanceMode,
     /// Selected instance tab ID when `multi_instance_mode == BotSidebarMultiInstanceMode::Tabs`.
@@ -1342,6 +1361,32 @@ pub enum BotSpaceCommand {
     DismissUiSurface {
         bot_id: BotId,
         request: DismissUiSurfaceRequest,
+    },
+    OpenUiSurfaceCanvas {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    CopyUiSurfaceHtml {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    ExportUiSurfacePng {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    OpenUiSurfaceExternal {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    ToggleUiSurfacePin {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+        pinned: bool,
     },
 
     CreateRoutine {

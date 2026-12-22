@@ -6,7 +6,7 @@
 //! updates stream to both roots and typed [`BotSpaceCommand`] actions dispatch
 //! back into [`VibexWorkbench`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ use vibex_bot_ui::{
     BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
     BotSidebarMultiInstanceMode, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
+    BotUiSurfaceSnapshotState, BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
     AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState, BotAvatar,
@@ -36,7 +36,8 @@ use vibex_core::{
     MessageAttachment, ProjectId, RuntimeAuthSourceKind, RuntimeOptionAvailability,
     SaveBotMemoryRequest, ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind,
     SendBotMessageRequest, SessionRuntimeSelection, SteerAgentMessageRequest, SteerMessageOutcome,
-    TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
+    TimelinePayload, UiSurfaceMode, UiSurfaceStatus, UpdateBotRequest, UpdateBotRoomRequest,
+    VibexSessionId,
 };
 
 use super::bot_wiring::{BotSpaceTarget, format_bot_backend_error};
@@ -337,6 +338,8 @@ impl VibexWorkbench {
         {
             self.stop_bot_nsh_host(cx);
         }
+
+        self.sync_bot_ui_surfaces(cx);
 
         let is_dark = cx.theme().is_dark();
         let reduced_motion = crate::motion::reduced_motion(cx);
@@ -830,6 +833,39 @@ impl VibexWorkbench {
             Vec::new()
         };
 
+        let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
+        for item in &direct_timeline {
+            if let TimelinePayload::UiSurface(surface) = &item.payload
+                && matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp)
+            {
+                let key = format!("{}:{}", surface.surface_id, surface.revision);
+                if let Some(entry) = self.ui_surface_snapshots.get(&key) {
+                    let projected = match entry {
+                        super::ui_surface_card::UiSurfaceSnapshotEntry::Loading => {
+                            BotUiSurfaceSnapshotState::Loading
+                        }
+                        super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
+                            cache_path: Some(path),
+                            ..
+                        } => BotUiSurfaceSnapshotState::Ready { path: path.clone() },
+                        super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
+                            cache_path: None,
+                            ..
+                        }
+                        | super::ui_surface_card::UiSurfaceSnapshotEntry::Failed => {
+                            BotUiSurfaceSnapshotState::Failed
+                        }
+                    };
+                    ui_surface_snapshots.insert(key, projected);
+                }
+            }
+        }
+        let active_canvas_surface_id = if self.bot_shell.canvas_preview_open {
+            self.bot_shell.active_canvas_surface_id.clone()
+        } else {
+            None
+        };
+
         let direct_offers = active_bot
             .map(|bot| self.build_inline_offer_cards(bot))
             .unwrap_or_default();
@@ -1262,6 +1298,9 @@ impl VibexWorkbench {
             speech_dictation_elapsed_ms,
             speech_download_percent,
             speech_dictation_insert: self.bot_shell.pending_dictation_insert.clone(),
+            ui_surface_snapshots,
+            active_canvas_surface_id,
+            pending_reply_quote: self.bot_shell.pending_reply_quote.clone(),
             multi_instance_mode,
             selected_runtime_id,
             runtime_sections,
@@ -2094,6 +2133,42 @@ impl VibexWorkbench {
             BotSpaceCommand::DismissUiSurface { bot_id, request } => {
                 self.dismiss_bot_ui_surface_from_nsh(bot_id, request, cx);
             }
+            BotSpaceCommand::OpenUiSurfaceCanvas {
+                bot_id,
+                session_id,
+                surface,
+            } => {
+                self.open_bot_ui_surface_canvas_deferred(bot_id, session_id, surface, cx);
+            }
+            BotSpaceCommand::CopyUiSurfaceHtml {
+                bot_id: _,
+                session_id,
+                surface,
+            } => {
+                self.copy_ui_surface_html_source_for(session_id, surface, true, cx);
+            }
+            BotSpaceCommand::ExportUiSurfacePng {
+                bot_id: _,
+                session_id,
+                surface,
+            } => {
+                self.export_ui_surface_png_for(session_id, surface, true, cx);
+            }
+            BotSpaceCommand::OpenUiSurfaceExternal {
+                bot_id: _,
+                session_id,
+                surface,
+            } => {
+                self.open_ui_surface_external_for(session_id, surface, true, cx);
+            }
+            BotSpaceCommand::ToggleUiSurfacePin {
+                bot_id,
+                session_id,
+                surface,
+                pinned,
+            } => {
+                self.toggle_ui_surface_pin_for(session_id, surface, pinned, Some(bot_id), cx);
+            }
             BotSpaceCommand::CreateRoutine {
                 bot_id,
                 title,
@@ -2732,7 +2807,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn active_bot_composer_scope_key(&self) -> Option<String> {
+    pub(super) fn active_bot_composer_scope_key(&self) -> Option<String> {
         if matches!(self.bot_shell.nsh_subview, Some(BotNshSubView::CreateBot)) {
             return None;
         }
@@ -3817,6 +3892,43 @@ impl VibexWorkbench {
             return;
         }
 
+        if let Some(surface_id_raw) = target_trimmed.strip_prefix("vibex://ui/").or_else(|| {
+            (kind == "ui" || kind == "ui_surface")
+                .then_some(target_trimmed)
+                .filter(|s| !s.is_empty())
+        }) {
+            let surface_id_str = surface_id_raw.split(['?', '#']).next().unwrap_or("");
+            if !surface_id_str.is_empty()
+                && let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone()
+                && let Some(session_id) = self.bot_shell.active_session_id_for_bot(&bot_id)
+            {
+                let timeline_items = if self.view_session_id.as_ref() == Some(&session_id) {
+                    Some(self.timeline.items.as_slice())
+                } else {
+                    self.session_views
+                        .get(session_id.as_str())
+                        .map(|view| view.timeline.items.as_slice())
+                };
+                if let Some(items) = timeline_items
+                    && let Ok(parsed_id) = vibex_core::UiSurfaceId::parse(surface_id_str)
+                    && let Some(resolved) =
+                        vibex_ui::resolve_session_ui_surfaces(items).remove(&parsed_id)
+                    && matches!(
+                        resolved.payload.mode,
+                        UiSurfaceMode::Html | UiSurfaceMode::McpApp
+                    )
+                {
+                    self.open_bot_ui_surface_canvas_deferred(
+                        bot_id,
+                        session_id,
+                        resolved.payload,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+
         if target_trimmed.starts_with("http://") || target_trimmed.starts_with("https://") {
             cx.open_url(target_trimmed);
             return;
@@ -4424,6 +4536,141 @@ impl VibexWorkbench {
                 cx.notify();
             });
         }));
+    }
+
+    fn open_bot_ui_surface_canvas_deferred(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: vibex_core::UiSurfacePayload,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.window_handle else {
+            return;
+        };
+        let entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(handle, move |_, window, cx| {
+                let _ = entity.update(cx, |wb, cx| {
+                    wb.open_ui_surface_in_preview_for(
+                        session_id,
+                        surface,
+                        Some(bot_id),
+                        window,
+                        cx,
+                    );
+                });
+            });
+        });
+    }
+
+    fn sync_bot_ui_surfaces(&mut self, cx: &mut Context<Self>) {
+        if !self.bot_shell.bot_mode {
+            return;
+        }
+        let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() else {
+            return;
+        };
+        let Some(active_session_id) = self.bot_shell.active_session_id_for_bot(&bot_id) else {
+            return;
+        };
+        let timeline_items = if self.view_session_id.as_ref() == Some(&active_session_id) {
+            self.timeline.items.as_slice()
+        } else if let Some(view) = self.session_views.get(active_session_id.as_str()) {
+            view.timeline.items.as_slice()
+        } else {
+            return;
+        };
+        if !timeline_items
+            .iter()
+            .any(|item| matches!(item.payload, TimelinePayload::UiSurface(_)))
+        {
+            return;
+        }
+
+        let resolved_map = vibex_ui::resolve_session_ui_surfaces(timeline_items);
+        let mut html_surfaces: Vec<(vibex_ui::ResolvedUiSurface, Option<i64>)> = resolved_map
+            .into_values()
+            .filter(|resolved| {
+                matches!(
+                    resolved.payload.mode,
+                    UiSurfaceMode::Html | UiSurfaceMode::McpApp
+                )
+            })
+            .map(|resolved| {
+                let latest_ts = timeline_items
+                    .iter()
+                    .rev()
+                    .find(|item| item.sequence == resolved.latest_sequence)
+                    .map(|item| item.timestamp_ms);
+                (resolved, latest_ts)
+            })
+            .collect();
+        if html_surfaces.is_empty() {
+            return;
+        }
+        html_surfaces.sort_by_key(|(resolved, _)| std::cmp::Reverse(resolved.latest_sequence));
+
+        for (resolved, _) in &html_surfaces {
+            self.ensure_ui_surface_snapshot_loaded_for(&active_session_id, &resolved.payload, cx);
+        }
+
+        let is_dark = cx.theme().is_dark();
+
+        // 1. Live-refresh an already-open Bot canvas when its revision or dark/light
+        //    theme changes.
+        if self.bot_shell.canvas_preview_open
+            && let Some(active_surface_id) = self.bot_shell.active_canvas_surface_id.clone()
+            && let Some((resolved, _)) = html_surfaces
+                .iter()
+                .find(|(r, _)| r.payload.surface_id.as_str() == active_surface_id.as_str())
+            && (self.bot_shell.active_canvas_revision != Some(resolved.payload.revision)
+                || self.bot_shell.active_canvas_dark != Some(is_dark))
+        {
+            let auto_key = format!(
+                "{}:{}",
+                resolved.payload.surface_id, resolved.payload.revision
+            );
+            self.ui_surface_auto_activated.insert(auto_key);
+            self.bot_shell.active_canvas_revision = Some(resolved.payload.revision);
+            self.bot_shell.active_canvas_dark = Some(is_dark);
+            self.open_bot_ui_surface_canvas_deferred(
+                bot_id,
+                active_session_id,
+                resolved.payload.clone(),
+                cx,
+            );
+            return;
+        }
+
+        // 2. Auto-open newly generated canvases streamed during this app run
+        //    without popping open historical canvases when browsing past chats.
+        if let Some((resolved, _)) = html_surfaces.into_iter().find(|(resolved, latest_ts)| {
+            let auto_key = format!(
+                "{}:{}",
+                resolved.payload.surface_id, resolved.payload.revision
+            );
+            !matches!(
+                resolved.effective_status,
+                UiSurfaceStatus::Dismissed | UiSurfaceStatus::Error
+            ) && !self.ui_surface_auto_activated.contains(&auto_key)
+                && latest_ts.is_some_and(|ts| ts >= self.app_started_at_ms)
+        }) {
+            let auto_key = format!(
+                "{}:{}",
+                resolved.payload.surface_id, resolved.payload.revision
+            );
+            self.ui_surface_auto_activated.insert(auto_key);
+            self.bot_shell.active_canvas_surface_id = Some(resolved.payload.surface_id.to_string());
+            self.bot_shell.active_canvas_revision = Some(resolved.payload.revision);
+            self.bot_shell.active_canvas_dark = Some(is_dark);
+            self.open_bot_ui_surface_canvas_deferred(
+                bot_id,
+                active_session_id,
+                resolved.payload,
+                cx,
+            );
+        }
     }
 
     fn submit_bot_ui_surface_from_nsh(

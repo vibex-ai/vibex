@@ -330,6 +330,22 @@ pub(super) struct BotShellState {
     pub nsh_workspace_files: Vec<vibex_bot_ui::BotWorkspaceFileItem>,
     pub nsh_file_preview: Option<vibex_bot_ui::BotFilePreviewSnapshot>,
     pub nsh_idle_review_open: bool,
+    /// Whether the desktop Preview Panel is currently displaying a Bot Agent
+    /// Canvas (`UiSurfaceMode::Html` / `McpApp`) beside the Bot NSH stage.
+    pub canvas_preview_open: bool,
+    /// Active Bot Agent Canvas surface ID currently shown in the desktop
+    /// Preview Panel, tracked so live updates and theme switches refresh it.
+    pub active_canvas_surface_id: Option<String>,
+    /// Revision currently rendered for `active_canvas_surface_id`.
+    pub active_canvas_revision: Option<u32>,
+    /// Theme polarity (`is_dark`) currently rendered for `active_canvas_surface_id`.
+    pub active_canvas_dark: Option<bool>,
+    /// Monotonic sequence counter for one-shot reply-quote pushes from the
+    /// desktop Preview Panel into the active Bot NSH composer.
+    pub reply_quote_seq: u64,
+    /// Pending `(seq, scope_key, sender_title, excerpt)` forwarded once to the
+    /// NSH Bot composer when quoting from the desktop Preview Panel.
+    pub pending_reply_quote: Option<(u64, String, String, String)>,
     pub bots: Vec<BotRecord>,
     pub statuses: Vec<BotStatusSnapshot>,
     pub needs_you: Vec<BotNeedsYouEntry>,
@@ -4249,6 +4265,7 @@ impl VibexWorkbench {
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
+        self.close_bot_canvas_preview(cx);
         if self.ui_state.bot_sidebar.enabled {
             self.pause_bot_nsh_host();
         } else {
@@ -4555,12 +4572,38 @@ impl VibexWorkbench {
         .detach();
     }
 
+    pub(super) fn active_bot_direct_session_id(&self) -> Option<VibexSessionId> {
+        let active_bot_id = match &self.bot_shell.space_target {
+            Some(BotSpaceTarget::Bot(id)) => Some(id),
+            _ => self.bot_shell.selected_bot_id.as_ref(),
+        }?;
+        self.bot_shell.active_session_id_for_bot(active_bot_id)
+    }
+
+    pub(super) fn close_bot_canvas_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.bot_shell.canvas_preview_open && self.bot_shell.active_canvas_surface_id.is_none()
+        {
+            return;
+        }
+        self.bot_shell.canvas_preview_open = false;
+        self.bot_shell.active_canvas_surface_id = None;
+        self.bot_shell.active_canvas_revision = None;
+        self.bot_shell.active_canvas_dark = None;
+        self.preview_overlay_open = false;
+        self.code_workbench
+            .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
+        self.close_preview_window(cx);
+    }
+
     pub(super) fn select_bot_space_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
         self.bot_shell.action_error = None;
         self.bot_shell.copy_notice = None;
         self.bot_shell.export_notice = None;
         self.bot_shell.selected_dream_report = None;
         let switching_bot = self.bot_shell.selected_bot_id.as_ref() != Some(&bot_id);
+        if switching_bot {
+            self.close_bot_canvas_preview(cx);
+        }
         self.bot_shell.space_target = Some(BotSpaceTarget::Bot(bot_id.clone()));
         self.bot_shell.selected_bot_id = Some(bot_id.clone());
         if switching_bot {
@@ -4619,6 +4662,11 @@ impl VibexWorkbench {
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
         let switching_bot = self.bot_shell.selected_bot_id.as_ref() != Some(&bot_id);
+        let switching_session =
+            self.bot_shell.active_session_id_for_bot(&bot_id).as_ref() != Some(&session_id);
+        if switching_bot || switching_session {
+            self.close_bot_canvas_preview(cx);
+        }
         self.bot_shell.space_target = Some(BotSpaceTarget::Bot(bot_id.clone()));
         self.bot_shell.selected_bot_id = Some(bot_id.clone());
         self.bot_shell
@@ -4656,6 +4704,7 @@ impl VibexWorkbench {
     }
 
     pub(super) fn select_bot_space_room(&mut self, room_id: String, cx: &mut Context<Self>) {
+        self.close_bot_canvas_preview(cx);
         self.bot_shell.action_error = None;
         self.bot_shell.unread_room_counts.remove(&room_id);
         self.bot_shell.space_target = Some(BotSpaceTarget::Room(room_id.clone()));
