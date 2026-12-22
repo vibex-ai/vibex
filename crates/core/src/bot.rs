@@ -50,6 +50,10 @@ pub const BOT_CHECK_BACK_MAX_PER_BOT: usize = 50;
 /// for quiet routine turns.
 pub const BOT_NOOP_CORRELATION_PREFIX: &str = "vibex:bot:noop:";
 
+/// Correlation prefix written on agent messages appended by
+/// `FreshRoutineSession` conditional delivery into a Bot's bound direct topic.
+pub const BOT_ROUTINE_DELIVERY_CORRELATION_PREFIX: &str = "vibex:bot:routine_delivery:";
+
 /// System-continuation policy ID for a newly created Bot's proactive opening greeting.
 ///
 /// Carried on `MessageProvenance::SystemContinuation { policy_id, .. }` so Bot chat UIs

@@ -612,6 +612,26 @@ fn legacy_results_keep_session_identity_private_and_error_metadata_is_bounded() 
         json!([{ "key": "catalogRevision", "value": "9" }])
     );
     assert!(!response.to_string().contains("a-secret"));
+
+    let conflict = VibexError::conflict("bot_item_conflict", "status mismatch")
+        .with_diagnostic("itemId", "bot_item_1")
+        .with_diagnostic("number", "1")
+        .with_diagnostic("expectedStatus", "planned")
+        .with_diagnostic("status", "working")
+        .with_diagnostic("linkedDelegationIds", "[\"delegation_1\"]")
+        .with_diagnostic("secret", "must-not-leak");
+    let conflict_response = broker_error_value(&conflict);
+    assert_eq!(
+        conflict_response["error"]["diagnostics"],
+        json!([
+            { "key": "itemId", "value": "bot_item_1" },
+            { "key": "number", "value": "1" },
+            { "key": "expectedStatus", "value": "planned" },
+            { "key": "status", "value": "working" },
+            { "key": "linkedDelegationIds", "value": "[\"delegation_1\"]" }
+        ])
+    );
+    assert!(!conflict_response.to_string().contains("must-not-leak"));
 }
 
 #[test]

@@ -5289,7 +5289,7 @@ impl BotService {
         archived: bool,
     ) -> VibexResult<AgentSession> {
         let bot = self.get_bot(bot_id)?;
-        let conn = self.open()?;
+        let mut conn = self.open()?;
         let link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
         if archived && (link.is_home || bot.home_session_id.as_ref() == Some(session_id)) {
             return Err(VibexError::validation(
@@ -5299,7 +5299,8 @@ impl BotService {
         }
         let updated_session = if archived {
             SessionRepository::archive(&conn, session_id)?;
-            let _ = self.pause_routines_bound_to_session(&conn, &bot, session_id, "archived")?;
+            let _ =
+                self.pause_routines_bound_to_session(&mut conn, &bot, session_id, "archived")?;
             SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
                 VibexError::storage(
                     "bot_session_not_found",
@@ -6345,61 +6346,8 @@ impl BotService {
         conn: &DbConnection,
         bot: &BotRecord,
     ) -> VibexResult<Vec<BotWorkerSummary>> {
-        let links = BotSessionRepository::list_by_bot(conn, &bot.id)?;
         let items = BotItemRepository::list_by_bot(conn, &bot.id, false)?;
-        let mut workers = Vec::new();
-        for link in links {
-            if link.kind == BotSessionKind::StandbyTopic {
-                continue;
-            }
-            let delegations = AgentDelegationRepository::list_for_parent(conn, &link.session_id)?;
-            for delegation in delegations {
-                if delegation.phase().is_terminal() {
-                    continue;
-                }
-                let matched_item = items
-                    .iter()
-                    .find(|item| item.linked_delegation_ids.contains(&delegation.id));
-                let child_session = delegation
-                    .child_session_id
-                    .as_ref()
-                    .and_then(|sid| SessionRepository::get(conn, sid).ok().flatten());
-                let pending_perms = delegation
-                    .child_session_id
-                    .as_ref()
-                    .and_then(|sid| PermissionRepository::pending_for_session(conn, sid).ok())
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false);
-                let human_controlled = delegation
-                    .child_session_id
-                    .as_ref()
-                    .and_then(|sid| SessionControllerRepository::get(conn, sid).ok().flatten())
-                    .is_some_and(|ctrl| ctrl.human_controlled);
-                let needs_attention = pending_perms
-                    || child_session.as_ref().is_some_and(|s| {
-                        matches!(
-                            s.state,
-                            AgentSessionState::NeedsInput | AgentSessionState::Error
-                        )
-                    });
-                workers.push(BotWorkerSummary {
-                    delegation_id: delegation.id.clone(),
-                    bot_id: bot.id.clone(),
-                    parent_session_id: Some(link.session_id.clone()),
-                    item_id: matched_item.map(|i| i.id.clone()),
-                    item_number: matched_item.map(|i| i.number),
-                    child_session_id: delegation.child_session_id.clone(),
-                    project_id: child_session.as_ref().map(|s| s.project_id.clone()),
-                    workspace_id: child_session.as_ref().map(|s| s.workspace_id.clone()),
-                    title: delegation.title.clone(),
-                    status: delegation.phase().as_str().to_string(),
-                    needs_attention,
-                    human_controlled,
-                    updated_at_ms: delegation.updated_at_ms,
-                });
-            }
-        }
-        Ok(workers)
+        vibex_db::collect_bot_active_workers(conn, bot, &items)
     }
 
     fn compute_expression_from_parts(
@@ -7120,7 +7068,7 @@ impl BotService {
                 existing.dismissed_at_ms = None;
                 existing.snoozed_until_ms = None;
             }
-            if origin_session_id.is_some() {
+            if existing.origin_session_id.is_none() && origin_session_id.is_some() {
                 existing.origin_session_id = origin_session_id;
             }
             for delegation_id in linked_delegation_ids {
@@ -14259,7 +14207,7 @@ impl BotService {
 
     fn pause_routines_bound_to_session(
         &self,
-        conn: &DbConnection,
+        conn: &mut DbConnection,
         bot: &BotRecord,
         session_id: &VibexSessionId,
         reason: &str,
@@ -14289,7 +14237,6 @@ impl BotService {
         if !paused_tasks.is_empty()
             && let Some(home_sid) = bot.home_session_id.as_ref()
             && home_sid != session_id
-            && let Ok(mut notice_conn) = self.open()
         {
             let titles = paused_tasks
                 .iter()
@@ -14308,7 +14255,7 @@ impl BotService {
                 unix_timestamp_ms()
             );
             if let Ok(item) = TimelineRepository::append(
-                &mut notice_conn,
+                conn,
                 home_sid,
                 TimelineSource::System,
                 TimelinePayload::SystemNotice(SystemNoticePayload {
@@ -14332,16 +14279,8 @@ impl BotService {
         if session_ids.is_empty() {
             return Ok(0);
         }
-        let conn = self.open()?;
-        let all_active = ScheduledTaskRepository::list(
-            &conn,
-            vibex_core::ScheduledTaskListRequest {
-                workspace_id: None,
-                status: Some(ScheduledTaskStatus::Active),
-                include_deleted: false,
-                limit: Some(512),
-            },
-        )?;
+        let mut conn = self.open()?;
+        let all_active = vibex_db::list_all_active_bot_routines(&conn)?;
         let mut paused_by_bot: std::collections::BTreeMap<
             BotId,
             Vec<(VibexSessionId, ScheduledTask)>,
@@ -14377,7 +14316,6 @@ impl BotService {
             if let Ok(Some(bot)) = BotRepository::get(&conn, &bot_id) {
                 if let Some(home_sid) = bot.home_session_id.as_ref()
                     && !session_ids.contains(home_sid)
-                    && let Ok(mut notice_conn) = self.open()
                 {
                     let titles = entries
                         .iter()
@@ -14395,7 +14333,7 @@ impl BotService {
                         unix_timestamp_ms()
                     );
                     if let Ok(item) = TimelineRepository::append(
-                        &mut notice_conn,
+                        &mut conn,
                         home_sid,
                         TimelineSource::System,
                         TimelinePayload::SystemNotice(SystemNoticePayload {
@@ -14431,6 +14369,7 @@ impl BotService {
                 "Routine prompt must not be empty",
             ));
         }
+        Self::ensure_mutable_bot_routine(request.mode, "created")?;
         let conn = self.open()?;
         Self::validate_routine_session_bindings(
             &conn,
@@ -14596,7 +14535,7 @@ impl BotService {
         let target_changed = next_mode != existing_mode
             || next_target_sid != existing_target_sid
             || next_delivery_sid != existing_delivery_sid;
-        if target_changed {
+        if target_changed || paused == Some(false) {
             let bot = BotRepository::get(&tx, bot_id)?.ok_or_else(|| {
                 VibexError::validation(
                     vibex_use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
@@ -14704,6 +14643,25 @@ impl BotService {
         paused: bool,
     ) -> VibexResult<ScheduledTask> {
         let conn = self.open()?;
+        if !paused
+            && let Some(existing) = ScheduledTaskRepository::get(&conn, task_id)?
+            && let ScheduledTaskTarget::BotRoutine {
+                bot_id,
+                mode,
+                target_session_id,
+                delivery_session_id,
+                ..
+            } = &existing.target
+            && let Some(bot) = BotRepository::get(&conn, bot_id)?
+        {
+            Self::validate_routine_session_bindings(
+                &conn,
+                &bot,
+                *mode,
+                target_session_id.as_ref(),
+                delivery_session_id.as_ref(),
+            )?;
+        }
         let task = if paused {
             ScheduledTaskRepository::pause(&conn, task_id)?
         } else {

@@ -730,6 +730,11 @@ fn broker_error_value(error: &VibexError) -> Value {
                     | "keys"
                     | "key"
                     | "limit"
+                    | "itemId"
+                    | "number"
+                    | "expectedStatus"
+                    | "status"
+                    | "linkedDelegationIds"
             )
         })
         .take(16)

@@ -5,6 +5,8 @@
 //! cross-device inbox marks (`bot_inbox_marks`), plus additive columns on
 //! `agent_delegations`, `im_bindings`, and `scheduled_tasks`.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use vibex_core::{
@@ -14,14 +16,17 @@ use vibex_core::{
     BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState, BotMemoryConfig,
     BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind,
     BotSessionKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId, BotWaitStatus,
-    DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId, ScheduledTask,
-    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
+    BotWorkerSummary, DelegationCollaborationKind, DelegationWakeMode, EffectiveBotRepoAccess,
+    ForgeRepoAccessLevel, ImBindingId, ProjectId, ScheduledTask, ScheduledTaskId,
+    ScheduledTaskListRequest, ScheduledTaskStatus, ScheduledTaskTarget, SessionGroupId,
     SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult, VibexSessionId,
     WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{
-    ScheduledTaskRepository, enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db,
+    AgentDelegationRepository, ForgeRepository, ForgeStewardRepository, PermissionRepository,
+    ScheduledTaskRepository, SessionControllerRepository, SessionRepository, WorkspaceRepository,
+    collect_rows, enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db, map_scheduled_task,
     migration_applied, optional_json_from_db_sql, parse_id_sql, parse_optional_id_sql, storage_err,
 };
 
@@ -2642,6 +2647,223 @@ pub fn list_scheduled_tasks_for_bot(
             )
         })
         .collect())
+}
+
+/// Load every active (non-deleted) scheduled task targeting any Bot as a Routine
+/// without an arbitrary row-count cap, used by session-deletion lifecycle cleanup.
+pub fn list_all_active_bot_routines(conn: &Connection) -> VibexResult<Vec<ScheduledTask>> {
+    let active = enum_to_db(&ScheduledTaskStatus::Active)?;
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT scheduled_task_id, title, prompt, project_id, workspace_id,
+                workspace_root, workspace_mode, provider_kind, provider_profile_id,
+                schedule_json, status, safety_json, next_run_at_ms, created_at_ms,
+                updated_at_ms, deleted_at_ms, target_json
+            FROM scheduled_tasks
+            WHERE status = ?1
+              AND deleted_at_ms IS NULL
+              AND target_json IS NOT NULL
+            ORDER BY updated_at_ms DESC, created_at_ms DESC
+            ",
+        )
+        .map_err(storage_err(
+            "scheduled_task_list_failed",
+            "failed to prepare active bot routines query",
+        ))?;
+    let rows = stmt
+        .query_map(params![active], map_scheduled_task)
+        .map_err(storage_err(
+            "scheduled_task_list_failed",
+            "failed to query active bot routines",
+        ))?;
+    let all = collect_rows(
+        rows,
+        "scheduled_task_decode_failed",
+        "failed to decode active bot routine row",
+    )?;
+    Ok(all
+        .into_iter()
+        .filter(|task| matches!(&task.target, ScheduledTaskTarget::BotRoutine { .. }))
+        .collect())
+}
+
+/// Collects summaries of all non-terminal delegated workers parented under a
+/// Bot's non-standby sessions, shared between interactive turns and scheduled
+/// routine prompt assembly.
+pub fn collect_bot_active_workers(
+    conn: &Connection,
+    bot: &BotRecord,
+    open_items: &[BotItem],
+) -> VibexResult<Vec<BotWorkerSummary>> {
+    let links = BotSessionRepository::list_by_bot(conn, &bot.id)?;
+    let mut workers = Vec::new();
+    for link in links {
+        if link.kind == BotSessionKind::StandbyTopic {
+            continue;
+        }
+        let delegations = AgentDelegationRepository::list_for_parent(conn, &link.session_id)?;
+        for delegation in delegations {
+            if delegation.phase().is_terminal() {
+                continue;
+            }
+            let matched_item = open_items
+                .iter()
+                .find(|item| item.linked_delegation_ids.contains(&delegation.id));
+            let child_session = delegation
+                .child_session_id
+                .as_ref()
+                .and_then(|sid| SessionRepository::get(conn, sid).ok().flatten());
+            let pending_perms = delegation
+                .child_session_id
+                .as_ref()
+                .and_then(|sid| PermissionRepository::pending_for_session(conn, sid).ok())
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let human_controlled = delegation
+                .child_session_id
+                .as_ref()
+                .and_then(|sid| SessionControllerRepository::get(conn, sid).ok().flatten())
+                .is_some_and(|ctrl| ctrl.human_controlled);
+            let needs_attention = pending_perms
+                || child_session.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        AgentSessionState::NeedsInput | AgentSessionState::Error
+                    )
+                });
+            workers.push(BotWorkerSummary {
+                delegation_id: delegation.id.clone(),
+                bot_id: bot.id.clone(),
+                parent_session_id: Some(link.session_id.clone()),
+                item_id: matched_item.map(|i| i.id.clone()),
+                item_number: matched_item.map(|i| i.number),
+                child_session_id: delegation.child_session_id.clone(),
+                project_id: child_session.as_ref().map(|s| s.project_id.clone()),
+                workspace_id: child_session.as_ref().map(|s| s.workspace_id.clone()),
+                title: delegation.title.clone(),
+                status: delegation.phase().as_str().to_string(),
+                needs_attention,
+                human_controlled,
+                updated_at_ms: delegation.updated_at_ms,
+            });
+        }
+    }
+    Ok(workers)
+}
+
+fn collect_allowed_workspace_repo_map(
+    conn: &Connection,
+    bot: &BotRecord,
+) -> VibexResult<HashMap<String, (ProjectId, WorkspaceId)>> {
+    let mut map = HashMap::new();
+    if bot.allowed_project_ids.is_empty() {
+        return Ok(map);
+    }
+    let allowed: HashSet<&ProjectId> = bot.allowed_project_ids.iter().collect();
+    for (project, ws) in WorkspaceRepository::list(conn)? {
+        if ws.id == bot.home_workspace_id || !allowed.contains(&project.id) {
+            continue;
+        }
+        if let Some(wb) = ForgeRepository::get_workspace_binding(conn, &ws.id)? {
+            let normalized = wb.repo.repo_key().trim().to_ascii_lowercase();
+            map.entry(normalized).or_insert((project.id, ws.id));
+        }
+    }
+    Ok(map)
+}
+
+fn resolve_bot_forge_repo_access_with_map(
+    conn: &Connection,
+    bot: &BotRecord,
+    normalized_key: &str,
+    workspace_repos: &HashMap<String, (ProjectId, WorkspaceId)>,
+) -> VibexResult<EffectiveBotRepoAccess> {
+    let (mut matched_project_id, mut matched_workspace_id) = workspace_repos
+        .get(normalized_key)
+        .map(|(pid, wid)| (Some(pid.clone()), Some(wid.clone())))
+        .unwrap_or((None, None));
+
+    let steward = ForgeStewardRepository::get_steward_binding(conn, normalized_key)?;
+    let is_primary_steward = steward.as_ref().is_some_and(|s| s.bot_id == bot.id);
+    let steward_enabled = is_primary_steward && steward.as_ref().is_some_and(|s| s.enabled);
+
+    if is_primary_steward
+        && let Some(ref s) = steward
+        && matched_project_id.is_none()
+        && let Some(ref pid) = s.primary_project_id
+        && bot.allowed_project_ids.contains(pid)
+    {
+        matched_project_id = Some(pid.clone());
+        matched_workspace_id = s.primary_workspace_id.clone();
+    }
+
+    let has_local_project_access = matched_project_id.is_some();
+    let explicit_grant = ForgeStewardRepository::get_bot_repo_grant(conn, &bot.id, normalized_key)?;
+
+    let access_level = if let Some(grant) = explicit_grant {
+        grant.access_level
+    } else if steward_enabled {
+        ForgeRepoAccessLevel::PolicyAutoWrite
+    } else if has_local_project_access || is_primary_steward {
+        ForgeRepoAccessLevel::ReadOnly
+    } else {
+        ForgeRepoAccessLevel::None
+    };
+
+    Ok(EffectiveBotRepoAccess {
+        bot_id: bot.id.clone(),
+        repo_key: normalized_key.to_string(),
+        access_level,
+        is_primary_steward,
+        steward_enabled,
+        has_local_project_access,
+        primary_project_id: matched_project_id,
+        primary_workspace_id: matched_workspace_id,
+    })
+}
+
+/// Resolves a Bot's effective Forge repository access across L1
+/// (`allowed_project_ids`), L2 (`forge_bot_repo_grants`), and L3
+/// (`forge_repo_steward_bindings`).
+pub fn resolve_bot_forge_repo_access(
+    conn: &Connection,
+    bot: &BotRecord,
+    repo_key: &str,
+) -> VibexResult<EffectiveBotRepoAccess> {
+    let normalized_key = repo_key.trim().to_ascii_lowercase();
+    let workspace_repos = collect_allowed_workspace_repo_map(conn, bot)?;
+    resolve_bot_forge_repo_access_with_map(conn, bot, &normalized_key, &workspace_repos)
+}
+
+/// Lists all Forge repositories a Bot has at least `ReadOnly` effective access
+/// to across L1/L2/L3, shared between `ForgeService` and scheduled routine
+/// prompt assembly.
+pub fn list_bot_accessible_forge_repos(
+    conn: &Connection,
+    bot: &BotRecord,
+) -> VibexResult<Vec<EffectiveBotRepoAccess>> {
+    let workspace_repos = collect_allowed_workspace_repo_map(conn, bot)?;
+    let mut candidate_keys: HashSet<String> = workspace_repos.keys().cloned().collect();
+    for grant in ForgeStewardRepository::list_bot_repo_grants(conn, Some(&bot.id))? {
+        candidate_keys.insert(grant.repo_key.trim().to_ascii_lowercase());
+    }
+    for steward in ForgeStewardRepository::list_stewards_for_bot(conn, &bot.id)? {
+        candidate_keys.insert(steward.repo_key.trim().to_ascii_lowercase());
+    }
+
+    let mut sorted: Vec<String> = candidate_keys.into_iter().collect();
+    sorted.sort();
+
+    let mut out = Vec::new();
+    for normalized_key in sorted {
+        let effective =
+            resolve_bot_forge_repo_access_with_map(conn, bot, &normalized_key, &workspace_repos)?;
+        if effective.access_level.can_read() {
+            out.push(effective);
+        }
+    }
+    Ok(out)
 }
 
 /// Persistence for multi-Bot collaboration rooms (`P3-T02`).

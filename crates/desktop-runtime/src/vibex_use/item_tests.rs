@@ -20,6 +20,29 @@ impl ItemFixture {
         let home = tempfile::tempdir().expect("create tempdir");
         let config = DesktopRuntimeConfig::isolated_test(home.path());
         let db_path = config.database_path.clone();
+        // Pre-seed the default claude auth context as Authenticated before
+        // starting the runtime so background auth bootstrap skips host probing
+        // deterministically across machines without live CLI credentials.
+        {
+            let mut conn = open_database(&db_path).expect("open pre-start test db");
+            vibex_db::apply_migrations(&mut conn).expect("apply migrations");
+            let agent_id = AgentId::parse("claude").expect("parse claude agent id");
+            let ctx = AgentAuthContextRepository::ensure_default(&conn, &agent_id)
+                .expect("ensure default auth context");
+            if ctx.status != AgentAuthContextStatus::Authenticated {
+                AgentAuthContextRepository::compare_and_set(
+                    &conn,
+                    &ctx.id,
+                    ctx.revision,
+                    AgentAuthContextStatus::Authenticated,
+                    Some("test@example.com"),
+                    Some("test"),
+                    Some(unix_timestamp_ms()),
+                    true,
+                )
+                .expect("verify test auth context");
+            }
+        }
         let runtime = DesktopRuntime::start(config)
             .await
             .expect("start isolated runtime");
@@ -52,7 +75,7 @@ impl ItemFixture {
             let conn = self.open_db();
             let ctx = AgentAuthContextRepository::ensure_default(&conn, &agent_id)
                 .expect("ensure default auth context");
-            if ctx.allows_session_launch() {
+            if ctx.status == AgentAuthContextStatus::Authenticated {
                 ctx
             } else {
                 AgentAuthContextRepository::compare_and_set(
@@ -96,10 +119,16 @@ impl ItemFixture {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_item_upsert_expected_status_cas_and_concurrent_claim() {
     let fx = ItemFixture::new().await;
-    let (_bot, _home_sid, actor) = fx.create_bot("CasBot").await;
+    let (bot, home_sid, actor) = fx.create_bot("CasBot").await;
+    let side_topic = fx
+        .bots
+        .create_direct_topic(&bot.id, Some("Side Topic".to_string()))
+        .await
+        .expect("create side topic");
+    let side_actor = fx.actor_for(side_topic.id.clone());
 
     // Creating a new item with expectedStatus is rejected cleanly.
     let create_err = fx
@@ -117,7 +146,7 @@ async fn bot_item_upsert_expected_status_cas_and_concurrent_claim() {
         .expect_err("expectedStatus without itemId must fail");
     assert_eq!(create_err.code, use_codes::REQUEST_INVALID);
 
-    // Create item #1 in planned status.
+    // Create item #1 in planned status from home_sid.
     let created = fx
         .service
         .call(
@@ -132,36 +161,51 @@ async fn bot_item_upsert_expected_status_cas_and_concurrent_claim() {
         .await
         .expect("create planned item");
     let item_id = created["id"].as_str().expect("item id").to_string();
+    assert_eq!(created["originSessionId"], home_sid.as_str());
 
-    // Concurrent CAS claims expecting planned -> working: exactly one wins.
+    // Concurrent CAS claims expecting planned -> working across threads: exactly one wins.
     let del_a = AgentDelegationId::new().as_str().to_string();
     let del_b = AgentDelegationId::new().as_str().to_string();
-    let claim_a = fx.service.call(
-        actor.clone(),
-        VibexUseTool::BotItemUpsert,
-        json!({
-            "itemId": item_id,
-            "title": "Fix CAS race",
-            "summary": "Claimed by A",
-            "status": "working",
-            "expectedStatus": "planned",
-            "delegationId": del_a
-        }),
-    );
-    let claim_b = fx.service.call(
-        actor.clone(),
-        VibexUseTool::BotItemUpsert,
-        json!({
-            "itemId": item_id,
-            "title": "Fix CAS race",
-            "summary": "Claimed by B",
-            "status": "working",
-            "expectedStatus": "planned",
-            "delegationId": del_b
-        }),
-    );
+    let service_a = Arc::clone(&fx.service);
+    let actor_a = actor.clone();
+    let item_id_a = item_id.clone();
+    let claim_a = tokio::spawn(async move {
+        service_a
+            .call(
+                actor_a,
+                VibexUseTool::BotItemUpsert,
+                json!({
+                    "itemId": item_id_a,
+                    "title": "Fix CAS race",
+                    "summary": "Claimed by A",
+                    "status": "working",
+                    "expectedStatus": "planned",
+                    "delegationId": del_a
+                }),
+            )
+            .await
+    });
+    let service_b = Arc::clone(&fx.service);
+    let actor_b = side_actor.clone();
+    let item_id_b = item_id.clone();
+    let claim_b = tokio::spawn(async move {
+        service_b
+            .call(
+                actor_b,
+                VibexUseTool::BotItemUpsert,
+                json!({
+                    "itemId": item_id_b,
+                    "title": "Fix CAS race",
+                    "summary": "Claimed by B",
+                    "status": "working",
+                    "expectedStatus": "planned",
+                    "delegationId": del_b
+                }),
+            )
+            .await
+    });
     let (res_a, res_b) = tokio::join!(claim_a, claim_b);
-    let (winner, conflict_err) = match (res_a, res_b) {
+    let (winner, conflict_err) = match (res_a.expect("join a"), res_b.expect("join b")) {
         (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
         (Ok(_), Ok(_)) => panic!("both concurrent CAS claims succeeded"),
         (Err(e1), Err(e2)) => panic!("both concurrent CAS claims failed: {e1} / {e2}"),
@@ -170,6 +214,8 @@ async fn bot_item_upsert_expected_status_cas_and_concurrent_claim() {
         .as_str()
         .expect("winner delegation id");
     assert_eq!(winner["status"], "working");
+    // Updating from another session must preserve the item's original originSessionId.
+    assert_eq!(winner["originSessionId"], home_sid.as_str());
 
     assert_eq!(conflict_err.category, ErrorCategory::Conflict);
     assert_eq!(conflict_err.code, "bot_item_conflict");
@@ -188,11 +234,12 @@ async fn bot_item_upsert_expected_status_cas_and_concurrent_claim() {
             .any(|d| d.key == "linkedDelegationIds" && d.value.contains(winner_delegation))
     );
 
-    // Updating without expectedStatus remains backward compatible.
+    // Updating without expectedStatus from a different session remains backward compatible
+    // and keeps the original originSessionId intact.
     let updated = fx
         .service
         .call(
-            actor.clone(),
+            side_actor,
             VibexUseTool::BotItemUpsert,
             json!({
                 "itemId": item_id,
@@ -204,6 +251,7 @@ async fn bot_item_upsert_expected_status_cas_and_concurrent_claim() {
         .await
         .expect("unconditional update must succeed");
     assert_eq!(updated["status"], "done");
+    assert_eq!(updated["originSessionId"], home_sid.as_str());
 
     fx.shutdown().await;
 }

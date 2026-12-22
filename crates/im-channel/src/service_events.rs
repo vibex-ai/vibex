@@ -348,7 +348,16 @@ impl ImChannelService {
                     }
                 }
                 TimelinePayload::AgentMessage(message) if message.is_final => {
-                    if is_noop_turn || vibex_core::is_bot_quiet_reply(&message.text) {
+                    let is_routine_delivery = event
+                        .item
+                        .provider_correlation_id
+                        .as_deref()
+                        .is_some_and(|cid| {
+                            cid.starts_with(vibex_core::BOT_ROUTINE_DELIVERY_CORRELATION_PREFIX)
+                        });
+                    if (!is_routine_delivery && is_noop_turn)
+                        || vibex_core::is_bot_quiet_reply(&message.text)
+                    {
                         let _ = self
                             .finish_live_turn(
                                 &binding,

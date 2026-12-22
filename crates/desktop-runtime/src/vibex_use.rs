@@ -7027,11 +7027,15 @@ impl VibexUseService {
         {
             let resolved = bots
                 .get_item_by_number(&bot.id, number)
-                .map_err(|_| {
-                    VibexError::validation(
-                        "bot_item_not_found",
-                        format!("bot item #{number} not found for Bot '{}'", bot.name),
-                    )
+                .map_err(|err| {
+                    if err.code == "bot_item_not_found" {
+                        VibexError::validation(
+                            "bot_item_not_found",
+                            format!("bot item #{number} not found for Bot '{}'", bot.name),
+                        )
+                    } else {
+                        err
+                    }
                 })?
                 .id;
             Ok(resolved)
@@ -7134,11 +7138,15 @@ impl VibexUseService {
                 }
                 item
             }
-            (None, Some(num)) => bots.get_item_by_number(&bot.id, num).map_err(|_| {
-                VibexError::validation(
-                    "bot_item_not_found",
-                    format!("bot item #{num} not found for Bot '{}'", bot.name),
-                )
+            (None, Some(num)) => bots.get_item_by_number(&bot.id, num).map_err(|err| {
+                if err.code == "bot_item_not_found" {
+                    VibexError::validation(
+                        "bot_item_not_found",
+                        format!("bot item #{num} not found for Bot '{}'", bot.name),
+                    )
+                } else {
+                    err
+                }
             })?,
             (None, None) => {
                 return Err(VibexError::validation(

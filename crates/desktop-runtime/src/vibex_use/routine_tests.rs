@@ -24,6 +24,29 @@ impl RoutineFixture {
         let home = tempfile::tempdir().expect("create tempdir");
         let config = DesktopRuntimeConfig::isolated_test(home.path());
         let db_path = config.database_path.clone();
+        // Pre-seed the default claude auth context as Authenticated before
+        // starting the runtime so background auth bootstrap skips host probing
+        // deterministically across machines without live CLI credentials.
+        {
+            let mut conn = open_database(&db_path).expect("open pre-start test db");
+            vibex_db::apply_migrations(&mut conn).expect("apply migrations");
+            let agent_id = AgentId::parse("claude").expect("parse claude agent id");
+            let ctx = AgentAuthContextRepository::ensure_default(&conn, &agent_id)
+                .expect("ensure default auth context");
+            if ctx.status != AgentAuthContextStatus::Authenticated {
+                AgentAuthContextRepository::compare_and_set(
+                    &conn,
+                    &ctx.id,
+                    ctx.revision,
+                    AgentAuthContextStatus::Authenticated,
+                    Some("test@example.com"),
+                    Some("test"),
+                    Some(unix_timestamp_ms()),
+                    true,
+                )
+                .expect("verify test auth context");
+            }
+        }
         let runtime = DesktopRuntime::start(config)
             .await
             .expect("start isolated runtime");
@@ -56,7 +79,7 @@ impl RoutineFixture {
             let conn = self.open_db();
             let ctx = AgentAuthContextRepository::ensure_default(&conn, &agent_id)
                 .expect("ensure default auth context");
-            if ctx.allows_session_launch() {
+            if ctx.status == AgentAuthContextStatus::Authenticated {
                 ctx
             } else {
                 AgentAuthContextRepository::compare_and_set(
@@ -1424,7 +1447,67 @@ async fn bot_routine_auto_pauses_when_bound_topic_archived_or_deleted() {
         );
     }
 
-    // 2. Deleting Topic B pauses the routine bound to Topic B via session removal lifecycle.
+    // 2. Resuming a routine still pointing at archived Topic A is rejected by both MCP and service APIs.
+    let mcp_resume_err = fx
+        .service
+        .call(
+            fx.actor_for(home_sid.clone()),
+            VibexUseTool::BotRoutineUpdate,
+            json!({
+                "taskId": id_target_a.as_str(),
+                "paused": false,
+            }),
+        )
+        .await
+        .expect_err("MCP resume of routine bound to archived topic must fail");
+    assert_eq!(mcp_resume_err.code, "session_archived");
+
+    let service_resume_err = fx
+        .bots
+        .set_bot_routine_paused(&id_delivery_a, false)
+        .expect_err("service resume of routine bound to archived topic must fail");
+    assert_eq!(service_resume_err.code, "session_archived");
+
+    // Rebinding to an active topic (or clearing targetSessionId) allows resuming cleanly.
+    let rebound_resumed = fx
+        .service
+        .call(
+            fx.actor_for(home_sid.clone()),
+            VibexUseTool::BotRoutineUpdate,
+            json!({
+                "taskId": id_target_a.as_str(),
+                "targetSessionId": null,
+                "paused": false,
+            }),
+        )
+        .await
+        .expect("clearing archived binding and resuming must succeed");
+    assert_eq!(rebound_resumed["paused"], json!(false));
+    assert!(rebound_resumed["targetSessionId"].is_null());
+
+    // Service-level create_bot_routine also rejects LookAround mode directly.
+    let direct_look_around_err = fx
+        .bots
+        .create_bot_routine(vibex_core::CreateBotRoutineRequest {
+            bot_id: bot.id.clone(),
+            title: "Direct LookAround".to_string(),
+            prompt: "Scan".to_string(),
+            schedule: vibex_core::ScheduledTaskSchedule::Interval(
+                vibex_core::ScheduledTaskIntervalSchedule {
+                    every_seconds: 1800,
+                    start_at_ms: unix_timestamp_ms(),
+                    end_at_ms: None,
+                },
+            ),
+            mode: vibex_core::ScheduledTaskBotRoutineMode::LookAround,
+            precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+            target_session_id: None,
+            delivery_session_id: None,
+        })
+        .expect_err("direct service create_bot_routine must reject LookAround mode");
+    assert_eq!(direct_look_around_err.code, "bot_system_routine_protected");
+
+    // 3. Deleting Topic B pauses the routine bound to Topic B via session removal lifecycle.
     fx.runtime
         .agent
         .manager

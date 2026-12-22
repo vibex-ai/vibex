@@ -10069,6 +10069,40 @@ impl TimelineRepository {
         })
     }
 
+    /// Returns whether any persisted timeline item in `session_id` carries a
+    /// `provider_correlation_id` starting with `prefix`.
+    ///
+    /// Used by scheduled routine delivery so long tool-heavy runs never lose
+    /// sight of an earlier `vibex_bot_noop` marker beyond a bounded tail fetch.
+    pub fn has_provider_correlation_prefix(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        prefix: &str,
+    ) -> VibexResult<bool> {
+        let escaped = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped}%");
+        let found: Option<i64> = conn
+            .query_row(
+                "
+                SELECT 1 FROM agent_timeline_items
+                WHERE session_id = ?1
+                  AND provider_correlation_id LIKE ?2 ESCAPE '\\'
+                LIMIT 1
+                ",
+                params![session_id.as_str(), pattern],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "timeline_correlation_probe_failed",
+                "failed to check timeline correlation prefix",
+            ))?;
+        Ok(found.is_some())
+    }
+
     /// The newest user message a session recorded, when it has one.
     ///
     /// A delegation target can be bound to the collaborator the reader
@@ -18576,7 +18610,7 @@ fn u32_from_sql(value: i64) -> rusqlite::Result<u32> {
     })
 }
 
-fn map_scheduled_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
+pub(crate) fn map_scheduled_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
     Ok(ScheduledTask {
         id: parse_id_sql(row.get(0)?, ScheduledTaskId::parse)?,
         title: row.get(1)?,
