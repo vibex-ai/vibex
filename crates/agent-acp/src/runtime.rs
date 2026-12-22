@@ -34524,21 +34524,21 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
         assert!(without.get("_meta").is_none());
     }
 
-    /// Plan approval as the Claude adapter sends it after a bypass session
-    /// entered plan mode: bypass is listed before auto. A kind-only answer
-    /// must never land on bypass.
+    /// Plan approval as `claude-agent-acp` sends it (its own option ids)
+    /// after a bypass session entered plan mode: bypass is listed before
+    /// auto. A kind-only answer must never land on bypass.
     #[test]
     fn kind_only_answers_never_pick_a_broader_option() {
         let plan = parse_permission_options(Some(&json!([
-            { "optionId": "default", "kind": "allow_once", "name": "Yes, manually approve edits" },
-            { "optionId": "bypassPermissions", "kind": "allow_always", "name": "Yes, and bypass permissions" },
-            { "optionId": "auto", "kind": "allow_always", "name": "Yes, and use auto mode" },
-            { "optionId": "plan", "kind": "reject_once", "name": "No, keep planning" }
+            { "optionId": "exit-plan-bypass", "kind": "allow_always", "name": "Yes, and bypass permissions" },
+            { "optionId": "exit-plan-auto", "kind": "allow_always", "name": "Yes, and use auto mode" },
+            { "optionId": "exit-plan-default", "kind": "allow_once", "name": "Yes, manually approve edits" },
+            { "optionId": "reject", "kind": "reject_once", "name": "No, keep planning" }
         ])));
         assert_eq!(
             select_resolution_permission_option(&plan, PermissionResponseKind::Approve, None)
                 .as_deref(),
-            Some("default")
+            Some("exit-plan-default")
         );
         assert_eq!(
             select_resolution_permission_option(
@@ -34553,15 +34553,15 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
             select_resolution_permission_option(
                 &plan,
                 PermissionResponseKind::AlwaysAllowForSession,
-                Some("auto"),
+                Some("exit-plan-auto"),
             )
             .as_deref(),
-            Some("auto")
+            Some("exit-plan-auto")
         );
         assert_eq!(
             select_resolution_permission_option(&plan, PermissionResponseKind::Deny, None)
                 .as_deref(),
-            Some("plan")
+            Some("reject")
         );
 
         // A one-time approval never becomes an always-allow.

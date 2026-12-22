@@ -10445,16 +10445,20 @@ mod default_permission_option_tests {
         }
     }
 
-    /// Plan approval: one manual approve, two always-allow modes, one refusal.
+    /// Claude's plan approval, with the option ids `claude-agent-acp` sends:
+    /// two always-allow modes, one manual approve, one refusal.
     fn plan_options() -> Vec<PermissionResponseOption> {
         vec![
-            option("default", PermissionResponseKind::Approve),
             option(
-                "bypassPermissions",
+                "exit-plan-bypass",
                 PermissionResponseKind::AlwaysAllowForSession,
             ),
-            option("auto", PermissionResponseKind::AlwaysAllowForSession),
-            option("plan", PermissionResponseKind::Deny),
+            option(
+                "exit-plan-auto",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option("exit-plan-default", PermissionResponseKind::Approve),
+            option("reject", PermissionResponseKind::Deny),
         ]
     }
 
@@ -10462,11 +10466,11 @@ mod default_permission_option_tests {
     fn a_single_option_of_the_kind_is_named() {
         assert_eq!(
             default_permission_option(&plan_options(), PermissionResponseKind::Approve).unwrap(),
-            Some("default".to_string())
+            Some("exit-plan-default".to_string())
         );
         assert_eq!(
             default_permission_option(&plan_options(), PermissionResponseKind::Deny).unwrap(),
-            Some("plan".to_string())
+            Some("reject".to_string())
         );
     }
 

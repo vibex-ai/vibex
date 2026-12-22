@@ -14029,18 +14029,25 @@ mod approval_answer_tests {
 
     #[test]
     fn a_kind_key_answers_only_an_option_of_that_kind() {
+        // Claude's plan approval, with the option ids `claude-agent-acp` sends.
         let options = vec![
-            option("default", PermissionResponseKind::Approve),
             option(
-                "bypassPermissions",
+                "exit-plan-bypass",
                 PermissionResponseKind::AlwaysAllowForSession,
             ),
-            option("auto", PermissionResponseKind::AlwaysAllowForSession),
-            option("plan", PermissionResponseKind::Deny),
+            option(
+                "exit-plan-auto",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option("exit-plan-default", PermissionResponseKind::Approve),
+            option("reject", PermissionResponseKind::Deny),
         ];
         assert_eq!(
             response_for(&options, &[], PermissionResponseKind::Approve),
-            ApprovalAnswer::Exact(PermissionResponseKind::Approve, Some("default".into()))
+            ApprovalAnswer::Exact(
+                PermissionResponseKind::Approve,
+                Some("exit-plan-default".into())
+            )
         );
         assert_eq!(
             response_for(&options, &[], PermissionResponseKind::AlwaysAllowForSession),
@@ -14048,7 +14055,7 @@ mod approval_answer_tests {
         );
         assert_eq!(
             response_for(&options, &[], PermissionResponseKind::Deny),
-            ApprovalAnswer::Exact(PermissionResponseKind::Deny, Some("plan".into()))
+            ApprovalAnswer::Exact(PermissionResponseKind::Deny, Some("reject".into()))
         );
         // `a` on a card that offers no one-time allow does nothing, rather
         // than answering the first option.
