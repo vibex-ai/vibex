@@ -296,6 +296,69 @@ pub struct TimelineConversationTurn {
     pub subagent_rows: BTreeMap<String, Vec<TimelineRow>>,
 }
 
+impl TimelineConversationTurn {
+    /// Every row of the turn: the user's, the process rows, the rows nested
+    /// under subagent cards, and the conclusion.
+    pub fn rows(&self) -> impl Iterator<Item = &TimelineRow> {
+        self.user_row
+            .iter()
+            .chain(self.process_rows.iter())
+            .chain(self.subagent_rows.values().flatten())
+            .chain(self.conclusion_row.iter())
+    }
+
+    /// The rows drawn inside the card `launch` opens, its subagents' cards
+    /// included, or none when `launch` launched no subagent.
+    pub fn subagent_descendants(&self, launch: &TimelineRow) -> Vec<&TimelineRow> {
+        let mut descendants = Vec::new();
+        let mut pending = launch
+            .subagent_ref
+            .as_deref()
+            .map(|subagent_ref| (subagent_ref, 1))
+            .into_iter()
+            .collect::<Vec<_>>();
+        while let Some((subagent_ref, depth)) = pending.pop() {
+            for row in self.subagent_rows.get(subagent_ref).into_iter().flatten() {
+                descendants.push(row);
+                if depth < SUBAGENT_NESTING_LIMIT
+                    && let Some(child) = row.subagent_ref.as_deref()
+                {
+                    pending.push((child, depth + 1));
+                }
+            }
+        }
+        descendants
+    }
+
+    /// The references of the subagent cards a nested row sits inside, the
+    /// innermost first; empty for a row the turn draws on its own.
+    pub fn enclosing_subagent_cards(&self, row: &TimelineRow) -> Vec<String> {
+        let mut cards = Vec::new();
+        let mut inner_id = row.id.as_str();
+        let mut parent = row.subagent_parent_ref.as_deref();
+        while let Some(subagent_ref) = parent {
+            let holds_inner = self
+                .subagent_rows
+                .get(subagent_ref)
+                .is_some_and(|rows| rows.iter().any(|nested| nested.id == inner_id));
+            if !holds_inner || cards.len() >= SUBAGENT_NESTING_LIMIT {
+                break;
+            }
+            cards.push(subagent_ref.to_string());
+            // The card's own launch sits inside another card when one holds it.
+            let Some(launch) = self
+                .rows()
+                .find(|launch| launch.subagent_ref.as_deref() == Some(subagent_ref))
+            else {
+                break;
+            };
+            inner_id = launch.id.as_str();
+            parent = launch.subagent_parent_ref.as_deref();
+        }
+        cards
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineProcessActivityGroup {
@@ -4097,6 +4160,58 @@ mod tests {
         let facts = subagent_card_facts(launch, &items, nested);
         assert_eq!(facts.subagent_type.as_deref(), Some("Explore"));
         assert_eq!(facts.description.as_deref(), Some("Explore the protocol"));
+    }
+
+    /// A turn's helpers reach the rows nested under its cards: every row,
+    /// the rows a card draws, and the cards around a nested row.
+    #[test]
+    fn nested_rows_stay_reachable_from_their_turn() {
+        let mut items = subagent_turn_items(ToolCallStatus::Completed);
+        items.push(claude_tool_item(
+            8,
+            "call_inner",
+            "Plan the layers",
+            ToolCallStatus::Completed,
+            None,
+            &[
+                (vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, "ref_a"),
+                (vibex_core::CLAUDE_SUBAGENT_REF_META_KEY, "ref_b"),
+            ],
+        ));
+        items.push(claude_tool_item(
+            9,
+            "call_grep",
+            "Grep envelope",
+            ToolCallStatus::Completed,
+            None,
+            &[(vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, "ref_b")],
+        ));
+        let mut turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        let flat = turns[0].rows().count();
+        nest_subagent_rows(&mut turns[0]);
+        let turn = &turns[0];
+        assert_eq!(turn.rows().count(), flat, "nesting hides no row");
+
+        let launch = turn
+            .process_rows
+            .iter()
+            .find(|row| row.subagent_ref.as_deref() == Some("ref_a"))
+            .unwrap();
+        let descendants = turn.subagent_descendants(launch);
+        assert_eq!(
+            descendants.len(),
+            turn.subagent_rows.values().map(Vec::len).sum::<usize>(),
+            "the outer card draws its subagent's rows and its subagent's subagent's"
+        );
+        let grep = descendants
+            .iter()
+            .find(|row| row.first_sequence == 9)
+            .expect("the inner subagent's call");
+        assert_eq!(
+            turn.enclosing_subagent_cards(grep),
+            vec!["ref_b".to_string(), "ref_a".to_string()]
+        );
+        assert!(turn.enclosing_subagent_cards(launch).is_empty());
     }
 
     /// A launch that names itself, or its own descendant, as its parent never

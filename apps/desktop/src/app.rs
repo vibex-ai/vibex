@@ -10653,6 +10653,7 @@ fn append_agent_streaming_deltas_to_cache(
         .user_row
         .iter_mut()
         .chain(turn.process_rows.iter_mut())
+        .chain(turn.subagent_rows.values_mut().flatten())
         .chain(turn.conclusion_row.iter_mut())
     {
         row.turn_item_count = turn.item_count;
@@ -10874,6 +10875,7 @@ fn append_agent_reasoning_deltas_to_cache(
         .user_row
         .iter_mut()
         .chain(turn.process_rows.iter_mut())
+        .chain(turn.subagent_rows.values_mut().flatten())
         .chain(turn.conclusion_row.iter_mut())
     {
         row.turn_item_count = turn.item_count;
@@ -11685,11 +11687,7 @@ fn timeline_scroll_offset_for_anchor(
 /// of the rows it still holds. A turn whose rows are all empty has no identity
 /// to anchor on and reports `None`.
 fn timeline_turn_anchor_span(turn: &TimelineConversationTurn) -> Option<TimelineAnchorSpan> {
-    let rows = turn
-        .user_row
-        .iter()
-        .chain(turn.process_rows.iter())
-        .chain(turn.conclusion_row.iter());
+    let rows = turn.rows();
     let mut span: Option<TimelineAnchorSpan> = None;
     for row in rows {
         span = Some(match span {
@@ -12115,9 +12113,8 @@ fn agent_generation_compaction_count(
 }
 
 fn timeline_turn_file_changes_cache_sequence(turn: &TimelineConversationTurn) -> i64 {
-    turn.process_rows
-        .iter()
-        .chain(turn.conclusion_row.iter())
+    // A subagent's file changes are the turn's too, under its card or not.
+    turn.rows()
         .filter(|row| row.kind == TimelineRowKind::FileOperation)
         .map(|row| row.last_sequence)
         .max()
@@ -73429,23 +73426,32 @@ impl VibexWorkbench {
             return false;
         }
         let turns = self.conversation_turns();
-        let Some((turn_index, turn)) = turns.iter().enumerate().find(|(_, turn)| {
-            turn.id == target.turn_id
-                || turn
-                    .user_row
-                    .iter()
-                    .chain(turn.process_rows.iter())
-                    .chain(turn.conclusion_row.iter())
-                    .any(|row| {
-                        target.item_id.as_ref().is_some_and(|item_id| {
-                            row.item_ids.iter().any(|candidate| candidate == item_id)
-                        }) || (row.first_sequence..=row.last_sequence)
-                            .contains(&target.first_sequence)
-                    })
-        }) else {
+        let row_matches =
+            |row: &TimelineRow| {
+                target.item_id.as_ref().is_some_and(|item_id| {
+                    row.item_ids.iter().any(|candidate| candidate == item_id)
+                }) || (row.first_sequence..=row.last_sequence).contains(&target.first_sequence)
+            };
+        let Some((turn_index, turn)) = turns
+            .iter()
+            .enumerate()
+            .find(|(_, turn)| turn.id == target.turn_id || turn.rows().any(|row| row_matches(row)))
+        else {
             return false;
         };
         let turn_id = turn.id.clone();
+        // A match inside a subagent's rows is only drawn, and so can only
+        // report where it landed, once every card around it is open.
+        let nested_match = |row: &&TimelineRow| match target.item_id.as_ref() {
+            Some(item_id) => row.item_ids.iter().any(|candidate| candidate == item_id),
+            None => row_matches(row),
+        };
+        if let Some(row) = turn.subagent_rows.values().flatten().find(nested_match) {
+            for subagent_ref in turn.enclosing_subagent_cards(row) {
+                self.timeline_command_expansion
+                    .insert(timeline_subagent_card_key(&subagent_ref), true);
+            }
+        }
         self.pending_session_search_jump = None;
         self.session_search_highlight_item_id = target.item_id.clone();
         // Centering the turn is not enough: the matched row has to report its
@@ -105317,12 +105323,7 @@ impl VibexWorkbench {
         let body = self
             .conversation_turns_cache
             .iter()
-            .flat_map(|turn| {
-                turn.user_row
-                    .iter()
-                    .chain(turn.process_rows.iter())
-                    .chain(turn.conclusion_row.iter())
-            })
+            .flat_map(|turn| turn.rows())
             .find(|row| row.id == row_id)
             .map(|row| row.body.clone());
         if let Some(body) = body {
@@ -105330,15 +105331,12 @@ impl VibexWorkbench {
         }
     }
 
-    /// The row with `row_id` in the conversation this view is drawing.
+    /// The row with `row_id` in the conversation this view is drawing,
+    /// including a row drawn inside a subagent card.
     fn timeline_row_by_id(&self, row_id: &str) -> Option<&TimelineRow> {
-        self.conversation_turns_cache.iter().find_map(|turn| {
-            turn.user_row
-                .as_ref()
-                .filter(|row| row.id == row_id)
-                .or_else(|| turn.process_rows.iter().find(|row| row.id == row_id))
-                .or_else(|| turn.conclusion_row.as_ref().filter(|row| row.id == row_id))
-        })
+        self.conversation_turns_cache
+            .iter()
+            .find_map(|turn| turn.rows().find(|row| row.id == row_id))
     }
 
     /// Copy the conversation as prose: user messages and Agent answers only.
@@ -108133,9 +108131,11 @@ impl VibexWorkbench {
             .as_deref()
             .or(self.pending_session_search_reveal_item_id.as_deref())?;
         units.iter().position(|unit| {
-            turn.process_rows[unit.rows.clone()]
-                .iter()
-                .any(|row| row.item_ids.iter().any(|id| id == pending))
+            turn.process_rows[unit.rows.clone()].iter().any(|row| {
+                std::iter::once(row)
+                    .chain(turn.subagent_descendants(row))
+                    .any(|row| row.item_ids.iter().any(|id| id == pending))
+            })
         })
     }
 
@@ -121492,11 +121492,7 @@ struct TurnFileChangeAccumulator {
 }
 
 fn timeline_turn_sequence_range(turn: &TimelineConversationTurn) -> Option<(i64, i64)> {
-    let mut rows = turn
-        .user_row
-        .iter()
-        .chain(turn.process_rows.iter())
-        .chain(turn.conclusion_row.iter());
+    let mut rows = turn.rows();
     let first = rows.next()?;
     let mut start = first.first_sequence;
     let mut end = first.last_sequence;
