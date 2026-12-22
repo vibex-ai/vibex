@@ -1044,21 +1044,10 @@ fn handle_key(
         // The approval card numbers its options `[1] label  [2] label …`, and
         // a digit answers with exactly that option, provider id and all. A
         // digit that names no option falls through.
-        if let Some(Overlay::Approval { selected }) = app.overlay
-            && let KeyCode::Char(digit) = key.code
-            && let Some(number) = digit.to_digit(10)
-            && number >= 1
-        {
-            let option_index = number as usize - 1;
-            let names_an_option = app
-                .approvals()
-                .get(selected)
-                .is_some_and(|approval| option_index < approval.response_options.len());
-            if names_an_option {
-                let outcome = app.choose_approval_option(selected, option_index);
-                dispatch_all(worker, &outcome);
-                return Ok(false);
-            }
+        if let Some((selected, option_index)) = app.approval_option_for_key(key) {
+            let outcome = app.choose_approval_option(selected, option_index);
+            dispatch_all(worker, &outcome);
+            return Ok(false);
         }
         // The Bot `Needs you` approval overlay owns plain navigation and action
         // keys (`j`/`k`/arrows, `a` approve, `d` dismiss, `o`/`Enter` open,

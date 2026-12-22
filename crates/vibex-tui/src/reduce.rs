@@ -84,11 +84,15 @@ fn response_for(
     let Some(first) = matching.next() else {
         return ApprovalAnswer::Unavailable;
     };
-    if matching.next().is_some() && response != PermissionResponseKind::Deny {
-        return ApprovalAnswer::Ambiguous;
+    if matching.next().is_some() {
+        if response != PermissionResponseKind::Deny {
+            return ApprovalAnswer::Ambiguous;
+        }
+        // Several deny options (once / always) are all refusals. No id is
+        // sent, so the runtime's narrowest-first deny decides, as it does for
+        // every other kind-only refusal.
+        return ApprovalAnswer::Exact(response, None);
     }
-    // Several deny options (once / always) are all refusals; the first is the
-    // provider's own default and the narrowest in every adapter seen so far.
     ApprovalAnswer::Exact(response, Some(first.option_id.clone()))
 }
 
@@ -5161,7 +5165,8 @@ impl App {
                         Intent::ApprovalAlways => PermissionResponseKind::AlwaysAllowForSession,
                         _ => PermissionResponseKind::Approve,
                     };
-                    self.overlay = None;
+                    // `resolve_approval` closes the card only once it has an
+                    // answer to send; a key the card cannot answer keeps it.
                     self.resolve_approval(kind, selected)
                 }
                 Intent::ApprovalFocusNext | Intent::OverlayNextField => {
@@ -7879,9 +7884,22 @@ impl App {
             requested,
         ) {
             ApprovalAnswer::Exact(response, option_id) => {
+                self.overlay = None;
                 self.send_approval(index, response, option_id)
             }
-            ApprovalAnswer::Unavailable => Outcome::quiet(),
+            ApprovalAnswer::Unavailable => {
+                // The card offers nothing of that kind (`a` on a card with
+                // only an always-allow, say). It stays open on the same
+                // request, and says why nothing happened.
+                self.overlay = Some(Overlay::Approval { selected: index });
+                self.toast(Toast::warning(
+                    self.strings.approval_unavailable().to_string(),
+                ));
+                Outcome {
+                    effects: Vec::new(),
+                    dirty: true,
+                }
+            }
             ApprovalAnswer::Ambiguous => {
                 // Keep the card open on the same request: the reader picks
                 // the option by its number instead.
@@ -7895,6 +7913,32 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The card and option a key names on the open approval card: a plain
+    /// digit `1`–`9` numbering one of its options. A Control or Alt chord is
+    /// a shortcut, not an answer, and a digit past the last option names
+    /// nothing.
+    pub fn approval_option_for_key(
+        &self,
+        key: crossterm::event::KeyEvent,
+    ) -> Option<(usize, usize)> {
+        let Some(Overlay::Approval { selected }) = self.overlay else {
+            return None;
+        };
+        if key.modifiers.intersects(
+            crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
+        ) {
+            return None;
+        }
+        let crossterm::event::KeyCode::Char(digit) = key.code else {
+            return None;
+        };
+        let option_index = usize::try_from(digit.to_digit(10)?).ok()?.checked_sub(1)?;
+        self.approvals()
+            .get(selected)
+            .is_some_and(|approval| option_index < approval.response_options.len())
+            .then_some((selected, option_index))
     }
 
     /// Answer the selected card with the option the reader numbered.
@@ -14066,6 +14110,21 @@ mod approval_answer_tests {
         assert_eq!(
             response_for(&always_only, &[], PermissionResponseKind::Approve),
             ApprovalAnswer::Unavailable
+        );
+    }
+
+    /// Several refusals: `d` names none of them, so the runtime's
+    /// narrowest-first deny decides, as for every kind-only refusal.
+    #[test]
+    fn several_deny_options_leave_the_choice_to_the_runtime() {
+        let options = vec![
+            option("allow-once", PermissionResponseKind::Approve),
+            option("reject-once", PermissionResponseKind::Deny),
+            option("reject-always", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            response_for(&options, &[], PermissionResponseKind::Deny),
+            ApprovalAnswer::Exact(PermissionResponseKind::Deny, None)
         );
     }
 
