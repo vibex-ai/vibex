@@ -2270,3 +2270,665 @@ async fn vibex_interrupt_falls_back_to_active_session_turn_without_execution_rec
     );
     assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn vibex_send_message_delivery_modes_native_steering_fallback_and_idempotency() {
+    use async_trait::async_trait;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vibex_agent::{
+        AgentProvider, ProviderCreateRequest, ProviderEvent, ProviderSessionHandle,
+        ProviderSteerOutcome, ProviderSteerRequest, ProviderTurnExecutionIdentity,
+        ProviderTurnRequest, ProviderTurnResult,
+    };
+    use vibex_core::{
+        AcpAdapterId, AgentRuntimeRouteKey, BindingState, ContinueAgentTurnRequest,
+        MessageProvenance, NativeStateHomeId, ProviderBinding, ProviderCapabilities, ProviderKind,
+        ProviderProfileId, RuntimeBinding, RuntimeBindingId, SessionRuntimeConfigState,
+        SessionRuntimeSelection, TimelinePayload, TimelineRedactionState, TimelineSource,
+        TransportKind, UserMessageDelivery, UserMessagePayload, VibexUseToolHost,
+    };
+    use vibex_db::{
+        AgentSessionRuntimeRepository, MessageSubmissionRepository, ProviderProfileRepository,
+        SessionRepository, TimelineRepository, open_database,
+    };
+
+    struct SteeringTestProvider {
+        identity: ProviderTurnExecutionIdentity,
+        supports_steering: Arc<AtomicBool>,
+        steer_calls: Arc<AtomicUsize>,
+        steered_texts: Arc<StdMutex<Vec<String>>>,
+        turn_started: Arc<tokio::sync::Notify>,
+        interrupted: Arc<tokio::sync::Notify>,
+        interrupt_calls: Arc<AtomicUsize>,
+        send_turn_calls: Arc<AtomicUsize>,
+        dispatched_prompts: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for SteeringTestProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Acp
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            let mut capabilities =
+                ProviderCapabilities::conservative(ProviderKind::Acp, "vibex-steering-test");
+            capabilities.interrupt = true;
+            capabilities
+        }
+
+        async fn create_session(
+            &self,
+            _request: ProviderCreateRequest,
+        ) -> VibexResult<ProviderSessionHandle> {
+            unreachable!("binding is pre-seeded in test")
+        }
+
+        async fn resume_session(
+            &self,
+            binding: ProviderBinding,
+        ) -> VibexResult<ProviderSessionHandle> {
+            Ok(ProviderSessionHandle {
+                binding,
+                capabilities: self.capabilities(),
+            })
+        }
+
+        async fn prepare_turn_execution(
+            &self,
+            _handle: &ProviderSessionHandle,
+            _request: &ProviderTurnRequest,
+        ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+            Ok(Some(self.identity.clone()))
+        }
+
+        async fn native_steering_supported(&self, _binding: &ProviderBinding) -> bool {
+            self.supports_steering.load(Ordering::SeqCst)
+        }
+
+        async fn steer_turn(
+            &self,
+            _handle: ProviderSessionHandle,
+            request: ProviderSteerRequest,
+        ) -> VibexResult<ProviderSteerOutcome> {
+            self.steer_calls.fetch_add(1, Ordering::SeqCst);
+            self.steered_texts.lock().unwrap().push(request.text);
+            Ok(ProviderSteerOutcome::Injected)
+        }
+
+        async fn send_turn(
+            &self,
+            _handle: ProviderSessionHandle,
+            request: ProviderTurnRequest,
+        ) -> VibexResult<ProviderTurnResult> {
+            let n = self.send_turn_calls.fetch_add(1, Ordering::SeqCst);
+            self.dispatched_prompts
+                .lock()
+                .unwrap()
+                .push(request.text.clone());
+            if n == 0 {
+                self.turn_started.notify_one();
+                self.interrupted.notified().await;
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("cancelled".to_string()),
+                    events: vec![ProviderEvent::provider(TimelinePayload::SystemNotice(
+                        vibex_core::SystemNoticePayload {
+                            level: vibex_core::SystemNoticeLevel::Info,
+                            message: "ACP turn stopped: cancelled".to_string(),
+                        },
+                    ))],
+                    binding_update: None,
+                    completed: false,
+                })
+            } else {
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("end_turn".to_string()),
+                    events: vec![ProviderEvent::provider(TimelinePayload::AgentMessage(
+                        vibex_core::AgentMessagePayload {
+                            text: "handled replacement turn".to_string(),
+                            is_final: true,
+                        },
+                    ))],
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+        }
+
+        async fn interrupt(&self, _handle: ProviderSessionHandle) -> VibexResult<()> {
+            self.interrupt_calls.fetch_add(1, Ordering::SeqCst);
+            self.interrupted.notify_waiters();
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("send-message-steering.db");
+    let mut manager = AgentManager::new(&db_path).unwrap();
+    let agent_id = AgentId::parse("steering-test-agent").unwrap();
+    let adapter_id = AcpAdapterId::parse("steering-test-acp").unwrap();
+    let provider_profile_id =
+        ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string()).unwrap();
+
+    let (parent, child, binding_id) = {
+        let mut conn = open_database(&db_path).unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, directory.path(), WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let make_session = |title: &str| {
+            let now = unix_timestamp_ms();
+            let session = AgentSession {
+                id: VibexSessionId::new(),
+                title: title.to_string(),
+                project_id: project.id.clone(),
+                workspace_id: workspace.id.clone(),
+                workspace_root: workspace.root_path.clone(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: agent_id.clone(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            };
+            SessionRepository::insert(&conn, &session).unwrap();
+            session
+        };
+        let parent = make_session("Parent");
+        let child = make_session("Child");
+        SessionOwnershipRepository::upsert(&conn, &child.id, &parent.id, None).unwrap();
+
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id.clone(),
+            "steering-test-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: child.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "steering-test-acp@1".to_string(),
+            native_session_id: Some("native-steering-test".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "steering-test".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        TimelineRepository::append(
+            &mut conn,
+            &child.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "initial user turn".to_string(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        (parent, child, binding.binding_id)
+    };
+
+    let supports_steering = Arc::new(AtomicBool::new(true));
+    let steer_calls = Arc::new(AtomicUsize::new(0));
+    let steered_texts = Arc::new(StdMutex::new(Vec::new()));
+    let turn_started = Arc::new(tokio::sync::Notify::new());
+    let interrupted = Arc::new(tokio::sync::Notify::new());
+    let interrupt_calls = Arc::new(AtomicUsize::new(0));
+    let send_turn_calls = Arc::new(AtomicUsize::new(0));
+    let dispatched_prompts = Arc::new(StdMutex::new(Vec::new()));
+
+    manager
+        .register_runtime(
+            AgentRuntimeRouteKey {
+                agent_id: agent_id.clone(),
+                transport_kind: TransportKind::Acp,
+                adapter_id,
+            },
+            Arc::new(SteeringTestProvider {
+                identity: ProviderTurnExecutionIdentity {
+                    binding_id: binding_id.clone(),
+                    activation_generation: 0,
+                    model_id: Some("steering-test-model".to_string()),
+                },
+                supports_steering: supports_steering.clone(),
+                steer_calls: steer_calls.clone(),
+                steered_texts: steered_texts.clone(),
+                turn_started: turn_started.clone(),
+                interrupted: interrupted.clone(),
+                interrupt_calls: interrupt_calls.clone(),
+                send_turn_calls: send_turn_calls.clone(),
+                dispatched_prompts: dispatched_prompts.clone(),
+            }),
+        )
+        .unwrap();
+    let manager = Arc::new(manager);
+    struct StaticSelection {
+        selection: SessionRuntimeSelection,
+        binding_id: RuntimeBindingId,
+    }
+    #[async_trait]
+    impl vibex_agent::MessageRuntimeSelection for StaticSelection {
+        fn get_selection_state(
+            &self,
+            _session_id: &VibexSessionId,
+        ) -> VibexResult<vibex_core::AgentSessionRuntimeSelectionState> {
+            Ok(vibex_core::AgentSessionRuntimeSelectionState {
+                desired: self.selection.clone(),
+                effective: self.selection.clone(),
+                status: vibex_core::SessionRuntimeSelectionStatus::Ready,
+                session_revision: 0,
+                selection_revision: 0,
+                current_binding_id: Some(self.binding_id.clone()),
+                activation_generation: 0,
+                pending_switch_id: None,
+                actionable_error: None,
+            })
+        }
+
+        async fn resolve_desired_runtime(
+            &self,
+            _session_id: &VibexSessionId,
+            desired: &SessionRuntimeSelection,
+        ) -> VibexResult<SessionRuntimeSelection> {
+            Ok(desired.clone())
+        }
+
+        async fn set_desired_runtime(
+            &self,
+            _request: vibex_core::SetDesiredAgentSessionRuntimeRequest,
+        ) -> VibexResult<vibex_core::AgentSessionRuntimeSelectionState> {
+            unreachable!("runtime already ready")
+        }
+
+        async fn force_fresh_runtime(
+            &self,
+            _session_id: &VibexSessionId,
+            _idempotency_key: String,
+            _target: SessionRuntimeSelection,
+        ) -> VibexResult<vibex_core::SwitchAgentSessionRuntimeResponse> {
+            unreachable!("runtime already ready")
+        }
+
+        async fn initialize_session_runtime(
+            &self,
+            _session_id: &VibexSessionId,
+            _desired: SessionRuntimeSelection,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+    }
+
+    let selection = SessionRuntimeSelection::provider(
+        agent_id.clone(),
+        provider_profile_id,
+        "steering-test-model",
+    );
+    let dispatcher: Arc<dyn vibex_agent::MessageDispatchExecutor> = manager.clone();
+    let coordinator = Arc::new(
+        vibex_agent::MessageSubmissionCoordinator::new(
+            &db_path,
+            Arc::new(StaticSelection {
+                selection,
+                binding_id,
+            }),
+            Arc::downgrade(&dispatcher),
+            vibex_agent::MessageSubmissionCoordinatorConfig {
+                poll_interval: std::time::Duration::from_millis(5),
+                fallback_poll_interval: std::time::Duration::from_millis(5),
+            },
+        )
+        .unwrap(),
+    );
+    manager
+        .install_message_submission_coordinator(&coordinator)
+        .unwrap();
+
+    let catalog = Arc::new(RuntimeOptionCatalogService::new(
+        manager.clone(),
+        ProviderConfigService::new(&db_path),
+    ));
+    let service = VibexUseService::new(
+        &db_path,
+        "steer-test",
+        manager.clone(),
+        catalog,
+        SessionGroupPresentationBridge::new(),
+        SidebarOrganizationBridge::new(),
+        1,
+    );
+    let parent_actor = VibexUseActor::new("steer-test", parent.id.clone(), 1);
+    let child_ref = VibexUseRef::session(&child.id).as_uri();
+
+    // 1. vibex_get_session reports supportsNativeSteering accurately.
+    let info = service
+        .call(
+            parent_actor.clone(),
+            VibexUseTool::GetSession,
+            serde_json::json!({ "sessionRef": child_ref }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info["supportsNativeSteering"], true);
+
+    supports_steering.store(false, Ordering::SeqCst);
+    let info_off = service
+        .call(
+            parent_actor.clone(),
+            VibexUseTool::GetSession,
+            serde_json::json!({ "sessionRef": child_ref }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info_off["supportsNativeSteering"], false);
+    supports_steering.store(true, Ordering::SeqCst);
+
+    // 2. delivery=steer on an Idle session fails cleanly with session_not_steerable.
+    let idle_steer_err = service
+        .call(
+            parent_actor.clone(),
+            VibexUseTool::SendMessage,
+            serde_json::json!({
+                "idempotencyKey": "steer-idle-1",
+                "sessionRef": child_ref,
+                "text": "should fail on idle",
+                "delivery": "steer",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        idle_steer_err.code,
+        vibex_core::vibex_use_codes::SESSION_NOT_STEERABLE
+    );
+
+    // 3. Start an active blocking turn in the child session.
+    let started_wait = turn_started.notified();
+    let continue_manager = manager.clone();
+    let continue_sid = child.id.clone();
+    let active_turn_task = tokio::spawn(async move {
+        continue_manager
+            .continue_turn(ContinueAgentTurnRequest {
+                session_id: continue_sid,
+                correlation_id: None,
+            })
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started_wait)
+        .await
+        .expect("blocking turn should start");
+
+    // 4. delivery=steer succeeds natively, propagates DelegatedInput provenance,
+    //    and idempotent replay does not double-steer.
+    let steer_args = serde_json::json!({
+        "idempotencyKey": "steer-live-1",
+        "sessionRef": child_ref,
+        "text": "narrow down to crate tests",
+        "delivery": "steer",
+    });
+    let steered = service
+        .call(
+            parent_actor.clone(),
+            VibexUseTool::SendMessage,
+            steer_args.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered["status"], "steered");
+    assert_eq!(steered["delivery"], "steer");
+    assert_eq!(steered["queued"], false);
+    assert_eq!(steer_calls.load(Ordering::SeqCst), 1);
+
+    // Verify timeline recorded DelegatedInput provenance (not HumanInput) and Steer delivery.
+    {
+        let conn = service.open().unwrap();
+        let page = TimelineRepository::fetch_before(&conn, &child.id, None, 10).unwrap();
+        let last_user = page
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match &item.payload {
+                TimelinePayload::UserMessage(payload) => Some(payload),
+                _ => None,
+            })
+            .expect("steered user message should be appended");
+        assert_eq!(last_user.text, "narrow down to crate tests");
+        assert_eq!(last_user.delivery, UserMessageDelivery::Steer);
+        assert!(matches!(
+            last_user.provenance,
+            MessageProvenance::DelegatedInput { .. }
+        ));
+    }
+
+    // Replaying the exact same idempotencyKey returns the cached operation without double-steering.
+    let replayed_steer = service
+        .call(parent_actor.clone(), VibexUseTool::SendMessage, steer_args)
+        .await
+        .unwrap();
+    assert_eq!(replayed_steer["replayed"], true);
+    assert_eq!(replayed_steer["status"], "steered");
+    assert_eq!(steer_calls.load(Ordering::SeqCst), 1);
+
+    // 5. When native steering is unsupported:
+    //    - delivery=steer fails with capability_unavailable
+    //    - delivery=queue stays normal queued behind the active turn
+    //    - delivery=steer_or_interrupt atomically interrupts the active turn and jumps ahead of queue
+    supports_steering.store(false, Ordering::SeqCst);
+    let unsupported_err = service
+        .call(
+            parent_actor.clone(),
+            VibexUseTool::SendMessage,
+            serde_json::json!({
+                "idempotencyKey": "steer-unsupported-1",
+                "sessionRef": child_ref,
+                "text": "cannot steer natively",
+                "delivery": "steer",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unsupported_err.code,
+        vibex_core::vibex_use_codes::CAPABILITY_UNAVAILABLE
+    );
+
+    // Queue a lower-priority message first (default delivery=queue).
+    let queued_low = service
+        .call(
+            parent_actor.clone(),
+            VibexUseTool::SendMessage,
+            serde_json::json!({
+                "idempotencyKey": "queue-normal-1",
+                "sessionRef": child_ref,
+                "text": "normal queued follow-up",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued_low["status"], "enqueued");
+    assert_eq!(queued_low["delivery"], "queue");
+    let low_sub_id =
+        vibex_core::MessageSubmissionId::parse(queued_low["submissionId"].as_str().unwrap())
+            .unwrap();
+
+    // Now send with delivery=steer_or_interrupt: falls back to atomic interrupt + prioritized send.
+    let fallback_args = serde_json::json!({
+        "idempotencyKey": "steer-or-interrupt-fallback-1",
+        "sessionRef": child_ref,
+        "text": "urgent pivot message",
+        "delivery": "steer_or_interrupt",
+    });
+    let fallback_res = service
+        .call(
+            parent_actor.clone(),
+            VibexUseTool::SendMessage,
+            fallback_args.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback_res["status"], "enqueued");
+    assert_eq!(fallback_res["delivery"], "interrupt_and_send");
+    assert_eq!(fallback_res["interrupted"], true);
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
+
+    let urgent_sub_id =
+        vibex_core::MessageSubmissionId::parse(fallback_res["submissionId"].as_str().unwrap())
+            .unwrap();
+    {
+        let conn = service.open().unwrap();
+        let low_rec = MessageSubmissionRepository::get(&conn, &low_sub_id)
+            .unwrap()
+            .unwrap();
+        let urgent_rec = MessageSubmissionRepository::get(&conn, &urgent_sub_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            urgent_rec.submission_sequence < low_rec.submission_sequence,
+            "prioritized fallback submission must sort ahead of normal queued submission"
+        );
+    }
+
+    // Replaying steer_or_interrupt with the same idempotencyKey must not double-interrupt.
+    let replayed_fallback = service
+        .call(
+            parent_actor.clone(),
+            VibexUseTool::SendMessage,
+            fallback_args,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed_fallback["replayed"], true);
+    assert_eq!(replayed_fallback["delivery"], "interrupt_and_send");
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
+
+    // Invalid delivery value returns request_invalid.
+    let invalid_err = service
+        .call(
+            parent_actor,
+            VibexUseTool::SendMessage,
+            serde_json::json!({
+                "idempotencyKey": "invalid-delivery-1",
+                "sessionRef": child_ref,
+                "text": "bad mode",
+                "delivery": "bogus",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        invalid_err.code,
+        vibex_core::vibex_use_codes::REQUEST_INVALID
+    );
+
+    let _ = active_turn_task.await;
+
+    // Wait for both queued submissions to actually execute on the provider and
+    // verify the prioritized `steer_or_interrupt` message executed BEFORE the
+    // earlier normal `queue` message (even though `queue-normal-1` had already
+    // parked in the coordinator waiting for the blocking turn to end).
+    let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if dispatched_prompts.lock().unwrap().len() >= 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < drain_deadline,
+            "timed out waiting for prioritized + queued submissions to dispatch: {:?}",
+            dispatched_prompts.lock().unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let prompts = dispatched_prompts.lock().unwrap().clone();
+    assert!(
+        prompts[1].contains("urgent pivot message"),
+        "expected urgent prioritized prompt to execute first after interrupt, got: {prompts:?}"
+    );
+    assert!(
+        prompts[2].contains("normal queued follow-up"),
+        "expected earlier queued prompt to execute after urgent prompt, got: {prompts:?}"
+    );
+
+    // 6. Calling interrupt_and_send on an already-Idle session must NOT report
+    //    interrupted=true or mark UserMessageDelivery::Resend.
+    let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let state = SessionRepository::get(&service.open().unwrap(), &child.id)
+            .unwrap()
+            .unwrap()
+            .state;
+        if state == AgentSessionState::Idle && !manager.session_turn_in_flight(&child.id) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < idle_deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let idle_interrupt_send = service
+        .call(
+            VibexUseActor::new("steer-test", parent.id.clone(), 1),
+            VibexUseTool::SendMessage,
+            serde_json::json!({
+                "idempotencyKey": "interrupt-and-send-on-idle",
+                "sessionRef": child_ref,
+                "text": "fresh send while idle",
+                "delivery": "interrupt_and_send",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        idle_interrupt_send.get("interrupted").is_none()
+            || idle_interrupt_send["interrupted"] == false,
+        "idle interrupt_and_send must not report interrupted=true: {idle_interrupt_send}"
+    );
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
+    let idle_sub_id = vibex_core::MessageSubmissionId::parse(
+        idle_interrupt_send["submissionId"].as_str().unwrap(),
+    )
+    .unwrap();
+    {
+        let conn = service.open().unwrap();
+        let payload = MessageSubmissionRepository::get_payload(&conn, &idle_sub_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            payload.request.delivery,
+            UserMessageDelivery::Prompt,
+            "idle interrupt_and_send must use Prompt delivery rather than Resend"
+        );
+    }
+}

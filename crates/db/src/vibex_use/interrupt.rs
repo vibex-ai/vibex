@@ -35,6 +35,34 @@ impl VibexUseInterruptRepository {
             .map(Option::flatten)
     }
 
+    /// Returns an actively executing (`about_to_prompt` or `dispatched`) round
+    /// for the session without selecting unrelated queued-only submissions.
+    pub fn active_running_execution(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<DelegationExecution>> {
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT execution.execution_id FROM vibex_use_executions execution
+                 JOIN agent_message_submissions submission USING(submission_id)
+                 JOIN agent_message_submission_payloads payload USING(submission_id)
+                 WHERE execution.session_id = ?1 AND execution.finished_at_ms IS NULL
+                   AND execution.outcome IN ('queued', 'running')
+                   AND submission.status IN ('about_to_prompt', 'dispatched')
+                 ORDER BY payload.submission_sequence ASC LIMIT 1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "vibex_use_execution_lookup_failed",
+                "failed to read the active running execution",
+            ))?;
+        id.map(|id| VibexUseExecutionRepository::get(conn, &VibexExecutionId::parse(id)?))
+            .transpose()
+            .map(Option::flatten)
+    }
+
     /// Records intent only while this exact round is queued or admitted. The
     /// submission condition prevents a delayed observer from making an already
     /// completed prompt look interruptible. Repeating an accepted stop retains

@@ -98,7 +98,21 @@ evidence; old taskless causal task identity may remain unknown. Existing tasks r
 - `vibex_delegate` requires `idempotencyKey`, `task.prompt`, and target selection; new tasks default to `owner_review`.
   Targets may be new or authorized workers.
 - `vibex_create_session` creates a session; optional `firstMessage` creates a taskless execution. `vibex_send_message`
-  enqueues a new round from `idempotencyKey`, `sessionRef`, `text`, and optional `taskRef`.
+  accepts `idempotencyKey`, `sessionRef`, `text`, optional `taskRef`, and optional `delivery` (`queue` default, `steer`,
+  `steer_or_interrupt`, `interrupt_and_send`):
+  - `queue` preserves existing durable enqueue semantics behind active turns and queued inputs.
+  - `steer` attempts native mid-turn steering only, propagating real `MessageProvenance` and `prompt_context`, and fails
+    cleanly with `capability_unavailable` (when native steering is unsupported) or `session_not_steerable` (when the
+    session is not actively running).
+  - `steer_or_interrupt` mirrors desktop `send_queued_message_now` two-layer delivery: prefer native mid-turn steering
+    when supported and active, otherwise atomically interrupt the active turn and enqueue the message ahead of normal
+    queue order while suppressing any spurious `worker_wake` caused by the deliberate self-initiated interrupt.
+  - `interrupt_and_send` skips native steering and directly performs the atomic interrupt + prioritized send with
+    spurious `worker_wake` suppression.
+  - Durable operation checkpoints preserve delivery and interrupt decisions so retries with the same `idempotencyKey`
+    never double-steer or double-interrupt across local or remote forwarding paths.
+- `vibex_get_session` exposes `supportsNativeSteering` (boolean) on both local and remote sessions reflecting whether
+  the target session's active runtime supports native mid-turn steering.
 - `vibex_archive_session` and `vibex_unarchive_session` operate only on `Owned` child sessions (never the caller itself
   or `Closed` sessions); archiving also rejects `Initializing`, `Running`, `NeedsInput`, and active-execution sessions.
 - `vibex_set_session_title` updates the caller's own session by default and accepts an optional `sessionRef` targeting

@@ -648,6 +648,13 @@ impl BotHandle {
             .await
     }
 
+    pub fn begin_worker_wake_suppression(
+        &self,
+        session_id: VibexSessionId,
+    ) -> WorkerWakeSuppressionGuard {
+        self.service.begin_worker_wake_suppression(session_id)
+    }
+
     pub async fn steer_bot_message(
         &self,
         request: SteerAgentMessageRequest,
@@ -1942,6 +1949,19 @@ impl vibex_remote::RemoteBotService for BotHandle {
     ) -> VibexResult<serde_json::Value> {
         self.execute_remote_action(action, sender_label).await
     }
+
+    fn is_bot_session(&self, session_id: &VibexSessionId) -> VibexResult<bool> {
+        Ok(self.get_bot_session_link(session_id)?.is_some())
+    }
+
+    async fn steer_bot_message(
+        &self,
+        request: SteerAgentMessageRequest,
+        sender_label: String,
+    ) -> VibexResult<SteerAgentMessageResult> {
+        self.steer_bot_message(request, &sender_label, "remote_chat")
+            .await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2205,6 +2225,11 @@ struct BotService {
     pending_paused_wakes: Mutex<HashMap<BotId, Vec<QueuedWorkerWake>>>,
     deferred_busy_wakes:
         Mutex<HashMap<(BotId, VibexSessionId), HashMap<AgentDelegationId, QueuedWorkerWake>>>,
+    /// Child worker sessions currently undergoing a deliberate parent-initiated
+    /// interrupt-and-send transition. While `in_flight > 0` or the bound
+    /// replacement submission is still non-terminal, transient `Idle` updates
+    /// emitted by that interrupt must not fire a spurious `worker_wake`.
+    suppressed_worker_wake_sessions: Mutex<HashMap<VibexSessionId, SuppressedWorkerWake>>,
     turn_finished_notify: Notify,
     explicit_forget_sessions: Mutex<HashSet<VibexSessionId>>,
     stall_trackers: Mutex<HashMap<VibexSessionId, BotStallTracker>>,
@@ -2217,6 +2242,67 @@ struct BotService {
     in_flight_watch_pr_waits: Mutex<HashSet<BotWaitId>>,
     forge: Mutex<Option<crate::ForgeHandle>>,
     peer_pool: Mutex<Option<crate::PeerPoolHandle>>,
+}
+
+#[derive(Debug, Default)]
+struct SuppressedWorkerWake {
+    in_flight: usize,
+    replacement_submission_id: Option<vibex_core::MessageSubmissionId>,
+}
+
+/// RAII guard suppressing spurious `worker_wake` notifications for a worker
+/// session while a deliberate parent-initiated interrupt-and-send is running
+/// and until its replacement submission settles.
+pub struct WorkerWakeSuppressionGuard {
+    service: Arc<BotService>,
+    session_id: VibexSessionId,
+}
+
+impl WorkerWakeSuppressionGuard {
+    pub fn bind_replacement_submission(&self, submission_id: vibex_core::MessageSubmissionId) {
+        let mut guard = self
+            .service
+            .suppressed_worker_wake_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(self.session_id.clone()).or_default();
+        entry.replacement_submission_id = Some(submission_id);
+    }
+
+    /// Clears the bound replacement submission only if it still matches
+    /// `submission_id` (preventing a rollback from clobbering a newer caller's
+    /// binding).
+    pub fn clear_replacement_submission_if_matches(
+        &self,
+        submission_id: &vibex_core::MessageSubmissionId,
+    ) {
+        let mut guard = self
+            .service
+            .suppressed_worker_wake_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&self.session_id)
+            && entry.replacement_submission_id.as_ref() == Some(submission_id)
+        {
+            entry.replacement_submission_id = None;
+        }
+    }
+}
+
+impl Drop for WorkerWakeSuppressionGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .service
+            .suppressed_worker_wake_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&self.session_id) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            if entry.in_flight == 0 && entry.replacement_submission_id.is_none() {
+                guard.remove(&self.session_id);
+            }
+        }
+    }
 }
 
 struct InFlightWatchPrGuard {
@@ -2273,6 +2359,7 @@ impl BotService {
             last_turn_seen_ms: Mutex::new(HashMap::new()),
             pending_paused_wakes: Mutex::new(HashMap::new()),
             deferred_busy_wakes: Mutex::new(HashMap::new()),
+            suppressed_worker_wake_sessions: Mutex::new(HashMap::new()),
             turn_finished_notify: Notify::new(),
             explicit_forget_sessions: Mutex::new(HashSet::new()),
             stall_trackers: Mutex::new(HashMap::new()),
@@ -7087,8 +7174,77 @@ impl BotService {
         }
     }
 
+    fn begin_worker_wake_suppression(
+        self: &Arc<Self>,
+        session_id: VibexSessionId,
+    ) -> WorkerWakeSuppressionGuard {
+        let mut guard = self
+            .suppressed_worker_wake_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(session_id.clone()).or_default();
+        entry.in_flight += 1;
+        drop(guard);
+        WorkerWakeSuppressionGuard {
+            service: Arc::clone(self),
+            session_id,
+        }
+    }
+
+    fn is_worker_wake_suppressed(
+        &self,
+        conn: &DbConnection,
+        session_id: &VibexSessionId,
+        session_state: AgentSessionState,
+    ) -> bool {
+        // Deliberate self-initiated interrupts only produce transient `Idle`
+        // transitions. Never suppress `NeedsInput` or `Error`, which represent
+        // genuine attention/failure signals for the replacement or active turn.
+        if session_state != AgentSessionState::Idle {
+            return false;
+        }
+        let mut guard = self
+            .suppressed_worker_wake_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(session_id) else {
+            return false;
+        };
+        if entry.in_flight > 0 {
+            return true;
+        }
+        let Some(submission_id) = entry.replacement_submission_id.clone() else {
+            guard.remove(session_id);
+            return false;
+        };
+        // Only suppress transient `Idle` while the replacement submission is
+        // still pre-dispatch (`AwaitingRuntime | ReadyToDispatch`). Once it
+        // enters `AboutToPrompt | Dispatched` (or reaches a terminal state),
+        // any subsequent `Idle` belongs to the replacement turn itself and
+        // must wake the parent normally.
+        let still_pre_dispatch = MessageSubmissionRepository::get(conn, &submission_id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| {
+                matches!(
+                    record.status,
+                    vibex_core::MessageSubmissionStatus::AwaitingRuntime
+                        | vibex_core::MessageSubmissionStatus::ReadyToDispatch
+                )
+            });
+        if still_pre_dispatch {
+            true
+        } else {
+            guard.remove(session_id);
+            false
+        }
+    }
+
     fn inspect_worker_session_update(&self, session: &AgentSession) -> Option<QueuedWorkerWake> {
         let conn = self.open().ok()?;
+        if self.is_worker_wake_suppressed(&conn, &session.id, session.state) {
+            return None;
+        }
         // Skip if a human currently owns the worker session directly.
         if let Ok(Some(controller)) = SessionControllerRepository::get(&conn, &session.id)
             && controller.human_controlled
@@ -7232,6 +7388,9 @@ impl BotService {
                 child_session.state,
                 AgentSessionState::Idle | AgentSessionState::NeedsInput | AgentSessionState::Error
             ) {
+                continue;
+            }
+            if self.is_worker_wake_suppressed(&conn, child_sid, child_session.state) {
                 continue;
             }
             let evidence = collect_objective_worker_evidence(&conn, delegation, &child_session);
@@ -16416,6 +16575,137 @@ mod tests {
         assert_eq!(ready[0].1.len(), 1);
 
         // 4. Once the Bot has already completed/accepted the delegation, refresh drops the wake completely.
+        // First verify worker_wake suppression during deliberate interrupt_and_send:
+        // while a WorkerWakeSuppressionGuard is held (or bound to a non-terminal replacement
+        // submission), transient Idle updates must not emit a spurious worker_wake.
+        {
+            let conn = bots.service.open().expect("open db");
+            let child_session = SessionRepository::get(&conn, &child_sid)
+                .expect("read child")
+                .expect("child exists");
+            assert!(
+                bots.service
+                    .inspect_worker_session_update(&child_session)
+                    .is_some(),
+                "unsuppressed Idle worker should normally produce a wake"
+            );
+            let suppression = bots.begin_worker_wake_suppression(child_sid.clone());
+            assert!(
+                bots.service
+                    .inspect_worker_session_update(&child_session)
+                    .is_none(),
+                "suppressed worker must not emit a spurious worker_wake while interrupt-and-send is in flight"
+            );
+            assert!(
+                bots.service
+                    .refresh_live_worker_wakes(vec![stale_idle.clone()])
+                    .is_empty(),
+                "refresh_live_worker_wakes must also suppress wakes while guard is held"
+            );
+            let pending_sub = vibex_core::MessageSubmissionId::new();
+            let selection = vibex_core::SessionRuntimeSelection::agent_default(
+                child_session.agent_id.clone(),
+                vibex_core::AgentAuthContextId::new(),
+            );
+            let mut conn_mut = bots.service.open().expect("open db");
+            MessageSubmissionRepository::enqueue_prioritized_with_policy(
+                &mut conn_mut,
+                pending_sub.clone(),
+                &vibex_core::SendAgentMessageRequest {
+                    session_id: child_sid.clone(),
+                    message_idempotency_key: "wake-suppress-replacement-1".to_string(),
+                    desired_runtime: selection,
+                    text: "replacement prompt".to_string(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    reasoning_effort: None,
+                    correlation_id: None,
+                    delivery: vibex_core::UserMessageDelivery::Resend,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                },
+                vibex_core::RuntimeSwitchPolicy::Automatic,
+            )
+            .expect("enqueue replacement submission");
+            // Return controller custody from HumanInput back to the Bot delegation
+            // so the test specifically exercises suppression rather than human takeover.
+            SessionControllerRepository::return_to_bot(&conn_mut, &child_sid, Some(&home_sid))
+                .expect("restore bot controller");
+            suppression.bind_replacement_submission(pending_sub.clone());
+            drop(suppression);
+            // Guard dropped, and replacement submission is still pre-dispatch
+            // (`AwaitingRuntime`): transient `Idle` update stays suppressed,
+            // while genuine `NeedsInput` and `Error` transitions are NEVER swallowed.
+            assert!(
+                bots.service
+                    .inspect_worker_session_update(&child_session)
+                    .is_none(),
+                "transient Idle update must remain suppressed while replacement submission is pre-dispatch"
+            );
+            let mut needs_input_session = child_session.clone();
+            needs_input_session.state = AgentSessionState::NeedsInput;
+            assert!(
+                bots.service
+                    .inspect_worker_session_update(&needs_input_session)
+                    .is_some(),
+                "NeedsInput must never be suppressed even while replacement submission is pre-dispatch"
+            );
+            let mut error_session = child_session.clone();
+            error_session.state = AgentSessionState::Error;
+            assert!(
+                bots.service
+                    .inspect_worker_session_update(&error_session)
+                    .is_some(),
+                "Error must never be suppressed even while replacement submission is pre-dispatch"
+            );
+            // Once the replacement submission enters `AboutToPrompt` / `Dispatched`,
+            // suppression lifts so the replacement turn's own completion `Idle` wakes
+            // the parent normally without waiting for `Completed`.
+            MessageSubmissionRepository::advance_status(
+                &conn_mut,
+                &pending_sub,
+                vibex_core::MessageSubmissionStatus::AwaitingRuntime,
+                vibex_core::MessageSubmissionStatus::ReadyToDispatch,
+            )
+            .expect("ready replacement submission");
+            assert!(
+                bots.service
+                    .inspect_worker_session_update(&child_session)
+                    .is_none(),
+                "transient Idle update remains suppressed while replacement submission is ReadyToDispatch"
+            );
+            MessageSubmissionRepository::mark_about_to_prompt(&conn_mut, &pending_sub)
+                .expect("dispatch replacement submission");
+            assert!(
+                bots.service
+                    .inspect_worker_session_update(&child_session)
+                    .is_some(),
+                "worker_wake must resume once replacement submission reaches AboutToPrompt/Dispatched"
+            );
+            MessageSubmissionRepository::fail(
+                &conn_mut,
+                &pending_sub,
+                vibex_core::MessageSubmissionStatus::AboutToPrompt,
+                "test_settled",
+                None,
+            )
+            .expect("settle replacement submission");
+
+            // Rollback check: if an interrupt fails after binding, clearing by ID
+            // releases suppression immediately without leaking a permanently muted session.
+            let fail_sub = vibex_core::MessageSubmissionId::new();
+            let guard_rollback = bots.begin_worker_wake_suppression(child_sid.clone());
+            guard_rollback.bind_replacement_submission(fail_sub.clone());
+            guard_rollback.clear_replacement_submission_if_matches(&fail_sub);
+            drop(guard_rollback);
+            assert!(
+                bots.service
+                    .inspect_worker_session_update(&child_session)
+                    .is_some(),
+                "clearing replacement submission on rollback must release suppression cleanly"
+            );
+        }
+
         {
             let conn = bots.service.open().expect("open db");
             AgentDelegationRepository::update_status_if_active(
@@ -20248,6 +20538,8 @@ mod tests {
                     text: "ping".to_string(),
                     attachments: Vec::new(),
                     correlation_id: None,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 },
                 "You",
                 "desktop_chat",
@@ -20270,13 +20562,14 @@ mod tests {
                         text: "use a tool".to_string(),
                         attachments: Vec::new(),
                         correlation_id: None,
+                        prompt_context: None,
+                        provenance: vibex_core::MessageProvenance::HumanInput,
                     },
                     "You",
                     "desktop_chat",
                 )
                 .await
-                .err()
-                .expect("untracked active turn must reject native steer");
+                .expect_err("untracked active turn must reject native steer");
             assert_eq!(untracked_err.code, "bot_steer_requires_owner_turn");
         }
 
@@ -20301,13 +20594,14 @@ mod tests {
                     text: "please run git status".to_string(),
                     attachments: Vec::new(),
                     correlation_id: None,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 },
                 "You",
                 "desktop_chat",
             )
             .await
-            .err()
-            .expect("info_only turn must reject native steer");
+            .expect_err("info_only turn must reject native steer");
         assert_eq!(info_only_err.code, "bot_steer_requires_owner_turn");
 
         // 5. Active OwnerRoutine turn must also reject native steer.
@@ -20333,13 +20627,14 @@ mod tests {
                     text: "override routine".to_string(),
                     attachments: Vec::new(),
                     correlation_id: None,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 },
                 "You",
                 "desktop_chat",
             )
             .await
-            .err()
-            .expect("owner_routine turn must reject native steer");
+            .expect_err("owner_routine turn must reject native steer");
         assert_eq!(routine_err.code, "bot_steer_requires_owner_turn");
 
         // 6. Active Owner turn passes the Bot authority gate (reaches AgentManager, where
@@ -20369,6 +20664,8 @@ mod tests {
                     text: "follow-up steer".to_string(),
                     attachments: Vec::new(),
                     correlation_id: None,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 },
                 "You",
                 "desktop_chat",

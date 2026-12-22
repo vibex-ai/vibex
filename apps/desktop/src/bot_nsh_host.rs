@@ -3132,6 +3132,8 @@ impl VibexWorkbench {
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
                     correlation_id: None,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 };
                 let steer_sid = sid.clone();
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {

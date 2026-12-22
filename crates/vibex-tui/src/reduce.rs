@@ -9388,6 +9388,8 @@ pub mod payloads {
             text,
             attachments,
             correlation_id: None,
+            prompt_context: None,
+            provenance: vibex_core::MessageProvenance::HumanInput,
         })
     }
 

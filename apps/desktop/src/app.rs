@@ -64000,6 +64000,8 @@ impl VibexWorkbench {
             text: message.text.clone(),
             attachments: message.attachments.clone(),
             correlation_id: None,
+            prompt_context: None,
+            provenance: vibex_core::MessageProvenance::HumanInput,
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
