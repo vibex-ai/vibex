@@ -4530,6 +4530,8 @@ impl VibexWorkbench {
             schedule: preset.to_schedule(unix_timestamp_ms()),
             mode: ScheduledTaskBotRoutineMode::HomeSession,
             precheck: ScheduledTaskPrecheckKind::None,
+            target_session_id: None,
+            delivery_session_id: None,
         };
         self.bot_shell.action_error = None;
         cx.notify();

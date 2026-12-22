@@ -5624,11 +5624,13 @@ impl DesktopRuntime {
         let mut session_removals = self.agent.manager.subscribe_session_removals();
         let removal_tx = self.events.clone();
         let removal_gateway = self.remote.gateway.clone();
+        let removal_bots = self.bots.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 match session_removals.recv().await {
                     Ok(session_ids) => {
                         let removed = session_ids.clone();
+                        let _ = removal_bots.pause_routines_for_deleted_sessions(&removed);
                         let _ = removal_tx.send(DesktopEvent::SessionsRemoved(session_ids));
                         // A remote client draws its list from the sidebar
                         // projection, so a removal has to invalidate it exactly

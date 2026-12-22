@@ -1692,18 +1692,22 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
         }
         VibexUseTool::BotRoutineList => {
             "List scheduled Routines for this Bot (or another named Bot on direct owner turns), \
-             including status, paused state, schedule, next/last run timestamps, prompt, and \
-             whether each entry is a built-in system routine such as look_around."
+             including status, paused state, schedule, next/last run timestamps, prompt, execution \
+             mode, targetSessionId/deliverySessionId bindings, and whether each entry is a built-in \
+             system routine such as look_around."
         }
         VibexUseTool::BotRoutineCreate => {
             "Create a recurring or one-shot scheduled Routine for this Bot (or another named \
-             Bot) such as a daily digest, periodic check, or reminder, and emit an inline \
-             routine-created notice in the conversation."
+             Bot) such as a daily digest, periodic check, or reminder. Supports execution mode \
+             ('home_session' with optional targetSessionId, or 'fresh_routine_session' with optional \
+             deliverySessionId for conditional reporting), and emits an inline routine-created \
+             notice in the conversation."
         }
         VibexUseTool::BotRoutineUpdate => {
             "Update an existing custom Bot Routine by taskId: pause or resume it, or modify its \
-             title, prompt, or schedule. Call vibex_bot_routine_list first to confirm the taskId. \
-             Built-in system routines (such as look_around) cannot be modified via this tool."
+             title, prompt, schedule, execution mode, targetSessionId, or deliverySessionId. Call \
+             vibex_bot_routine_list first to confirm the taskId. Built-in system routines (such as \
+             look_around) cannot be modified via this tool."
         }
         VibexUseTool::BotRoutineDelete => {
             "Soft-delete an existing custom Bot Routine by taskId. Call vibex_bot_routine_list \
@@ -2553,6 +2557,13 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "title": string("Short routine title shown in the Details panel and timeline notice."),
                 "prompt": string("Instructions executed whenever the routine runs."),
                 "targetBot": string("Optional Bot ID, slug, or display name. Defaults to the current Bot."),
+                "mode": {
+                    "type": "string",
+                    "enum": ["home_session", "fresh_routine_session"],
+                    "description": "Optional execution mode. Defaults to 'home_session' (runs in-place in targetSessionId or the Bot's main home session). Use 'fresh_routine_session' to run in an isolated inspection session and optionally deliver non-quiet results to deliverySessionId."
+                },
+                "targetSessionId": string("Optional active direct-topic sessionId owned by the target Bot for 'home_session' mode (defaults to the Bot's main home session). Rejected for 'fresh_routine_session'."),
+                "deliverySessionId": string("Optional active direct-topic sessionId owned by the target Bot for 'fresh_routine_session' mode to receive concise routine reports when output is non-empty and not quiet/noop. Rejected for 'home_session'."),
                 "scheduleKind": {
                     "type": "string",
                     "enum": ["daily", "interval", "once"],
@@ -2577,6 +2588,19 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 },
                 "title": string("Optional new routine title shown in the Details panel."),
                 "prompt": string("Optional new instructions executed whenever the routine runs."),
+                "mode": {
+                    "type": "string",
+                    "enum": ["home_session", "fresh_routine_session"],
+                    "description": "Optional new execution mode ('home_session' or 'fresh_routine_session')."
+                },
+                "targetSessionId": {
+                    "type": ["string", "null"],
+                    "description": "Optional active direct-topic sessionId owned by the target Bot for 'home_session' mode. Pass null or empty string to clear and fall back to the Bot's main home session."
+                },
+                "deliverySessionId": {
+                    "type": ["string", "null"],
+                    "description": "Optional active direct-topic sessionId owned by the target Bot for 'fresh_routine_session' mode. Pass null or empty string to clear and disable topic delivery."
+                },
                 "scheduleKind": {
                     "type": "string",
                     "enum": ["daily", "interval", "once"],
@@ -4879,12 +4903,38 @@ mod tests {
         let list_schema = tool_input_schema(VibexUseTool::BotRoutineList);
         assert_eq!(list_schema["properties"]["targetBot"]["type"], "string");
 
+        let create_schema = tool_input_schema(VibexUseTool::BotRoutineCreate);
+        assert_eq!(
+            create_schema["properties"]["mode"]["enum"],
+            json!(["home_session", "fresh_routine_session"])
+        );
+        assert_eq!(
+            create_schema["properties"]["targetSessionId"]["type"],
+            "string"
+        );
+        assert_eq!(
+            create_schema["properties"]["deliverySessionId"]["type"],
+            "string"
+        );
+
         let update_schema = tool_input_schema(VibexUseTool::BotRoutineUpdate);
         assert_eq!(update_schema["properties"]["taskId"]["type"], "string");
         assert_eq!(update_schema["properties"]["targetBot"]["type"], "string");
         assert_eq!(update_schema["properties"]["paused"]["type"], "boolean");
         assert_eq!(update_schema["properties"]["title"]["type"], "string");
         assert_eq!(update_schema["properties"]["prompt"]["type"], "string");
+        assert_eq!(
+            update_schema["properties"]["mode"]["enum"],
+            json!(["home_session", "fresh_routine_session"])
+        );
+        assert_eq!(
+            update_schema["properties"]["targetSessionId"]["type"],
+            json!(["string", "null"])
+        );
+        assert_eq!(
+            update_schema["properties"]["deliverySessionId"]["type"],
+            json!(["string", "null"])
+        );
         assert_eq!(
             update_schema["properties"]["scheduleKind"]["enum"],
             json!(["daily", "interval", "once"])

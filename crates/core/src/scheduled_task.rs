@@ -41,6 +41,10 @@ pub enum ScheduledTaskTarget {
         mode: ScheduledTaskBotRoutineMode,
         #[serde(default)]
         precheck: ScheduledTaskPrecheckKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session_id: Option<VibexSessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_session_id: Option<VibexSessionId>,
     },
 }
 
@@ -400,5 +404,62 @@ mod tests {
         assert_eq!(json["auditId"], "scheduled_audit:scheduled_run_mock");
         assert_eq!(json["outcome"], "permission_required");
         assert!(json.get("prompt").is_none());
+    }
+
+    #[test]
+    fn bot_routine_target_deserializes_legacy_json_and_roundtrips_session_bindings() {
+        let bot_id = BotId::parse("bot_legacy_test").unwrap();
+        let legacy_json = serde_json::json!({
+            "kind": "bot_routine",
+            "bot_id": bot_id.as_str(),
+            "mode": "home_session",
+            "precheck": "none"
+        });
+        let legacy_target: ScheduledTaskTarget = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(
+            legacy_target,
+            ScheduledTaskTarget::BotRoutine {
+                bot_id: bot_id.clone(),
+                mode: ScheduledTaskBotRoutineMode::HomeSession,
+                precheck: ScheduledTaskPrecheckKind::None,
+                target_session_id: None,
+                delivery_session_id: None,
+            }
+        );
+        let serialized_legacy = serde_json::to_value(&legacy_target).unwrap();
+        assert!(serialized_legacy.get("target_session_id").is_none());
+        assert!(serialized_legacy.get("delivery_session_id").is_none());
+
+        let topic_id = VibexSessionId::parse("session_topic_a").unwrap();
+        let target_bound = ScheduledTaskTarget::BotRoutine {
+            bot_id: bot_id.clone(),
+            mode: ScheduledTaskBotRoutineMode::HomeSession,
+            precheck: ScheduledTaskPrecheckKind::None,
+            target_session_id: Some(topic_id.clone()),
+            delivery_session_id: None,
+        };
+        let target_json = serde_json::to_value(&target_bound).unwrap();
+        assert_eq!(target_json["target_session_id"], topic_id.as_str());
+        assert!(target_json.get("delivery_session_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<ScheduledTaskTarget>(target_json).unwrap(),
+            target_bound
+        );
+
+        let delivery_id = VibexSessionId::parse("session_topic_b").unwrap();
+        let delivery_bound = ScheduledTaskTarget::BotRoutine {
+            bot_id,
+            mode: ScheduledTaskBotRoutineMode::FreshRoutineSession,
+            precheck: ScheduledTaskPrecheckKind::GitHeadChanged,
+            target_session_id: None,
+            delivery_session_id: Some(delivery_id.clone()),
+        };
+        let delivery_json = serde_json::to_value(&delivery_bound).unwrap();
+        assert!(delivery_json.get("target_session_id").is_none());
+        assert_eq!(delivery_json["delivery_session_id"], delivery_id.as_str());
+        assert_eq!(
+            serde_json::from_value::<ScheduledTaskTarget>(delivery_json).unwrap(),
+            delivery_bound
+        );
     }
 }
