@@ -9522,6 +9522,7 @@ impl TimelineRepository {
                     )
             });
 
+        let appended = existing.is_none();
         let item = if let Some((mut item, stored_attribution)) = existing {
             if stored_attribution.as_ref() != execution_attribution {
                 return Err(VibexError::conflict(
@@ -9600,7 +9601,11 @@ impl TimelineRepository {
             )?
         };
         if let Some(detail) = full_detail {
-            TimelineDetailRepository::upsert(&tx, session_id, &item.id, detail)?;
+            if appended {
+                TimelineDetailRepository::insert(&tx, session_id, &item.id, detail)?;
+            } else {
+                TimelineDetailRepository::upsert(&tx, session_id, &item.id, detail)?;
+            }
         }
         let mut item = item;
         item.mark_withheld_full_detail();
@@ -17688,7 +17693,7 @@ pub(crate) fn append_timeline_in_transaction(
             .with_diagnostic("source", format!("{:?}", item.source))
     })?;
     if let Some(detail) = full_detail {
-        TimelineDetailRepository::upsert(tx, session_id, &item.id, detail)?;
+        TimelineDetailRepository::insert(tx, session_id, &item.id, detail)?;
     }
     item.mark_withheld_full_detail();
 

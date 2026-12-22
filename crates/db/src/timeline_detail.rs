@@ -85,10 +85,30 @@ impl TimelineDetailRepository {
             }
             None => detail,
         };
-        if merged.is_empty() {
+        Self::write(tx, session_id, item_id, &merged)
+    }
+
+    /// Stores `detail` for an item just written, which has none stored yet:
+    /// there is nothing to read back and fold over.
+    pub(crate) fn insert(
+        tx: &Transaction<'_>,
+        session_id: &VibexSessionId,
+        item_id: &TimelineItemId,
+        detail: AgentEventFullDetail,
+    ) -> VibexResult<()> {
+        Self::write(tx, session_id, item_id, &detail)
+    }
+
+    fn write(
+        tx: &Transaction<'_>,
+        session_id: &VibexSessionId,
+        item_id: &TimelineItemId,
+        detail: &AgentEventFullDetail,
+    ) -> VibexResult<()> {
+        if detail.is_empty() {
             return Ok(());
         }
-        let json = json_to_db(&merged)?;
+        let json = json_to_db(detail)?;
         tx.execute(
             "
             INSERT INTO agent_timeline_item_details (

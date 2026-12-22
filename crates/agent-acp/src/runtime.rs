@@ -4002,6 +4002,10 @@ struct FinishedPatchCall {
     status: ToolCallStatus,
     snapshot: ToolCallSnapshot,
     raw_output: Option<AgentEventRawOutput>,
+    /// Long strings of the input were cut to keep the call small. The row's
+    /// own cut of the input reads the same; the stored full input is the
+    /// whole one and must not be replaced by this copy.
+    input_trimmed: bool,
 }
 
 #[derive(Default)]
@@ -8187,7 +8191,7 @@ impl AcpSessionAttachment {
             };
             drop(state);
             let process = self.process();
-            return normalize_tool_call_snapshot(
+            let mut events = normalize_tool_call_snapshot(
                 process.event_enricher,
                 &process.compatibility_identity,
                 tool_call_id,
@@ -8195,6 +8199,10 @@ impl AcpSessionAttachment {
                 finished.snapshot,
                 finished.raw_output,
             );
+            if finished.input_trimmed {
+                drop_full_detail_input(&mut events);
+            }
+            return events;
         }
         if !state.tool_calls.contains_key(&tool_call_id) && is_terminal_only_update(update) {
             return Vec::new();
@@ -8359,8 +8367,14 @@ fn retain_finished_patch_call(
         state.finished_patch_calls.pop_front();
     }
     let mut snapshot = snapshot.clone();
-    snapshot.terminal_output.clear();
+    snapshot.clear_terminal_output();
     snapshot.raw_output_state = None;
+    // The late update brings the content the patch is read from.
+    snapshot.content = None;
+    let input_trimmed = snapshot
+        .raw_input
+        .as_mut()
+        .is_some_and(|input| trim_long_strings(input, ACP_FINISHED_PATCH_OUTPUT_LIMIT));
     if snapshot
         .full_raw_output
         .as_ref()
@@ -8375,7 +8389,47 @@ fn retain_finished_patch_call(
         status,
         snapshot,
         raw_output: raw_output.cloned(),
+        input_trimmed,
     });
+}
+
+/// Cuts every string in `value` longer than `limit` bytes, and says whether
+/// any was cut.
+///
+/// What precedes the cut is unchanged, so a row that keeps the first few
+/// kilobytes of the input as JSON text reads the same.
+fn trim_long_strings(value: &mut Value, limit: usize) -> bool {
+    match value {
+        Value::String(text) if text.len() > limit => {
+            text.truncate(floor_char_boundary(text, limit));
+            true
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |cut, item| trim_long_strings(item, limit) || cut),
+        Value::Object(fields) => fields
+            .values_mut()
+            .fold(false, |cut, field| trim_long_strings(field, limit) || cut),
+        _ => false,
+    }
+}
+
+/// Leaves the input of an event's full detail out, so the stored whole one
+/// stays.
+fn drop_full_detail_input(events: &mut [AcpEvent]) {
+    for event in events {
+        let AcpEvent::Canonical(event) = event else {
+            continue;
+        };
+        if let Some(Some(extension)) = event.event.raw_extension_slot()
+            && let Some(detail) = extension.full_detail.as_mut()
+        {
+            detail.raw_input = None;
+            if detail.is_empty() {
+                extension.full_detail = None;
+            }
+        }
+    }
 }
 
 /// The finished call with the late update's final diff in place of the one
@@ -8408,6 +8462,7 @@ fn apply_late_final_patch(
         status: kept.status,
         snapshot: kept.snapshot.clone(),
         raw_output: kept.raw_output.clone(),
+        input_trimmed: kept.input_trimmed,
     })
 }
 
@@ -32556,6 +32611,75 @@ mod tests {
             ACP_FINISHED_PATCH_CALL_MEMORY
         );
         assert!(apply_late_final_patch(&mut state, &id, &hook).is_none());
+    }
+
+    /// A kept Write holds its input cut, not the whole file it wrote, and
+    /// its late patch leaves the stored whole input alone while the row's
+    /// own cut reads the same.
+    #[test]
+    fn a_kept_call_holds_its_input_cut_and_its_patch_keeps_the_stored_input() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_write".to_string();
+        let content = "w".repeat(ACP_FINISHED_PATCH_OUTPUT_LIMIT * 8);
+        let mut snapshot = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": id,
+                "title": "Write src/big.rs",
+                "kind": "edit",
+                "status": "pending",
+                "rawInput": { "file_path": "src/big.rs", "content": content },
+                "content": [{ "type": "diff", "path": "src/big.rs", "oldText": null, "newText": content }]
+            }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({ "toolCallId": id, "status": "completed", "rawOutput": "Wrote it" }),
+        );
+        let settled = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            status,
+            snapshot.clone(),
+            raw_output.clone(),
+        );
+        retain_finished_patch_call(&mut state, &id, status, &snapshot, raw_output.as_ref());
+        let kept = &state.finished_patch_calls[0];
+        assert!(kept.input_trimmed);
+        assert!(kept.snapshot.content.is_none());
+        assert!(
+            kept.snapshot.raw_input.as_ref().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= ACP_FINISHED_PATCH_OUTPUT_LIMIT
+        );
+
+        let hook = json!({
+            "toolCallId": id,
+            "content": [{ "type": "diff", "path": "src/big.rs", "oldText": null, "newText": "final" }]
+        });
+        let late = apply_late_final_patch(&mut state, &id, &hook).unwrap();
+        assert!(late.input_trimmed);
+        let mut events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            late.status,
+            late.snapshot,
+            late.raw_output,
+        );
+        drop_full_detail_input(&mut events);
+        let patched = tool_call_of(&events).raw_extension.clone().unwrap();
+        let original = tool_call_of(&settled).raw_extension.clone().unwrap();
+        assert_eq!(patched.raw_input, original.raw_input, "the row reads the same");
+        let detail = patched.full_detail.expect("the final diff is kept");
+        assert!(detail.raw_input.is_none(), "the stored whole input stays");
+        assert_eq!(detail.diffs[0].new_text, "final");
     }
 
     #[test]
