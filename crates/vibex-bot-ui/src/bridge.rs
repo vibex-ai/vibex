@@ -1205,6 +1205,10 @@ pub enum BotSpaceCommand {
     DeleteBotGroup {
         group_id: String,
     },
+    MoveBotGroup {
+        group_id: String,
+        delta: i32,
+    },
     ToggleBotGroupCollapsed {
         group_id: String,
     },
@@ -1660,6 +1664,38 @@ pub enum OverlayDismissScope {
     All,
 }
 
+/// Target item displayed inside the cross-root Sidebar Hover Summary Card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarHoverTarget {
+    Bot(BotId),
+    Room(String),
+}
+
+/// Hover preview payload emitted from `BotSidebarRoot` and rendered unclipped
+/// along the left edge of `BotMainRoot`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarHoverPreview {
+    pub target: SidebarHoverTarget,
+    pub anchor_y_px: f32,
+}
+
+/// Destination inside the Direct Bot Right Inspector requested via cross-panel
+/// deep links (e.g. clicking "View" on a Needs-you item in the Hover Summary Card
+/// or in the Group Room collaboration activity board).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevealInspectorTarget {
+    Activity,
+    Item(BotItemId),
+}
+
+/// Cross-root request instructing `BotMainRoot` to open the Right Inspector
+/// and focus a specific section/item once `bot_id` is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealInspectorRequest {
+    pub bot_id: BotId,
+    pub target: RevealInspectorTarget,
+}
+
 /// Shared handle placed into `nsh_engine::EngineContext` so [`crate::BotSidebarRoot`]
 /// and [`crate::BotMainRoot`] can both stream live snapshots from the GPUI host
 /// and dispatch typed commands back.
@@ -1667,6 +1703,8 @@ pub struct BotSpaceBridge {
     latest: Mutex<BotSpaceSnapshot>,
     snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
     dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
+    sidebar_hover_subs: Mutex<Vec<UnboundedSender<Option<SidebarHoverPreview>>>>,
+    reveal_inspector_subs: Mutex<Vec<UnboundedSender<RevealInspectorRequest>>>,
     animation_pause_subs: Mutex<Vec<UnboundedSender<bool>>>,
     active_bubble_selection: Mutex<Option<(String, String)>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
@@ -1683,6 +1721,8 @@ impl BotSpaceBridge {
             latest: Mutex::new(initial),
             snapshot_subs: Mutex::new(Vec::new()),
             dismiss_subs: Mutex::new(Vec::new()),
+            sidebar_hover_subs: Mutex::new(Vec::new()),
+            reveal_inspector_subs: Mutex::new(Vec::new()),
             animation_pause_subs: Mutex::new(Vec::new()),
             active_bubble_selection: Mutex::new(None),
             command_tx,
@@ -1820,6 +1860,42 @@ impl BotSpaceBridge {
     pub fn subscribe_dismiss_overlays(&self) -> UnboundedReceiver<OverlayDismissScope> {
         let (tx, rx) = mpsc::unbounded();
         if let Ok(mut subs) = self.dismiss_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    /// Publishes or clears the active Sidebar Hover Summary Card preview across
+    /// NSH roots (`BotSidebarRoot` -> `BotMainRoot`) without full snapshot churn.
+    pub fn set_sidebar_hover_preview(&self, preview: Option<SidebarHoverPreview>) {
+        if let Ok(mut subs) = self.sidebar_hover_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(preview.clone()).is_ok());
+        }
+    }
+
+    /// Subscribes `BotMainRoot` to lightweight Sidebar Hover Summary Card updates.
+    pub fn subscribe_sidebar_hover_preview(
+        &self,
+    ) -> UnboundedReceiver<Option<SidebarHoverPreview>> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.sidebar_hover_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    /// Requests `BotMainRoot` to open the Right Inspector and reveal a target
+    /// section/item once `req.bot_id` is selected.
+    pub fn reveal_inspector(&self, req: RevealInspectorRequest) {
+        if let Ok(mut subs) = self.reveal_inspector_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(req.clone()).is_ok());
+        }
+    }
+
+    /// Subscribes `BotMainRoot` to cross-panel inspector reveal requests.
+    pub fn subscribe_reveal_inspector(&self) -> UnboundedReceiver<RevealInspectorRequest> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.reveal_inspector_subs.lock() {
             subs.push(tx);
         }
         rx

@@ -17,6 +17,7 @@ mod bot_row;
 mod favorites;
 mod groups;
 mod header;
+mod hover_card;
 mod menus;
 mod topics;
 
@@ -27,7 +28,10 @@ use std::{
 
 use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_core::{BotHomeSessionSummary, BotId, BotRoomRecord, BotStatusSnapshot, VibexSessionId};
+use vibex_core::{
+    AgentSessionState, BotExpressionState, BotHomeSessionSummary, BotId, BotManagedSessionState,
+    BotRoomRecord, BotStatusSnapshot, VibexSessionId,
+};
 
 use crate::{
     avatar::AvatarLiveClock,
@@ -41,16 +45,20 @@ use crate::{
 };
 
 pub use bot_row::{BotSecondLineTone, resolve_bot_second_line_summary};
+pub use hover_card::clamp_hover_card_top;
+pub(crate) use hover_card::render_sidebar_hover_overlay;
 pub(crate) use menus::render_sidebar_overlays;
 pub use topics::split_recent_and_older_subtopics;
 
 const DRAG_ACTIVATION_PX: f32 = 6.0;
 const AUTO_SHOW_SEARCH_THRESHOLD: usize = 6;
 
-/// Sort mode for the Bot left sidebar (defaults to latest update / activity time).
+/// Sort mode for the Bot left sidebar (defaults to Smart: `Needs you` first,
+/// then latest activity descending).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotSidebarSort {
     #[default]
+    Smart,
     Updated,
     Name,
 }
@@ -139,6 +147,8 @@ pub struct BotSidebarSignals {
     pub search_highlight_idx: Signal<usize>,
     /// `0` = All, `1` = Direct Bots, `2` = Group Rooms.
     pub filter_tab: Signal<usize>,
+    pub hide_paused: Signal<bool>,
+    pub active_only: Signal<bool>,
     pub sort_mode: Signal<BotSidebarSort>,
     pub filter_menu_open: Signal<bool>,
     pub create_menu_open: Signal<bool>,
@@ -171,6 +181,7 @@ pub struct BotSidebarSignals {
     pub suppress_next_click: Signal<bool>,
     pub context_menu: Signal<Option<SidebarContextMenuState>>,
     pub sidebar_size: Signal<(f32, f32)>,
+    pub hover_seq: Signal<u64>,
 }
 
 impl Default for BotSidebarSignals {
@@ -188,7 +199,9 @@ impl BotSidebarSignals {
             search_focused: signal(false),
             search_highlight_idx: signal(0usize),
             filter_tab: signal(0usize),
-            sort_mode: signal(BotSidebarSort::Updated),
+            hide_paused: signal(false),
+            active_only: signal(false),
+            sort_mode: signal(BotSidebarSort::Smart),
             filter_menu_open: signal(false),
             create_menu_open: signal(false),
             new_group_open: signal(false),
@@ -220,7 +233,26 @@ impl BotSidebarSignals {
             suppress_next_click: signal(false),
             context_menu: signal(None),
             sidebar_size: signal((260.0_f32, 680.0_f32)),
+            hover_seq: signal(0u64),
         }
+    }
+
+    pub(crate) fn has_active_rename(&self) -> bool {
+        self.renaming_group_id.get_untracked().is_some()
+            || self.renaming_bot_id.get_untracked().is_some()
+            || self.renaming_room_id.get_untracked().is_some()
+            || self.renaming_topic.get_untracked().is_some()
+    }
+
+    pub(crate) fn has_active_filters(&self) -> bool {
+        self.filter_tab.get() != 0 || self.hide_paused.get() || self.active_only.get()
+    }
+
+    pub(crate) fn clear_filters(&self) {
+        self.filter_tab.set(0);
+        self.hide_paused.set(false);
+        self.active_only.set(false);
+        self.sort_mode.set(BotSidebarSort::Smart);
     }
 
     pub(crate) fn close_menus(&self) {
@@ -430,9 +462,77 @@ pub fn bot_activity_timestamp_ms(s: &BotStatusSnapshot, snap: &BotSpaceSnapshot)
         .max(s.bot.updated_at_ms)
 }
 
-/// Sorts Bot rows according to the active sidebar sort mode (defaults to latest activity).
+/// Returns whether a Bot matches the sidebar's optional `Hide paused` and
+/// `Active & needs you only` filters.
+pub fn bot_passes_extra_filters(
+    s: &BotStatusSnapshot,
+    hide_paused: bool,
+    active_only: bool,
+) -> bool {
+    if hide_paused && s.bot.paused {
+        return false;
+    }
+    if active_only {
+        let is_working = matches!(s.expression, BotExpressionState::Working)
+            || !s.active_workers.is_empty()
+            || s.managed_sessions.iter().any(|ms| {
+                ms.custody_state == BotManagedSessionState::Controlled
+                    || matches!(
+                        ms.session_state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+            });
+        let needs_attention = !s.needs_you.is_empty() || s.unread_count > 0;
+        if !is_working && !needs_attention {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns whether a Group Room passes the sidebar's `Active & needs you only` filter.
+pub fn room_passes_extra_filters(unread: usize, active_only: bool) -> bool {
+    !active_only || unread > 0
+}
+
+/// Aggregates `(total_needs_you, first_needs_you_bot, total_unread)` across
+/// members of a custom sidebar group for collapsed header summaries.
+pub fn aggregate_group_attention(members: &[&BotStatusSnapshot]) -> (usize, Option<BotId>, usize) {
+    let mut needs_you_count = 0usize;
+    let mut first_needs_you_bot: Option<BotId> = None;
+    let mut unread_count = 0usize;
+    for member in members {
+        if !member.needs_you.is_empty() {
+            needs_you_count += member.needs_you.len();
+            if first_needs_you_bot.is_none() {
+                first_needs_you_bot = Some(member.bot.id.clone());
+            }
+        }
+        unread_count += member.unread_count;
+    }
+    (needs_you_count, first_needs_you_bot, unread_count)
+}
+
+/// Sorts Bot rows according to the active sidebar sort mode.
 pub fn sort_bots(bots: &mut [&BotStatusSnapshot], snap: &BotSpaceSnapshot, sort: BotSidebarSort) {
     match sort {
+        BotSidebarSort::Smart => {
+            bots.sort_by(|a, b| {
+                a.needs_you
+                    .is_empty()
+                    .cmp(&b.needs_you.is_empty())
+                    .then_with(|| {
+                        bot_activity_timestamp_ms(b, snap).cmp(&bot_activity_timestamp_ms(a, snap))
+                    })
+                    .then_with(|| {
+                        a.bot
+                            .name
+                            .to_ascii_lowercase()
+                            .cmp(&b.bot.name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
+            });
+        }
         BotSidebarSort::Updated => {
             bots.sort_by(|a, b| {
                 bot_activity_timestamp_ms(b, snap)
@@ -464,7 +564,7 @@ pub fn sort_bots(bots: &mut [&BotStatusSnapshot], snap: &BotSpaceSnapshot, sort:
 /// Sorts Group Rooms according to the active sidebar sort mode.
 pub fn sort_rooms(rooms: &mut [&BotRoomRecord], sort: BotSidebarSort) {
     match sort {
-        BotSidebarSort::Updated => {
+        BotSidebarSort::Smart | BotSidebarSort::Updated => {
             rooms.sort_by(|a, b| {
                 b.updated_at_ms
                     .cmp(&a.updated_at_ms)
@@ -506,6 +606,24 @@ pub(crate) fn sort_section_bots(
     sort: BotSidebarSort,
 ) {
     match sort {
+        BotSidebarSort::Smart => {
+            bots.sort_by(|a, b| {
+                a.needs_you
+                    .is_empty()
+                    .cmp(&b.needs_you.is_empty())
+                    .then_with(|| {
+                        section_bot_activity_timestamp_ms(b, section)
+                            .cmp(&section_bot_activity_timestamp_ms(a, section))
+                    })
+                    .then_with(|| {
+                        a.bot
+                            .name
+                            .to_ascii_lowercase()
+                            .cmp(&b.bot.name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
+            });
+        }
         BotSidebarSort::Updated => {
             bots.sort_by(|a, b| {
                 section_bot_activity_timestamp_ms(b, section)
@@ -647,6 +765,8 @@ pub(crate) fn collect_visible_search_hits(
     snap: &BotSpaceSnapshot,
     query_raw: &str,
     active_filter: usize,
+    hide_paused: bool,
+    active_only: bool,
     active_sort: BotSidebarSort,
 ) -> Vec<SidebarSearchHit> {
     let query = query_raw.trim().to_ascii_lowercase();
@@ -671,7 +791,16 @@ pub(crate) fn collect_visible_search_hits(
                         source
                             .iter()
                             .filter(|r| {
-                                query.is_empty() || r.title.to_ascii_lowercase().contains(&query)
+                                let unread = if section.is_focal {
+                                    snap.room_unread_counts.get(&r.id).copied().unwrap_or(0)
+                                } else if section.is_online {
+                                    section.room_unread_counts.get(&r.id).copied().unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                room_passes_extra_filters(unread, active_only)
+                                    && (query.is_empty()
+                                        || r.title.to_ascii_lowercase().contains(&query))
                             })
                             .collect()
                     };
@@ -694,6 +823,9 @@ pub(crate) fn collect_visible_search_hits(
                         source
                             .iter()
                             .filter(|s| {
+                                if !bot_passes_extra_filters(s, hide_paused, active_only) {
+                                    return false;
+                                }
                                 if query.is_empty() {
                                     return true;
                                 }
@@ -732,7 +864,14 @@ pub(crate) fn collect_visible_search_hits(
                             .rooms
                             .iter()
                             .filter(|r| {
-                                query.is_empty() || r.title.to_ascii_lowercase().contains(&query)
+                                let unread = if section.is_online {
+                                    section.room_unread_counts.get(&r.id).copied().unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                room_passes_extra_filters(unread, active_only)
+                                    && (query.is_empty()
+                                        || r.title.to_ascii_lowercase().contains(&query))
                             })
                             .collect()
                     };
@@ -751,9 +890,10 @@ pub(crate) fn collect_visible_search_hits(
                             .statuses
                             .iter()
                             .filter(|s| {
-                                query.is_empty()
-                                    || s.bot.name.to_ascii_lowercase().contains(&query)
-                                    || s.bot.description.to_ascii_lowercase().contains(&query)
+                                bot_passes_extra_filters(s, hide_paused, active_only)
+                                    && (query.is_empty()
+                                        || s.bot.name.to_ascii_lowercase().contains(&query)
+                                        || s.bot.description.to_ascii_lowercase().contains(&query))
                             })
                             .collect()
                     };
@@ -777,7 +917,11 @@ pub(crate) fn collect_visible_search_hits(
     } else {
         snap.rooms
             .iter()
-            .filter(|r| query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+            .filter(|r| {
+                let unread = snap.room_unread_counts.get(&r.id).copied().unwrap_or(0);
+                room_passes_extra_filters(unread, active_only)
+                    && (query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+            })
             .collect()
     };
     sort_rooms(&mut matching_rooms, active_sort);
@@ -793,6 +937,9 @@ pub(crate) fn collect_visible_search_hits(
             .statuses
             .iter()
             .filter(|s| {
+                if !bot_passes_extra_filters(s, hide_paused, active_only) {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
@@ -860,6 +1007,8 @@ fn active_search_highlight_target(
         snap,
         &query_raw,
         signals.filter_tab.get().min(2),
+        signals.hide_paused.get(),
+        signals.active_only.get(),
         signals.sort_mode.get(),
     );
     if hits.is_empty() {
@@ -884,6 +1033,8 @@ pub fn render_sidebar_root(
     let b_header = bridge.clone();
     let b_body = bridge.clone();
     let b_drop = bridge.clone();
+    let b_drag_hover = bridge.clone();
+    let b_scroll_hover = bridge.clone();
     let b_blank_ctx = bridge.clone();
     let b_dismiss_main = bridge;
 
@@ -1037,6 +1188,7 @@ pub fn render_sidebar_root(
                     let dx = cx - payload.start_x;
                     let dy = cy - payload.start_y;
                     if (dx * dx + dy * dy).sqrt() >= DRAG_ACTIVATION_PX {
+                        hover_card::clear_hover_immediately(signals, &b_drag_hover);
                         signals.close_menus();
                         signals.suppress_next_click.set(true);
                         signals.drag_active.set(true);
@@ -1056,6 +1208,7 @@ pub fn render_sidebar_root(
                     let dx = cx - payload.start_x;
                     let dy = cy - payload.start_y;
                     if (dx * dx + dy * dy).sqrt() >= DRAG_ACTIVATION_PX {
+                        hover_card::clear_hover_immediately(signals, &b_drag_hover);
                         signals.close_menus();
                         signals.suppress_next_click.set(true);
                         signals.runtime_drag_active.set(true);
@@ -1099,7 +1252,124 @@ pub fn render_sidebar_root(
         .child(header::render_sidebar_header(
             snapshot, theme_memo, b_header, signals,
         ))
-        .child(scroll().flex_1().min_h(px(0.0)).child(scroll_body))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .on_scroll(move |_ev: &ScrollEvent| {
+                    hover_card::clear_hover_immediately(signals, &b_scroll_hover);
+                })
+                .child(scroll_body),
+        )
+        .child(when(
+            move || {
+                signals.drag_active.get()
+                    && signals
+                        .drag_payload
+                        .get_untracked()
+                        .is_some_and(|p| p.has_grouped_bot)
+            },
+            move || {
+                let theme = theme_memo.get_untracked();
+                let locale = snapshot.with_untracked(|s| s.locale);
+                let is_hovered = computed(move || {
+                    signals.drop_target.get() == Some(SidebarDropTarget::Ungrouped)
+                });
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .bg(move || {
+                        if is_hovered.get() {
+                            with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.12 })
+                        } else {
+                            theme.surface_subtle
+                        }
+                    })
+                    .on_mouse_enter(move |_ev: &MouseEvent| {
+                        if signals.drag_active.get_untracked() {
+                            signals.drop_target.set(Some(SidebarDropTarget::Ungrouped));
+                        }
+                    })
+                    .on_mouse_leave(move |_ev: &MouseEvent| {
+                        if signals.drop_target.get_untracked() == Some(SidebarDropTarget::Ungrouped)
+                        {
+                            signals.drop_target.set(None);
+                        }
+                    })
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(svg(icons::x_mark()).size(px(12.0)).text_color(move || {
+                        if is_hovered.get() {
+                            theme.primary
+                        } else {
+                            theme.fg_muted
+                        }
+                    }))
+                    .child(
+                        text(locale.tr(
+                            "Drop here to remove from group",
+                            "拖到此处移出分组",
+                            "拖到此處移出分組",
+                        ))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if is_hovered.get() {
+                                theme.primary
+                            } else {
+                                theme.fg_secondary
+                            }
+                        }),
+                    )
+            },
+        ))
+        .child(when(
+            move || !signals.drag_active.get() && signals.has_active_filters(),
+            move || {
+                let theme = theme_memo.get_untracked();
+                let locale = snapshot.with_untracked(|s| s.locale);
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .bg(theme.sidebar_bg)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        text(locale.tr("Filters active", "已启用筛选", "已啟用篩選"))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    )
+                    .child(
+                        button()
+                            .on_press(move || signals.clear_filters())
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(theme.surface_subtle)
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(
+                                text(locale.tr("Clear filters", "清除筛选", "清除篩選"))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary),
+                            ),
+                    )
+            },
+        ))
         .child(drag_ghost)
 }
 
@@ -1160,6 +1430,9 @@ fn render_single_instance_body(
     let query_raw = signals.search_query.get();
     let query = query_raw.trim().to_ascii_lowercase();
     let active_filter = signals.filter_tab.get().min(2);
+    let hide_paused = signals.hide_paused.get();
+    let active_only = signals.active_only.get();
+    let has_extra_filters = hide_paused || active_only;
     let active_sort = signals.sort_mode.get();
     let multi_select_active = signals.multi_select_mode.get();
     let drag_active = signals.drag_active.get();
@@ -1185,6 +1458,9 @@ fn render_single_instance_body(
         snap.statuses
             .iter()
             .filter(|s| {
+                if !bot_passes_extra_filters(s, hide_paused, active_only) {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
@@ -1205,7 +1481,11 @@ fn render_single_instance_body(
     } else {
         snap.rooms
             .iter()
-            .filter(|r| query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+            .filter(|r| {
+                let unread = snap.room_unread_counts.get(&r.id).copied().unwrap_or(0);
+                room_passes_extra_filters(unread, active_only)
+                    && (query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+            })
             .collect()
     };
     sort_rooms(&mut matching_rooms, active_sort);
@@ -1276,11 +1556,15 @@ fn render_single_instance_body(
     let mut list_col = view().w_full().px(px(8.0)).pb(px(16.0)).gap(px(1.5));
     let has_any_visible = !matching_bots.is_empty()
         || !matching_rooms.is_empty()
-        || (query.is_empty() && active_filter != 2 && !snap.custom_groups.is_empty());
+        || (query.is_empty()
+            && !has_extra_filters
+            && active_filter != 2
+            && !snap.custom_groups.is_empty());
 
     if !has_any_visible {
         let b_empty_create = bridge.clone();
         let b_empty_group = bridge;
+        let filtered_empty = !query.is_empty() || has_extra_filters;
         list_col = list_col.child(
             view()
                 .w_full()
@@ -1306,7 +1590,7 @@ fn render_single_instance_body(
                         ),
                 )
                 .child(
-                    text(if !query.is_empty() {
+                    text(if filtered_empty {
                         locale.tr("No matches", "没有匹配结果", "沒有符合的結果")
                     } else if active_filter == 2 {
                         locale.tr("No groups yet", "还没有群聊", "還沒有群聊")
@@ -1318,7 +1602,7 @@ fn render_single_instance_body(
                     .text_color(theme.fg),
                 )
                 .child(when(
-                    move || query.is_empty(),
+                    move || !filtered_empty,
                     move || {
                         if active_filter == 2 {
                             let b = b_empty_group.clone();
@@ -1385,7 +1669,7 @@ fn render_single_instance_body(
                     .get(group.id.as_str())
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                if !query.is_empty() && members.is_empty() {
+                if (!query.is_empty() || has_extra_filters) && members.is_empty() {
                     continue;
                 }
                 rendered_custom_groups += 1;
@@ -1393,6 +1677,8 @@ fn render_single_instance_body(
                 let is_drop_hovered = drag_active
                     && current_drop_target.as_ref()
                         == Some(&SidebarDropTarget::Group(group.id.clone()));
+                let (needs_you_count, first_needs_you_bot, unread_count) =
+                    aggregate_group_attention(members);
 
                 let gid_enter = group.id.clone();
                 let gid_leave = group.id.clone();
@@ -1425,6 +1711,9 @@ fn render_single_instance_body(
                 group_zone = group_zone.child(groups::render_custom_group_header(
                     group,
                     members.len(),
+                    needs_you_count,
+                    first_needs_you_bot,
+                    unread_count,
                     is_expanded,
                     is_drop_hovered,
                     locale,
@@ -1635,6 +1924,8 @@ fn render_non_focal_tab_body(
     let query_raw = signals.search_query.get();
     let query = query_raw.trim().to_ascii_lowercase();
     let active_filter = signals.filter_tab.get().min(2);
+    let hide_paused = signals.hide_paused.get();
+    let active_only = signals.active_only.get();
     let active_sort = signals.sort_mode.get();
     let highlighted_hit = active_search_highlight_target(snap, signals);
 
@@ -1648,9 +1939,10 @@ fn render_non_focal_tab_body(
             .statuses
             .iter()
             .filter(|s| {
-                query.is_empty()
-                    || s.bot.name.to_ascii_lowercase().contains(&query)
-                    || s.bot.description.to_ascii_lowercase().contains(&query)
+                bot_passes_extra_filters(s, hide_paused, active_only)
+                    && (query.is_empty()
+                        || s.bot.name.to_ascii_lowercase().contains(&query)
+                        || s.bot.description.to_ascii_lowercase().contains(&query))
             })
             .collect()
     };
@@ -1662,7 +1954,15 @@ fn render_non_focal_tab_body(
         section
             .rooms
             .iter()
-            .filter(|r| query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+            .filter(|r| {
+                let unread = if section.is_online {
+                    section.room_unread_counts.get(&r.id).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                room_passes_extra_filters(unread, active_only)
+                    && (query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+            })
             .collect()
     };
     sort_rooms(&mut matching_rooms, active_sort);
@@ -1819,6 +2119,8 @@ fn render_grouped_multi_instance_body(
     let query_raw = signals.search_query.get();
     let query = query_raw.trim().to_ascii_lowercase();
     let active_filter = signals.filter_tab.get().min(2);
+    let hide_paused = signals.hide_paused.get();
+    let active_only = signals.active_only.get();
     let active_sort = signals.sort_mode.get();
     let highlighted_hit = active_search_highlight_target(snap, signals);
 
@@ -1856,6 +2158,9 @@ fn render_grouped_multi_instance_body(
             source
                 .iter()
                 .filter(|s| {
+                    if !bot_passes_extra_filters(s, hide_paused, active_only) {
+                        return false;
+                    }
                     if query.is_empty() {
                         return true;
                     }
@@ -1886,12 +2191,25 @@ fn render_grouped_multi_instance_body(
             };
             source
                 .iter()
-                .filter(|r| query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+                .filter(|r| {
+                    let unread = if section.is_focal {
+                        snap.room_unread_counts.get(&r.id).copied().unwrap_or(0)
+                    } else if section.is_online {
+                        section.room_unread_counts.get(&r.id).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    room_passes_extra_filters(unread, active_only)
+                        && (query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+                })
                 .collect()
         };
         sort_rooms(&mut matching_rooms, active_sort);
 
-        if !query.is_empty() && matching_bots.is_empty() && matching_rooms.is_empty() {
+        if (!query.is_empty() || hide_paused || active_only)
+            && matching_bots.is_empty()
+            && matching_rooms.is_empty()
+        {
             continue;
         }
         visible_runtime_ids.push(section.runtime_id.clone());
@@ -2720,7 +3038,8 @@ mod tests {
             updated_at_ms: 3_000,
         });
 
-        let hits = collect_visible_search_hits(&snap, "alpha", 0, BotSidebarSort::Updated);
+        let hits =
+            collect_visible_search_hits(&snap, "alpha", 0, false, false, BotSidebarSort::Updated);
         assert_eq!(
             hits,
             vec![
@@ -2734,6 +3053,101 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn smart_sort_pins_needs_you_bots_above_recent_idle_bots() {
+        let mut b1 = make_bot_status("b1", "OlderNeedsYou", 1_000);
+        b1.needs_you.push(BotNeedsYouEntry {
+            id: "ny-1".to_string(),
+            bot_id: b1.bot.id.clone(),
+            bot_name: b1.bot.name.clone(),
+            item_id: None,
+            item_number: None,
+            session_id: VibexSessionId::parse("session_main").unwrap(),
+            worker_session_id: None,
+            title: "Approve deploy".to_string(),
+            detail: String::new(),
+            question_detail: None,
+            linked_pr_url: None,
+            options: Vec::new(),
+            approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
+            unread: true,
+            created_at_ms: 1_000,
+        });
+        let b2 = make_bot_status("b2", "RecentIdle", 9_000);
+        let snap = BotSpaceSnapshot::default();
+
+        let mut list = vec![&b2, &b1];
+        sort_bots(&mut list, &snap, BotSidebarSort::Smart);
+        assert_eq!(list[0].bot.id, bid("b1"));
+        assert_eq!(list[1].bot.id, bid("b2"));
+
+        // Updated mode still strictly sorts by timestamp
+        sort_bots(&mut list, &snap, BotSidebarSort::Updated);
+        assert_eq!(list[0].bot.id, bid("b2"));
+    }
+
+    #[test]
+    fn extra_filters_hide_paused_and_active_only_work() {
+        let mut paused_bot = make_bot_status("paused", "Paused", 5_000);
+        paused_bot.bot.paused = true;
+        let idle_bot = make_bot_status("idle", "Idle", 4_000);
+        let mut active_bot = make_bot_status("active", "Active", 3_000);
+        active_bot.expression = BotExpressionState::Working;
+        let mut unread_bot = make_bot_status("unread", "Unread", 2_000);
+        unread_bot.unread_count = 2;
+
+        assert!(!bot_passes_extra_filters(&paused_bot, true, false));
+        assert!(bot_passes_extra_filters(&idle_bot, true, false));
+        assert!(!bot_passes_extra_filters(&idle_bot, false, true));
+        assert!(bot_passes_extra_filters(&active_bot, false, true));
+        assert!(bot_passes_extra_filters(&unread_bot, false, true));
+
+        assert!(!room_passes_extra_filters(0, true));
+        assert!(room_passes_extra_filters(1, true));
+        assert!(room_passes_extra_filters(0, false));
+    }
+
+    #[test]
+    fn aggregate_group_attention_counts_needs_you_and_unread() {
+        let mut b1 = make_bot_status("b1", "One", 1_000);
+        b1.unread_count = 2;
+        let mut b2 = make_bot_status("b2", "Two", 2_000);
+        b2.unread_count = 3;
+        b2.needs_you.push(BotNeedsYouEntry {
+            id: "ny-1".to_string(),
+            bot_id: b2.bot.id.clone(),
+            bot_name: b2.bot.name.clone(),
+            item_id: None,
+            item_number: None,
+            session_id: VibexSessionId::parse("session_main").unwrap(),
+            worker_session_id: None,
+            title: "Review PR".to_string(),
+            detail: String::new(),
+            question_detail: None,
+            linked_pr_url: None,
+            options: Vec::new(),
+            approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
+            unread: true,
+            created_at_ms: 2_000,
+        });
+
+        let (ny, first_bot, unread) = aggregate_group_attention(&[&b1, &b2]);
+        assert_eq!(ny, 1);
+        assert_eq!(first_bot, Some(bid("b2")));
+        assert_eq!(unread, 5);
+    }
+
+    #[test]
+    fn clamp_hover_card_top_keeps_card_within_stage_bounds() {
+        assert_eq!(clamp_hover_card_top(5.0, 200.0, 600.0), 12.0);
+        assert_eq!(clamp_hover_card_top(590.0, 200.0, 600.0), 388.0);
+        assert_eq!(clamp_hover_card_top(240.0, 200.0, 600.0), 222.0);
     }
 
     #[test]

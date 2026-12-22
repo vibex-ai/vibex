@@ -59,6 +59,7 @@ pub enum BotSettingsPage {
 #[derive(Clone, Copy)]
 pub struct BotInspectorSignals {
     pub route: Signal<BotInspectorRoute>,
+    pub route_preserved_for_bot: Signal<Option<BotId>>,
     pub tab: Signal<usize>,
     pub compact_header: Signal<bool>,
     pub work_scroll_y: Signal<f32>,
@@ -97,6 +98,10 @@ pub struct BotInspectorSignals {
     pub room_synced_id: Signal<Option<String>>,
     pub room_title: Signal<String>,
     pub confirm_delete_room: Signal<Option<String>>,
+    pub room_settings_open: Signal<bool>,
+    pub room_member_dropdown_open: Signal<bool>,
+    pub room_filter_member: Signal<Option<BotId>>,
+    pub room_needs_you_only: Signal<bool>,
     pub forget_query: Signal<String>,
     pub peer_target_bot: Signal<Option<BotId>>,
     pub peer_kind: Signal<BotPeerMessageKind>,
@@ -144,6 +149,7 @@ impl BotInspectorSignals {
         initial_item_groups.insert("working");
         Self {
             route: signal(BotInspectorRoute::WorkTabs),
+            route_preserved_for_bot: signal(None),
             tab: signal(0usize),
             compact_header: signal(false),
             work_scroll_y: signal(0.0f32),
@@ -182,6 +188,10 @@ impl BotInspectorSignals {
             room_synced_id: signal(None),
             room_title: signal(String::new()),
             confirm_delete_room: signal(None),
+            room_settings_open: signal(false),
+            room_member_dropdown_open: signal(false),
+            room_filter_member: signal(None),
+            room_needs_you_only: signal(false),
             forget_query: signal(String::new()),
             peer_target_bot: signal(None),
             peer_kind: signal(BotPeerMessageKind::Consult),
@@ -252,6 +262,8 @@ impl BotInspectorSignals {
         self.items_cancel_stale_armed.set(false);
         self.item_detail_status_menu_open.set(false);
         self.item_detail_snooze_menu_open.set(false);
+        self.room_settings_open.set(false);
+        self.room_member_dropdown_open.set(false);
     }
 
     /// Navigates back to the Work-mode tab view (e.g. when a chat shortcut
@@ -289,7 +301,11 @@ impl BotInspectorSignals {
     pub fn sync_for_bot(&self, status: &BotStatusSnapshot, current_tag: &str) {
         if self.profile_synced_bot.get().as_ref() != Some(&status.bot.id) {
             self.profile_synced_bot.set(Some(status.bot.id.clone()));
-            self.route.set(BotInspectorRoute::WorkTabs);
+            if self.route_preserved_for_bot.get_untracked().as_ref() == Some(&status.bot.id) {
+                self.route_preserved_for_bot.set(None);
+            } else {
+                self.route.set(BotInspectorRoute::WorkTabs);
+            }
             self.compact_header.set(false);
             self.work_scroll_y.set(0.0);
             self.settings_root_scroll_y.set(0.0);
@@ -362,6 +378,10 @@ impl BotInspectorSignals {
             self.room_synced_id.set(Some(room.id.clone()));
             self.room_title.set(room.title.clone());
             self.confirm_delete_room.set(None);
+            self.room_settings_open.set(false);
+            self.room_member_dropdown_open.set(false);
+            self.room_filter_member.set(None);
+            self.room_needs_you_only.set(false);
         }
     }
 }
@@ -2168,6 +2188,141 @@ mod tests {
                 assert_eq!(session_id, topic_sid);
             }
             other => panic!("expected SelectBotTopic command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn room_activity_board_aggregates_and_filters_across_members() {
+        let now_ms = 20 * 86_400 * 1000_i64;
+        let home_a = VibexSessionId::parse("session_a").unwrap();
+        let home_b = VibexSessionId::parse("session_b").unwrap();
+
+        let mut bot_a = make_bot_status(home_a.clone());
+        bot_a.bot.id = BotId::parse("bot_alpha").unwrap();
+        bot_a.bot.name = "Alpha".to_string();
+        bot_a.active_workers.push(BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: bot_a.bot.id.clone(),
+            parent_session_id: Some(home_a.clone()),
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(VibexSessionId::parse("session_worker_a").unwrap()),
+            project_id: None,
+            workspace_id: None,
+            title: "Build release binaries".to_string(),
+            status: "running".to_string(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: now_ms - 5_000,
+        });
+        bot_a.open_items.push(make_item(
+            &bot_a.bot.id,
+            "bot_item_a1",
+            11,
+            "Audit CI flakes",
+            BotItemStatus::Working,
+            now_ms - 10_000,
+        ));
+
+        let mut bot_b = make_bot_status(home_b.clone());
+        bot_b.bot.id = BotId::parse("bot_beta").unwrap();
+        bot_b.bot.name = "Beta".to_string();
+        let item_b = make_item(
+            &bot_b.bot.id,
+            "bot_item_b1",
+            22,
+            "Approve schema migration",
+            BotItemStatus::NeedsYou,
+            now_ms - 2_000,
+        );
+        bot_b.open_items.push(item_b.clone());
+
+        let room = BotRoomRecord {
+            id: "room_eng".to_string(),
+            group_id: None,
+            title: "Core Team".to_string(),
+            member_bot_ids: vec![bot_a.bot.id.clone(), bot_b.bot.id.clone()],
+            member_refs: Vec::new(),
+            lead_bot_id: bot_a.bot.id.clone(),
+            reply_mode: vibex_core::BotRoomReplyMode::DefaultBot,
+            last_addressed_bot_id: Some(bot_b.bot.id.clone()),
+            created_at_ms: now_ms - 100_000,
+            updated_at_ms: now_ms - 1_000,
+        };
+
+        let mut by_id = HashMap::new();
+        by_id.insert(&bot_a.bot.id, &bot_a);
+        by_id.insert(&bot_b.bot.id, &bot_b);
+
+        // Full board aggregates both members
+        let full = super::room::collect_room_activity(&room, &by_id, None, false);
+        assert_eq!(full.total_needs_you, 1);
+        assert_eq!(full.total_running, 1);
+        assert_eq!(full.needs_you.len(), 1);
+        assert_eq!(full.active_workers.len(), 1);
+        assert_eq!(full.open_followups.len(), 1);
+
+        // Filtering by Alpha shows Alpha's worker & follow-up only (while hero totals stay intact)
+        let alpha_only =
+            super::room::collect_room_activity(&room, &by_id, Some(&bot_a.bot.id), false);
+        assert_eq!(alpha_only.total_needs_you, 1);
+        assert_eq!(alpha_only.needs_you.len(), 0);
+        assert_eq!(alpha_only.active_workers.len(), 1);
+        assert_eq!(alpha_only.open_followups.len(), 1);
+
+        // Needs-you-only hides workers & regular follow-ups
+        let ny_only = super::room::collect_room_activity(&room, &by_id, None, true);
+        assert_eq!(ny_only.needs_you.len(), 1);
+        assert!(ny_only.active_workers.is_empty());
+        assert!(ny_only.open_followups.is_empty());
+
+        // Clicking a NeedsYou row in the mounted room inspector emits SelectBot + RevealInspectorRequest
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(bot_a);
+        snap.statuses.push(bot_b.clone());
+        snap.rooms.push(room.clone());
+        let (bridge, mut cmd_rx) = BotSpaceBridge::new(snap.clone());
+        let mut reveal_rx = bridge.subscribe_reveal_inspector();
+        let snap_c = snap.clone();
+        let room_c = room.clone();
+        let bridge_c = bridge.clone();
+        let mut mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            Some(
+                view()
+                    .w(px(340.0))
+                    .h(px(720.0))
+                    .child(render_room_inspector(
+                        &snap_c, &room_c, theme, bridge_c, sig,
+                    )),
+            )
+        })
+        .unwrap();
+
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "协作动态"));
+        assert!(texts.iter().any(|t| t == "成员知识库"));
+        assert!(texts.iter().any(|t| t == "Approve schema migration"));
+        assert!(texts.iter().any(|t| t == "Build release binaries"));
+
+        mounted.press_text("Approve schema migration");
+        match cmd_rx.try_recv().ok() {
+            Some(BotSpaceCommand::SelectBot(id)) => assert_eq!(id, bot_b.bot.id),
+            other => panic!("expected SelectBot, got {other:?}"),
+        }
+        match reveal_rx.try_recv().ok() {
+            Some(req) => {
+                assert_eq!(req.bot_id, bot_b.bot.id);
+                assert_eq!(
+                    req.target,
+                    crate::bridge::RevealInspectorTarget::Item(item_b.id)
+                );
+            }
+            None => panic!("expected RevealInspectorRequest for clicked room NeedsYou item"),
         }
     }
 }

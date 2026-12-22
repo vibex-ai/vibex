@@ -10,14 +10,16 @@ use std::sync::Arc;
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    AgentSessionState, BotHomeSessionSummary, BotId, BotStatusSnapshot, VibexSessionId,
+    AgentSessionState, BotHomeSessionSummary, BotId, BotManagedSessionState, BotStatusSnapshot,
+    VibexSessionId,
 };
 
 use crate::{
     bridge::{
         BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, OverlayDismissScope,
+        RevealInspectorRequest, RevealInspectorTarget,
     },
-    controls::{direct_topic_display_title, icon_btn},
+    controls::{direct_topic_display_title, format_short_relative_time, icon_btn},
     icons,
     theme::{SpaceTheme, contrast_fg, with_alpha},
 };
@@ -311,6 +313,175 @@ pub(crate) fn render_bot_topic_sublist(
                     signals,
                 ));
             }
+        }
+    }
+
+    // Active background Worker sub-rows (up to 3) & active Managed Project Sessions (up to 2)
+    let active_managed: Vec<_> = status
+        .managed_sessions
+        .iter()
+        .filter(|ms| {
+            ms.custody_state == BotManagedSessionState::Controlled
+                || matches!(
+                    ms.session_state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+        })
+        .take(2)
+        .collect();
+
+    if !status.active_workers.is_empty() || !active_managed.is_empty() {
+        for worker in status.active_workers.iter().take(3) {
+            let title = if worker.title.trim().is_empty() {
+                locale
+                    .tr("Background worker", "后台任务", "背景任務")
+                    .to_string()
+            } else {
+                worker.title.clone()
+            };
+            let ts = format_short_relative_time(worker.updated_at_ms, now_ms, locale);
+            let b_open = bridge.clone();
+            let child_sid = worker.child_session_id.clone();
+            let bid_fallback = status.bot.id.clone();
+            let worker_color = if worker.needs_attention {
+                theme.warning
+            } else {
+                accent_col
+            };
+            let mut icon = svg(icons::cpu())
+                .size(px(10.5))
+                .flex_shrink_0()
+                .text_color(worker_color);
+            if !worker.human_controlled {
+                icon = icon.animate_pulse();
+            }
+
+            let mut w_row = button()
+                .on_press(move || {
+                    signals.close_menus();
+                    if let Some(sid) = &child_sid {
+                        b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
+                    } else {
+                        b_open.send(BotSpaceCommand::SelectBot(bid_fallback.clone()));
+                        b_open.reveal_inspector(RevealInspectorRequest {
+                            bot_id: bid_fallback.clone(),
+                            target: RevealInspectorTarget::Activity,
+                        });
+                    }
+                })
+                .w_full()
+                .h(px(23.0))
+                .px(px(6.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .hover(move |st| st.bg(theme.surface_hover))
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(icon),
+                )
+                .child(
+                    text(title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if worker.needs_attention {
+                            theme.warning
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .truncate(),
+                );
+            if !ts.is_empty() {
+                w_row = w_row.child(
+                    text(ts)
+                        .flex_shrink_0()
+                        .text_size(px(9.5))
+                        .text_color(theme.fg_muted),
+                );
+            }
+            list = list.child(w_row);
+        }
+
+        for ms in active_managed {
+            let title = if ms.title.trim().is_empty() {
+                ms.project_name.clone()
+            } else {
+                ms.title.clone()
+            };
+            let ts = format_short_relative_time(ms.updated_at_ms, now_ms, locale);
+            let b_open = bridge.clone();
+            let sid = ms.session_id.clone();
+            let is_running = matches!(
+                ms.session_state,
+                AgentSessionState::Running | AgentSessionState::Initializing
+            );
+            let ms_color = if ms.needs_attention {
+                theme.warning
+            } else if is_running {
+                accent_col
+            } else {
+                theme.fg_muted
+            };
+            let mut icon = svg(icons::terminal())
+                .size(px(10.5))
+                .flex_shrink_0()
+                .text_color(ms_color);
+            if is_running || ms.needs_attention {
+                icon = icon.animate_pulse();
+            }
+
+            let mut ms_row = button()
+                .on_press(move || {
+                    signals.close_menus();
+                    b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
+                })
+                .w_full()
+                .h(px(23.0))
+                .px(px(6.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .hover(move |st| st.bg(theme.surface_hover))
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(icon),
+                )
+                .child(
+                    text(title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if ms.needs_attention {
+                            theme.warning
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .truncate(),
+                );
+            if !ts.is_empty() {
+                ms_row = ms_row.child(
+                    text(ts)
+                        .flex_shrink_0()
+                        .text_size(px(9.5))
+                        .text_color(theme.fg_muted),
+                );
+            }
+            list = list.child(ms_row);
         }
     }
 

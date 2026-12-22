@@ -180,8 +180,8 @@ pub(crate) fn render_sidebar_header(
                 .bg(move || {
                     let theme = theme_memo.get();
                     let active = signals.filter_menu_open.get()
-                        || signals.filter_tab.get() != 0
-                        || signals.sort_mode.get() != BotSidebarSort::Updated;
+                        || signals.has_active_filters()
+                        || signals.sort_mode.get() != BotSidebarSort::Smart;
                     if active {
                         theme.surface_active
                     } else {
@@ -196,8 +196,8 @@ pub(crate) fn render_sidebar_header(
                 .child(svg(icons::filter()).size(px(13.0)).text_color(move || {
                     let theme = theme_memo.get();
                     let active = signals.filter_menu_open.get()
-                        || signals.filter_tab.get() != 0
-                        || signals.sort_mode.get() != BotSidebarSort::Updated;
+                        || signals.has_active_filters()
+                        || signals.sort_mode.get() != BotSidebarSort::Smart;
                     if active {
                         theme.primary
                     } else {
@@ -207,7 +207,7 @@ pub(crate) fn render_sidebar_header(
         )
         .child(when(
             move || {
-                signals.filter_tab.get() != 0 || signals.sort_mode.get() != BotSidebarSort::Updated
+                signals.has_active_filters() || signals.sort_mode.get() != BotSidebarSort::Smart
             },
             move || {
                 view()
@@ -358,6 +358,8 @@ pub(crate) fn render_sidebar_header(
                                     snap,
                                     &signals.search_query.get_untracked(),
                                     signals.filter_tab.get_untracked().min(2),
+                                    signals.hide_paused.get_untracked(),
+                                    signals.active_only.get_untracked(),
                                     signals.sort_mode.get_untracked(),
                                 )
                                 .len()
@@ -382,6 +384,8 @@ pub(crate) fn render_sidebar_header(
                                     snap,
                                     &signals.search_query.get_untracked(),
                                     signals.filter_tab.get_untracked().min(2),
+                                    signals.hide_paused.get_untracked(),
+                                    signals.active_only.get_untracked(),
                                     signals.sort_mode.get_untracked(),
                                 )
                                 .len()
@@ -469,6 +473,8 @@ pub(crate) fn render_sidebar_header(
                                     snap,
                                     val,
                                     signals.filter_tab.get_untracked().min(2),
+                                    signals.hide_paused.get_untracked(),
+                                    signals.active_only.get_untracked(),
                                     signals.sort_mode.get_untracked(),
                                 )
                             });
@@ -599,14 +605,20 @@ pub(crate) fn render_sidebar_header(
                 let query = signals.search_query.get().trim().to_ascii_lowercase();
                 let active_filter = signals.filter_tab.get().min(2);
                 let active_sort = signals.sort_mode.get();
-                let visible_bot_ids: Vec<BotId> =
-                    collect_visible_search_hits(&snap, &query, active_filter, active_sort)
-                        .into_iter()
-                        .filter_map(|h| match h {
-                            SidebarSearchHit::Bot { bot_id, .. } => Some(bot_id),
-                            SidebarSearchHit::Room { .. } => None,
-                        })
-                        .collect();
+                let visible_bot_ids: Vec<BotId> = collect_visible_search_hits(
+                    &snap,
+                    &query,
+                    active_filter,
+                    signals.hide_paused.get(),
+                    signals.active_only.get(),
+                    active_sort,
+                )
+                .into_iter()
+                .filter_map(|h| match h {
+                    SidebarSearchHit::Bot { bot_id, .. } => Some(bot_id),
+                    SidebarSearchHit::Room { .. } => None,
+                })
+                .collect();
                 let valid_selected_ids: Vec<BotId> = signals
                     .selected_bot_ids
                     .get()

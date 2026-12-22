@@ -292,6 +292,8 @@ pub(crate) fn render_create_menu_overlay(
 
 pub(crate) fn render_filter_menu_overlay(
     active_filter: usize,
+    hide_paused: bool,
+    active_only: bool,
     active_sort: BotSidebarSort,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
@@ -303,12 +305,15 @@ pub(crate) fn render_filter_menu_overlay(
         .on_press_down(move |_ev: &PressEvent| signals.filter_menu_open.set(false))
         .on_context_menu(move |_ev: &ContextMenuEvent| signals.filter_menu_open.set(false));
 
-    let menu = view()
+    let has_resettable =
+        active_filter != 0 || hide_paused || active_only || active_sort != BotSidebarSort::Smart;
+
+    let mut menu = view()
         .absolute()
         .top(px(38.0))
         .right(px(12.0))
         .z_index(1)
-        .w(px(176.0))
+        .w(px(212.0))
         .p(px(6.0))
         .rounded(px(12.0))
         .bg(theme.surface_elevated)
@@ -363,12 +368,56 @@ pub(crate) fn render_filter_menu_overlay(
         .child(render_menu_divider(theme))
         .child(
             view().px(px(8.0)).pt(px(2.0)).pb(px(4.0)).child(
+                text(locale.tr("Status filter", "状态筛选", "狀態篩選"))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_muted),
+            ),
+        )
+        .child(render_menu_row(
+            locale.tr("Hide paused Bots", "隐藏已暂停 Bot", "隱藏已暫停 Bot"),
+            Some(icons::pause()),
+            hide_paused,
+            false,
+            theme,
+            move || {
+                signals.hide_paused.set(!hide_paused);
+            },
+        ))
+        .child(render_menu_row(
+            locale.tr(
+                "Active & needs you only",
+                "仅看活跃与待办",
+                "僅看活躍與待辦",
+            ),
+            Some(icons::zap()),
+            active_only,
+            false,
+            theme,
+            move || {
+                signals.active_only.set(!active_only);
+            },
+        ))
+        .child(render_menu_divider(theme))
+        .child(
+            view().px(px(8.0)).pt(px(2.0)).pb(px(4.0)).child(
                 text(locale.tr("Sort by", "排序", "排序"))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg_muted),
             ),
         )
+        .child(render_menu_row(
+            locale.tr("Smart", "智能排序", "智慧排序"),
+            None,
+            active_sort == BotSidebarSort::Smart,
+            false,
+            theme,
+            move || {
+                signals.sort_mode.set(BotSidebarSort::Smart);
+                signals.filter_menu_open.set(false);
+            },
+        ))
         .child(render_menu_row(
             locale.tr("Updated", "更新时间", "更新時間"),
             None,
@@ -391,6 +440,22 @@ pub(crate) fn render_filter_menu_overlay(
                 signals.filter_menu_open.set(false);
             },
         ));
+
+    if has_resettable {
+        menu = menu
+            .child(render_menu_divider(theme))
+            .child(render_menu_row(
+                locale.tr("Clear filters", "清除筛选", "清除篩選"),
+                Some(icons::x_mark()),
+                false,
+                false,
+                theme,
+                move || {
+                    signals.clear_filters();
+                    signals.filter_menu_open.set(false);
+                },
+            ));
+    }
 
     view()
         .absolute()
@@ -416,7 +481,20 @@ pub(crate) fn render_context_menu_overlay(
         SidebarContextTarget::Bot(_) => 252.0 + (snap.custom_groups.len() as f32) * 30.0,
         SidebarContextTarget::Topic { .. } => 86.0,
         SidebarContextTarget::Room(_) => 128.0,
-        SidebarContextTarget::Group(_) => 126.0,
+        SidebarContextTarget::Group(gid) => {
+            let addable = snap
+                .statuses
+                .iter()
+                .filter(|s| {
+                    snap.bot_group_assignments
+                        .get(&s.bot.id)
+                        .map(String::as_str)
+                        != Some(gid.as_str())
+                })
+                .take(5)
+                .count();
+            216.0 + (addable as f32) * 30.0
+        }
         SidebarContextTarget::RuntimeSection(_) => 236.0,
         SidebarContextTarget::BlankArea => 82.0,
     };
@@ -941,7 +1019,12 @@ pub(crate) fn render_context_menu_overlay(
             ));
         }
         SidebarContextTarget::Group(group_id) => {
-            if let Some(group) = snap.custom_groups.iter().find(|g| &g.id == group_id) {
+            if let Some((group_idx, group)) = snap
+                .custom_groups
+                .iter()
+                .enumerate()
+                .find(|(_, g)| &g.id == group_id)
+            {
                 let gid_toggle = group.id.clone();
                 let b_toggle = bridge.clone();
                 let is_collapsed = group.collapsed;
@@ -983,20 +1066,124 @@ pub(crate) fn render_context_menu_overlay(
                     },
                 ));
 
+                if group_idx > 0 {
+                    let gid_up = group.id.clone();
+                    let b_up = bridge.clone();
+                    card = card.child(render_menu_row(
+                        locale.tr("Move up", "上移分组", "上移分組"),
+                        Some(icons::chevron_up()),
+                        false,
+                        false,
+                        theme,
+                        move || {
+                            b_up.send(BotSpaceCommand::MoveBotGroup {
+                                group_id: gid_up.clone(),
+                                delta: -1,
+                            });
+                            signals.context_menu.set(None);
+                        },
+                    ));
+                }
+
+                if group_idx + 1 < snap.custom_groups.len() {
+                    let gid_down = group.id.clone();
+                    let b_down = bridge.clone();
+                    card = card.child(render_menu_row(
+                        locale.tr("Move down", "下移分组", "下移分組"),
+                        Some(icons::chevron_down()),
+                        false,
+                        false,
+                        theme,
+                        move || {
+                            b_down.send(BotSpaceCommand::MoveBotGroup {
+                                group_id: gid_down.clone(),
+                                delta: 1,
+                            });
+                            signals.context_menu.set(None);
+                        },
+                    ));
+                }
+
+                let addable_bots: Vec<_> = snap
+                    .statuses
+                    .iter()
+                    .filter(|s| {
+                        snap.bot_group_assignments
+                            .get(&s.bot.id)
+                            .map(String::as_str)
+                            != Some(group.id.as_str())
+                    })
+                    .take(5)
+                    .collect();
+                if !addable_bots.is_empty() {
+                    card = card.child(render_menu_divider(theme)).child(
+                        view().px(px(8.0)).pt(px(2.0)).pb(px(3.0)).child(
+                            text(locale.tr("Add Bot", "添加 Bot", "新增 Bot"))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted),
+                        ),
+                    );
+                    for candidate in addable_bots {
+                        let bid_add = candidate.bot.id.clone();
+                        let gid_add = group.id.clone();
+                        let b_add = bridge.clone();
+                        card = card.child(render_menu_row(
+                            candidate.bot.name.clone(),
+                            Some(icons::plus()),
+                            false,
+                            false,
+                            theme,
+                            move || {
+                                b_add.send(BotSpaceCommand::AssignBotGroup {
+                                    bot_id: bid_add.clone(),
+                                    group_id: Some(gid_add.clone()),
+                                });
+                                signals.context_menu.set(None);
+                            },
+                        ));
+                    }
+                }
+
                 card = card.child(render_menu_divider(theme));
+                let delete_armed = menu_state.delete_armed;
+                if delete_armed {
+                    card = card.child(
+                        view().w_full().px(px(8.0)).py(px(3.0)).child(
+                            text(locale.tr(
+                                "Only dissolves the group; Bots stay intact",
+                                "仅解散分组，不会删除组内 Bot",
+                                "僅解散分組，不會刪除組內 Bot",
+                            ))
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                    );
+                }
+                let menu_clone = menu_state.clone();
                 let gid_del = group.id.clone();
                 let b_del = bridge;
                 card = card.child(render_menu_row(
-                    locale.tr("Delete group", "删除分组", "刪除分組"),
+                    if delete_armed {
+                        locale.tr("Confirm delete group", "确认删除分组", "確認刪除分組")
+                    } else {
+                        locale.tr("Delete group", "删除分组", "刪除分組")
+                    },
                     Some(icons::trash()),
                     false,
                     true,
                     theme,
                     move || {
-                        b_del.send(BotSpaceCommand::DeleteBotGroup {
-                            group_id: gid_del.clone(),
-                        });
-                        signals.context_menu.set(None);
+                        if delete_armed {
+                            b_del.send(BotSpaceCommand::DeleteBotGroup {
+                                group_id: gid_del.clone(),
+                            });
+                            signals.context_menu.set(None);
+                        } else {
+                            let mut next = menu_clone.clone();
+                            next.delete_armed = true;
+                            signals.context_menu.set(Some(next));
+                        }
                     },
                 ));
             }
@@ -1216,8 +1403,10 @@ pub(crate) fn render_sidebar_overlays(
         let snap = snapshot.get_untracked();
         let theme = SpaceTheme::from_snapshot(&snap);
         let locale = snap.locale;
-        let active_filter = signals.filter_tab.get_untracked().min(2);
-        let active_sort = signals.sort_mode.get_untracked();
+        let active_filter = signals.filter_tab.get().min(2);
+        let hide_paused = signals.hide_paused.get();
+        let active_only = signals.active_only.get();
+        let active_sort = signals.sort_mode.get();
         let multi_select_active = signals.multi_select_mode.get_untracked();
         let valid_selected_ids: Vec<BotId> = signals
             .selected_bot_ids
@@ -1242,6 +1431,8 @@ pub(crate) fn render_sidebar_overlays(
         if filter_open {
             layer = layer.child(render_filter_menu_overlay(
                 active_filter,
+                hide_paused,
+                active_only,
                 active_sort,
                 locale,
                 theme,

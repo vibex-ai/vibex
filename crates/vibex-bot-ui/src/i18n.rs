@@ -4439,6 +4439,256 @@ const ROWS: &[TranslationRow] = &[
         "Aguardando sua decisão",
         "Ожидает вашего решения"
     ),
+    row!(
+        "Active & needs you only",
+        "稼働中・確認待ちのみ",
+        "활성 및 확인 필요만 보기",
+        "Nur aktive & offene",
+        "Actifs et en attente uniquement",
+        "Solo activos y pendientes",
+        "Apenas ativos e pendentes",
+        "Только активные и ожидающие"
+    ),
+    row!(
+        "Active Work",
+        "進行中の作業",
+        "진행 중인 작업",
+        "Aktive Aufgaben",
+        "Travaux en cours",
+        "Trabajo activo",
+        "Trabalho ativo",
+        "Активные задачи"
+    ),
+    row!(
+        "All quiet in this group",
+        "このグループに進行中の動きはありません",
+        "이 그룹에 진행 중인 활동이 없습니다",
+        "Derzeit ruhig in dieser Gruppe",
+        "Aucune activité en cours dans ce groupe",
+        "Sin actividad en curso en este grupo",
+        "Nenhuma atividade em andamento neste grupo",
+        "В этой группе сейчас нет активных задач"
+    ),
+    row!(
+        "Background worker",
+        "バックグラウンドタスク",
+        "백그라운드 작업",
+        "Hintergrundaufgabe",
+        "Tâche d'arrière-plan",
+        "Tarea en segundo plano",
+        "Tarefa em segundo plano",
+        "Фоновая задача"
+    ),
+    row!(
+        "Clear filters",
+        "フィルターを解除",
+        "필터 초기화",
+        "Filter zurücksetzen",
+        "Effacer les filtres",
+        "Limpiar filtros",
+        "Limpar filtros",
+        "Сбросить фильтры"
+    ),
+    row!(
+        "Confirm delete group",
+        "グループ削除を確定",
+        "그룹 삭제 확인",
+        "Löschen bestätigen",
+        "Confirmer la suppression",
+        "Confirmar eliminación",
+        "Confirmar exclusão",
+        "Подтвердить удаление группы"
+    ),
+    row!(
+        "Filters active",
+        "フィルター適用中",
+        "필터 적용됨",
+        "Filter aktiv",
+        "Filtres actifs",
+        "Filtros activos",
+        "Filtros ativos",
+        "Фильтры активны"
+    ),
+    row!(
+        "Hide paused Bots",
+        "一時停止中の Bot を非表示",
+        "일시중지된 Bot 숨기기",
+        "Pausierte Bots ausblenden",
+        "Masquer les Bots en pause",
+        "Ocultar Bots en pausa",
+        "Ocultar Bots pausados",
+        "Скрыть приостановленных Bot"
+    ),
+    row!(
+        "Manage members & routing",
+        "メンバーとルーティングを管理",
+        "멤버 및 라우팅 관리",
+        "Mitglieder & Routing verwalten",
+        "Gérer les membres et le routage",
+        "Gestionar miembros y enrutamiento",
+        "Gerenciar membros e roteamento",
+        "Управлять участниками и маршрутизацией"
+    ),
+    row!(
+        "Move down",
+        "下へ移動",
+        "아래로 이동",
+        "Nach unten",
+        "Descendre",
+        "Mover abajo",
+        "Mover para baixo",
+        "Переместить вниз"
+    ),
+    row!(
+        "Move up",
+        "上へ移動",
+        "위로 이동",
+        "Nach oben",
+        "Monter",
+        "Mover arriba",
+        "Mover para cima",
+        "Переместить вверх"
+    ),
+    row!(
+        "No matching activity",
+        "条件に一致するアクティビティはありません",
+        "조건에 맞는 활동이 없습니다",
+        "Keine passende Aktivität",
+        "Aucune activité correspondante",
+        "No hay actividad coincidente",
+        "Nenhuma atividade correspondente",
+        "Нет подходящей активности"
+    ),
+    row!(
+        "Only dissolves the group; Bots stay intact",
+        "グループのみを解除し、Bot は削除されません",
+        "그룹만 해제되며 Bot은 삭제되지 않습니다",
+        "Löst nur die Gruppe auf; Bots bleiben erhalten",
+        "Dissout uniquement le groupe ; les Bots restent intacts",
+        "Solo disuelve el grupo; los Bots permanecen intactos",
+        "Apenas dissolve o grupo; os Bots permanecem intactos",
+        "Удаляется только группа; сами Bot сохраняются"
+    ),
+    row!(
+        "Open group",
+        "グループを開く",
+        "그룹 열기",
+        "Gruppe öffnen",
+        "Ouvrir le groupe",
+        "Abrir grupo",
+        "Abrir grupo",
+        "Открыть группу"
+    ),
+    row!(
+        "Open inspector",
+        "詳細パネルを開く",
+        "상세 패널 열기",
+        "Inspektor öffnen",
+        "Ouvrir l'inspecteur",
+        "Abrir inspector",
+        "Abrir inspetor",
+        "Открыть инспектор"
+    ),
+    row!(
+        "Reset filters",
+        "フィルターをリセット",
+        "필터 재설정",
+        "Filter zurücksetzen",
+        "Réinitialiser les filtres",
+        "Restablecer filtros",
+        "Redefinir filtros",
+        "Сбросить фильтры"
+    ),
+    row!(
+        "Smart",
+        "スマート",
+        "스마트 정렬",
+        "Intelligent",
+        "Intelligent",
+        "Inteligente",
+        "Inteligente",
+        "Умная"
+    ),
+    row!(
+        "Status filter",
+        "状態フィルター",
+        "상태 필터",
+        "Statusfilter",
+        "Filtre d'état",
+        "Filtro de estado",
+        "Filtro de status",
+        "Фильтр статуса"
+    ),
+    row!(
+        "View",
+        "表示",
+        "보기",
+        "Anzeigen",
+        "Voir",
+        "Ver",
+        "Ver",
+        "Открыть"
+    ),
+    row!(
+        "{count} active background tasks",
+        "バックグラウンドタスク {count} 件が進行中",
+        "백그라운드 작업 {count}개 진행 중",
+        "{count} aktive Hintergrundaufgaben",
+        "{count} tâches d'arrière-plan actives",
+        "{count} tareas en segundo plano activas",
+        "{count} tarefas em segundo plano ativas",
+        "{count} активных фоновых задач"
+    ),
+    row!(
+        "{count} need you",
+        "確認待ち {count} 件",
+        "확인 필요 {count}건",
+        "{count} warten auf dich",
+        "{count} en attente",
+        "{count} pendientes",
+        "{count} pendentes",
+        "Ждут вас: {count}"
+    ),
+    row!(
+        "{members} members · {mode}",
+        "{members} 人のメンバー · {mode}",
+        "멤버 {members}명 · {mode}",
+        "{members} Mitglieder · {mode}",
+        "{members} membres · {mode}",
+        "{members} miembros · {mode}",
+        "{members} membros · {mode}",
+        "Участников: {members} · {mode}"
+    ),
+    row!(
+        "{ny} need you · {members} members",
+        "確認待ち {ny} 件 · {members} 人のメンバー",
+        "확인 필요 {ny}건 · 멤버 {members}명",
+        "{ny} warten auf dich · {members} Mitglieder",
+        "{ny} en attente · {members} membres",
+        "{ny} pendientes · {members} miembros",
+        "{ny} pendentes · {members} membros",
+        "Ждут вас: {ny} · Участников: {members}"
+    ),
+    row!(
+        "{ny} need you · {run} running",
+        "確認待ち {ny} 件 · {run} 件稼働中",
+        "확인 필요 {ny}건 · {run}개 실행 중",
+        "{ny} warten auf dich · {run} aktiv",
+        "{ny} en attente · {run} en cours",
+        "{ny} pendientes · {run} en curso",
+        "{ny} pendentes · {run} em execução",
+        "Ждут вас: {ny} · В работе: {run}"
+    ),
+    row!(
+        "{run} running · {members} members",
+        "{run} 件稼働中 · {members} 人のメンバー",
+        "{run}개 실행 중 · 멤버 {members}명",
+        "{run} aktiv · {members} Mitglieder",
+        "{run} en cours · {members} membres",
+        "{run} en curso · {members} miembros",
+        "{run} em execução · {members} membros",
+        "В работе: {run} · Участников: {members}"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

@@ -38,7 +38,8 @@ pub use crate::bridge::{
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotStageModality, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState, BotWorkspaceChoice,
     BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
-    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
+    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, RevealInspectorRequest,
+    RevealInspectorTarget, SidebarHoverPreview, SidebarHoverTarget, ThemeRgba,
     clamp_bot_inspector_width,
 };
 pub use crate::live_pill::{
@@ -106,6 +107,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
     let avatar_clock = avatar::use_avatar_clock();
 
     let mut dismiss_rx = bridge.subscribe_dismiss_overlays();
+    let bridge_dismiss_hover = bridge.clone();
     spawn(async move {
         while let Some(scope) = dismiss_rx.next().await {
             if matches!(
@@ -114,6 +116,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
             ) {
                 sidebar_signals.close_menus();
                 sidebar_signals.clear_renames();
+                bridge_dismiss_hover.set_sidebar_hover_preview(None);
             }
         }
     });
@@ -316,6 +319,14 @@ pub fn BotMainRoot() -> impl IntoElement {
         }
     });
 
+    let pending_reveal = signal(Option::<RevealInspectorRequest>::None);
+    let mut reveal_rx = bridge.subscribe_reveal_inspector();
+    spawn(async move {
+        while let Some(req) = reveal_rx.next().await {
+            pending_reveal.set(Some(req));
+        }
+    });
+
     let stage_key = computed(move || snapshot.with(resolve_main_stage_key));
     let draft_scope_key = computed(move || snapshot.with(resolve_active_draft_scope_key));
     let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
@@ -446,6 +457,33 @@ pub fn BotMainRoot() -> impl IntoElement {
         }
     });
 
+    // Apply pending cross-panel reveal requests once the target Bot stage is active.
+    effect(move || {
+        let Some(req) = pending_reveal.get() else {
+            return;
+        };
+        if let MainStageKey::DirectChat(active_bot_id) = stage_key.get()
+            && active_bot_id == req.bot_id
+        {
+            pending_reveal.set(None);
+            inspector_signals.reset_transient_overlays();
+            match req.target {
+                RevealInspectorTarget::Activity => {
+                    inspector_signals.open_work_tab(0);
+                }
+                RevealInspectorTarget::Item(item_id) => {
+                    inspector_signals
+                        .route_preserved_for_bot
+                        .set(Some(req.bot_id.clone()));
+                    inspector_signals
+                        .route
+                        .set(BotInspectorRoute::ItemDetail(item_id));
+                }
+            }
+            inspector_open.set(true);
+        }
+    });
+
     // Persist live composer edits to the host under the active scope so drafts
     // survive Bot/Room switches and leaving the Bots tab.
     let bridge_draft_sync = bridge.clone();
@@ -493,6 +531,9 @@ pub fn BotMainRoot() -> impl IntoElement {
             inspector_signals.runtime_edit_open.set(false);
             inspector_signals.route.set(BotInspectorRoute::WorkTabs);
         }
+        if inspector_signals.room_settings_open.get_untracked() {
+            inspector_signals.room_settings_open.set(false);
+        }
     });
 
     effect(move || {
@@ -525,6 +566,7 @@ pub fn BotMainRoot() -> impl IntoElement {
 
     let bridge_stage = bridge.clone();
     let bridge_inspector_rt = bridge.clone();
+    let bridge_hover = bridge.clone();
     let bridge_toast = bridge.clone();
     let bridge_idle = bridge.clone();
     let bridge_bubble_menu = bridge.clone();
@@ -833,6 +875,12 @@ pub fn BotMainRoot() -> impl IntoElement {
             bubble_context_menu,
             main_stage_size,
             reply_quote,
+        ))
+        // Cross-root zero-clip Hover Summary Card triggered from BotSidebarRoot
+        .child(sidebar::render_sidebar_hover_overlay(
+            snapshot,
+            bridge_hover,
+            main_stage_size,
         ))
         // Floating Agent & Model popover triggered from the Right Inspector
         .child(when(

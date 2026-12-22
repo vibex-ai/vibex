@@ -23,6 +23,9 @@ use super::{
 pub(crate) fn render_custom_group_header(
     group: &BotSidebarGroup,
     bot_count: usize,
+    needs_you_count: usize,
+    first_needs_you_bot: Option<vibex_core::BotId>,
+    unread_count: usize,
     is_expanded: bool,
     is_drop_hovered: bool,
     locale: BotSpaceLocale,
@@ -119,23 +122,27 @@ pub(crate) fn render_custom_group_header(
             ));
     }
 
+    let hovered = signal(false);
     let gid_toggle = group.id.clone();
     let gid_ctx = group.id.clone();
+    let gid_more = group.id.clone();
     let gid_bg = group.id.clone();
-    let gid_rename = group.id.clone();
-    let gname_rename = group.name.clone();
-    let gid_delete = group.id.clone();
+    let gid_ctx_vis = group.id.clone();
     let b_ctx = bridge.clone();
+    let b_more = bridge.clone();
     let b_toggle = bridge.clone();
-    let b_delete = bridge;
+    let b_ny = bridge;
 
     let label = if !is_expanded && bot_count > 0 {
         format!("{} · {bot_count}", group.name)
     } else {
         group.name.clone()
     };
+    let collapsed_has_unread = !is_expanded && unread_count > 0;
 
     let mut header = view()
+        .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
         .on_context_menu(move |ev: &ContextMenuEvent| {
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.cancel_drag();
@@ -210,8 +217,12 @@ pub(crate) fn render_custom_group_header(
                         .flex_1()
                         .min_w(px(0.0))
                         .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_drop_hovered {
+                        .font_weight(if collapsed_has_unread {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_drop_hovered || collapsed_has_unread {
                             theme.fg
                         } else {
                             theme.fg_muted
@@ -236,39 +247,94 @@ pub(crate) fn render_custom_group_header(
                 ),
         );
     } else {
-        header = header.child(
-            view()
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .child(icon_btn(
-                    icons::edit_pencil(),
-                    20.0,
-                    11.0,
-                    theme.fg_muted,
-                    theme.surface_hover,
-                    None,
-                    move || {
-                        signals.clear_renames();
-                        signals.renaming_group_draft.set(gname_rename.clone());
-                        signals.renaming_group_id.set(Some(gid_rename.clone()));
-                    },
-                ))
-                .child(icon_btn(
-                    icons::trash(),
-                    20.0,
-                    11.0,
-                    theme.fg_muted,
-                    with_alpha(theme.danger, 0.12),
-                    None,
-                    move || {
-                        b_delete.send(BotSpaceCommand::DeleteBotGroup {
-                            group_id: gid_delete.clone(),
+        let mut trailing = view()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(3.0));
+
+        // Collapsed group attention summary: clickable pill expands group & focuses Bot
+        if !is_expanded && needs_you_count > 0 {
+            let gid_expand = group.id.clone();
+            let target_bot = first_needs_you_bot;
+            trailing = trailing.child(
+                button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        b_ny.send(BotSpaceCommand::ToggleBotGroupCollapsed {
+                            group_id: gid_expand.clone(),
                         });
-                    },
-                )),
-        );
+                        if let Some(bid) = &target_bot {
+                            b_ny.send(BotSpaceCommand::SelectBot(bid.clone()));
+                        }
+                    })
+                    .h(px(18.0))
+                    .px(px(5.5))
+                    .rounded_full()
+                    .bg(with_alpha(theme.warning, 0.16))
+                    .hover(move |s| s.bg(with_alpha(theme.warning, 0.24)))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(
+                        text(locale.tr_fmt(
+                            "{count} need you",
+                            "{count} 待确认",
+                            "{count} 待確認",
+                            &[("count", needs_you_count.to_string())],
+                        ))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.warning),
+                    ),
+            );
+        }
+
+        // Hover-revealed `⋯` menu trigger (replaces permanent pencil + trash icons)
+        trailing = trailing.child(when(
+            move || {
+                hovered.get()
+                    || signals.context_menu.with(|m| {
+                        matches!(
+                            m,
+                            Some(SidebarContextMenuState {
+                                target: SidebarContextTarget::Group(id),
+                                ..
+                            }) if *id == gid_ctx_vis
+                        )
+                    })
+            },
+            move || {
+                let gid_m = gid_more.clone();
+                let b_m = b_more.clone();
+                view()
+                    .on_press(move |ev: &PressEvent| {
+                        signals.cancel_drag();
+                        b_m.dismiss_overlays(OverlayDismissScope::Main);
+                        signals.filter_menu_open.set(false);
+                        signals.create_menu_open.set(false);
+                        signals.context_menu.set(Some(SidebarContextMenuState {
+                            target: SidebarContextTarget::Group(gid_m.clone()),
+                            x: ev.page_position.x.0,
+                            y: ev.page_position.y.0,
+                            delete_armed: false,
+                        }));
+                    })
+                    .size(px(20.0))
+                    .rounded(px(5.0))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        svg(icons::more_horizontal())
+                            .size(px(12.0))
+                            .text_color(theme.fg_muted),
+                    )
+            },
+        ));
+
+        header = header.child(trailing);
     }
 
     header

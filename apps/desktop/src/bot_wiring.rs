@@ -4842,6 +4842,31 @@ impl VibexWorkbench {
         }
     }
 
+    pub(super) fn move_bot_sidebar_group(
+        &mut self,
+        group_id: String,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let groups = &mut self.ui_state.bot_sidebar.groups;
+        let Some(idx) = groups.iter().position(|g| g.id == group_id) else {
+            return;
+        };
+        let target_idx = if delta < 0 {
+            idx.checked_sub(1)
+        } else if delta > 0 && idx + 1 < groups.len() {
+            Some(idx + 1)
+        } else {
+            None
+        };
+        if let Some(next_idx) = target_idx {
+            groups.swap(idx, next_idx);
+            self.ui_state.bot_sidebar.normalize();
+            self.queue_ui_state();
+            cx.notify();
+        }
+    }
+
     pub(super) fn toggle_bot_sidebar_group_collapsed(
         &mut self,
         group_id: String,

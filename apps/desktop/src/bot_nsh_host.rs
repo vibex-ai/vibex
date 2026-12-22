@@ -1803,6 +1803,9 @@ impl VibexWorkbench {
             BotSpaceCommand::DeleteBotGroup { group_id } => {
                 self.delete_bot_sidebar_group(group_id, cx);
             }
+            BotSpaceCommand::MoveBotGroup { group_id, delta } => {
+                self.move_bot_sidebar_group(group_id, delta, cx);
+            }
             BotSpaceCommand::ToggleBotGroupCollapsed { group_id } => {
                 self.toggle_bot_sidebar_group_collapsed(group_id, cx);
             }

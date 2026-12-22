@@ -1,4 +1,8 @@
 //! Pinned Favorites Showcase at the top of the Bot left sidebar.
+//! - Keeps Vibex's signature centered showcase when <= 3 favorites are pinned
+//! - Automatically switches to a single-row horizontally scrollable compact
+//!   avatar strip when > 3 favorites are pinned so the list below keeps its space
+//! - Triggers the shared cross-root Hover Summary Card on pointer dwell
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -9,12 +13,15 @@ use crate::{
     avatar::{AvatarLiveClock, bot_avatar_live_passive, bot_group_avatar},
     bridge::{
         BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget, OverlayDismissScope,
+        SidebarHoverTarget,
     },
     theme::{SpaceTheme, bot_palette, contrast_fg, with_alpha},
 };
 
 use super::{
-    BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget, render_inline_tag_pill,
+    BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget,
+    hover_card::{clear_hover_immediately, schedule_hover_clear, schedule_hover_preview},
+    render_inline_tag_pill,
 };
 
 pub(crate) enum FavoriteEntry<'a> {
@@ -27,6 +34,13 @@ impl<'a> FavoriteEntry<'a> {
         match self {
             Self::Bot(s) => &s.bot.name,
             Self::Room(r) => &r.title,
+        }
+    }
+
+    fn hover_target(&self) -> SidebarHoverTarget {
+        match self {
+            Self::Bot(s) => SidebarHoverTarget::Bot(s.bot.id.clone()),
+            Self::Room(r) => SidebarHoverTarget::Room(r.id.clone()),
         }
     }
 }
@@ -46,40 +60,63 @@ pub(crate) fn render_favorites_section(
         return section;
     }
 
-    section = section.pt(px(2.0)).pb(px(8.0)).gap(px(5.0));
     if entries.len() == 1 {
-        section = section.items_center().child(render_favorite_tile(
-            &entries[0],
-            snap,
-            status_by_id,
-            theme,
-            bridge,
-            signals,
-            avatar_clock,
-            true,
-        ));
-    } else {
-        for chunk in entries.chunks(3) {
-            let mut row = view()
-                .w_full()
-                .flex_row()
-                .items_start()
-                .justify_center()
-                .gap(px(6.0));
-            for entry in chunk {
-                row = row.child(render_favorite_tile(
-                    entry,
-                    snap,
-                    status_by_id,
-                    theme,
-                    bridge.clone(),
-                    signals,
-                    avatar_clock,
-                    false,
-                ));
-            }
-            section = section.child(row);
+        section = section
+            .pt(px(2.0))
+            .pb(px(8.0))
+            .items_center()
+            .child(render_favorite_tile(
+                &entries[0],
+                snap,
+                status_by_id,
+                theme,
+                bridge,
+                signals,
+                avatar_clock,
+                true,
+                false,
+            ));
+    } else if entries.len() <= 3 {
+        let mut row = view()
+            .w_full()
+            .flex_row()
+            .items_start()
+            .justify_center()
+            .gap(px(6.0));
+        for entry in entries {
+            row = row.child(render_favorite_tile(
+                entry,
+                snap,
+                status_by_id,
+                theme,
+                bridge.clone(),
+                signals,
+                avatar_clock,
+                false,
+                false,
+            ));
         }
+        section = section.pt(px(2.0)).pb(px(8.0)).child(row);
+    } else {
+        // Compact single-row horizontal scrollable avatar strip for 4+ favorites
+        let mut strip = view().flex_row().items_center().gap(px(4.0)).pb(px(2.0));
+        for entry in entries {
+            strip = strip.child(render_favorite_tile(
+                entry,
+                snap,
+                status_by_id,
+                theme,
+                bridge.clone(),
+                signals,
+                avatar_clock,
+                false,
+                true,
+            ));
+        }
+        section = section
+            .pt(px(2.0))
+            .pb(px(6.0))
+            .child(scroll().horizontal().w_full().child(strip));
     }
     section
 }
@@ -94,6 +131,7 @@ fn render_favorite_tile(
     signals: BotSidebarSignals,
     avatar_clock: AvatarLiveClock,
     single_hero: bool,
+    compact_strip: bool,
 ) -> impl IntoElement {
     let is_selected = match (entry, &snap.target) {
         (FavoriteEntry::Bot(s), BotSpaceViewTarget::Bot(id)) => &s.bot.id == id,
@@ -137,8 +175,20 @@ fn render_favorite_tile(
         theme.sidebar_bg
     };
 
-    let bot_av_size = if single_hero { 54.0 } else { 44.0 };
-    let room_av_size = if single_hero { 48.0 } else { 40.0 };
+    let bot_av_size = if single_hero {
+        54.0
+    } else if compact_strip {
+        34.0
+    } else {
+        44.0
+    };
+    let room_av_size = if single_hero {
+        48.0
+    } else if compact_strip {
+        32.0
+    } else {
+        40.0
+    };
 
     let avatar_node = match entry {
         FavoriteEntry::Bot(s) => view().child(bot_avatar_live_passive(
@@ -174,9 +224,9 @@ fn render_favorite_tile(
                 .absolute()
                 .top(px(0.0))
                 .right(px(0.0))
-                .min_w(px(16.0))
-                .h(px(16.0))
-                .px(px(4.0))
+                .min_w(px(15.0))
+                .h(px(15.0))
+                .px(px(3.5))
                 .rounded_full()
                 .bg(theme.success)
                 .border(px(1.5))
@@ -185,7 +235,7 @@ fn render_favorite_tile(
                 .justify_center()
                 .child(
                     text(unread.to_string())
-                        .text_size(px(9.0))
+                        .text_size(px(8.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(contrast_fg(theme.success)),
                 ),
@@ -199,26 +249,39 @@ fn render_favorite_tile(
         avatar_frame = avatar_frame.child(
             view()
                 .absolute()
-                .bottom(px(2.0))
-                .right(px(2.0))
-                .size(px(9.5))
+                .bottom(px(1.0))
+                .right(px(1.0))
+                .size(px(8.5))
                 .rounded_full()
                 .bg(dot_col)
-                .border(px(1.8))
+                .border(px(1.6))
                 .border_color(tile_bg)
                 .animate_pulse(),
         );
     }
 
     let b_ctx = bridge.clone();
+    let b_enter = bridge.clone();
+    let b_leave = bridge.clone();
+    let b_press = bridge;
+    let hover_target = entry.hover_target();
     let ctx_target_bg = ctx_target.clone();
     let ctx_target_border = ctx_target.clone();
+
     let mut tile = view()
+        .on_mouse_enter(move |ev: &MouseEvent| {
+            schedule_hover_preview(signals, &b_enter, hover_target.clone(), ev.page_position.y.0);
+        })
+        .on_mouse_leave(move |_ev: &MouseEvent| {
+            schedule_hover_clear(signals, &b_leave);
+        })
         .on_press(move |_ev: &PressEvent| {
+            clear_hover_immediately(signals, &b_press);
             signals.close_menus();
-            bridge.send(cmd.clone());
+            b_press.send(cmd.clone());
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
+            clear_hover_immediately(signals, &b_ctx);
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.filter_menu_open.set(false);
             signals.create_menu_open.set(false);
@@ -229,9 +292,21 @@ fn render_favorite_tile(
                 delete_armed: false,
             }));
         })
-        .px(px(if single_hero { 16.0 } else { 6.0 }))
-        .py(px(if single_hero { 8.0 } else { 6.0 }))
-        .rounded(px(14.0))
+        .px(px(if single_hero {
+            16.0
+        } else if compact_strip {
+            5.0
+        } else {
+            6.0
+        }))
+        .py(px(if single_hero {
+            8.0
+        } else if compact_strip {
+            5.0
+        } else {
+            6.0
+        }))
+        .rounded(px(if compact_strip { 10.0 } else { 14.0 }))
         .border_1()
         .border_color(move || {
             let is_ctx = signals.context_menu.with(|m| {
@@ -256,7 +331,7 @@ fn render_favorite_tile(
             }
         })
         .items_center()
-        .gap(px(4.0))
+        .gap(px(if compact_strip { 3.0 } else { 4.0 }))
         .cursor_pointer()
         .transition_all()
         .duration(150.0)
@@ -264,14 +339,28 @@ fn render_favorite_tile(
         .hover(move |s| s.bg(theme.surface_hover).scale(1.03))
         .active(|s| s.scale(0.96));
 
-    if !single_hero {
+    if compact_strip {
+        tile = tile.w(px(56.0)).flex_shrink_0();
+    } else if !single_hero {
         tile = tile.w(px(76.0)).min_w(px(0.0));
     }
 
     tile = tile.child(avatar_frame).child(
         text(entry.name().to_string())
-            .max_w(px(if single_hero { 180.0 } else { 70.0 }))
-            .text_size(px(if single_hero { 12.5 } else { 11.5 }))
+            .max_w(px(if single_hero {
+                180.0
+            } else if compact_strip {
+                50.0
+            } else {
+                70.0
+            }))
+            .text_size(px(if single_hero {
+                12.5
+            } else if compact_strip {
+                10.5
+            } else {
+                11.5
+            }))
             .font_weight(if is_selected || single_hero {
                 FontWeight::SEMIBOLD
             } else {
@@ -285,7 +374,7 @@ fn render_favorite_tile(
             .truncate(),
     );
 
-    if let Some(tag) = tag_label {
+    if !compact_strip && let Some(tag) = tag_label {
         tile = tile.child(render_inline_tag_pill(&tag, theme, !single_hero));
     }
 

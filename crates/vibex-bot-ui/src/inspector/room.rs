@@ -1,31 +1,207 @@
-//! Right Inspector for Multi-Bot Group Rooms (`Details` | `Library` | `Members`).
-//! Preserved cleanly during Phase 1 module split; upgraded to a Group Activity
-//! collaboration board in Phase 4.
+//! Right Inspector for Multi-Bot Group Rooms:
+//! - Work mode (`Activity` | `Library`): a flat Group Collaboration Activity Board
+//!   aggregating all members' `Needs you`, `Active Work`, and open `Follow-ups`
+//!   with 16px member micro-avatars, member filter chips, a clickable group avatar
+//!   member live-status dropdown, and 1-click deep links into any member Bot's
+//!   Direct Inspector or Worker session.
+//! - Room Settings drill-down (`⚙` -> sticky 46px breadcrumb): single-layer
+//!   inset-grouped settings preserving 100% of Vibex's group name, reply routing,
+//!   lead Bot, local + remote `@instance` federated membership, and 2-step delete.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{
-    BotAvatar, BotExpressionState, BotId, BotRoomRecord, BotRoomReplyMode, BotStatusSnapshot,
-    QualifiedBotRef,
+    AgentSessionState, BotAvatar, BotExpressionState, BotId, BotItem, BotItemId, BotItemStatus,
+    BotManagedSessionState, BotManagedSessionSummary, BotNeedsYouEntry, BotRoomRecord,
+    BotRoomReplyMode, BotStatusSnapshot, BotWorkerSummary, QualifiedBotRef, unix_timestamp_ms,
 };
 
 use crate::{
     avatar::{bot_avatar_circle, bot_group_avatar},
-    bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+    bridge::{
+        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, RevealInspectorRequest,
+        RevealInspectorTarget,
+    },
     controls::{
-        badge_pill, choice_pill, gradient_button, icon_btn, pill_button, section_header,
-        segmented_tabs,
+        badge_pill, choice_pill, format_short_relative_time, gradient_button, icon_btn,
+        pill_button, segmented_tabs,
     },
     icons,
-    theme::{SpaceTheme, room_reply_mode_label, with_alpha},
+    theme::{SpaceTheme, bot_palette, room_reply_mode_label, with_alpha},
 };
 
 use super::{
     BotInspectorSignals,
-    primitives::{card_box, info_row, styled_input},
+    home::format_item_number_badge,
+    primitives::{
+        breadcrumb_bar, flat_section_box, flat_section_static_header, info_row, inset_divider,
+        inset_group, section_hairline, styled_input,
+    },
 };
+
+/// Unified `Needs you` item surfaced in a Group Room's Collaboration Activity Board.
+pub(crate) enum RoomNeedsYouRow<'a> {
+    Entry {
+        member: &'a BotStatusSnapshot,
+        entry: &'a BotNeedsYouEntry,
+    },
+    Item {
+        member: &'a BotStatusSnapshot,
+        item: &'a BotItem,
+    },
+}
+
+impl<'a> RoomNeedsYouRow<'a> {
+    fn member(&self) -> &'a BotStatusSnapshot {
+        match self {
+            Self::Entry { member, .. } | Self::Item { member, .. } => member,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            Self::Entry { entry, .. } => &entry.title,
+            Self::Item { item, .. } => &item.title,
+        }
+    }
+
+    fn item_id(&self) -> Option<BotItemId> {
+        match self {
+            Self::Entry { entry, .. } => entry.item_id.clone(),
+            Self::Item { item, .. } => Some(item.id.clone()),
+        }
+    }
+
+    fn item_number(&self) -> Option<u64> {
+        match self {
+            Self::Entry { entry, .. } => entry.item_number,
+            Self::Item { item, .. } => (item.number > 0).then_some(item.number),
+        }
+    }
+
+    fn sort_ts(&self) -> i64 {
+        match self {
+            Self::Entry { entry, .. } => entry.created_at_ms,
+            Self::Item { item, .. } => item.updated_at_ms,
+        }
+    }
+}
+
+/// Aggregated cross-member live collaboration snapshot for a Group Room.
+pub(crate) struct RoomActivitySummary<'a> {
+    pub(crate) total_needs_you: usize,
+    pub(crate) total_running: usize,
+    pub(crate) needs_you: Vec<RoomNeedsYouRow<'a>>,
+    pub(crate) active_workers: Vec<(&'a BotStatusSnapshot, &'a BotWorkerSummary)>,
+    pub(crate) active_managed: Vec<(&'a BotStatusSnapshot, &'a BotManagedSessionSummary)>,
+    pub(crate) open_followups: Vec<(&'a BotStatusSnapshot, &'a BotItem)>,
+}
+
+fn is_active_managed_session(ms: &BotManagedSessionSummary) -> bool {
+    ms.custody_state == BotManagedSessionState::Controlled
+        || matches!(
+            ms.session_state,
+            AgentSessionState::Running | AgentSessionState::Initializing
+        )
+}
+
+/// Aggregates `Needs you`, `Active Work`, and open `Follow-ups` across all local
+/// members of `room`, optionally filtered by a specific member or `needs_you_only`.
+pub(crate) fn collect_room_activity<'a>(
+    room: &BotRoomRecord,
+    status_by_id: &HashMap<&BotId, &'a BotStatusSnapshot>,
+    filter_member: Option<&BotId>,
+    needs_you_only: bool,
+) -> RoomActivitySummary<'a> {
+    let mut total_needs_you = 0usize;
+    let mut total_running = 0usize;
+    let mut needs_you = Vec::new();
+    let mut active_workers = Vec::new();
+    let mut active_managed = Vec::new();
+    let mut open_followups = Vec::new();
+
+    for member_id in &room.member_bot_ids {
+        let Some(&member) = status_by_id.get(member_id) else {
+            continue;
+        };
+
+        let mut covered_item_ids: HashSet<&BotItemId> = HashSet::new();
+        let mut member_ny_count = member.needs_you.len();
+        for entry in &member.needs_you {
+            if let Some(ref iid) = entry.item_id {
+                covered_item_ids.insert(iid);
+            }
+        }
+        let extra_ny_items: Vec<&BotItem> = member
+            .open_items
+            .iter()
+            .filter(|it| it.status == BotItemStatus::NeedsYou && !covered_item_ids.contains(&it.id))
+            .collect();
+        member_ny_count += extra_ny_items.len();
+        total_needs_you += member_ny_count;
+
+        let member_active_managed: Vec<&BotManagedSessionSummary> = member
+            .managed_sessions
+            .iter()
+            .filter(|ms| is_active_managed_session(ms))
+            .collect();
+        let member_running = member.active_workers.len() + member_active_managed.len();
+        if member_running > 0 {
+            total_running += member_running;
+        } else if matches!(member.expression, BotExpressionState::Working) {
+            total_running += 1;
+        }
+
+        if let Some(target_id) = filter_member
+            && target_id != &member.bot.id
+        {
+            continue;
+        }
+
+        for entry in &member.needs_you {
+            needs_you.push(RoomNeedsYouRow::Entry { member, entry });
+        }
+        for item in extra_ny_items {
+            needs_you.push(RoomNeedsYouRow::Item { member, item });
+        }
+
+        if !needs_you_only {
+            for worker in &member.active_workers {
+                active_workers.push((member, worker));
+            }
+            for ms in member_active_managed {
+                active_managed.push((member, ms));
+            }
+            for item in &member.open_items {
+                if matches!(
+                    item.status,
+                    BotItemStatus::Working | BotItemStatus::Waiting | BotItemStatus::Planned
+                ) {
+                    open_followups.push((member, item));
+                }
+            }
+        }
+    }
+
+    needs_you.sort_by_key(|row| std::cmp::Reverse(row.sort_ts()));
+    active_workers.sort_by_key(|(_, w)| std::cmp::Reverse(w.updated_at_ms));
+    active_managed.sort_by_key(|(_, ms)| std::cmp::Reverse(ms.updated_at_ms));
+    open_followups.sort_by_key(|(_, it)| std::cmp::Reverse(it.updated_at_ms));
+
+    RoomActivitySummary {
+        total_needs_you,
+        total_running,
+        needs_you,
+        active_workers,
+        active_managed,
+        open_followups,
+    }
+}
 
 /// Renders the right Inspector for a Multi-Bot Group Room.
 pub fn render_room_inspector(
@@ -37,10 +213,18 @@ pub fn render_room_inspector(
 ) -> impl IntoElement + use<> {
     sig.sync_for_room(room);
 
+    if sig.room_settings_open.get() {
+        return render_room_settings_view(snap, room, theme, bridge, sig).into_element();
+    }
+
     let locale = snap.locale;
-    let active_tab = sig.tab.get().min(2);
+    let active_tab = sig.tab.get().min(1);
+    let now_ms = unix_timestamp_ms();
+    let code_family = SharedString::from(snap.appearance.code_font_family_or_default().to_string());
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let effective_refs = room.effective_member_refs();
+    let total_member_count = effective_refs.len();
 
     let hero_members: Vec<(BotAvatar, BotExpressionState)> = room
         .member_bot_ids
@@ -50,18 +234,82 @@ pub fn render_room_inspector(
         .map(|s| (s.bot.avatar.clone(), s.expression))
         .collect();
 
+    let filter_member = sig.room_filter_member.get();
+    let needs_you_only = sig.room_needs_you_only.get();
+    let activity =
+        collect_room_activity(room, &status_by_id, filter_member.as_ref(), needs_you_only);
+
+    let (status_line_text, status_line_color) =
+        if activity.total_needs_you > 0 && activity.total_running > 0 {
+            (
+                locale.tr_fmt(
+                    "{ny} need you · {run} running",
+                    "{ny} 待确认 · {run} 运行中",
+                    "{ny} 待確認 · {run} 執行中",
+                    &[
+                        ("ny", activity.total_needs_you.to_string()),
+                        ("run", activity.total_running.to_string()),
+                    ],
+                ),
+                theme.warning,
+            )
+        } else if activity.total_needs_you > 0 {
+            (
+                locale.tr_fmt(
+                    "{ny} need you · {members} members",
+                    "{ny} 待确认 · {members} 位成员",
+                    "{ny} 待確認 · {members} 位成員",
+                    &[
+                        ("ny", activity.total_needs_you.to_string()),
+                        ("members", total_member_count.to_string()),
+                    ],
+                ),
+                theme.warning,
+            )
+        } else if activity.total_running > 0 {
+            (
+                locale.tr_fmt(
+                    "{run} running · {members} members",
+                    "{run} 运行中 · {members} 位成员",
+                    "{run} 執行中 · {members} 位成員",
+                    &[
+                        ("run", activity.total_running.to_string()),
+                        ("members", total_member_count.to_string()),
+                    ],
+                ),
+                theme.primary,
+            )
+        } else {
+            (
+                locale.tr_fmt(
+                    "{members} members · {mode}",
+                    "{members} 位成员 · {mode}",
+                    "{members} 位成員 · {mode}",
+                    &[
+                        ("members", total_member_count.to_string()),
+                        (
+                            "mode",
+                            room_reply_mode_label(room.reply_mode, locale).to_string(),
+                        ),
+                    ],
+                ),
+                theme.fg_muted,
+            )
+        };
+
     let pin_key = format!("room:{}", room.id);
     let is_pinned = snap.pinned_keys.iter().any(|k| k == &pin_key);
     let b_pin = bridge.clone();
+    let dropdown_open = sig.room_member_dropdown_open.get();
 
-    let hero = view()
+    let mut hero = view()
         .w_full()
         .relative()
         .px(px(16.0))
-        .pt(px(18.0))
+        .pt(px(16.0))
         .pb(px(12.0))
         .items_center()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .border_b_1()
         .border_color(theme.border_subtle)
         .child(
@@ -72,6 +320,7 @@ pub fn render_room_inspector(
                 .z_index(10)
                 .flex_row()
                 .items_center()
+                .gap(px(2.0))
                 .child(icon_btn(
                     icons::star(is_pinned),
                     26.0,
@@ -84,467 +333,1283 @@ pub fn render_room_inspector(
                     theme.surface_hover,
                     None,
                     move || b_pin.send(BotSpaceCommand::TogglePin(pin_key.clone())),
+                ))
+                .child(icon_btn(
+                    icons::settings(),
+                    26.0,
+                    13.5,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || {
+                        sig.room_member_dropdown_open.set(false);
+                        sig.room_settings_open.set(true);
+                    },
                 )),
         )
-        .child(bot_group_avatar(
-            &hero_members,
-            66.0,
-            theme.inspector_bg,
-            theme.dark,
-        ))
         .child(
-            text(room.title.clone())
-                .text_size(px(16.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.fg)
-                .truncate(),
+            button()
+                .on_press(move || {
+                    sig.room_member_dropdown_open.set(!dropdown_open);
+                })
+                .relative()
+                .p(px(4.0))
+                .rounded_full()
+                .bg(if dropdown_open {
+                    theme.surface_active
+                } else {
+                    Hsla::transparent_black()
+                })
+                .hover(move |s| s.bg(theme.surface_hover))
+                .cursor_pointer()
+                .child(bot_group_avatar(
+                    &hero_members,
+                    52.0,
+                    theme.inspector_bg,
+                    theme.dark,
+                ))
+                .child(
+                    view()
+                        .absolute()
+                        .bottom(px(1.0))
+                        .right(px(1.0))
+                        .size(px(16.0))
+                        .rounded_full()
+                        .bg(theme.surface_card)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg(if dropdown_open {
+                                icons::chevron_up()
+                            } else {
+                                icons::chevron_down()
+                            })
+                            .size(px(9.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                ),
         )
-        .child(segmented_tabs(
-            &[
-                (locale.tr("Details", "详情", "詳情"), 0),
-                (locale.tr("Library", "知识库", "知識庫"), 1),
-                (locale.tr("Members", "成员", "成員"), 2),
-            ],
-            active_tab,
-            theme,
-            move |idx| sig.tab.set(idx),
-        ));
-
-    let body = match active_tab {
-        0 => {
-            let cur_title = sig.room_title.get();
-            let save_title = cur_title.clone();
-            let b_save = bridge.clone();
-            let rid_save = room.id.clone();
-
-            let lead_name = status_by_id
-                .get(&room.lead_bot_id)
-                .map(|s| s.bot.name.clone())
-                .unwrap_or_else(|| "Bot".to_string());
-            let last_spoke_name = room
-                .last_addressed_bot_id
-                .as_ref()
-                .and_then(|id| status_by_id.get(id))
-                .map(|s| s.bot.name.clone())
-                .unwrap_or_else(|| "—".to_string());
-
-            let confirming = sig.confirm_delete_room.get().as_deref() == Some(room.id.as_str());
-            let b_del = bridge.clone();
-            let rid_del = room.id.clone();
-            let rid_arm = room.id.clone();
-
+        .child(
             view()
                 .w_full()
-                .p(px(14.0))
-                .gap(px(12.0))
+                .items_center()
+                .gap(px(2.5))
                 .child(
-                    card_box(theme)
-                        .child(section_header(
-                            locale.tr("Group Settings", "群聊设置", "群聊設定"),
-                            theme,
-                        ))
-                        .child(styled_input(
-                            cur_title,
-                            locale.tr("Group name", "群聊名称", "群聊名稱"),
-                            theme.primary,
-                            theme,
-                            false,
-                            move |v| sig.room_title.set(v),
-                        ))
-                        .child(view().w_full().flex_row().justify_end().child(
-                            gradient_button(
-                                locale.tr("Save name", "保存名称", "儲存名稱"),
-                                Some(icons::check()),
-                                theme.primary,
-                                theme.primary_hover,
-                                theme.primary_fg,
-                                save_title.trim().is_empty(),
-                                move || {
-                                    b_save.send(BotSpaceCommand::UpdateRoom {
-                                        room_id: rid_save.clone(),
-                                        title: Some(save_title.trim().to_string()),
-                                        lead_bot_id: None,
-                                        sticky_bot_id: None,
-                                        member_bot_ids: None,
-                                        member_refs: None,
-                                        reply_mode: None,
-                                    })
-                                },
-                            ),
-                        )),
+                    text(room.title.clone())
+                        .text_size(px(15.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.fg)
+                        .truncate(),
                 )
-                .child({
-                    let mut mode_row = view().w_full().flex_row().flex_wrap().gap(px(5.0));
-                    for mode in [
-                        BotRoomReplyMode::DefaultBot,
-                        BotRoomReplyMode::All,
-                        BotRoomReplyMode::MentionsOnly,
-                    ] {
-                        let b_mode = bridge.clone();
-                        let rid_mode = room.id.clone();
-                        let active = room.reply_mode == mode;
-                        mode_row = mode_row.child(choice_pill(
-                            room_reply_mode_label(mode, locale),
-                            active,
-                            theme.fg,
-                            theme.surface_active,
-                            theme,
-                            move || {
-                                b_mode.send(BotSpaceCommand::UpdateRoom {
-                                    room_id: rid_mode.clone(),
-                                    title: None,
-                                    lead_bot_id: None,
-                                    sticky_bot_id: None,
-                                    member_bot_ids: None,
-                                    member_refs: None,
-                                    reply_mode: Some(mode),
-                                })
-                            },
-                        ));
+                .child(
+                    text(status_line_text)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(status_line_color)
+                        .truncate(),
+                ),
+        );
+
+    if dropdown_open {
+        hero = hero.child(render_member_status_dropdown(
+            snap,
+            room,
+            &status_by_id,
+            locale,
+            theme,
+            bridge.clone(),
+            sig,
+        ));
+    }
+
+    hero = hero.child(segmented_tabs(
+        &[
+            (locale.tr("Activity", "协作动态", "協作動態"), 0),
+            (locale.tr("Library", "成员知识库", "成員知識庫"), 1),
+        ],
+        active_tab,
+        theme,
+        move |idx| sig.tab.set(idx),
+    ));
+
+    let body = match active_tab {
+        0 => render_room_activity_tab(
+            room,
+            &status_by_id,
+            &activity,
+            filter_member.as_ref(),
+            needs_you_only,
+            now_ms,
+            &code_family,
+            locale,
+            theme,
+            bridge,
+            sig,
+        )
+        .into_element(),
+        _ => render_room_library_tab(room, &status_by_id, locale, theme, bridge).into_element(),
+    };
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .h_full()
+        .bg(theme.inspector_bg)
+        .border_l_1()
+        .border_color(theme.border_subtle)
+        .child(hero)
+        .child(scroll().flex_1().min_h(px(0.0)).child(body))
+        .into_element()
+}
+
+fn render_member_status_dropdown(
+    snap: &BotSpaceSnapshot,
+    room: &BotRoomRecord,
+    status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
+) -> impl IntoElement {
+    let effective_refs = room.effective_member_refs();
+    let peer_online_by_id: HashMap<&str, bool> = snap
+        .peer_instances
+        .iter()
+        .map(|p| (p.instance_id.as_str(), p.online))
+        .collect();
+
+    let mut panel = view()
+        .w_full()
+        .p(px(6.0))
+        .rounded(px(10.0))
+        .bg(theme.surface_subtle)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .gap(px(2.0));
+
+    for member_ref in &effective_refs {
+        if member_ref.is_local() {
+            let Some(st) = status_by_id.get(&member_ref.bot_id) else {
+                continue;
+            };
+            let is_lead = room.lead_bot_id == member_ref.bot_id;
+            let is_working = matches!(st.expression, BotExpressionState::Working)
+                || !st.active_workers.is_empty()
+                || st.managed_sessions.iter().any(is_active_managed_session);
+            let pal = bot_palette(st.bot.avatar.tile_color, theme.dark);
+            let (state_label, state_color) = if st.bot.paused {
+                (locale.tr("Paused", "已暂停", "已暫停"), theme.fg_muted)
+            } else if !st.needs_you.is_empty() {
+                (locale.tr("Needs you", "待确认", "待確認"), theme.warning)
+            } else if is_working {
+                (locale.tr("Running", "运行中", "執行中"), pal.accent)
+            } else {
+                (locale.tr("Ready", "就绪", "就緒"), theme.fg_muted)
+            };
+
+            let b_dm = bridge.clone();
+            let bid_dm = st.bot.id.clone();
+            let mut row = button()
+                .on_press(move || {
+                    sig.room_member_dropdown_open.set(false);
+                    b_dm.send(BotSpaceCommand::SelectBot(bid_dm.clone()));
+                })
+                .w_full()
+                .h(px(30.0))
+                .px(px(6.0))
+                .rounded(px(7.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover));
+
+            let mut left = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(bot_avatar_circle(
+                    &st.bot.avatar,
+                    st.expression,
+                    20.0,
+                    theme.dark,
+                    false,
+                ))
+                .child(
+                    text(st.bot.name.clone())
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                );
+            if is_lead {
+                left = left.child(badge_pill(
+                    locale.tr("Lead", "主责", "主責"),
+                    with_alpha(theme.primary, 0.14),
+                    theme.primary,
+                ));
+            }
+
+            row = row.child(left).child(
+                text(state_label)
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(state_color),
+            );
+            panel = panel.child(row);
+        } else if let Some(inst) = member_ref.instance_id.as_deref() {
+            let display_name = member_ref
+                .cached_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| member_ref.bot_id.as_str())
+                .to_string();
+            let peer_online = peer_online_by_id.get(inst).copied().unwrap_or(false);
+            panel = panel.child(
+                view()
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(view().size(px(6.5)).rounded_full().bg(if peer_online {
+                                theme.success
+                            } else {
+                                theme.fg_muted
+                            }))
+                            .child(
+                                text(display_name)
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            )
+                            .child(badge_pill(
+                                &format!("@{inst}"),
+                                theme.surface_card,
+                                theme.fg_muted,
+                            )),
+                    )
+                    .child(
+                        text(if peer_online {
+                            locale.tr("Online", "在线", "在線")
+                        } else {
+                            locale.tr("Offline", "离线", "離線")
+                        })
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(if peer_online {
+                            theme.success
+                        } else {
+                            theme.fg_muted
+                        }),
+                    ),
+            );
+        }
+    }
+
+    panel = panel.child(
+        view()
+            .w_full()
+            .pt(px(3.0))
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .child(
+                button()
+                    .on_press(move || {
+                        sig.room_member_dropdown_open.set(false);
+                        sig.room_settings_open.set(true);
+                    })
+                    .w_full()
+                    .h(px(26.0))
+                    .px(px(6.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        text(locale.tr(
+                            "Manage members & routing",
+                            "管理成员与路由",
+                            "管理成員與路由",
+                        ))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                    )
+                    .child(
+                        svg(icons::chevron_right())
+                            .size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            ),
+    );
+
+    panel
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_room_activity_tab(
+    room: &BotRoomRecord,
+    status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    activity: &RoomActivitySummary<'_>,
+    filter_member: Option<&BotId>,
+    needs_you_only: bool,
+    now_ms: i64,
+    code_family: &SharedString,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
+) -> impl IntoElement {
+    let mut container = view().w_full().px(px(14.0)).py(px(12.0)).gap(px(12.0));
+
+    // Member micro-avatar filter bar + Needs-you quick pill
+    let mut filter_bar = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.5));
+
+    let all_active = filter_member.is_none();
+    filter_bar = filter_bar.child(
+        button()
+            .on_press(move || sig.room_filter_member.set(None))
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded_full()
+            .bg(if all_active {
+                theme.surface_active
+            } else {
+                theme.surface_subtle
+            })
+            .border_1()
+            .border_color(if all_active {
+                with_alpha(theme.primary, 0.35)
+            } else {
+                Hsla::transparent_black()
+            })
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .child(
+                text(locale.tr("All", "全部", "全部"))
+                    .text_size(px(11.0))
+                    .font_weight(if all_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if all_active {
+                        theme.fg
+                    } else {
+                        theme.fg_secondary
+                    }),
+            ),
+    );
+
+    for member_id in &room.member_bot_ids {
+        let Some(st) = status_by_id.get(member_id) else {
+            continue;
+        };
+        let is_active = filter_member == Some(&st.bot.id);
+        let bid_pick = st.bot.id.clone();
+        filter_bar = filter_bar.child(
+            button()
+                .on_press(move || {
+                    if is_active {
+                        sig.room_filter_member.set(None);
+                    } else {
+                        sig.room_filter_member.set(Some(bid_pick.clone()));
                     }
-                    let mode_hint = match room.reply_mode {
-                        BotRoomReplyMode::DefaultBot => locale.tr(
-                            "Replies default to the Lead Bot unless @mentioned. Bots can @Name teammates to hand off.",
-                            "未 @提及时固定由主责 Bot 回复；Bot 在回复中 @成员 会自动接力下一轮。",
-                            "未 @提及時固定由主責 Bot 回覆；Bot 在回覆中 @成員 會自動接力下一輪。",
-                        ),
-                        BotRoomReplyMode::All => locale.tr(
-                            "Unaddressed messages notify all members; Bots with nothing to add stay quiet automatically.",
-                            "未 @提及时全员收到消息，无须发言的 Bot 会自动保持静默；支持 @成员 接力。",
-                            "未 @提及時全員收到訊息，無須發言的 Bot 會自動保持静默；支援 @成員 接力。",
-                        ),
-                        BotRoomReplyMode::MentionsOnly => locale.tr(
-                            "Only explicit @Bot or @everyone mentions wake members; unaddressed messages stay quiet.",
-                            "仅显式 @Bot 或 @所有人 时唤醒对应成员，未 @提及的消息保持静默。",
-                            "僅顯式 @Bot 或 @所有人 時喚醒對應成員，未 @提及的訊息保持静默。",
-                        ),
-                    };
-                    card_box(theme)
-                        .child(section_header(
-                            locale.tr("Routing", "消息路由", "訊息路由"),
-                            theme,
+                })
+                .h(px(24.0))
+                .pl(px(4.0))
+                .pr(px(8.0))
+                .rounded_full()
+                .bg(if is_active {
+                    theme.surface_active
+                } else {
+                    theme.surface_subtle
+                })
+                .border_1()
+                .border_color(if is_active {
+                    with_alpha(theme.primary, 0.35)
+                } else {
+                    Hsla::transparent_black()
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(4.5))
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(bot_avatar_circle(
+                    &st.bot.avatar,
+                    st.expression,
+                    16.0,
+                    theme.dark,
+                    false,
+                ))
+                .child(
+                    text(st.bot.name.clone())
+                        .max_w(px(72.0))
+                        .text_size(px(11.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            theme.fg
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .truncate(),
+                ),
+        );
+    }
+
+    let ny_label = if activity.total_needs_you > 0 {
+        format!(
+            "{} · {}",
+            locale.tr("Needs you", "待办", "待辦"),
+            activity.total_needs_you
+        )
+    } else {
+        locale.tr("Needs you", "待办", "待辦").to_string()
+    };
+    filter_bar = filter_bar.child(
+        button()
+            .on_press(move || sig.room_needs_you_only.set(!needs_you_only))
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded_full()
+            .bg(if needs_you_only {
+                with_alpha(theme.warning, if theme.dark { 0.22 } else { 0.16 })
+            } else {
+                theme.surface_subtle
+            })
+            .border_1()
+            .border_color(if needs_you_only {
+                with_alpha(theme.warning, 0.45)
+            } else {
+                Hsla::transparent_black()
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .child(view().size(px(5.5)).rounded_full().bg(
+                if activity.total_needs_you > 0 || needs_you_only {
+                    theme.warning
+                } else {
+                    theme.fg_muted
+                },
+            ))
+            .child(
+                text(ny_label)
+                    .text_size(px(11.0))
+                    .font_weight(if needs_you_only {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if needs_you_only || activity.total_needs_you > 0 {
+                        theme.warning
+                    } else {
+                        theme.fg_secondary
+                    }),
+            ),
+    );
+
+    container = container.child(filter_bar);
+
+    let mut rendered_sections = 0usize;
+
+    // 1. Needs you
+    if !activity.needs_you.is_empty() {
+        rendered_sections += 1;
+        let mut sec = flat_section_box().child(flat_section_static_header(
+            locale.tr("Needs you", "待确认", "待確認"),
+            Some(activity.needs_you.len().to_string()),
+            None,
+            theme,
+        ));
+
+        for row in &activity.needs_you {
+            let member = row.member();
+            let b_click = bridge.clone();
+            let bid_click = member.bot.id.clone();
+            let reveal_target = row
+                .item_id()
+                .map(RevealInspectorTarget::Item)
+                .unwrap_or(RevealInspectorTarget::Activity);
+            let num_badge = row.item_number().and_then(format_item_number_badge);
+
+            let mut item_btn = button()
+                .on_press(move || {
+                    b_click.send(BotSpaceCommand::SelectBot(bid_click.clone()));
+                    b_click.reveal_inspector(RevealInspectorRequest {
+                        bot_id: bid_click.clone(),
+                        target: reveal_target.clone(),
+                    });
+                })
+                .w_full()
+                .min_h(px(32.0))
+                .px(px(7.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(with_alpha(
+                    theme.warning,
+                    if theme.dark { 0.11 } else { 0.08 },
+                ))
+                .hover(move |s| {
+                    s.bg(with_alpha(
+                        theme.warning,
+                        if theme.dark { 0.18 } else { 0.13 },
+                    ))
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .child(bot_avatar_circle(
+                    &member.bot.avatar,
+                    member.expression,
+                    16.0,
+                    theme.dark,
+                    false,
+                ));
+
+            if let Some(badge) = num_badge {
+                item_btn = item_btn.child(
+                    text(badge)
+                        .font_family(code_family.clone())
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.warning),
+                );
+            }
+
+            item_btn = item_btn
+                .child(
+                    text(row.title().to_string())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                )
+                .child(
+                    svg(icons::chevron_right())
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(theme.warning),
+                );
+
+            sec = sec.child(item_btn);
+        }
+        container = container.child(sec);
+    }
+
+    // 2. Active Work (workers + active managed project sessions)
+    if !needs_you_only
+        && (!activity.active_workers.is_empty() || !activity.active_managed.is_empty())
+    {
+        if rendered_sections > 0 {
+            container = container.child(section_hairline(theme));
+        }
+        rendered_sections += 1;
+        let active_count = activity.active_workers.len() + activity.active_managed.len();
+        let mut sec = flat_section_box().child(flat_section_static_header(
+            locale.tr("Active Work", "进行中任务", "進行中任務"),
+            Some(active_count.to_string()),
+            None,
+            theme,
+        ));
+
+        for (member, worker) in &activity.active_workers {
+            let pal = bot_palette(member.bot.avatar.tile_color, theme.dark);
+            let title = if worker.title.trim().is_empty() {
+                locale
+                    .tr("Background worker", "后台任务", "背景任務")
+                    .to_string()
+            } else {
+                worker.title.clone()
+            };
+            let ts = format_short_relative_time(worker.updated_at_ms, now_ms, locale);
+            let b_open = bridge.clone();
+            let child_sid = worker.child_session_id.clone();
+            let bid_fb = member.bot.id.clone();
+            let icon_color = if worker.needs_attention {
+                theme.warning
+            } else {
+                pal.accent
+            };
+
+            let mut w_btn = button()
+                .on_press(move || {
+                    if let Some(sid) = &child_sid {
+                        b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
+                    } else {
+                        b_open.send(BotSpaceCommand::SelectBot(bid_fb.clone()));
+                        b_open.reveal_inspector(RevealInspectorRequest {
+                            bot_id: bid_fb.clone(),
+                            target: RevealInspectorTarget::Activity,
+                        });
+                    }
+                })
+                .w_full()
+                .min_h(px(30.0))
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(7.0))
+                .hover(move |s| s.bg(theme.surface_hover))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .child(bot_avatar_circle(
+                    &member.bot.avatar,
+                    member.expression,
+                    16.0,
+                    theme.dark,
+                    false,
+                ))
+                .child(
+                    svg(icons::cpu())
+                        .size(px(11.5))
+                        .flex_shrink_0()
+                        .text_color(icon_color)
+                        .animate_pulse(),
+                )
+                .child(
+                    text(title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg)
+                        .truncate(),
+                );
+            if !ts.is_empty() {
+                w_btn = w_btn.child(
+                    text(ts)
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted),
+                );
+            }
+            sec = sec.child(w_btn);
+        }
+
+        for (member, ms) in &activity.active_managed {
+            let pal = bot_palette(member.bot.avatar.tile_color, theme.dark);
+            let title = if ms.title.trim().is_empty() {
+                ms.project_name.clone()
+            } else {
+                ms.title.clone()
+            };
+            let ts = format_short_relative_time(ms.updated_at_ms, now_ms, locale);
+            let b_open = bridge.clone();
+            let sid = ms.session_id.clone();
+            let is_running = matches!(
+                ms.session_state,
+                AgentSessionState::Running | AgentSessionState::Initializing
+            );
+            let icon_color = if ms.needs_attention {
+                theme.warning
+            } else if is_running {
+                pal.accent
+            } else {
+                theme.fg_muted
+            };
+
+            let mut m_btn = button()
+                .on_press(move || b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone())))
+                .w_full()
+                .min_h(px(30.0))
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(7.0))
+                .hover(move |s| s.bg(theme.surface_hover))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .child(bot_avatar_circle(
+                    &member.bot.avatar,
+                    member.expression,
+                    16.0,
+                    theme.dark,
+                    false,
+                ))
+                .child(
+                    svg(icons::terminal())
+                        .size(px(11.5))
+                        .flex_shrink_0()
+                        .text_color(icon_color),
+                )
+                .child(
+                    text(title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg)
+                        .truncate(),
+                );
+            if !ts.is_empty() {
+                m_btn = m_btn.child(
+                    text(ts)
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted),
+                );
+            }
+            sec = sec.child(m_btn);
+        }
+
+        container = container.child(sec);
+    }
+
+    // 3. Open Follow-ups across members
+    if !needs_you_only && !activity.open_followups.is_empty() {
+        if rendered_sections > 0 {
+            container = container.child(section_hairline(theme));
+        }
+        rendered_sections += 1;
+        let mut sec = flat_section_box().child(flat_section_static_header(
+            locale.tr("Follow-ups", "成员待办", "成員待辦"),
+            Some(activity.open_followups.len().to_string()),
+            None,
+            theme,
+        ));
+
+        for (member, item) in &activity.open_followups {
+            let pal = bot_palette(member.bot.avatar.tile_color, theme.dark);
+            let b_click = bridge.clone();
+            let bid_click = member.bot.id.clone();
+            let iid_click = item.id.clone();
+            let num_badge = format_item_number_badge(item.number);
+            let ts = format_short_relative_time(item.updated_at_ms, now_ms, locale);
+            let dot_color = match item.status {
+                BotItemStatus::Working => pal.accent,
+                BotItemStatus::Waiting => theme.warning,
+                _ => with_alpha(theme.fg_muted, 0.55),
+            };
+
+            let mut f_btn = button()
+                .on_press(move || {
+                    b_click.send(BotSpaceCommand::SelectBot(bid_click.clone()));
+                    b_click.reveal_inspector(RevealInspectorRequest {
+                        bot_id: bid_click.clone(),
+                        target: RevealInspectorTarget::Item(iid_click.clone()),
+                    });
+                })
+                .w_full()
+                .min_h(px(30.0))
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(7.0))
+                .hover(move |s| s.bg(theme.surface_hover))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .child(bot_avatar_circle(
+                    &member.bot.avatar,
+                    member.expression,
+                    16.0,
+                    theme.dark,
+                    false,
+                ))
+                .child(
+                    view()
+                        .size(px(5.5))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(dot_color),
+                );
+
+            if let Some(badge) = num_badge {
+                f_btn = f_btn.child(
+                    text(badge)
+                        .font_family(code_family.clone())
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted),
+                );
+            }
+
+            f_btn = f_btn.child(
+                text(item.title.clone())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg)
+                    .truncate(),
+            );
+            if !ts.is_empty() {
+                f_btn = f_btn.child(
+                    text(ts)
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted),
+                );
+            }
+            sec = sec.child(f_btn);
+        }
+
+        container = container.child(sec);
+    }
+
+    // Quiet empty state
+    if rendered_sections == 0 {
+        let has_filters = filter_member.is_some() || needs_you_only;
+        let mut empty = view()
+            .w_full()
+            .py(px(28.0))
+            .px(px(12.0))
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                text(if has_filters {
+                    locale.tr(
+                        "No matching activity",
+                        "暂无符合筛选条件的动态",
+                        "尚無符合篩選條件的動態",
+                    )
+                } else {
+                    locale.tr(
+                        "All quiet in this group",
+                        "群内暂无进行中的协作动态",
+                        "群內尚無進行中的協作動態",
+                    )
+                })
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+            );
+        if has_filters {
+            empty = empty.child(pill_button(
+                locale.tr("Reset filters", "重置筛选", "重設篩選"),
+                None,
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.primary,
+                None,
+                move || {
+                    sig.room_filter_member.set(None);
+                    sig.room_needs_you_only.set(false);
+                },
+            ));
+        }
+        container = container.child(empty);
+    }
+
+    container
+}
+
+fn render_room_library_tab(
+    room: &BotRoomRecord,
+    status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let mut sec = flat_section_box().child(flat_section_static_header(
+        locale.tr("Member Libraries", "成员知识库", "成員知識庫"),
+        Some(room.member_bot_ids.len().to_string()),
+        None,
+        theme,
+    ));
+
+    for bid in &room.member_bot_ids {
+        let Some(st) = status_by_id.get(bid) else {
+            continue;
+        };
+        let b_mem = bridge.clone();
+        let id_mem = bid.clone();
+        let b_soul = bridge.clone();
+        let id_soul = bid.clone();
+
+        sec = sec.child(
+            view()
+                .w_full()
+                .px(px(6.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .hover(move |s| s.bg(theme.surface_hover))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(bot_avatar_circle(
+                            &st.bot.avatar,
+                            st.expression,
+                            22.0,
+                            theme.dark,
+                            false,
                         ))
                         .child(
-                            view()
-                                .w_full()
-                                .gap(px(6.0))
+                            text(st.bot.name.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    b_mem.send(BotSpaceCommand::OpenGlobalMemory(id_mem.clone()))
+                                })
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(theme.surface_subtle)
+                                .hover(move |s| s.bg(theme.surface_active))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
                                 .child(
-                                    text(locale.tr("Reply Mode", "回复策略", "回覆策略"))
-                                        .text_size(px(11.5))
-                                        .text_color(theme.fg_muted),
-                                )
-                                .child(mode_row)
-                                .child(
-                                    text(mode_hint)
-                                        .text_size(px(11.0))
-                                        .text_color(theme.fg_muted),
+                                    text("MEMORY.md")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_secondary),
                                 ),
                         )
-                        .child(info_row(
-                            locale.tr("Lead Bot", "主责 Bot", "主責 Bot"),
-                            lead_name,
-                            theme,
-                        ))
-                        .child(info_row(
-                            locale.tr("Last Spoke", "最近发言", "最近發言"),
-                            last_spoke_name,
-                            theme,
-                        ))
-                })
-                .child(card_box(theme).child(if confirming {
-                    view()
-                        .w_full()
-                        .gap(px(8.0))
                         .child(
-                            text(locale.tr(
-                                "Delete this group chat?",
-                                "确认删除此群聊？",
-                                "確認刪除此群聊？",
-                            ))
-                            .text_size(px(12.0))
-                            .text_color(theme.danger),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .child(pill_button(
-                                    locale.tr("Confirm delete", "确认删除", "確認刪除"),
-                                    Some(icons::trash()),
-                                    theme.danger,
-                                    theme.danger,
-                                    theme.danger_fg,
-                                    None,
-                                    move || {
-                                        sig.confirm_delete_room.set(None);
-                                        b_del.send(BotSpaceCommand::DeleteRoom(rid_del.clone()));
-                                    },
-                                ))
-                                .child(pill_button(
-                                    locale.tr("Cancel", "取消", "取消"),
-                                    None,
-                                    theme.surface_subtle,
-                                    theme.surface_hover,
-                                    theme.fg_secondary,
-                                    Some(theme.border),
-                                    move || sig.confirm_delete_room.set(None),
-                                )),
-                        )
-                } else {
-                    view().child(pill_button(
-                        locale.tr("Delete Group", "删除群聊", "刪除群聊"),
-                        Some(icons::trash()),
-                        with_alpha(theme.danger, 0.08),
-                        with_alpha(theme.danger, 0.16),
-                        theme.danger,
-                        Some(with_alpha(theme.danger, 0.22)),
-                        move || sig.confirm_delete_room.set(Some(rid_arm.clone())),
-                    ))
-                }))
-        }
-        1 => {
-            let mut lib = view().w_full().p(px(14.0)).gap(px(10.0));
-            let mut card = card_box(theme).child(section_header(
-                locale.tr("Member Libraries", "成员记忆库", "成員記憶庫"),
+                            button()
+                                .on_press(move || {
+                                    b_soul.send(BotSpaceCommand::OpenSoulDoc(id_soul.clone()))
+                                })
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(theme.surface_subtle)
+                                .hover(move |s| s.bg(theme.surface_active))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .child(
+                                    text("SOUL.md")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_secondary),
+                                ),
+                        ),
+                ),
+        );
+    }
+
+    view().w_full().px(px(14.0)).py(px(12.0)).child(sec)
+}
+
+/// Room Settings drill-down view preserving 100% of Vibex's Group Name,
+/// Reply Routing, Lead Bot, Local + Remote `@instance` Membership, and Delete.
+fn render_room_settings_view(
+    snap: &BotSpaceSnapshot,
+    room: &BotRoomRecord,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let effective_refs = room.effective_member_refs();
+    let total_members = effective_refs.len();
+    let can_remove = total_members > 1;
+    let peer_online_by_id: HashMap<&str, bool> = snap
+        .peer_instances
+        .iter()
+        .map(|p| (p.instance_id.as_str(), p.online))
+        .collect();
+
+    let header = breadcrumb_bar(
+        &room.title,
+        locale.tr("Settings", "设置", "設定"),
+        None,
+        theme,
+        move || sig.room_settings_open.set(false),
+        move || sig.room_settings_open.set(false),
+        || {},
+    );
+
+    // 1. Group Name
+    let cur_title = sig.room_title.get();
+    let save_title = cur_title.clone();
+    let b_save = bridge.clone();
+    let rid_save = room.id.clone();
+    let name_group = inset_group(
+        Some(locale.tr("Group Settings", "群聊设置", "群聊設定")),
+        None,
+        view()
+            .p(px(12.0))
+            .gap(px(8.0))
+            .child(styled_input(
+                cur_title,
+                locale.tr("Group name", "群聊名称", "群聊名稱"),
+                theme.primary,
                 theme,
-            ));
-            for bid in &room.member_bot_ids {
-                if let Some(st) = status_by_id.get(bid) {
-                    let b_open = bridge.clone();
-                    let id = bid.clone();
-                    card = card.child(
+                false,
+                move |v| sig.room_title.set(v),
+            ))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .justify_end()
+                    .child(gradient_button(
+                        locale.tr("Save name", "保存名称", "儲存名稱"),
+                        Some(icons::check()),
+                        theme.primary,
+                        theme.primary_hover,
+                        theme.primary_fg,
+                        save_title.trim().is_empty(),
+                        move || {
+                            b_save.send(BotSpaceCommand::UpdateRoom {
+                                room_id: rid_save.clone(),
+                                title: Some(save_title.trim().to_string()),
+                                lead_bot_id: None,
+                                sticky_bot_id: None,
+                                member_bot_ids: None,
+                                member_refs: None,
+                                reply_mode: None,
+                            })
+                        },
+                    )),
+            ),
+        theme,
+    );
+
+    // 2. Routing
+    let lead_name = status_by_id
+        .get(&room.lead_bot_id)
+        .map(|s| s.bot.name.clone())
+        .unwrap_or_else(|| "Bot".to_string());
+    let last_spoke_name = room
+        .last_addressed_bot_id
+        .as_ref()
+        .and_then(|id| status_by_id.get(id))
+        .map(|s| s.bot.name.clone())
+        .unwrap_or_else(|| "—".to_string());
+
+    let mut mode_row = view().w_full().flex_row().flex_wrap().gap(px(5.0));
+    for mode in [
+        BotRoomReplyMode::DefaultBot,
+        BotRoomReplyMode::All,
+        BotRoomReplyMode::MentionsOnly,
+    ] {
+        let b_mode = bridge.clone();
+        let rid_mode = room.id.clone();
+        let active = room.reply_mode == mode;
+        mode_row = mode_row.child(choice_pill(
+            room_reply_mode_label(mode, locale),
+            active,
+            theme.fg,
+            theme.surface_active,
+            theme,
+            move || {
+                b_mode.send(BotSpaceCommand::UpdateRoom {
+                    room_id: rid_mode.clone(),
+                    title: None,
+                    lead_bot_id: None,
+                    sticky_bot_id: None,
+                    member_bot_ids: None,
+                    member_refs: None,
+                    reply_mode: Some(mode),
+                })
+            },
+        ));
+    }
+    let mode_hint = match room.reply_mode {
+        BotRoomReplyMode::DefaultBot => locale.tr(
+            "Replies default to the Lead Bot unless @mentioned. Bots can @Name teammates to hand off.",
+            "未 @提及时固定由主责 Bot 回复；Bot 在回复中 @成员 会自动接力下一轮。",
+            "未 @提及時固定由主責 Bot 回覆；Bot 在回覆中 @成員 會自動接力下一輪。",
+        ),
+        BotRoomReplyMode::All => locale.tr(
+            "Unaddressed messages notify all members; Bots with nothing to add stay quiet automatically.",
+            "未 @提及时全员收到消息，无须发言的 Bot 会自动保持静默；支持 @成员 接力。",
+            "未 @提及時全員收到訊息，無須發言的 Bot 會自動保持靜默；支援 @成員 接力。",
+        ),
+        BotRoomReplyMode::MentionsOnly => locale.tr(
+            "Only explicit @Bot or @everyone mentions wake members; unaddressed messages stay quiet.",
+            "仅显式 @Bot 或 @所有人 时唤醒对应成员，未 @提及的消息保持静默。",
+            "僅顯式 @Bot 或 @所有人 時喚醒對應成員，未 @提及的訊息保持静默。",
+        ),
+    };
+
+    let routing_group = inset_group(
+        Some(locale.tr("Routing", "消息路由", "訊息路由")),
+        Some(mode_hint),
+        view()
+            .child(
+                view()
+                    .w_full()
+                    .p(px(12.0))
+                    .gap(px(6.0))
+                    .child(
+                        text(locale.tr("Reply Mode", "回复策略", "回覆策略"))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(mode_row),
+            )
+            .child(inset_divider(false, theme))
+            .child(view().w_full().px(px(12.0)).py(px(9.0)).child(info_row(
+                locale.tr("Lead Bot", "主责 Bot", "主責 Bot"),
+                lead_name,
+                theme,
+            )))
+            .child(inset_divider(false, theme))
+            .child(view().w_full().px(px(12.0)).py(px(9.0)).child(info_row(
+                locale.tr("Last Spoke", "最近发言", "最近發言"),
+                last_spoke_name,
+                theme,
+            ))),
+        theme,
+    );
+
+    // 3. Group Members (local + remote federated)
+    let mut members_rows = view().w_full();
+    let mut rendered_member_rows = 0usize;
+    for member_ref in &effective_refs {
+        if member_ref.is_local() {
+            let bid = &member_ref.bot_id;
+            let Some(st) = status_by_id.get(bid) else {
+                continue;
+            };
+            if rendered_member_rows > 0 {
+                members_rows = members_rows.child(inset_divider(false, theme));
+            }
+            rendered_member_rows += 1;
+
+            let is_lead = &room.lead_bot_id == bid;
+            let b_dm = bridge.clone();
+            let bid_dm = bid.clone();
+            let b_lead = bridge.clone();
+            let rid_lead = room.id.clone();
+            let bid_lead = bid.clone();
+            let b_rm = bridge.clone();
+            let rid_rm = room.id.clone();
+            let mut next_refs = effective_refs.clone();
+            let remove_key = member_ref.key();
+            next_refs.retain(|r| r.key() != remove_key);
+
+            members_rows = members_rows.child(
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
                         button()
                             .on_press(move || {
-                                b_open.send(BotSpaceCommand::OpenGlobalMemory(id.clone()))
+                                sig.room_settings_open.set(false);
+                                b_dm.send(BotSpaceCommand::SelectBot(bid_dm.clone()));
                             })
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(10.0))
-                            .bg(theme.surface_subtle)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(4.0))
+                            .py(px(3.0))
+                            .rounded(px(7.0))
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .transition_all()
-                            .duration(130.0)
-                            .ease_out()
-                            .hover(move |s| s.bg(theme.surface_hover))
-                            .active(|s| s.scale(0.985))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(bot_avatar_circle(
-                                        &st.bot.avatar,
-                                        st.expression,
-                                        24.0,
-                                        theme.dark,
-                                        false,
-                                    ))
-                                    .child(
-                                        text(format!("{} · MEMORY.md", st.bot.name))
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.fg),
-                                    ),
-                            )
-                            .child(
-                                svg(icons::chevron_right())
-                                    .size(px(13.0))
-                                    .text_color(theme.fg_muted),
-                            ),
-                    );
-                }
-            }
-            lib = lib.child(card);
-            lib
-        }
-        _ => {
-            let mut members_card = card_box(theme).child(section_header(
-                locale.tr("Group Members", "群聊成员", "群聊成員"),
-                theme,
-            ));
-
-            let effective_refs = room.effective_member_refs();
-            let total_members = effective_refs.len();
-            let can_remove = total_members > 1;
-            let peer_online_by_id: HashMap<&str, bool> = snap
-                .peer_instances
-                .iter()
-                .map(|p| (p.instance_id.as_str(), p.online))
-                .collect();
-
-            for member_ref in &effective_refs {
-                if member_ref.is_local() {
-                    let bid = &member_ref.bot_id;
-                    if let Some(st) = status_by_id.get(bid) {
-                        let is_lead = &room.lead_bot_id == bid;
-                        let b_dm = bridge.clone();
-                        let bid_dm = bid.clone();
-                        let b_lead = bridge.clone();
-                        let rid_lead = room.id.clone();
-                        let bid_lead = bid.clone();
-
-                        let b_rm = bridge.clone();
-                        let rid_rm = room.id.clone();
-                        let mut next_refs = effective_refs.clone();
-                        let remove_key = member_ref.key();
-                        next_refs.retain(|r| r.key() != remove_key);
-
-                        members_card = members_card.child(
-                            view()
-                                .w_full()
-                                .py(px(3.0))
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    button()
-                                        .on_press(move || {
-                                            b_dm.send(BotSpaceCommand::SelectBot(bid_dm.clone()))
-                                        })
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .px(px(5.0))
-                                        .py(px(4.0))
-                                        .rounded(px(9.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .cursor_pointer()
-                                        .transition_all()
-                                        .duration(130.0)
-                                        .ease_out()
-                                        .hover(move |s| s.bg(theme.surface_hover))
-                                        .active(|s| s.scale(0.985))
-                                        .child(bot_avatar_circle(
-                                            &st.bot.avatar,
-                                            st.expression,
-                                            28.0,
-                                            theme.dark,
-                                            false,
-                                        ))
-                                        .child(
-                                            text(st.bot.name.clone())
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.fg)
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(if is_lead {
-                                            view().child(badge_pill(
-                                                locale.tr("Lead", "主责", "主責"),
-                                                with_alpha(theme.primary, 0.14),
-                                                theme.primary,
-                                            ))
-                                        } else {
-                                            view().child(pill_button(
-                                                locale.tr("Make Lead", "设为主责", "設為主責"),
-                                                None,
-                                                theme.surface_subtle,
-                                                theme.surface_hover,
-                                                theme.fg_muted,
-                                                None,
-                                                move || {
-                                                    b_lead.send(BotSpaceCommand::UpdateRoom {
-                                                        room_id: rid_lead.clone(),
-                                                        title: None,
-                                                        lead_bot_id: Some(bid_lead.clone()),
-                                                        sticky_bot_id: None,
-                                                        member_bot_ids: None,
-                                                        member_refs: None,
-                                                        reply_mode: None,
-                                                    })
-                                                },
-                                            ))
-                                        })
-                                        .child(when(
-                                            move || can_remove,
-                                            move || {
-                                                let b = b_rm.clone();
-                                                let rid = rid_rm.clone();
-                                                let nr = next_refs.clone();
-                                                icon_btn(
-                                                    icons::x_mark(),
-                                                    22.0,
-                                                    12.0,
-                                                    theme.fg_muted,
-                                                    with_alpha(theme.danger, 0.14),
-                                                    None,
-                                                    move || {
-                                                        b.send(BotSpaceCommand::UpdateRoom {
-                                                            room_id: rid.clone(),
-                                                            title: None,
-                                                            lead_bot_id: None,
-                                                            sticky_bot_id: None,
-                                                            member_bot_ids: None,
-                                                            member_refs: Some(nr.clone()),
-                                                            reply_mode: None,
-                                                        })
-                                                    },
-                                                )
-                                            },
-                                        )),
-                                ),
-                        );
-                    }
-                } else if let Some(inst) = member_ref.instance_id.as_deref() {
-                    let display_name = member_ref
-                        .cached_name
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| member_ref.bot_id.as_str())
-                        .to_string();
-                    let peer_online = peer_online_by_id.get(inst).copied().unwrap_or(false);
-                    let b_rm = bridge.clone();
-                    let rid_rm = room.id.clone();
-                    let mut next_refs = effective_refs.clone();
-                    let remove_key = member_ref.key();
-                    next_refs.retain(|r| r.key() != remove_key);
-
-                    members_card = members_card.child(
-                        view()
-                            .w_full()
-                            .py(px(4.0))
-                            .px(px(5.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
                             .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(bot_avatar_circle(
+                                &st.bot.avatar,
+                                st.expression,
+                                26.0,
+                                theme.dark,
+                                false,
+                            ))
                             .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(view().size(px(7.0)).rounded_full().bg(if peer_online {
-                                        theme.success
-                                    } else {
-                                        theme.fg_muted
-                                    }))
-                                    .child(
-                                        text(display_name)
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.fg)
-                                            .truncate(),
-                                    )
-                                    .child(badge_pill(
-                                        &format!("@{inst}"),
-                                        theme.surface_subtle,
-                                        theme.fg_muted,
-                                    )),
-                            )
+                                text(st.bot.name.clone())
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(if is_lead {
+                                view().child(badge_pill(
+                                    locale.tr("Lead", "主责", "主責"),
+                                    with_alpha(theme.primary, 0.14),
+                                    theme.primary,
+                                ))
+                            } else {
+                                view().child(pill_button(
+                                    locale.tr("Make Lead", "设为主责", "設為主責"),
+                                    None,
+                                    theme.surface_card,
+                                    theme.surface_hover,
+                                    theme.fg_muted,
+                                    None,
+                                    move || {
+                                        b_lead.send(BotSpaceCommand::UpdateRoom {
+                                            room_id: rid_lead.clone(),
+                                            title: None,
+                                            lead_bot_id: Some(bid_lead.clone()),
+                                            sticky_bot_id: None,
+                                            member_bot_ids: None,
+                                            member_refs: None,
+                                            reply_mode: None,
+                                        })
+                                    },
+                                ))
+                            })
                             .child(when(
                                 move || can_remove,
                                 move || {
@@ -572,171 +1637,349 @@ pub fn render_room_inspector(
                                     )
                                 },
                             )),
-                    );
-                }
+                    ),
+            );
+        } else if let Some(inst) = member_ref.instance_id.as_deref() {
+            if rendered_member_rows > 0 {
+                members_rows = members_rows.child(inset_divider(false, theme));
             }
+            rendered_member_rows += 1;
 
-            let mut add_card = card_box(theme).child(section_header(
-                locale.tr("Add Bot", "添加成员", "新增成員"),
-                theme,
-            ));
-            let non_members: Vec<&BotStatusSnapshot> = snap
-                .statuses
-                .iter()
-                .filter(|s| {
-                    !effective_refs
-                        .iter()
-                        .any(|r| r.is_local() && r.bot_id == s.bot.id)
-                })
-                .collect();
-            let mut remote_candidates: Vec<(&str, &vibex_core::DiscoverablePeerBotSummary)> =
-                Vec::new();
-            for peer in &snap.peer_instances {
-                if let Some(peer_bots) = snap.remote_peer_bots.get(&peer.instance_id) {
-                    for pb in peer_bots {
-                        let already_in = effective_refs.iter().any(|r| {
-                            r.instance_id.as_deref() == Some(peer.instance_id.as_str())
-                                && r.bot_id == pb.bot_id
-                        });
-                        if !already_in {
-                            remote_candidates.push((peer.instance_id.as_str(), pb));
-                        }
-                    }
-                }
-            }
-            if non_members.is_empty() && remote_candidates.is_empty() {
-                add_card = add_card.child(
-                    text(locale.tr(
-                        "All Bots are already in this group.",
-                        "所有 Bot 都已加入该群聊。",
-                        "所有 Bot 都已加入該群聊。",
-                    ))
-                    .text_size(px(11.5))
-                    .text_color(theme.fg_muted),
-                );
-            } else {
-                for st in non_members {
-                    let b_add = bridge.clone();
-                    let rid_add = room.id.clone();
-                    let mut next_refs = effective_refs.clone();
-                    next_refs.push(QualifiedBotRef {
-                        instance_id: None,
-                        bot_id: st.bot.id.clone(),
-                        cached_name: Some(st.bot.name.clone()),
-                    });
-                    add_card = add_card.child(
+            let display_name = member_ref
+                .cached_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| member_ref.bot_id.as_str())
+                .to_string();
+            let peer_online = peer_online_by_id.get(inst).copied().unwrap_or(false);
+            let b_rm = bridge.clone();
+            let rid_rm = room.id.clone();
+            let mut next_refs = effective_refs.clone();
+            let remove_key = member_ref.key();
+            next_refs.retain(|r| r.key() != remove_key);
+
+            members_rows = members_rows.child(
+                view()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
                         view()
-                            .w_full()
-                            .py(px(4.0))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(bot_avatar_circle(
-                                        &st.bot.avatar,
-                                        st.expression,
-                                        26.0,
-                                        theme.dark,
-                                        false,
-                                    ))
-                                    .child(
-                                        text(st.bot.name.clone())
-                                            .text_size(px(12.5))
-                                            .text_color(theme.fg),
-                                    ),
-                            )
-                            .child(pill_button(
-                                locale.tr("Add", "添加", "新增"),
-                                Some(icons::plus()),
-                                theme.surface_subtle,
-                                theme.surface_hover,
-                                theme.primary,
-                                Some(theme.border_subtle),
-                                move || {
-                                    b_add.send(BotSpaceCommand::UpdateRoom {
-                                        room_id: rid_add.clone(),
-                                        title: None,
-                                        lead_bot_id: None,
-                                        sticky_bot_id: None,
-                                        member_bot_ids: None,
-                                        member_refs: Some(next_refs.clone()),
-                                        reply_mode: None,
-                                    })
-                                },
-                            )),
-                    );
-                }
-                for (inst_id, pb) in remote_candidates {
-                    let b_add = bridge.clone();
-                    let rid_add = room.id.clone();
-                    let mut next_refs = effective_refs.clone();
-                    next_refs.push(QualifiedBotRef::remote(
-                        inst_id.to_string(),
-                        pb.bot_id.clone(),
-                        Some(pb.name.clone()),
-                    ));
-                    add_card = add_card.child(
-                        view()
-                            .w_full()
-                            .py(px(4.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
                             .gap(px(8.0))
+                            .child(view().size(px(7.0)).rounded_full().bg(if peer_online {
+                                theme.success
+                            } else {
+                                theme.fg_muted
+                            }))
                             .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        text(pb.name.clone())
-                                            .text_size(px(12.5))
-                                            .text_color(theme.fg)
-                                            .truncate(),
-                                    )
-                                    .child(badge_pill(
-                                        &format!("@{inst_id}"),
-                                        theme.surface_subtle,
-                                        theme.fg_muted,
-                                    )),
+                                text(display_name)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
                             )
-                            .child(pill_button(
-                                locale.tr("Add", "添加", "新增"),
-                                Some(icons::plus()),
-                                theme.surface_subtle,
-                                theme.surface_hover,
-                                theme.primary,
-                                Some(theme.border_subtle),
+                            .child(badge_pill(
+                                &format!("@{inst}"),
+                                theme.surface_card,
+                                theme.fg_muted,
+                            )),
+                    )
+                    .child(when(
+                        move || can_remove,
+                        move || {
+                            let b = b_rm.clone();
+                            let rid = rid_rm.clone();
+                            let nr = next_refs.clone();
+                            icon_btn(
+                                icons::x_mark(),
+                                22.0,
+                                12.0,
+                                theme.fg_muted,
+                                with_alpha(theme.danger, 0.14),
+                                None,
                                 move || {
-                                    b_add.send(BotSpaceCommand::UpdateRoom {
-                                        room_id: rid_add.clone(),
+                                    b.send(BotSpaceCommand::UpdateRoom {
+                                        room_id: rid.clone(),
                                         title: None,
                                         lead_bot_id: None,
                                         sticky_bot_id: None,
                                         member_bot_ids: None,
-                                        member_refs: Some(next_refs.clone()),
+                                        member_refs: Some(nr.clone()),
                                         reply_mode: None,
                                     })
                                 },
-                            )),
-                    );
+                            )
+                        },
+                    )),
+            );
+        }
+    }
+    let members_group = inset_group(
+        Some(locale.tr("Group Members", "群聊成员", "群聊成員")),
+        None,
+        members_rows,
+        theme,
+    );
+
+    // 4. Add Bot (local + discoverable remote peer Bots)
+    let non_members: Vec<&BotStatusSnapshot> = snap
+        .statuses
+        .iter()
+        .filter(|s| {
+            !effective_refs
+                .iter()
+                .any(|r| r.is_local() && r.bot_id == s.bot.id)
+        })
+        .collect();
+    let mut remote_candidates: Vec<(&str, &vibex_core::DiscoverablePeerBotSummary)> = Vec::new();
+    for peer in &snap.peer_instances {
+        if let Some(peer_bots) = snap.remote_peer_bots.get(&peer.instance_id) {
+            for pb in peer_bots {
+                let already_in = effective_refs.iter().any(|r| {
+                    r.instance_id.as_deref() == Some(peer.instance_id.as_str())
+                        && r.bot_id == pb.bot_id
+                });
+                if !already_in {
+                    remote_candidates.push((peer.instance_id.as_str(), pb));
                 }
             }
+        }
+    }
 
+    let mut add_rows = view().w_full();
+    if non_members.is_empty() && remote_candidates.is_empty() {
+        add_rows = add_rows.child(
+            view().w_full().px(px(12.0)).py(px(10.0)).child(
+                text(locale.tr(
+                    "All Bots are already in this group.",
+                    "所有 Bot 都已加入该群聊。",
+                    "所有 Bot 都已加入該群聊。",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            ),
+        );
+    } else {
+        let mut add_idx = 0usize;
+        for st in non_members {
+            if add_idx > 0 {
+                add_rows = add_rows.child(inset_divider(false, theme));
+            }
+            add_idx += 1;
+            let b_add = bridge.clone();
+            let rid_add = room.id.clone();
+            let mut next_refs = effective_refs.clone();
+            next_refs.push(QualifiedBotRef {
+                instance_id: None,
+                bot_id: st.bot.id.clone(),
+                cached_name: Some(st.bot.name.clone()),
+            });
+            add_rows = add_rows.child(
+                view()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(bot_avatar_circle(
+                                &st.bot.avatar,
+                                st.expression,
+                                24.0,
+                                theme.dark,
+                                false,
+                            ))
+                            .child(
+                                text(st.bot.name.clone())
+                                    .text_size(px(12.5))
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(pill_button(
+                        locale.tr("Add", "添加", "新增"),
+                        Some(icons::plus()),
+                        theme.surface_card,
+                        theme.surface_hover,
+                        theme.primary,
+                        Some(theme.border_subtle),
+                        move || {
+                            b_add.send(BotSpaceCommand::UpdateRoom {
+                                room_id: rid_add.clone(),
+                                title: None,
+                                lead_bot_id: None,
+                                sticky_bot_id: None,
+                                member_bot_ids: None,
+                                member_refs: Some(next_refs.clone()),
+                                reply_mode: None,
+                            })
+                        },
+                    )),
+            );
+        }
+        for (inst_id, pb) in remote_candidates {
+            if add_idx > 0 {
+                add_rows = add_rows.child(inset_divider(false, theme));
+            }
+            add_idx += 1;
+            let b_add = bridge.clone();
+            let rid_add = room.id.clone();
+            let mut next_refs = effective_refs.clone();
+            next_refs.push(QualifiedBotRef::remote(
+                inst_id.to_string(),
+                pb.bot_id.clone(),
+                Some(pb.name.clone()),
+            ));
+            add_rows = add_rows.child(
+                view()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                text(pb.name.clone())
+                                    .text_size(px(12.5))
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            )
+                            .child(badge_pill(
+                                &format!("@{inst_id}"),
+                                theme.surface_card,
+                                theme.fg_muted,
+                            )),
+                    )
+                    .child(pill_button(
+                        locale.tr("Add", "添加", "新增"),
+                        Some(icons::plus()),
+                        theme.surface_card,
+                        theme.surface_hover,
+                        theme.primary,
+                        Some(theme.border_subtle),
+                        move || {
+                            b_add.send(BotSpaceCommand::UpdateRoom {
+                                room_id: rid_add.clone(),
+                                title: None,
+                                lead_bot_id: None,
+                                sticky_bot_id: None,
+                                member_bot_ids: None,
+                                member_refs: Some(next_refs.clone()),
+                                reply_mode: None,
+                            })
+                        },
+                    )),
+            );
+        }
+    }
+    let add_group = inset_group(
+        Some(locale.tr("Add Bot", "添加成员", "新增成員")),
+        None,
+        add_rows,
+        theme,
+    );
+
+    // 5. Quiet 2-step Delete Group
+    let confirming = sig.confirm_delete_room.get().as_deref() == Some(room.id.as_str());
+    let b_del = bridge;
+    let rid_del = room.id.clone();
+    let rid_arm = room.id.clone();
+    let delete_block = if confirming {
+        inset_group(
+            None,
+            None,
             view()
                 .w_full()
-                .p(px(14.0))
-                .gap(px(12.0))
-                .child(members_card)
-                .child(add_card)
-        }
+                .p(px(12.0))
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr(
+                        "Delete this group chat?",
+                        "确认删除此群聊？",
+                        "確認刪除此群聊？",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.danger),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(pill_button(
+                            locale.tr("Confirm delete", "确认删除", "確認刪除"),
+                            Some(icons::trash()),
+                            theme.danger,
+                            theme.danger,
+                            theme.danger_fg,
+                            None,
+                            move || {
+                                sig.confirm_delete_room.set(None);
+                                sig.room_settings_open.set(false);
+                                b_del.send(BotSpaceCommand::DeleteRoom(rid_del.clone()));
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            Some(theme.border),
+                            move || sig.confirm_delete_room.set(None),
+                        )),
+                ),
+            theme,
+        )
+    } else {
+        inset_group(
+            None,
+            None,
+            view().w_full().p(px(10.0)).child(pill_button(
+                locale.tr("Delete Group", "删除群聊", "刪除群聊"),
+                Some(icons::trash()),
+                with_alpha(theme.danger, 0.08),
+                with_alpha(theme.danger, 0.16),
+                theme.danger,
+                Some(with_alpha(theme.danger, 0.22)),
+                move || sig.confirm_delete_room.set(Some(rid_arm.clone())),
+            )),
+            theme,
+        )
     };
+
+    let settings_body = view()
+        .w_full()
+        .p(px(14.0))
+        .gap(px(14.0))
+        .child(name_group)
+        .child(routing_group)
+        .child(members_group)
+        .child(add_group)
+        .child(delete_block);
 
     view()
         .w_full()
@@ -745,6 +1988,6 @@ pub fn render_room_inspector(
         .bg(theme.inspector_bg)
         .border_l_1()
         .border_color(theme.border_subtle)
-        .child(hero)
-        .child(scroll().flex_1().min_h(px(0.0)).child(body))
+        .child(header)
+        .child(scroll().flex_1().min_h(px(0.0)).child(settings_body))
 }

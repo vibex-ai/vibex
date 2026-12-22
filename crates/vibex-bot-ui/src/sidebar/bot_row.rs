@@ -22,7 +22,7 @@ use crate::{
     avatar::{AvatarLiveClock, bot_avatar_live_passive, bot_group_avatar},
     bridge::{
         BotRuntimeSectionSnapshot, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
-        BotSpaceSnapshot, BotSpaceViewTarget, OverlayDismissScope,
+        BotSpaceSnapshot, BotSpaceViewTarget, OverlayDismissScope, SidebarHoverTarget,
     },
     controls::{format_short_relative_time, icon_btn},
     icons,
@@ -31,9 +31,10 @@ use crate::{
 
 use super::{
     BotDragPayload, BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget,
-    bot_activity_timestamp_ms, drag_payload_bot_ids, is_bot_topics_expanded,
-    render_inline_tag_pill, section_bot_activity_timestamp_ms, select_bot_range,
-    toggle_bot_selection,
+    bot_activity_timestamp_ms, drag_payload_bot_ids,
+    hover_card::{clear_hover_immediately, schedule_hover_clear, schedule_hover_preview},
+    is_bot_topics_expanded, render_inline_tag_pill, section_bot_activity_timestamp_ms,
+    select_bot_range, toggle_bot_selection,
     topics::{
         CollapsedSubtopicStatus, collapsed_subtopics_status, render_bot_topic_sublist,
         render_mirrored_topic_sublist,
@@ -362,6 +363,14 @@ pub(crate) fn render_bot_row(
             &collapsed_bots,
         );
     let has_subtopics = topics.iter().any(|t| !t.is_home);
+    let has_active_work = !s.active_workers.is_empty()
+        || s.managed_sessions.iter().any(|ms| {
+            ms.custody_state == BotManagedSessionState::Controlled
+                || matches!(
+                    ms.session_state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+        });
     let active_subtopic_count = topics
         .iter()
         .filter(|t| !t.is_home && t.archived_at_ms.is_none())
@@ -375,9 +384,13 @@ pub(crate) fn render_bot_row(
     let row_hovered = signal(false);
     let bot_id_press = s.bot.id.clone();
     let bot_id_down = s.bot.id.clone();
+    let bot_id_hover = s.bot.id.clone();
     let bot_id_ctx = s.bot.id.clone();
     let bot_id_ctx_bg = s.bot.id.clone();
     let bot_id_ctx_border = s.bot.id.clone();
+    let b_hover_enter = bridge.clone();
+    let b_hover_leave = bridge.clone();
+    let b_hover_down = bridge.clone();
     let b_ctx = bridge.clone();
     let b_select = bridge.clone();
     let bot_name_drag = s.bot.name.clone();
@@ -393,9 +406,21 @@ pub(crate) fn render_bot_row(
         .collect();
 
     let mut row = view()
-        .on_mouse_enter(move |_ev: &MouseEvent| row_hovered.set(true))
-        .on_mouse_leave(move |_ev: &MouseEvent| row_hovered.set(false))
+        .on_mouse_enter(move |ev: &MouseEvent| {
+            row_hovered.set(true);
+            schedule_hover_preview(
+                signals,
+                &b_hover_enter,
+                SidebarHoverTarget::Bot(bot_id_hover.clone()),
+                ev.page_position.y.0,
+            );
+        })
+        .on_mouse_leave(move |_ev: &MouseEvent| {
+            row_hovered.set(false);
+            schedule_hover_clear(signals, &b_hover_leave);
+        })
         .on_context_menu(move |ev: &ContextMenuEvent| {
+            clear_hover_immediately(signals, &b_ctx);
             signals.cancel_drag();
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.filter_menu_open.set(false);
@@ -471,6 +496,7 @@ pub(crate) fn render_bot_row(
         .cursor_pointer()
         .active(|st| st.scale(0.99))
         .on_press_down(move |ev: &PressEvent| {
+            clear_hover_immediately(signals, &b_hover_down);
             let cur_multi = signals.multi_select_mode.get_untracked();
             let cur_selected = signals.selected_bot_ids.get_untracked();
             let bot_ids = drag_payload_bot_ids(&bot_id_down, cur_multi, &cur_selected);
@@ -497,6 +523,7 @@ pub(crate) fn render_bot_row(
                 .set((ev.page_position.x.0, ev.page_position.y.0));
         })
         .on_press(move |ev: &PressEvent| {
+            clear_hover_immediately(signals, &b_select);
             if signals.suppress_next_click.get_untracked() {
                 signals.suppress_next_click.set(false);
                 return;
@@ -714,7 +741,7 @@ pub(crate) fn render_bot_row(
                 },
             ));
 
-        if has_subtopics || is_active_chat || topics_expanded {
+        if has_subtopics || has_active_work || is_active_chat || topics_expanded {
             let mut fold_btn = button()
                 .on_press(move || {
                     signals.close_menus();
@@ -947,17 +974,33 @@ pub(crate) fn render_room_row(
     let ts_label = format_short_relative_time(r.updated_at_ms, now_ms, locale);
     let has_ts = !ts_label.is_empty();
     let room_id = r.id.clone();
+    let room_id_hover = r.id.clone();
     let room_id_ctx = r.id.clone();
     let room_id_bg = r.id.clone();
     let room_id_border = r.id.clone();
+    let b_hover_enter = bridge.clone();
+    let b_hover_leave = bridge.clone();
     let b_ctx = bridge.clone();
 
     let mut row = view()
+        .on_mouse_enter(move |ev: &MouseEvent| {
+            schedule_hover_preview(
+                signals,
+                &b_hover_enter,
+                SidebarHoverTarget::Room(room_id_hover.clone()),
+                ev.page_position.y.0,
+            );
+        })
+        .on_mouse_leave(move |_ev: &MouseEvent| {
+            schedule_hover_clear(signals, &b_hover_leave);
+        })
         .on_press(move |_ev: &PressEvent| {
+            clear_hover_immediately(signals, &bridge);
             signals.close_menus();
             bridge.send(BotSpaceCommand::SelectRoom(room_id.clone()));
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
+            clear_hover_immediately(signals, &b_ctx);
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.cancel_drag();
             signals.filter_menu_open.set(false);

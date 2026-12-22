@@ -520,17 +520,6 @@ pub(crate) fn breadcrumb_bar(
     nav
 }
 
-pub(crate) fn card_box(theme: SpaceTheme) -> View {
-    view()
-        .w_full()
-        .p(px(13.0))
-        .rounded(px(14.0))
-        .bg(theme.surface_card)
-        .border_1()
-        .border_color(theme.border_subtle)
-        .gap(px(9.0))
-}
-
 pub(crate) fn expand_list_toggle_btn(
     label: String,
     theme: SpaceTheme,
