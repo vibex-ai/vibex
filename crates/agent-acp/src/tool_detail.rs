@@ -201,15 +201,24 @@ fn clean_raw_output(raw: &str) -> String {
 /// Removes text Claude Code addresses to the model, not the reader:
 /// `<system-reminder>` blocks, and the `agentId:` line and `<usage>` block a
 /// subagent's report ends with.
+///
+/// Only the trailer goes: a file or a command output that mentions `<usage>`
+/// or `agentId:` anywhere else is the tool's result and stays whole.
 fn strip_model_only_text(text: &str) -> String {
     let mut out = strip_tag_blocks(text, "system-reminder");
-    if out.contains("<usage>") {
-        out = strip_tag_blocks(&out, "usage");
-    }
-    // The subagent trailer closes the report; only trailing lines go.
     loop {
         let trimmed = out.trim_end().len();
         out.truncate(trimmed);
+        // The trailer's block counts the subagent's tokens on lines of its
+        // own.
+        if out.ends_with("</usage>")
+            && let Some(open) = out.rfind("<usage>")
+            && (open == 0 || out[..open].ends_with('\n'))
+            && out[open..].contains("tokens")
+        {
+            out.truncate(open);
+            continue;
+        }
         let last_line_start = out.rfind('\n').map_or(0, |index| index + 1);
         if out[last_line_start..].trim_start().starts_with("agentId: ") {
             out.truncate(last_line_start);
@@ -297,6 +306,19 @@ mod tests {
             display_output(None, "", Some(raw)).as_deref(),
             Some("The report.")
         );
+    }
+
+    #[test]
+    fn usage_inside_a_result_is_the_tools_text_and_stays() {
+        let file = "     1\t<usage>\n     2\t  cargo run\n     3\t</usage>\n     4\tdone";
+        let raw = format!("{file}\n<system-reminder>\nmodel only\n</system-reminder>\n");
+        assert_eq!(display_output(None, "", Some(&raw)).as_deref(), Some(file));
+        let inline = "Run it as: tool <usage>--help</usage>";
+        assert_eq!(strip_model_only_text(inline), inline);
+        let middle = "<usage>keep</usage>\nmore output";
+        assert_eq!(strip_model_only_text(middle), middle);
+        let help = "error: missing argument\n<usage>\n  tool <path>\n</usage>";
+        assert_eq!(strip_model_only_text(help), help);
     }
 
     #[test]
