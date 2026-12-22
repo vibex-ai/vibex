@@ -141,8 +141,9 @@ pub fn curated_speech_models() -> Vec<SpeechModelCatalogEntry> {
             id: "sensevoice-small".to_string(),
             name: "SenseVoice Small".to_string(),
             description_en:
-                "Fast & accurate Chinese/English/Japanese/Korean (253 MB, CPU 1.5s/30s)".to_string(),
-            description_zh: "中英日韩极速高精度首选（253 MB，CPU 30s 音频仅 1.5s）".to_string(),
+                "Fast & accurate Chinese/English/Japanese/Korean (CPU ~1.5s per 30s audio)"
+                    .to_string(),
+            description_zh: "中英日韩极速高精度首选（CPU 30s 音频约 1.5s）".to_string(),
             repository: "handy-computer/SenseVoiceSmall-gguf".to_string(),
             revision: "4a08b8e900b38a977e32eb08d5d0697d6e72ba04".to_string(),
             filename: "SenseVoiceSmall-Q8_0.gguf".to_string(),
@@ -162,8 +163,8 @@ pub fn curated_speech_models() -> Vec<SpeechModelCatalogEntry> {
         SpeechModelCatalogEntry {
             id: "qwen3-asr-0.6b".to_string(),
             name: "Qwen3-ASR 0.6B".to_string(),
-            description_en: "Higher accuracy across 30+ languages (850 MB, Apache-2.0)".to_string(),
-            description_zh: "更高精度多语种识别，支持 30+ 语言（850 MB，Apache-2.0）".to_string(),
+            description_en: "Higher accuracy across 30+ languages".to_string(),
+            description_zh: "更高精度多语种识别，支持 30+ 语言".to_string(),
             repository: "handy-computer/Qwen3-ASR-0.6B-gguf".to_string(),
             revision: "e4e16599b900eb0cb36e524514756bb92eb092b7".to_string(),
             filename: "Qwen3-ASR-0.6B-Q8_0.gguf".to_string(),
@@ -188,8 +189,8 @@ pub fn curated_speech_models() -> Vec<SpeechModelCatalogEntry> {
         SpeechModelCatalogEntry {
             id: "parakeet-unified-en-0.6b".to_string(),
             name: "Parakeet Unified English 0.6B".to_string(),
-            description_en: "Best all-around streaming English dictation (731 MB)".to_string(),
-            description_zh: "英文极速流式听写首选（731 MB）".to_string(),
+            description_en: "Best all-around streaming English dictation".to_string(),
+            description_zh: "英文极速流式听写首选".to_string(),
             repository: "handy-computer/parakeet-unified-en-0.6b-gguf".to_string(),
             revision: "7e948f21b7bdbac698d3318db9d350f1096f3b6c".to_string(),
             filename: "parakeet-unified-en-0.6b-Q8_0.gguf".to_string(),
@@ -203,8 +204,8 @@ pub fn curated_speech_models() -> Vec<SpeechModelCatalogEntry> {
         SpeechModelCatalogEntry {
             id: "whisper-small".to_string(),
             name: "Whisper Small".to_string(),
-            description_en: "Broad 99-language fallback model (270 MB, Apache-2.0)".to_string(),
-            description_zh: "覆盖 99 种语言的轻量通用模型（270 MB，Apache-2.0）".to_string(),
+            description_en: "Broad 99-language fallback model".to_string(),
+            description_zh: "覆盖 99 种语言的轻量通用模型".to_string(),
             repository: "handy-computer/whisper-small-gguf".to_string(),
             revision: "c0214bd34be9296695486f838e0142f900803159".to_string(),
             filename: "whisper-small-Q8_0.gguf".to_string(),

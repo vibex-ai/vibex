@@ -627,7 +627,10 @@ impl SpeechModelStore {
             )));
         }
 
-        let actual_sha = sha256_file(&part)?;
+        let part_for_hash = part.clone();
+        let actual_sha = tokio::task::spawn_blocking(move || sha256_file(&part_for_hash))
+            .await
+            .map_err(|e| SpeechError::Verification(format!("SHA-256 task failed: {e}")))??;
         if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
             let _ = fs::remove_file(&part);
             return Err(SpeechError::Verification(format!(

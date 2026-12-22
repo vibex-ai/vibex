@@ -67,6 +67,7 @@ impl VibexWorkbench {
             {
                 let _ = this.update(cx, |wb, cx| {
                     wb.speech_state.snapshot = initial;
+                    wb.notify_speech_settings_view(cx);
                     cx.notify();
                 });
             }
@@ -94,6 +95,7 @@ impl VibexWorkbench {
                         if this
                             .update(cx, |wb, cx| {
                                 wb.speech_state.snapshot = fresh;
+                                wb.notify_speech_settings_view(cx);
                                 cx.notify();
                             })
                             .is_err()
@@ -105,6 +107,17 @@ impl VibexWorkbench {
                 }
             }
         }));
+    }
+
+    fn notify_speech_settings_view(&self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            let settings_view = self.settings_view.clone();
+            cx.defer(move |cx| {
+                settings_view.update(cx, |settings, cx| {
+                    settings.notify_settings_changed(cx);
+                });
+            });
+        }
     }
 
     fn handle_speech_event(&mut self, event: SpeechEvent, cx: &mut Context<Self>) {
@@ -121,6 +134,7 @@ impl VibexWorkbench {
                     self.speech_state.elapsed_ms = 0;
                 }
                 self.speech_state.snapshot = *snap;
+                self.notify_speech_settings_view(cx);
                 cx.notify();
             }
             SpeechEvent::DictationLevel {
@@ -410,6 +424,7 @@ impl VibexWorkbench {
                 match res {
                     Ok(Ok(snap)) => {
                         wb.speech_state.snapshot = snap;
+                        wb.notify_speech_settings_view(cx);
                         wb.push_speech_notice(
                             locale::text(
                                 "Local GGUF speech model linked.",
@@ -463,6 +478,7 @@ impl VibexWorkbench {
             if let Ok(snap) = join.await {
                 let _ = this.update(cx, |wb, cx| {
                     wb.speech_state.snapshot = snap;
+                    wb.notify_speech_settings_view(cx);
                     cx.notify();
                 });
             }
