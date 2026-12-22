@@ -272,6 +272,11 @@ const ACP_SUMMARY_LIMIT: usize = 2000;
 /// Bash commands and plans mid-line. The bound only keeps a misbehaving adapter
 /// from parking megabytes in a card.
 const ACP_PERMISSION_TEXT_LIMIT: usize = 32 * 1024;
+/// How many changes one permission card's diff shows.
+const ACP_PERMISSION_DIFF_ITEM_LIMIT: usize = 16;
+/// How much old and new text, in bytes, one permission card diffs in all.
+/// The diff runs on the ACP reader; a larger change is named, not diffed.
+const ACP_PERMISSION_DIFF_INPUT_LIMIT: usize = 2 * ACP_PERMISSION_TEXT_LIMIT;
 const ACP_ACTIVE_MESSAGE_LIMIT: usize = 64 * 1024;
 const ACP_ACTIVE_TOOL_CALL_LIMIT: usize = 32;
 const ACP_PENDING_PERMISSION_LIMIT: usize = 32;
@@ -9795,6 +9800,11 @@ impl AcpProcess {
                 }
                 let locations = tool_call_location_paths(tool_call);
                 if !locations.is_empty() {
+                    // One path per line, so a path cannot carry a line break.
+                    let locations: Vec<String> = locations
+                        .iter()
+                        .map(|path| single_line_path(path))
+                        .collect();
                     push_detail(&mut details, "path", &locations.join("\n"));
                 }
                 if !options.is_empty() {
@@ -27266,63 +27276,87 @@ fn permission_text(value: &str) -> String {
 /// `old_string`, `new_string`, or `edits` for several), so the diff is built
 /// from that: the replaced fragment, which is what Claude Code shows too.
 /// Anything else has no diff.
+///
+/// This runs on the ACP reader, so the work is bounded: at most
+/// [`ACP_PERMISSION_DIFF_ITEM_LIMIT`] changes are diffed, and only while
+/// their text fits in [`ACP_PERMISSION_DIFF_INPUT_LIMIT`]. The rest are
+/// counted in a closing line instead of being dropped silently.
 fn permission_diff_text(tool_call: Option<&Value>) -> Option<String> {
     let tool_call = tool_call?;
-    let mut patches = Vec::new();
+    let mut changes: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
     if let Some(items) = tool_call.get("content").and_then(Value::as_array) {
         for item in items {
             if item.get("type").and_then(Value::as_str) != Some("diff") {
                 continue;
             }
-            let path = item.get("path").and_then(Value::as_str).unwrap_or_default();
-            let old_text = item.get("oldText").and_then(Value::as_str);
-            let new_text = item.get("newText").and_then(Value::as_str);
-            if let Some(patch) = permission_patch(path, old_text, new_text) {
-                patches.push(patch);
-            }
+            changes.push((
+                item.get("path").and_then(Value::as_str).unwrap_or_default(),
+                item.get("oldText").and_then(Value::as_str),
+                item.get("newText").and_then(Value::as_str),
+            ));
         }
     }
-    if patches.is_empty()
+    if changes.is_empty()
         && let Some(input) = tool_call.get("rawInput").and_then(Value::as_object)
     {
         let path = ["file_path", "path", "filePath"]
             .iter()
             .find_map(|key| input.get(*key).and_then(Value::as_str))
             .unwrap_or_default();
-        let fragments: Vec<(Option<&str>, Option<&str>)> = match input.get("edits") {
-            Some(Value::Array(edits)) => edits
-                .iter()
-                .map(|edit| {
+        match input.get("edits") {
+            Some(Value::Array(edits)) => {
+                changes.extend(edits.iter().filter_map(Value::as_object).map(|edit| {
                     (
+                        path,
                         edit.get("old_string").and_then(Value::as_str),
                         edit.get("new_string").and_then(Value::as_str),
                     )
-                })
-                .collect(),
-            _ => vec![(
+                }));
+            }
+            _ => changes.push((
+                path,
                 input.get("old_string").and_then(Value::as_str),
                 input.get("new_string").and_then(Value::as_str),
-            )],
-        };
-        for (old_text, new_text) in fragments {
-            if old_text.is_none() && new_text.is_none() {
-                continue;
-            }
-            if let Some(patch) = permission_patch(path, old_text, new_text) {
-                patches.push(patch);
-            }
+            )),
         }
+    }
+    let mut patches = Vec::new();
+    let mut budget = ACP_PERMISSION_DIFF_INPUT_LIMIT;
+    let mut omitted = 0_usize;
+    for (path, old_text, new_text) in changes {
+        if old_text.is_none() && new_text.is_none() {
+            continue;
+        }
+        let size = old_text.map_or(0, str::len) + new_text.map_or(0, str::len);
+        if patches.len() >= ACP_PERMISSION_DIFF_ITEM_LIMIT || size > budget {
+            omitted += 1;
+            continue;
+        }
+        budget -= size;
+        if let Some(patch) = permission_patch(path, old_text, new_text) {
+            patches.push(patch);
+        }
+    }
+    if omitted > 0 {
+        patches.push(format!(
+            "... {omitted} more change{} not shown",
+            if omitted == 1 { "" } else { "s" }
+        ));
     }
     (!patches.is_empty()).then(|| patches.join("\n"))
 }
 
+/// One change as a unified diff whose headers name `path`.
+///
+/// A side the adapter did not send stays `None`, so a new file's preview is
+/// written out line by line instead of being diffed against an empty file.
 fn permission_patch(path: &str, old_text: Option<&str>, new_text: Option<&str>) -> Option<String> {
     let payload = vibex_core::FileOperationPayload {
         operation: vibex_core::FileOperationKind::Edit,
         path: path.to_string(),
         summary: String::new(),
-        old_text: Some(old_text.unwrap_or_default().to_string()),
-        new_text: Some(new_text.unwrap_or_default().to_string()),
+        old_text: old_text.map(str::to_string),
+        new_text: new_text.map(str::to_string),
         patch: None,
         raw_extension: None,
     };
@@ -27331,11 +27365,27 @@ fn permission_patch(path: &str, old_text: Option<&str>, new_text: Option<&str>) 
         return Some(patch);
     }
     // Name the file in the header, so a card with several files reads right.
+    // A line break in the path would start a forged diff line, so control
+    // characters are written escaped.
+    let path = single_line_path(path);
     Some(
         patch
             .replacen("--- old\n", &format!("--- {path}\n"), 1)
             .replacen("+++ new\n", &format!("+++ {path}\n"), 1),
     )
+}
+
+/// `path` on one line: control characters (`\n`, `\r`, ...) escaped.
+fn single_line_path(path: &str) -> String {
+    let mut line = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch.is_control() {
+            line.extend(ch.escape_default());
+        } else {
+            line.push(ch);
+        }
+    }
+    line
 }
 
 fn push_detail(details: &mut Vec<PermissionActionDetail>, label: &str, value: &str) {
@@ -34271,6 +34321,67 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
 
         let bash = json!({ "kind": "execute", "rawInput": { "command": "ls" } });
         assert_eq!(permission_diff_text(Some(&bash)), None);
+    }
+
+    /// The diff runs on the ACP reader: a new file is written out rather
+    /// than diffed, a flood of edits is cut to a count, and a path cannot
+    /// forge diff lines.
+    #[test]
+    fn permission_diffs_are_bounded_and_single_line_headed() {
+        // A one-sided Write keeps its missing side as `None`.
+        let write = json!({
+            "content": [{ "type": "diff", "path": "new.txt", "oldText": null, "newText": "a\nb\n" }]
+        });
+        let diff = permission_diff_text(Some(&write)).unwrap();
+        assert!(diff.contains("@@ -0,0 +1,2 @@"), "{diff}");
+
+        let edits: Vec<Value> = (0..100)
+            .map(|index| json!({ "old_string": format!("old {index}"), "new_string": format!("new {index}") }))
+            .collect();
+        let many = json!({ "rawInput": { "file_path": "a.rs", "edits": edits } });
+        let diff = permission_diff_text(Some(&many)).unwrap();
+        assert_eq!(
+            diff.matches("+++ a.rs").count(),
+            ACP_PERMISSION_DIFF_ITEM_LIMIT
+        );
+        assert!(
+            diff.ends_with(&format!(
+                "... {} more changes not shown",
+                100 - ACP_PERMISSION_DIFF_ITEM_LIMIT
+            )),
+            "{diff}"
+        );
+
+        let huge = json!({
+            "rawInput": {
+                "file_path": "big.rs",
+                "old_string": "a\n".repeat(ACP_PERMISSION_DIFF_INPUT_LIMIT),
+                "new_string": "b\n"
+            }
+        });
+        assert_eq!(
+            permission_diff_text(Some(&huge)).as_deref(),
+            Some("... 1 more change not shown")
+        );
+
+        let forged = json!({
+            "rawInput": {
+                "file_path": "a.rs\n+++ b.rs\n@@ -1 +1 @@\n+evil",
+                "old_string": "x",
+                "new_string": "y"
+            }
+        });
+        let diff = permission_diff_text(Some(&forged)).unwrap();
+        assert!(
+            diff.starts_with("--- a.rs\\n+++ b.rs\\n@@ -1 +1 @@\\n+evil\n"),
+            "{diff}"
+        );
+        assert_eq!(
+            diff.lines().filter(|line| line.starts_with("+++")).count(),
+            1
+        );
+        assert!(!diff.lines().any(|line| line == "+evil"), "{diff}");
+        assert_eq!(single_line_path("a\r\nb"), "a\\r\\nb");
     }
 
     /// The Claude adapter's PostToolUse hook sends a status-less

@@ -1672,9 +1672,24 @@ impl TimelinePayload {
             Self::SystemNotice(notice) => text(&notice.message),
             Self::Error(error) => text(&error.code) + text(&error.message),
             Self::Retry(retry) => optional(&retry.reason),
-            // Interactive requests carry bounded titles and options; they are
-            // never a page's cost driver.
-            Self::PermissionRequest(_) | Self::ElicitationRequest(_) => 256,
+            // A permission card keeps its command, plan or diff whole (up to
+            // 32K characters per field), so it is counted like a tool row.
+            Self::PermissionRequest(request) => {
+                256 + text(&request.title)
+                    + request
+                        .details
+                        .iter()
+                        .map(|detail| text(&detail.label) + text(&detail.value) + ELEMENT_BYTES)
+                        .sum::<usize>()
+                    + request
+                        .response_options
+                        .iter()
+                        .map(|option| text(&option.option_id) + text(&option.label) + ELEMENT_BYTES)
+                        .sum::<usize>()
+            }
+            // Elicitations carry bounded titles and options; they are never a
+            // page's cost driver.
+            Self::ElicitationRequest(_) => 256,
             Self::PermissionResolution(_) | Self::ElicitationResolution(_) => 0,
             Self::UiSurface(surface) => {
                 text(&surface.title)
@@ -2068,6 +2083,44 @@ mod tests {
             uri: Some("file:///tmp/shot.png".to_string()),
             inline_text_offset: offset,
         }
+    }
+
+    /// A permission card carries its command and diff whole, so the page and
+    /// replay budgets have to count them rather than a flat guess.
+    #[test]
+    fn a_permission_card_counts_its_text_against_the_budget() {
+        use crate::permission::{
+            PermissionActionDetail, PermissionRequestStatus, PermissionResponseKind,
+            PermissionResponseOption, PermissionRiskCategory,
+        };
+        let card = |title: String, diff: String| {
+            TimelinePayload::PermissionRequest(PermissionRequest {
+                id: crate::ids::RequestId::new(),
+                session_id: VibexSessionId::new(),
+                project_id: None,
+                workspace_id: None,
+                provider_request_id: None,
+                risk_category: PermissionRiskCategory::FileWrite,
+                title,
+                details: vec![PermissionActionDetail {
+                    label: "diff".to_string(),
+                    value: diff,
+                }],
+                allowed_responses: vec![PermissionResponseKind::Approve],
+                response_options: vec![PermissionResponseOption {
+                    option_id: "allow-once".to_string(),
+                    label: "Yes".to_string(),
+                    response: PermissionResponseKind::Approve,
+                }],
+                status: PermissionRequestStatus::Pending,
+                requested_at_ms: 1,
+                expires_at_ms: None,
+            })
+        };
+        let small = card("Edit".to_string(), "+a".to_string()).approximate_bytes();
+        assert!(small < 512, "{small}");
+        let large = card("x".repeat(32 * 1024), "é".repeat(32 * 1024)).approximate_bytes();
+        assert!(large >= 32 * 1024 + 2 * 32 * 1024, "{large}");
     }
 
     #[test]
