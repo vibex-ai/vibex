@@ -8072,6 +8072,7 @@ impl AcpSessionAttachment {
             &mut snapshot.meta,
             &process.compatibility_identity,
             raw_tool_call_id,
+            snapshot.raw_input.as_ref(),
         );
         if (process.event_enricher == AgentEventEnricherKind::Antigravity
             || process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID)
@@ -27969,14 +27970,19 @@ fn claude_subagent_ref(compatibility_identity: &str, tool_use_id: &str) -> Strin
 ///
 /// A report's `parentToolUseId` is replaced with the opaque reference of its
 /// subagent, and an `Agent`/`Task` call gains the reference its subagent's
-/// reports will name. Metadata without Claude Code keys is left alone.
+/// reports will name, and its subagent type from the call's input while the
+/// result has not named it yet: the recorded input is cut at 4 KB, so a long
+/// prompt leaves a reader no JSON to find the type in. Metadata without
+/// Claude Code keys is left alone.
 fn attribute_claude_subagent(
     meta: &mut BTreeMap<String, String>,
     compatibility_identity: &str,
     tool_use_id: &str,
+    raw_input: Option<&Value>,
 ) {
     use crate::claude_meta::{
-        CLAUDE_PARENT_TOOL_USE_ID_META_KEY, CLAUDE_SUBAGENT_REF_META_KEY, CLAUDE_TOOL_NAME_META_KEY,
+        CLAUDE_PARENT_TOOL_USE_ID_META_KEY, CLAUDE_SUBAGENT_REF_META_KEY,
+        CLAUDE_SUBAGENT_TYPE_META_KEY, CLAUDE_TOOL_NAME_META_KEY,
     };
     if let Some(parent) = meta.get_mut(CLAUDE_PARENT_TOOL_USE_ID_META_KEY) {
         *parent = claude_subagent_ref(compatibility_identity, parent);
@@ -27989,8 +27995,23 @@ fn attribute_claude_subagent(
             CLAUDE_SUBAGENT_REF_META_KEY.to_string(),
             claude_subagent_ref(compatibility_identity, tool_use_id),
         );
+        if !meta.contains_key(CLAUDE_SUBAGENT_TYPE_META_KEY)
+            && let Some(kind) = raw_input
+                .and_then(|input| input.get("subagent_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+        {
+            meta.insert(
+                CLAUDE_SUBAGENT_TYPE_META_KEY.to_string(),
+                kind.chars().take(CLAUDE_SUBAGENT_TYPE_LIMIT).collect(),
+            );
+        }
     }
 }
+
+/// Longest subagent type a launching row's metadata carries.
+const CLAUDE_SUBAGENT_TYPE_LIMIT: usize = 160;
 
 /// Whether a Claude Code tool launches a subagent.
 fn is_claude_subagent_tool(tool_name: &str) -> bool {
@@ -30049,6 +30070,13 @@ mod tests {
         assert!(
             !subagent_ref.contains("toolu_"),
             "the provider id never leaves"
+        );
+        assert_eq!(
+            launch
+                .get(vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY)
+                .map(String::as_str),
+            Some("Explore"),
+            "a running launch names its subagent type before the result does"
         );
         let nested = canonical_meta("Read protocol.rs");
         assert_eq!(
