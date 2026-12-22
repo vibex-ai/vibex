@@ -242,7 +242,10 @@ fn strip_tag_blocks(text: &str, tag: &str) -> String {
         rest = &rest[start + end + close.len()..];
         // The block sat on lines of its own: take its line break with it.
         if out.ends_with('\n') {
-            rest = rest.strip_prefix('\n').unwrap_or(rest);
+            rest = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix('\n'))
+                .unwrap_or(rest);
         }
     }
     out.push_str(rest);
@@ -269,9 +272,11 @@ fn unwrap_code_fence(text: &str) -> &str {
     let Some(body) = body.strip_suffix(fence) else {
         return text;
     };
-    // The closing fence is on a line of its own and is the only one.
+    // The closing fence is on a line of its own and is the only one. Lines
+    // may end in CRLF, as a Windows command's output does.
     let Some(body) = body
-        .strip_suffix('\n')
+        .strip_suffix("\r\n")
+        .or_else(|| body.strip_suffix('\n'))
         .or(Some(body).filter(|body| body.is_empty()))
     else {
         return text;
@@ -353,6 +358,23 @@ mod tests {
         assert_eq!(
             display_output(Some(&terminal), "built\n", None).as_deref(),
             Some("built")
+        );
+    }
+
+    #[test]
+    fn a_crlf_fenced_output_is_unwrapped_whole() {
+        let fenced = json!([{
+            "type": "content",
+            "content": { "type": "text", "text": "```console\r\nline one\r\nline two\r\n```" }
+        }]);
+        assert_eq!(
+            display_output(Some(&fenced), "", None).as_deref(),
+            Some("line one\r\nline two")
+        );
+        let raw = "out\r\n<system-reminder>\r\nmodel only\r\n</system-reminder>\r\nmore\r\n";
+        assert_eq!(
+            display_output(None, "", Some(raw)).as_deref(),
+            Some("out\r\nmore")
         );
     }
 
