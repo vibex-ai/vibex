@@ -637,6 +637,27 @@ mod tests {
     }
 
     #[test]
+    fn a_usage_limit_keeps_its_reset_time_behind_the_translated_sentence() {
+        // The ACP runtime's usage-limit failure with the reset the Agent named.
+        let body = "The model provider rejected the request because the current quota limit was \
+                    reached\n\nResets at 2026-12-22T15:00:00Z";
+        assert_eq!(
+            timeline_error_message(Locale::ZhCn, "provider_access_unavailable", body),
+            "当前订阅额度窗口已达上限，请等待重置、切换其他 Agent 账号或使用备用供应商\n\n\
+             Resets at 2026-12-22T15:00:00Z"
+        );
+        assert_eq!(
+            timeline_error_message(Locale::ZhTw, "provider_access_unavailable", body),
+            "目前訂閱額度視窗已達上限，請等待重設、切換其他 Agent 帳號或使用備用供應商\n\n\
+             Resets at 2026-12-22T15:00:00Z"
+        );
+        assert_eq!(
+            timeline_error_message(Locale::En, "provider_access_unavailable", body),
+            body
+        );
+    }
+
+    #[test]
     fn gateway_failures_follow_the_reader_and_keep_the_relayed_body() {
         assert_eq!(
             timeline_error_message(

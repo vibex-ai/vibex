@@ -9185,10 +9185,12 @@ impl AcpProcess {
                         .as_ref()
                         .and_then(|limit| limit.resets_at.clone());
                     // The reset rides in the message, which every surface and
-                    // the Bot's quota pause already read.
+                    // the Bot's quota pause already read. It goes after a blank
+                    // line, the shape the timeline keeps for a detail behind a
+                    // known sentence, so the sentence is still translated.
                     let message = match resets_at.as_deref() {
                         Some(resets_at) => {
-                            format!("{}. Resets at {resets_at}", failure_kind.message())
+                            format!("{}\n\nResets at {resets_at}", failure_kind.message())
                         }
                         None => failure_kind.message().to_string(),
                     };
@@ -32002,7 +32004,11 @@ mod tests {
         };
 
         assert_eq!(error.code, "provider_access_unavailable");
-        assert!(error.message.ends_with("Resets at 2026-12-22T15:00:00Z"));
+        assert_eq!(
+            error.message,
+            "The model provider rejected the request because the current quota limit was \
+             reached\n\nResets at 2026-12-22T15:00:00Z"
+        );
         assert!(error.diagnostics.iter().any(|diagnostic| {
             diagnostic.key == "accessFailureKind" && diagnostic.value == "quota_exceeded"
         }));

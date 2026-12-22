@@ -14998,8 +14998,8 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
 }
 
 /// The reset a usage-limit failure states as `Resets at <RFC 3339>`, in epoch
-/// milliseconds. The ACP runtime writes that sentence from the Agent's own
-/// structured reset time.
+/// milliseconds. The ACP runtime writes that line, after a blank line behind
+/// its own sentence, from the Agent's structured reset time.
 fn parse_stated_reset_ms(message: &str) -> Option<i64> {
     const MARKER: &str = "resets at ";
     let lower = message.to_ascii_lowercase();
@@ -27767,20 +27767,30 @@ mod tests {
         assert_eq!(sanitize_http_url("https://example.com/has space"), None);
         assert_eq!(sanitize_http_url(""), None);
     }
-}
-#[test]
-fn quota_pause_waits_for_the_reset_the_agent_stated() {
-    let now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
-        .unwrap()
-        .timestamp_millis();
-    let (_, resume_at) = detect_quota_exhaustion(
+
+    #[test]
+    fn quota_pause_waits_for_the_reset_the_agent_stated() {
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        // The ACP runtime's usage-limit failure: the known sentence, a blank
+        // line, then the reset the Agent stated.
+        let (_, resume_at) = detect_quota_exhaustion(
             "provider_access_unavailable",
-            "The model provider rejected the request because the current quota limit was reached. Resets at 2026-12-22T13:30:00Z",
+            "The model provider rejected the request because the current quota limit was \
+             reached\n\nResets at 2026-12-22T13:30:00Z",
             now_ms,
         )
         .expect("a quota failure");
-    assert_eq!(resume_at - now_ms, (3 * 60 + 30) * 60 * 1000);
+        assert_eq!(resume_at - now_ms, (3 * 60 + 30) * 60 * 1000);
+        assert_eq!(
+            parse_stated_reset_ms("Quota reached. Resets at 2026-12-22T13:30:00Z."),
+            Some(now_ms + (3 * 60 + 30) * 60 * 1000),
+            "the sentence form still parses"
+        );
 
-    let claude = detect_quota_exhaustion("acp_rpc_error", "You've hit your session limit", now_ms);
-    assert!(claude.is_some(), "Claude's own wording is a quota failure");
+        let claude =
+            detect_quota_exhaustion("acp_rpc_error", "You've hit your session limit", now_ms);
+        assert!(claude.is_some(), "Claude's own wording is a quota failure");
+    }
 }
