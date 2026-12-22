@@ -652,11 +652,12 @@ pub(crate) enum CodeWorkbenchEvent {
         workspace_id: Option<WorkspaceId>,
         prompt: String,
     },
-    /// Open the center Repo Hub view for `workspace_id`, optionally focusing a PR or Create PR drawer.
+    /// Open the center Repo Hub view for `workspace_id`, optionally focusing a PR, Create PR drawer, or specific tab.
     OpenForgeHub {
         workspace_id: Option<WorkspaceId>,
         pr_number: Option<u64>,
         open_create_pr: bool,
+        target_tab: Option<vibex_ui::RepoHubTab>,
     },
     /// Ask the parent workbench to open or create the active session's side chat
     /// inside the preview editor pane.
@@ -1440,30 +1441,45 @@ impl Render for PreviewTabDrag {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitHistoryBranchSelection {
+    AllBranches,
+    Ref(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct GitHistoryBranchChoice {
-    name: String,
+    label: String,
+    selection: GitHistoryBranchSelection,
     incoming: u32,
     outgoing: u32,
+    show_divergence: bool,
 }
 
 impl SearchableListItem for GitHistoryBranchChoice {
-    type Value = String;
+    type Value = GitHistoryBranchSelection;
 
     fn title(&self) -> SharedString {
-        format!("{}  ↓{} ↑{}", self.name, self.incoming, self.outgoing).into()
+        if self.show_divergence {
+            format!("{}  ↓{} ↑{}", self.label, self.incoming, self.outgoing).into()
+        } else {
+            self.label.clone().into()
+        }
     }
 
     fn value(&self) -> &Self::Value {
-        &self.name
+        &self.selection
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(div().min_w_0().flex_1().truncate().child(self.name.clone()))
-            .child(
+        let mut row = h_flex().w_full().min_w_0().gap_2().child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .child(self.label.clone()),
+        );
+        if self.show_divergence {
+            row = row.child(
                 h_flex()
                     .flex_none()
                     .gap_1p5()
@@ -1479,7 +1495,9 @@ impl SearchableListItem for GitHistoryBranchChoice {
                             .text_color(cx.theme().success)
                             .child(format!("↑{}", self.outgoing)),
                     ),
-            )
+            );
+        }
+        row
     }
 }
 
@@ -1729,6 +1747,7 @@ struct CodeRightRailGitProjection {
     remotes: Arc<Vec<GitRemoteSummary>>,
     authors: Arc<Vec<GitHistoryAuthor>>,
     selected_branch: Option<String>,
+    history_all_branches: bool,
     selected_author: Option<String>,
     history_query: Option<String>,
     history_authored_after_ms: Option<i64>,
@@ -1955,6 +1974,7 @@ fn right_rail_git_projection(
         remotes: Arc::new(remotes),
         authors: Arc::new(git.history_authors.clone()),
         selected_branch: git.history_filter.ref_name.clone(),
+        history_all_branches: git.history_filter.all_branches,
         selected_author: git.history_filter.author.clone(),
         history_query: git.history_filter.query.clone(),
         history_authored_after_ms: git.history_filter.authored_after_ms,
@@ -6478,6 +6498,7 @@ impl CodeWorkbench {
                     workspace_id,
                     pr_number: None,
                     open_create_pr: false,
+                    target_tab: None,
                 });
             }
             vibex_ui::BranchForgeCardAction::CreateChangeRequest => {
@@ -6485,6 +6506,7 @@ impl CodeWorkbench {
                     workspace_id,
                     pr_number: None,
                     open_create_pr: true,
+                    target_tab: None,
                 });
             }
             vibex_ui::BranchForgeCardAction::OpenChangeRequest { pr_number }
@@ -6493,6 +6515,7 @@ impl CodeWorkbench {
                     workspace_id,
                     pr_number: Some(pr_number),
                     open_create_pr: false,
+                    target_tab: None,
                 });
             }
             vibex_ui::BranchForgeCardAction::FixCiWithAgent { pr_number } => {
@@ -6504,6 +6527,7 @@ impl CodeWorkbench {
                         workspace_id,
                         pr_number: Some(pr_number),
                         open_create_pr: false,
+                        target_tab: None,
                     });
                     return;
                 };
@@ -7337,14 +7361,43 @@ impl CodeWorkbench {
         cx.notify();
     }
 
-    pub(crate) fn set_history_branch(&mut self, branch: String, cx: &mut Context<Self>) {
-        if self.git.history_filter.ref_name.as_deref() == Some(branch.as_str()) {
-            return;
-        }
+    pub(crate) fn set_history_branch_selection(
+        &mut self,
+        selection: GitHistoryBranchSelection,
+        cx: &mut Context<Self>,
+    ) {
         let mut filter = self.git.history_filter.clone();
-        filter.ref_name = Some(branch);
+        match selection {
+            GitHistoryBranchSelection::AllBranches => {
+                if filter.all_branches {
+                    return;
+                }
+                filter.all_branches = true;
+                filter.ref_name = None;
+            }
+            GitHistoryBranchSelection::Ref(branch) => {
+                if !filter.all_branches && filter.ref_name.as_deref() == Some(branch.as_str()) {
+                    return;
+                }
+                filter.all_branches = false;
+                filter.ref_name = Some(branch);
+            }
+        }
         self.git.set_history_filter(filter);
         self.load_history(false, cx);
+    }
+
+    pub(crate) fn open_repo_hub_branches(&mut self, cx: &mut Context<Self>) {
+        if !self.repo_hub_enabled {
+            return;
+        }
+        let workspace_id = self.workspace.as_ref().map(|w| w.id.clone());
+        cx.emit(CodeWorkbenchEvent::OpenForgeHub {
+            workspace_id,
+            pr_number: None,
+            open_create_pr: false,
+            target_tab: Some(vibex_ui::RepoHubTab::Branches),
+        });
     }
 
     pub(crate) fn set_history_author(&mut self, author: Option<String>, cx: &mut Context<Self>) {
@@ -7390,7 +7443,7 @@ impl CodeWorkbench {
     }
 
     fn ensure_history_ref_filter(&mut self) -> bool {
-        if self.git.history_filter.ref_name.is_some() {
+        if self.git.history_filter.all_branches || self.git.history_filter.ref_name.is_some() {
             return false;
         }
         let branch = self
@@ -7428,14 +7481,17 @@ impl CodeWorkbench {
         else {
             return;
         };
-        if self.git.history_filter.ref_name.is_none() {
+        let all_branches = self.git.history_filter.all_branches;
+        if !all_branches && self.git.history_filter.ref_name.is_none() {
             return;
         }
-        let before_commit = append
+        let before_commit = (!all_branches && append)
             .then(|| self.git.history.last().map(|commit| commit.hash.clone()))
             .flatten();
+        let skip = (all_branches && append).then_some(self.git.history.len() as u32);
         let key = format!(
-            "{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}",
+            if all_branches { "all" } else { "ref" },
             self.git
                 .history_filter
                 .ref_name
@@ -7455,7 +7511,8 @@ impl CodeWorkbench {
                 .history_filter
                 .authored_before_ms
                 .unwrap_or_default(),
-            before_commit.as_deref().unwrap_or_default()
+            before_commit.as_deref().unwrap_or_default(),
+            skip.unwrap_or_default(),
         );
         let Some(ticket) = self.git.begin_query(GitQueryKind::History, key) else {
             return;
@@ -7465,7 +7522,13 @@ impl CodeWorkbench {
             workspace_id: workspace.id,
             limit: Some(60),
             before_commit,
-            ref_name: self.git.history_filter.ref_name.clone(),
+            ref_name: if all_branches {
+                None
+            } else {
+                self.git.history_filter.ref_name.clone()
+            },
+            all_branches,
+            skip,
             author: self.git.history_filter.author.clone(),
             query: self.git.history_filter.query.clone(),
             authored_after_ms: self.git.history_filter.authored_after_ms,
@@ -22990,16 +23053,21 @@ impl CodeRightRail {
             projection.git.branches.as_ref(),
             projection.git.remotes.as_ref(),
         );
-        let branch_selected = projection
-            .git
-            .selected_branch
-            .as_ref()
-            .and_then(|selected| {
-                branch_choices
-                    .iter()
-                    .position(|choice| &choice.name == selected)
-                    .map(IndexPath::new)
-            });
+        let branch_selected_value = if projection.git.history_all_branches {
+            Some(GitHistoryBranchSelection::AllBranches)
+        } else {
+            projection
+                .git
+                .selected_branch
+                .clone()
+                .map(GitHistoryBranchSelection::Ref)
+        };
+        let branch_selected = branch_selected_value.as_ref().and_then(|selected| {
+            branch_choices
+                .iter()
+                .position(|choice| &choice.selection == selected)
+                .map(IndexPath::new)
+        });
         let history_branch_select = cx.new(|cx| {
             SelectState::new(branch_choices, branch_selected, window, cx).searchable(true)
         });
@@ -23156,11 +23224,13 @@ impl CodeRightRail {
         let history_branch_subscription = cx.subscribe(
             &history_branch_select,
             |this, _, event: &SelectEvent<Vec<GitHistoryBranchChoice>>, cx| {
-                let SelectEvent::Confirm(branch) = event;
-                let Some(branch) = branch.clone() else {
+                let SelectEvent::Confirm(selection) = event;
+                let Some(selection) = selection.clone() else {
                     return;
                 };
-                this.update_workbench(cx, |workbench, cx| workbench.set_history_branch(branch, cx));
+                this.update_workbench(cx, |workbench, cx| {
+                    workbench.set_history_branch_selection(selection, cx)
+                });
             },
         );
         let history_author_subscription = cx.subscribe(
@@ -23331,7 +23401,15 @@ impl CodeRightRail {
             self.projection.git.branches.as_ref(),
             self.projection.git.remotes.as_ref(),
         );
-        let selected_branch = self.projection.git.selected_branch.clone();
+        let selected_branch = if self.projection.git.history_all_branches {
+            Some(GitHistoryBranchSelection::AllBranches)
+        } else {
+            self.projection
+                .git
+                .selected_branch
+                .clone()
+                .map(GitHistoryBranchSelection::Ref)
+        };
         self.history_branch_select.update(cx, |select, cx| {
             select.set_items(branch_choices, window, cx);
             if let Some(selected) = selected_branch.as_ref() {
@@ -30300,6 +30378,26 @@ impl CodeRightRail {
                             .cursor_pointer()
                             .child(date_picker),
                     )
+                    .child(
+                        Button::new("git-history-open-repo-hub-branches")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .w(px(28.0))
+                            .h(px(32.0))
+                            .p_0()
+                            .tooltip(locale::text(
+                                "Open full branch view in Repo Hub",
+                                "在仓库中心打开宽屏分支图",
+                                "在倉庫中心開啟寬螢幕分支圖",
+                            ))
+                            .icon(Icon::default().path("icons/vibex/git-branch.svg").xsmall())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_workbench(cx, |workbench, cx| {
+                                    workbench.open_repo_hub_branches(cx);
+                                });
+                            })),
+                    )
                     // Select/DatePicker popovers are deferred overlays. Their outside-click
                     // handlers close the old popover but intentionally stop propagation. Paint
                     // this relay after those overlays so the same mouse down can continue to
@@ -30567,7 +30665,8 @@ impl CodeRightRail {
             cx.theme().muted_foreground,
             cx.theme().foreground,
         ];
-        let refs = commit.refs.iter().take(2).cloned().collect::<Vec<_>>();
+        let (ref_badges, ref_overflow) =
+            vibex_ui::project_commit_ref_badges(&commit.ref_decorations, &commit.refs, 2);
 
         h_flex()
             .h(px(GIT_HISTORY_ROW_HEIGHT))
@@ -30708,6 +30807,71 @@ impl CodeRightRail {
                         h_flex()
                             .min_w_0()
                             .flex_1()
+                            .items_center()
+                            .gap_1p5()
+                            .children(ref_badges.into_iter().map(|badge| {
+                                let (bg, border, fg) = match badge.kind {
+                                    vibex_ui::CommitRefBadgeKind::Head => (
+                                        cx.theme().primary.opacity(0.18),
+                                        cx.theme().primary.opacity(0.45),
+                                        cx.theme().primary,
+                                    ),
+                                    vibex_ui::CommitRefBadgeKind::LocalBranch => (
+                                        cx.theme().success.opacity(0.16),
+                                        cx.theme().success.opacity(0.38),
+                                        cx.theme().success,
+                                    ),
+                                    vibex_ui::CommitRefBadgeKind::RemoteBranch => (
+                                        cx.theme().info.opacity(0.14),
+                                        cx.theme().info.opacity(0.35),
+                                        cx.theme().info,
+                                    ),
+                                    vibex_ui::CommitRefBadgeKind::Tag => (
+                                        cx.theme().warning.opacity(0.16),
+                                        cx.theme().warning.opacity(0.40),
+                                        cx.theme().warning,
+                                    ),
+                                };
+                                let display_label = if !badge.folded_remotes.is_empty() {
+                                    format!("{} · {}", badge.label, badge.folded_remotes.join(","))
+                                } else {
+                                    badge.label.clone()
+                                };
+                                let prefix = match badge.kind {
+                                    vibex_ui::CommitRefBadgeKind::Head => "HEAD ",
+                                    vibex_ui::CommitRefBadgeKind::Tag => "tag: ",
+                                    _ => "",
+                                };
+                                div()
+                                    .max_w(px(124.0))
+                                    .flex_none()
+                                    .truncate()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg)
+                                    .px_1p5()
+                                    .text_xs()
+                                    .font_weight(if badge.is_head {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(fg)
+                                    .child(format!("{prefix}{display_label}"))
+                            }))
+                            .when(ref_overflow > 0, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .rounded(px(4.0))
+                                        .bg(cx.theme().muted)
+                                        .px_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("+{ref_overflow}")),
+                                )
+                            })
                             .child(
                                 div()
                                     .min_w_0()
@@ -30716,19 +30880,7 @@ impl CodeRightRail {
                                     .text_xs()
                                     .font_semibold()
                                     .child(commit.subject.clone()),
-                            )
-                            .children(refs.into_iter().map(|reference| {
-                                div()
-                                    .max_w(px(92.0))
-                                    .flex_none()
-                                    .truncate()
-                                    .rounded(px(3.0))
-                                    .bg(cx.theme().accent.opacity(0.55))
-                                    .px_1()
-                                    .text_xs()
-                                    .text_color(cx.theme().accent_foreground)
-                                    .child(reference)
-                            })),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -32546,10 +32698,11 @@ fn git_history_branch_choices(
         .iter()
         .map(|remote| remote.name.as_str())
         .collect::<BTreeSet<_>>();
-    let mut choices = branches
+    let mut branch_items = branches
         .iter()
         .map(|branch| GitHistoryBranchChoice {
-            name: branch.name.clone(),
+            label: branch.name.clone(),
+            selection: GitHistoryBranchSelection::Ref(branch.name.clone()),
             // Local branches with an upstream already have the exact fetch/push
             // divergence. Remote or detached refs fall back to their divergence
             // from the current branch.
@@ -32563,24 +32716,34 @@ fn git_history_branch_choices(
             } else {
                 branch.current_behind
             },
+            show_divergence: true,
         })
         .collect::<Vec<_>>();
-    choices.sort_by(|left, right| {
+    branch_items.sort_by(|left, right| {
         let left_current = branches
             .iter()
-            .find(|branch| branch.name == left.name)
+            .find(|branch| branch.name == left.label)
             .is_some_and(|branch| branch.current);
         let right_current = branches
             .iter()
-            .find(|branch| branch.name == right.name)
+            .find(|branch| branch.name == right.label)
             .is_some_and(|branch| branch.current);
-        let left_remote = git_branch_is_remote(&left.name, &remote_names);
-        let right_remote = git_branch_is_remote(&right.name, &remote_names);
+        let left_remote = git_branch_is_remote(&left.label, &remote_names);
+        let right_remote = git_branch_is_remote(&right.label, &remote_names);
         right_current
             .cmp(&left_current)
             .then_with(|| left_remote.cmp(&right_remote))
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
     });
+    let mut choices = Vec::with_capacity(branch_items.len() + 1);
+    choices.push(GitHistoryBranchChoice {
+        label: locale::text("All Branches", "全部分支", "全部分支").to_string(),
+        selection: GitHistoryBranchSelection::AllBranches,
+        incoming: 0,
+        outgoing: 0,
+        show_divergence: false,
+    });
+    choices.extend(branch_items);
     choices
 }
 
@@ -34055,6 +34218,8 @@ async fn generate_commit_message_text(
             limit: Some(COMMIT_RECENT_SUBJECTS),
             before_commit: None,
             ref_name: None,
+            all_branches: false,
+            skip: None,
             author: None,
             query: None,
             authored_after_ms: None,
@@ -40043,6 +40208,7 @@ mod tests {
             authored_at_ms: None,
             subject: hash.to_string(),
             refs: Vec::new(),
+            ref_decorations: Vec::new(),
         };
 
         let linear =
@@ -40123,10 +40289,12 @@ mod tests {
             &[],
         );
 
-        assert_eq!(choices[0].name, "main");
-        assert_eq!((choices[0].incoming, choices[0].outgoing), (1, 3));
-        assert_eq!(choices[1].name, "feature");
-        assert_eq!((choices[1].incoming, choices[1].outgoing), (4, 2));
+        assert_eq!(choices[0].selection, GitHistoryBranchSelection::AllBranches);
+        assert!(!choices[0].show_divergence);
+        assert_eq!(choices[1].label, "main");
+        assert_eq!((choices[1].incoming, choices[1].outgoing), (1, 3));
+        assert_eq!(choices[2].label, "feature");
+        assert_eq!((choices[2].incoming, choices[2].outgoing), (4, 2));
     }
 
     #[test]

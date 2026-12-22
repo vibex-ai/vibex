@@ -933,6 +933,7 @@ mod tests {
                     authored_at_ms: Some(1_000),
                     subject: "init".to_string(),
                     refs: vec![],
+                    ref_decorations: vec![],
                 },
                 body: None,
                 files: vec![],

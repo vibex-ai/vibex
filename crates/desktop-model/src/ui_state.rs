@@ -918,6 +918,10 @@ pub struct WorkbenchUiState {
     /// Default landing tab when opening Repo Hub from the sidebar.
     #[serde(default, skip_serializing_if = "RepoHubDefaultTab::is_default")]
     pub repo_hub_default_tab: RepoHubDefaultTab,
+    /// Last workspace explicitly viewed or selected inside Repo Hub so Repo Hub
+    /// remains usable independently of active project sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_hub_workspace_id: Option<String>,
     /// Display order of the `Projects | Bots` switcher at the top of the left
     /// sidebar when Bot mode is enabled.
     #[serde(default, skip_serializing_if = "SidebarModeTabOrder::is_default")]
@@ -1009,6 +1013,7 @@ impl Default for WorkbenchUiState {
             repo_hub_composer_references: true,
             repo_hub_git_branch_card: true,
             repo_hub_default_tab: RepoHubDefaultTab::default(),
+            repo_hub_workspace_id: None,
             sidebar_mode_tab_order: SidebarModeTabOrder::default(),
         }
     }
@@ -2935,6 +2940,8 @@ impl DesktopUiStateV1 {
             bounded_required(&self.workbench.active_tab, 80).unwrap_or_else(|| "agent".to_string());
         self.workbench.selected_workspace_id =
             bounded_optional(self.workbench.selected_workspace_id.take(), 256);
+        self.workbench.repo_hub_workspace_id =
+            bounded_optional(self.workbench.repo_hub_workspace_id.take(), 256);
         self.workbench.selected_session_id =
             bounded_optional(self.workbench.selected_session_id.take(), 256);
         self.workbench.selected_file_path =
@@ -3238,6 +3245,14 @@ impl DesktopUiStateV1 {
             self.workbench.selected_git_path = None;
             self.terminal.selected_terminal_id = None;
             self.preview = PreviewUiState::default();
+        }
+        if self
+            .workbench
+            .repo_hub_workspace_id
+            .as_ref()
+            .is_some_and(|id| !references.workspace_ids.contains(id))
+        {
+            self.workbench.repo_hub_workspace_id = None;
         }
         if self
             .workbench

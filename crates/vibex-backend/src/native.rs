@@ -2468,6 +2468,69 @@ impl GitBackend for NativeBackend {
         })
     }
 
+    fn git_branch_create(
+        &self,
+        request: MutationRequest<vibex_core::GitBranchCreateRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let git = runtime.git();
+            tokio::task::spawn_blocking(move || git.branch_create(&request.payload))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "git_branch_create_task_failed",
+                        "the branch create task did not complete",
+                    )
+                })?
+                .map_err(Into::into)
+        })
+    }
+
+    fn git_branch_delete(
+        &self,
+        request: MutationRequest<vibex_core::GitBranchDeleteRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let git = runtime.git();
+            tokio::task::spawn_blocking(move || git.branch_delete(&request.payload))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "git_branch_delete_task_failed",
+                        "the branch delete task did not complete",
+                    )
+                })?
+                .map_err(Into::into)
+        })
+    }
+
+    fn git_branch_rename(
+        &self,
+        request: MutationRequest<vibex_core::GitBranchRenameRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let git = runtime.git();
+            tokio::task::spawn_blocking(move || git.branch_rename(&request.payload))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "git_branch_rename_task_failed",
+                        "the branch rename task did not complete",
+                    )
+                })?
+                .map_err(Into::into)
+        })
+    }
+
     fn git_worktree_rename_branch(
         &self,
         workspace_id: WorkspaceId,

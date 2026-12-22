@@ -13,8 +13,8 @@ use vibex_core::{
     AutomationRuleMode, BotId, BotOfferCard, CheckRollupState, CiFailureClassification,
     CiRunListQuery, CiTriageAction, CiTriageOutcome, ForgeAutomationPolicyDecision,
     ForgeAutomationRun, ForgeAutomationRunStatus, ForgeCheckAnnotation, ForgeRepoRef,
-    ForgeWorkflowRun, RepoActorTrust, RepoStewardBinding, RerunCiInput, TriageCiRunInput,
-    VibexResult, is_default_or_release_branch,
+    ForgeWorkflowRun, RepoActorTrust, RepoStewardBinding, RerunCiInput, StewardWatchScope,
+    TriageCiRunInput, VibexResult, is_default_or_release_branch,
 };
 use vibex_db::{ForgeStewardRepository, open_database};
 use vibex_forge::redaction::classify_ci_failure;
@@ -268,78 +268,85 @@ pub async fn triage_failed_ci_run(
     let mut action_taken = CiTriageAction::NoAction;
     let mut rerun_url = None;
 
-    match classification {
-        CiFailureClassification::TransientFlake => {
-            if flake_rerun_count < MAX_CI_FLAKE_RERUNS {
-                if input.auto_execute
-                    && policy.ci_triage_and_rerun_flake == AutomationRuleMode::Auto
-                {
-                    let next_attempt = flake_rerun_count + 1;
-                    let idem_key = format!(
-                        "flake-rerun:{repo_key}:{}:attempt:{next_attempt}",
-                        input.run_id
-                    );
-                    let receipt = forge
-                        .rerun_ci(
-                            &idem_key,
-                            RerunCiInput {
-                                repo: repo.clone(),
-                                run_id: input.run_id,
-                                failed_only: true,
-                            },
-                        )
-                        .await?;
-                    flake_rerun_count = next_attempt;
-                    rerun_url = receipt.html_url.clone();
-                    record_flake_rerun_audit(
-                        forge,
-                        binding.as_ref(),
-                        &repo_key,
-                        &flake_entity_key,
-                        input.run_id,
-                        next_attempt,
-                        &confidence_reason,
-                    );
-                    action_taken = CiTriageAction::AutoReranFlake;
-                } else if policy.ci_triage_and_rerun_flake == AutomationRuleMode::DraftOrAsk {
-                    action_taken = CiTriageAction::OfferedFlakeRerun;
+    // Contributor (`AuthoredByMe`) scope never triages or reruns default-branch CI.
+    let contributor_default_branch_skipped = policy.watch_scope == StewardWatchScope::AuthoredByMe
+        && is_default_branch
+        && input.pr_number.is_none();
+
+    if !contributor_default_branch_skipped {
+        match classification {
+            CiFailureClassification::TransientFlake => {
+                if flake_rerun_count < MAX_CI_FLAKE_RERUNS {
+                    if input.auto_execute
+                        && policy.ci_triage_and_rerun_flake == AutomationRuleMode::Auto
+                    {
+                        let next_attempt = flake_rerun_count + 1;
+                        let idem_key = format!(
+                            "flake-rerun:{repo_key}:{}:attempt:{next_attempt}",
+                            input.run_id
+                        );
+                        let receipt = forge
+                            .rerun_ci(
+                                &idem_key,
+                                RerunCiInput {
+                                    repo: repo.clone(),
+                                    run_id: input.run_id,
+                                    failed_only: true,
+                                },
+                            )
+                            .await?;
+                        flake_rerun_count = next_attempt;
+                        rerun_url = receipt.html_url.clone();
+                        record_flake_rerun_audit(
+                            forge,
+                            binding.as_ref(),
+                            &repo_key,
+                            &flake_entity_key,
+                            input.run_id,
+                            next_attempt,
+                            &confidence_reason,
+                        );
+                        action_taken = CiTriageAction::AutoReranFlake;
+                    } else if policy.ci_triage_and_rerun_flake == AutomationRuleMode::DraftOrAsk {
+                        action_taken = CiTriageAction::OfferedFlakeRerun;
+                    }
+                } else {
+                    action_taken = CiTriageAction::EscalatedToOwner;
                 }
-            } else {
+            }
+            CiFailureClassification::PermissionOrConfig => {
                 action_taken = CiTriageAction::EscalatedToOwner;
             }
-        }
-        CiFailureClassification::PermissionOrConfig => {
-            action_taken = CiTriageAction::EscalatedToOwner;
-        }
-        CiFailureClassification::CodeRegression | CiFailureClassification::Unknown => {
-            if is_default_branch && input.pr_number.is_none() {
-                action_taken = match policy.ci_watch_default_branch {
-                    AutomationRuleMode::Auto => CiTriageAction::DispatchedDefaultBranchFix,
-                    AutomationRuleMode::DraftOrAsk => CiTriageAction::OfferedDefaultBranchFix,
-                    AutomationRuleMode::Off => CiTriageAction::NoAction,
-                };
-            } else if let Some(pr_number) = input.pr_number
-                && input.auto_execute
-                && let Some(ref steward_binding) = binding
-                && let Ok(transition) = forge_workflow::on_pr_ci_failed(
-                    forge,
-                    steward_binding,
-                    pr_number,
-                    input.run_id,
-                    &head_sha,
-                    &confidence_reason,
-                    false,
-                )
-            {
-                action_taken = match transition.decision {
-                    WorkflowTransitionDecision::WakeWorkerFix { .. } => {
-                        CiTriageAction::DispatchedPrFix
-                    }
-                    WorkflowTransitionDecision::EscalatedToOwner { .. } => {
-                        CiTriageAction::EscalatedToOwner
-                    }
-                    _ => CiTriageAction::NoAction,
-                };
+            CiFailureClassification::CodeRegression | CiFailureClassification::Unknown => {
+                if is_default_branch && input.pr_number.is_none() {
+                    action_taken = match policy.ci_watch_default_branch {
+                        AutomationRuleMode::Auto => CiTriageAction::DispatchedDefaultBranchFix,
+                        AutomationRuleMode::DraftOrAsk => CiTriageAction::OfferedDefaultBranchFix,
+                        AutomationRuleMode::Off => CiTriageAction::NoAction,
+                    };
+                } else if let Some(pr_number) = input.pr_number
+                    && input.auto_execute
+                    && let Some(ref steward_binding) = binding
+                    && let Ok(transition) = forge_workflow::on_pr_ci_failed(
+                        forge,
+                        steward_binding,
+                        pr_number,
+                        input.run_id,
+                        &head_sha,
+                        &confidence_reason,
+                        false,
+                    )
+                {
+                    action_taken = match transition.decision {
+                        WorkflowTransitionDecision::WakeWorkerFix { .. } => {
+                            CiTriageAction::DispatchedPrFix
+                        }
+                        WorkflowTransitionDecision::EscalatedToOwner { .. } => {
+                            CiTriageAction::EscalatedToOwner
+                        }
+                        _ => CiTriageAction::NoAction,
+                    };
+                }
             }
         }
     }

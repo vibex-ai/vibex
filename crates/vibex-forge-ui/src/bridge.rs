@@ -12,8 +12,9 @@ use vibex_core::{
     ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeIssueDetail, ForgeIssueSummary,
     ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
     ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow,
-    ForgeWorkflowDefinition, ForgeWorkflowRun, MergeMethod, PreviewPrOutcome, RedactedLogTail,
-    RepoAutomationPolicy, RepoStewardBinding, ReviewEvent, VibexSessionId, WorkspaceId,
+    ForgeWorkflowDefinition, ForgeWorkflowRun, GitBranchSummary, GitCommitDetail, GitCommitSummary,
+    GitRemoteSummary, MergeMethod, PreviewPrOutcome, RedactedLogTail, RepoAutomationPolicy,
+    RepoStewardBinding, ReviewEvent, VibexSessionId, WorkspaceId,
 };
 use vibex_ui::{RepoHubTab, StewardPendingOffer};
 
@@ -240,6 +241,17 @@ pub struct ForgeStewardBotOption {
     pub is_repo_steward_template: bool,
 }
 
+/// Registered project/workspace option displayed in the Repo Hub scope switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeHubWorkspaceOption {
+    pub workspace_id: WorkspaceId,
+    pub project_name: String,
+    pub display_path: String,
+    pub repo_full_name: Option<String>,
+    pub git_branch: Option<String>,
+    pub is_worktree: bool,
+}
+
 /// Complete immutable snapshot projected from the GPUI desktop host into NSH.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForgeHubSnapshot {
@@ -258,6 +270,7 @@ pub struct ForgeHubSnapshot {
     pub now_ms: i64,
 
     pub workspace_id: Option<WorkspaceId>,
+    pub available_workspaces: Vec<ForgeHubWorkspaceOption>,
     pub all_projects_scope: bool,
     pub readiness: Option<ForgeReadiness>,
     pub capabilities: ForgeCapabilities,
@@ -314,6 +327,20 @@ pub struct ForgeHubSnapshot {
     pub project_boards: Vec<ForgeProjectBoard>,
     pub selected_board_id: Option<String>,
 
+    pub is_git_repo: bool,
+    pub git_branches: Vec<GitBranchSummary>,
+    pub git_remotes: Vec<GitRemoteSummary>,
+    pub git_history: Vec<GitCommitSummary>,
+    pub git_history_has_more: bool,
+    pub git_history_all_branches: bool,
+    pub git_history_branch_filter: Option<String>,
+    pub git_history_search: String,
+    pub git_loading: bool,
+    pub git_mutating: bool,
+    pub selected_commit_hash: Option<String>,
+    pub selected_commit_detail: Option<GitCommitDetail>,
+    pub commit_detail_loading: bool,
+
     pub steward_binding: Option<RepoStewardBinding>,
     pub steward_runs: Vec<ForgeAutomationRun>,
     pub steward_workflows: Vec<ForgeStewardWorkflow>,
@@ -344,6 +371,7 @@ impl Default for ForgeHubSnapshot {
             appearance: ForgeHubAppearance::default(),
             now_ms: 0,
             workspace_id: None,
+            available_workspaces: Vec::new(),
             all_projects_scope: false,
             readiness: None,
             capabilities: ForgeCapabilities::github(),
@@ -393,6 +421,19 @@ impl Default for ForgeHubSnapshot {
             create_release_draft_open: false,
             project_boards: Vec::new(),
             selected_board_id: None,
+            is_git_repo: false,
+            git_branches: Vec::new(),
+            git_remotes: Vec::new(),
+            git_history: Vec::new(),
+            git_history_has_more: false,
+            git_history_all_branches: true,
+            git_history_branch_filter: None,
+            git_history_search: String::new(),
+            git_loading: false,
+            git_mutating: false,
+            selected_commit_hash: None,
+            selected_commit_detail: None,
+            commit_detail_loading: false,
             steward_binding: None,
             steward_runs: Vec::new(),
             steward_workflows: Vec::new(),
@@ -417,6 +458,8 @@ impl Default for ForgeHubSnapshot {
 pub enum ForgeHubCommand {
     Refresh,
     SetAllProjectsScope(bool),
+    SelectWorkspace(WorkspaceId),
+    OpenProjectFolder,
     SelectTab(RepoHubTab),
     SelectStateFilter(String),
     ToggleQuickFilter(PrQuickFilter),
@@ -557,6 +600,30 @@ pub enum ForgeHubCommand {
     DispatchBoardIssueToBot {
         issue_number: u64,
     },
+
+    RefreshLocalGit,
+    SelectGitHistoryScope {
+        all_branches: bool,
+        ref_name: Option<String>,
+    },
+    SearchGitHistory(String),
+    LoadMoreGitHistory,
+    SelectGitCommit(String),
+    CheckoutGitBranch(String),
+    CreateGitBranch {
+        name: String,
+        base_ref: Option<String>,
+        checkout: bool,
+    },
+    RenameGitBranch {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteGitBranch {
+        name: String,
+        force: bool,
+    },
+    FetchGitRemotes,
 
     BindRepoSteward {
         bot_id: BotId,

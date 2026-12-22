@@ -411,6 +411,11 @@ fn apply_policy_kv(
                 "line {line_no}: invalid boolean '{scalar}' for '{key}'"
             )),
         },
+        "watch_scope" => {
+            warnings.push(format!(
+                "line {line_no}: 'watch_scope' is user-owned and ignored in repository .vibex/steward.yml"
+            ));
+        }
         "version" | "schema" => {}
         _ => {
             warnings.push(format!("line {line_no}: ignored unknown key '{key}'"));

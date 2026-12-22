@@ -205,7 +205,8 @@ pub fn render_master_list(
             RepoHubTab::CiRuns => 3,
             RepoHubTab::Releases => 4,
             RepoHubTab::Projects => 5,
-            RepoHubTab::Automation => 6,
+            RepoHubTab::Branches => 6,
+            RepoHubTab::Automation => 7,
         };
         let entering = take_state_filter_slide(tab_tag, snap.state_filter.as_str());
         let active_ref = element_ref();
@@ -1526,7 +1527,7 @@ pub fn render_master_list(
                     }
                 }
             }
-            RepoHubTab::Automation => {}
+            RepoHubTab::Branches | RepoHubTab::Automation => {}
         }
     }
 
@@ -1540,6 +1541,7 @@ fn is_active_list_empty(snap: &ForgeHubSnapshot) -> bool {
         RepoHubTab::CiRuns => snap.ci_runs.is_empty(),
         RepoHubTab::Releases => snap.releases.is_empty(),
         RepoHubTab::Projects => snap.project_boards.is_empty(),
+        RepoHubTab::Branches => snap.git_history.is_empty(),
         RepoHubTab::Automation => snap.steward_runs.is_empty(),
     }
 }

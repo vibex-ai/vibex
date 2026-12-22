@@ -1431,6 +1431,9 @@ impl IssueProvider for GhForgeProvider {
             "all" => {}
             _ => search_parts.push("is:open".to_string()),
         }
+        if let Some(author) = query.author.as_deref().filter(|s| !s.trim().is_empty()) {
+            search_parts.push(format!("author:{}", author.trim()));
+        }
         if let Some(assignee) = query.assignee.as_deref().filter(|s| !s.trim().is_empty()) {
             search_parts.push(format!("assignee:{}", assignee.trim()));
         }

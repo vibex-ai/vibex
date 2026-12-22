@@ -14,14 +14,14 @@ use vibex_core::{
     GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange, GitCommitRequest,
     GitCommitResult, GitCommitSummary, GitDiffRequest, GitDiffResponse, GitHistoryAuthor,
     GitHistoryRequest, GitHistoryResponse, GitMergeAction, GitMergeRequest, GitMergeResult,
-    GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRebaseResult, GitRemoteActionKind,
-    GitRemoteActionRequest, GitRemoteActionResult, GitRemoteSummary, GitStageRequest,
-    GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashEntry, GitStashRequest,
-    GitStashResult, GitStatusSummary, GitWorktreeChangeSummary, GitWorktreeConflictFile,
-    GitWorktreeConflictKind, GitWorktreeConflictVersion, GitWorktreeCreateRequest,
-    GitWorktreeDiscardRequest, GitWorktreeListResponse, GitWorktreeMergeRequest,
-    GitWorktreeMergeStrategy, GitWorktreeSummary, VibexError, VibexResult, WorkspaceId,
-    unix_timestamp_ms,
+    GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRebaseResult, GitRefDecoration,
+    GitRefKind, GitRemoteActionKind, GitRemoteActionRequest, GitRemoteActionResult,
+    GitRemoteSummary, GitStageRequest, GitStashAction, GitStashDetail, GitStashDetailRequest,
+    GitStashEntry, GitStashRequest, GitStashResult, GitStatusSummary, GitWorktreeChangeSummary,
+    GitWorktreeConflictFile, GitWorktreeConflictKind, GitWorktreeConflictVersion,
+    GitWorktreeCreateRequest, GitWorktreeDiscardRequest, GitWorktreeListResponse,
+    GitWorktreeMergeRequest, GitWorktreeMergeStrategy, GitWorktreeSummary, VibexError, VibexResult,
+    WorkspaceId, unix_timestamp_ms,
 };
 
 mod identity;
@@ -372,10 +372,16 @@ pub fn history(
         });
     }
 
-    if let Some(before_commit) = request.before_commit.as_deref() {
+    let all_branches = request.all_branches;
+    let skip = request.skip.unwrap_or(0);
+    if !all_branches && let Some(before_commit) = request.before_commit.as_deref() {
         validate_commitish(before_commit)?;
     }
-    let ref_name = normalized_optional(&request.ref_name);
+    let ref_name = if all_branches {
+        None
+    } else {
+        normalized_optional(&request.ref_name)
+    };
     if let Some(ref_name) = ref_name {
         validate_existing_commitish(&root, ref_name)?;
     }
@@ -416,20 +422,31 @@ pub fn history(
     let mut args = vec![
         "log".to_string(),
         format!("-n{command_limit}"),
-        "--decorate=short".to_string(),
+        "--decorate=full".to_string(),
         "--date=unix".to_string(),
         "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e".to_string(),
     ];
     if let Some(author) = author {
         args.push(format!("--author={author}"));
     }
-    if let Some(before_commit) = request.before_commit.as_deref() {
+    if all_branches {
+        // Walk all local branches, remote branches, tags, and HEAD (if detached)
+        // in topological order while deliberately excluding `refs/stash`.
+        args.push("--topo-order".to_string());
+        if !requires_local_scan && skip > 0 {
+            args.push(format!("--skip={skip}"));
+        }
+        args.push("--branches".to_string());
+        args.push("--remotes".to_string());
+        args.push("--tags".to_string());
+        args.push("HEAD".to_string());
+    } else if let Some(before_commit) = request.before_commit.as_deref() {
         args.push("--skip=1".to_string());
         args.push(before_commit.to_string());
     } else if let Some(ref_name) = ref_name {
         args.push(ref_name.to_string());
     }
-    let authors = history_authors(&root, ref_name)?;
+    let authors = history_authors(&root, ref_name, all_branches)?;
     let output = run_git_owned(&root, &args)?;
     let mut commits = parse_history_output(&output)?;
     let scan_exhausted = requires_local_scan && commits.len() as u32 >= command_limit;
@@ -452,6 +469,10 @@ pub fn history(
                 .is_some_and(|timestamp| timestamp < before)
         })
     });
+    if all_branches && requires_local_scan && skip > 0 {
+        let skip_n = (skip as usize).min(commits.len());
+        commits.drain(..skip_n);
+    }
     let has_more = commits.len() as u32 > limit || (scan_exhausted && !commits.is_empty());
     if has_more {
         commits.truncate(limit as usize);
@@ -475,7 +496,7 @@ pub fn commit_detail(
         &[
             "show".to_string(),
             "-s".to_string(),
-            "--decorate=short".to_string(),
+            "--decorate=full".to_string(),
             "--date=unix".to_string(),
             "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%B".to_string(),
             request.commit_hash.clone(),
@@ -3283,12 +3304,21 @@ fn remote_action_summary(kind: GitRemoteActionKind, output: &str) -> String {
     }
 }
 
-fn history_authors(root: &Path, ref_name: Option<&str>) -> VibexResult<Vec<GitHistoryAuthor>> {
+fn history_authors(
+    root: &Path,
+    ref_name: Option<&str>,
+    all_branches: bool,
+) -> VibexResult<Vec<GitHistoryAuthor>> {
     let mut args = vec![
         "log".to_string(),
         "--pretty=format:%an%x1f%ae%x1e".to_string(),
     ];
-    if let Some(ref_name) = ref_name {
+    if all_branches {
+        args.push("--branches".to_string());
+        args.push("--remotes".to_string());
+        args.push("--tags".to_string());
+        args.push("HEAD".to_string());
+    } else if let Some(ref_name) = ref_name {
         args.push(ref_name.to_string());
     }
     let output = run_git_owned(root, &args)?;
@@ -3332,6 +3362,7 @@ fn parse_history_record(record: &str) -> VibexResult<GitCommitSummary> {
         )
         .with_diagnostic("fieldCount", fields.len().to_string()));
     }
+    let (refs, ref_decorations) = parse_full_ref_decorations(fields[6]);
     Ok(GitCommitSummary {
         hash: fields[0].to_string(),
         short_hash: fields[1].to_string(),
@@ -3339,7 +3370,8 @@ fn parse_history_record(record: &str) -> VibexResult<GitCommitSummary> {
         author_name: fields[3].to_string(),
         author_email: fields[4].to_string(),
         authored_at_ms: unix_seconds_to_ms(fields[5]),
-        refs: split_refs(fields[6]),
+        refs,
+        ref_decorations,
         subject: fields[7].trim_end().to_string(),
     })
 }
@@ -3353,6 +3385,7 @@ fn parse_commit_detail_header(output: &str) -> VibexResult<(GitCommitSummary, Op
         )
         .with_diagnostic("fieldCount", fields.len().to_string()));
     }
+    let (refs, ref_decorations) = parse_full_ref_decorations(fields[6]);
     let summary = GitCommitSummary {
         hash: fields[0].to_string(),
         short_hash: fields[1].to_string(),
@@ -3360,7 +3393,8 @@ fn parse_commit_detail_header(output: &str) -> VibexResult<(GitCommitSummary, Op
         author_name: fields[3].to_string(),
         author_email: fields[4].to_string(),
         authored_at_ms: unix_seconds_to_ms(fields[5]),
-        refs: split_refs(fields[6]),
+        refs,
+        ref_decorations,
         subject: fields[7].to_string(),
     };
     let body = fields[8].trim().to_string();
@@ -3697,13 +3731,92 @@ fn split_space_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn split_refs(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+fn parse_full_ref_decorations(value: &str) -> (Vec<String>, Vec<GitRefDecoration>) {
+    let mut short_refs = Vec::new();
+    let mut decorations = Vec::new();
+    for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some(target) = part.strip_prefix("HEAD -> ") {
+            let branch = target.strip_prefix("refs/heads/").unwrap_or(target).trim();
+            if !branch.is_empty() {
+                short_refs.push(format!("HEAD -> {branch}"));
+                decorations.push(GitRefDecoration {
+                    name: branch.to_string(),
+                    kind: GitRefKind::LocalBranch,
+                    remote: None,
+                    is_head: true,
+                });
+            }
+        } else if part == "HEAD" {
+            short_refs.push("HEAD".to_string());
+            decorations.push(GitRefDecoration {
+                name: "HEAD".to_string(),
+                kind: GitRefKind::Head,
+                remote: None,
+                is_head: true,
+            });
+        } else if let Some(branch) = part.strip_prefix("refs/heads/") {
+            let branch = branch.trim();
+            if !branch.is_empty() {
+                short_refs.push(branch.to_string());
+                decorations.push(GitRefDecoration {
+                    name: branch.to_string(),
+                    kind: GitRefKind::LocalBranch,
+                    remote: None,
+                    is_head: false,
+                });
+            }
+        } else if let Some(remote_ref) = part.strip_prefix("refs/remotes/") {
+            let remote_ref = remote_ref.trim();
+            // Skip symbolic remote HEAD pointers like `origin/HEAD`.
+            if remote_ref.is_empty() || remote_ref.ends_with("/HEAD") {
+                continue;
+            }
+            let remote = remote_ref.split('/').next().map(str::to_string);
+            short_refs.push(remote_ref.to_string());
+            decorations.push(GitRefDecoration {
+                name: remote_ref.to_string(),
+                kind: GitRefKind::RemoteBranch,
+                remote,
+                is_head: false,
+            });
+        } else if let Some(tag_rest) = part.strip_prefix("tag: ") {
+            let tag = tag_rest
+                .strip_prefix("refs/tags/")
+                .unwrap_or(tag_rest)
+                .trim();
+            if !tag.is_empty() {
+                short_refs.push(format!("tag: {tag}"));
+                decorations.push(GitRefDecoration {
+                    name: tag.to_string(),
+                    kind: GitRefKind::Tag,
+                    remote: None,
+                    is_head: false,
+                });
+            }
+        } else if let Some(tag) = part.strip_prefix("refs/tags/") {
+            let tag = tag.trim();
+            if !tag.is_empty() {
+                short_refs.push(format!("tag: {tag}"));
+                decorations.push(GitRefDecoration {
+                    name: tag.to_string(),
+                    kind: GitRefKind::Tag,
+                    remote: None,
+                    is_head: false,
+                });
+            }
+        } else if part.starts_with("refs/stash") {
+            continue;
+        } else {
+            short_refs.push(part.to_string());
+            decorations.push(GitRefDecoration {
+                name: part.to_string(),
+                kind: GitRefKind::LocalBranch,
+                remote: None,
+                is_head: false,
+            });
+        }
+    }
+    (short_refs, decorations)
 }
 
 fn unix_seconds_to_ms(value: &str) -> Option<i64> {
@@ -4401,6 +4514,8 @@ mod tests {
                 limit: Some(1),
                 before_commit: None,
                 ref_name: None,
+                all_branches: false,
+                skip: None,
                 author: None,
                 query: None,
                 authored_after_ms: None,
@@ -4495,6 +4610,8 @@ mod tests {
                 limit: Some(10),
                 before_commit: None,
                 ref_name: Some("feature/history-filter".to_string()),
+                all_branches: false,
+                skip: None,
                 author: Some("Bob".to_string()),
                 query: None,
                 authored_after_ms: None,
@@ -4561,6 +4678,8 @@ mod tests {
             limit: Some(10),
             before_commit: None,
             ref_name: None,
+            all_branches: false,
+            skip: None,
             author: None,
             query,
             authored_after_ms: after,
@@ -4598,6 +4717,100 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, "git_history_invalid_date_range");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn history_all_branches_walks_parallel_tips_paginates_with_skip_and_classifies_refs() {
+        let root = temp_repo("history-all-branches");
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo_with_commit(&root, "README.md", "base\n", "base commit");
+        let default_branch = run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        run_raw(&root, &["tag", "v0.1.0"]).unwrap();
+
+        // Create branch A with a commit.
+        run_raw(&root, &["checkout", "-b", "feat/alpha"]).unwrap();
+        std::fs::write(root.join("alpha.txt"), "alpha\n").unwrap();
+        run_raw(&root, &["add", "alpha.txt"]).unwrap();
+        run_raw(&root, &["commit", "-m", "alpha commit"]).unwrap();
+
+        // Create branch B from default branch with a commit.
+        run_raw(&root, &["checkout", &default_branch]).unwrap();
+        run_raw(&root, &["checkout", "-b", "feat/beta"]).unwrap();
+        std::fs::write(root.join("beta.txt"), "beta\n").unwrap();
+        run_raw(&root, &["add", "beta.txt"]).unwrap();
+        run_raw(&root, &["commit", "-m", "beta commit"]).unwrap();
+
+        // Create a stash entry and confirm it does not pollute all-branches history.
+        std::fs::write(root.join("beta.txt"), "beta stashed\n").unwrap();
+        run_raw(&root, &["stash", "push", "-m", "hidden stash"]).unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let page1 = history(
+            &root,
+            &GitHistoryRequest {
+                workspace_id: workspace_id.clone(),
+                limit: Some(2),
+                before_commit: None,
+                ref_name: None,
+                all_branches: true,
+                skip: Some(0),
+                author: None,
+                query: None,
+                authored_after_ms: None,
+                authored_before_ms: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(page1.commits.len(), 2);
+        assert!(page1.has_more);
+
+        let page2 = history(
+            &root,
+            &GitHistoryRequest {
+                workspace_id,
+                limit: Some(10),
+                before_commit: None,
+                ref_name: None,
+                all_branches: true,
+                skip: Some(2),
+                author: None,
+                query: None,
+                authored_after_ms: None,
+                authored_before_ms: None,
+            },
+        )
+        .unwrap();
+        let all_commits: Vec<_> = page1.commits.into_iter().chain(page2.commits).collect();
+        let subjects: Vec<&str> = all_commits.iter().map(|c| c.subject.as_str()).collect();
+        assert!(subjects.contains(&"alpha commit"));
+        assert!(subjects.contains(&"beta commit"));
+        assert!(subjects.contains(&"base commit"));
+        assert!(!subjects.iter().any(|s| s.contains("hidden stash")));
+
+        let beta = all_commits
+            .iter()
+            .find(|c| c.subject == "beta commit")
+            .unwrap();
+        assert!(
+            beta.ref_decorations.iter().any(|d| {
+                d.name == "feat/beta" && d.kind == GitRefKind::LocalBranch && d.is_head
+            })
+        );
+
+        let base = all_commits
+            .iter()
+            .find(|c| c.subject == "base commit")
+            .unwrap();
+        assert!(
+            base.ref_decorations
+                .iter()
+                .any(|d| d.name == "v0.1.0" && d.kind == GitRefKind::Tag)
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

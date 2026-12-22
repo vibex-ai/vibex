@@ -7,13 +7,18 @@
 
 use std::sync::Arc;
 
-use nsh_base::button;
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
-use vibex_ui::visible_repo_hub_tabs;
+use vibex_ui::visible_repo_hub_tabs_for_workspace;
 
 use crate::{
-    bridge::{CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
-    controls::{forge_tone_color, menu_row, secondary_btn, tab_icon, tab_label},
+    bridge::{
+        CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot,
+        ForgeHubWorkspaceOption,
+    },
+    controls::{
+        forge_tone_color, icon_btn, menu_row, secondary_btn, tab_icon, tab_label, tab_short_label,
+    },
     icons,
     theme::{ForgeTheme, with_alpha},
 };
@@ -25,21 +30,100 @@ pub enum HeaderPopover {
     Create,
 }
 
+/// Responsive density tier for the 52px Repo Hub top bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderLayoutTier {
+    /// Wide viewport where symmetric centering has guaranteed headroom without collision.
+    Wide,
+    /// Default/medium desktop viewport: adaptive flow layout, short tab labels, compact steward capsule.
+    Medium,
+    /// Narrow viewport: icon-compact inactive tabs, icon-only steward/new triggers.
+    Compact,
+}
+
+/// Computes a discrete responsive layout tier from the measured Repo Hub stage
+/// width, visible tab count, and whether a Steward is bound.
+pub fn resolve_header_layout_tier(
+    stage_width: f32,
+    tab_count: usize,
+    steward_bound: bool,
+) -> HeaderLayoutTier {
+    if !stage_width.is_finite() {
+        return HeaderLayoutTier::Medium;
+    }
+    let tabs = tab_count.max(1) as f32;
+    let tab_strip_est = tabs * 108.0 + 16.0;
+    let right_wing_est = if steward_bound { 340.0 } else { 220.0 };
+    let wide_min = (tab_strip_est + right_wing_est * 2.0 + 56.0).max(1220.0);
+    if stage_width >= wide_min {
+        HeaderLayoutTier::Wide
+    } else if stage_width >= 880.0 {
+        HeaderLayoutTier::Medium
+    } else {
+        HeaderLayoutTier::Compact
+    }
+}
+
+/// Filters available project/workspace options case-insensitively by repository
+/// name, project name, path, or active Git branch.
+pub fn filter_workspace_options<'a>(
+    workspaces: &'a [ForgeHubWorkspaceOption],
+    query: &str,
+) -> Vec<&'a ForgeHubWorkspaceOption> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return workspaces.iter().collect();
+    }
+    workspaces
+        .iter()
+        .filter(|opt| {
+            opt.repo_full_name
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains(&needle))
+                || opt.project_name.to_ascii_lowercase().contains(&needle)
+                || opt.display_path.to_ascii_lowercase().contains(&needle)
+                || opt
+                    .git_branch
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+        })
+        .collect()
+}
+
 pub fn render_header(
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     header_popover: Signal<HeaderPopover>,
+    layout_tier: HeaderLayoutTier,
 ) -> impl IntoElement {
     let locale = snap.locale;
+    let active_workspace_opt = snap.workspace_id.as_ref().and_then(|ws_id| {
+        snap.available_workspaces
+            .iter()
+            .find(|opt| &opt.workspace_id == ws_id)
+    });
     let repo_label = snap
         .repo
         .as_ref()
         .map(|r| format!("{}/{}", r.owner, r.name))
+        .or_else(|| {
+            active_workspace_opt.map(|opt| {
+                opt.repo_full_name
+                    .clone()
+                    .unwrap_or_else(|| opt.project_name.clone())
+            })
+        })
         .unwrap_or_else(|| {
-            locale
-                .tr("No Remote Repo", "未检测到远程仓库", "未偵測到遠端倉庫")
-                .to_string()
+            if snap.workspace_id.is_some() {
+                locale
+                    .tr("No Remote Repo", "未检测到远程仓库", "未偵測到遠端倉庫")
+                    .to_string()
+            } else {
+                locale
+                    .tr("Select Repository", "选择仓库", "選擇倉庫")
+                    .to_string()
+            }
         });
     let scope_label = if snap.all_projects_scope {
         locale
@@ -49,7 +133,12 @@ pub fn render_header(
         repo_label
     };
 
-    let tabs = visible_repo_hub_tabs(&snap.capabilities);
+    let tabs = visible_repo_hub_tabs_for_workspace(
+        &snap.capabilities,
+        snap.repo.is_some(),
+        snap.is_git_repo,
+        snap.all_projects_scope,
+    );
     let mut tab_strip = view()
         .flex_row()
         .items_center()
@@ -88,6 +177,17 @@ pub fn render_header(
             _ => None,
         };
 
+        let show_label = layout_tier != HeaderLayoutTier::Compact || active;
+        let tab_text = match layout_tier {
+            HeaderLayoutTier::Wide => tab_label(tab, locale),
+            HeaderLayoutTier::Medium | HeaderLayoutTier::Compact => tab_short_label(tab, locale),
+        };
+        let tab_px = match layout_tier {
+            HeaderLayoutTier::Wide => 10.5,
+            HeaderLayoutTier::Medium => 9.0,
+            HeaderLayoutTier::Compact => 7.5,
+        };
+
         let mut item = button()
             .on_press(move || {
                 header_popover.set(HeaderPopover::None);
@@ -95,18 +195,26 @@ pub fn render_header(
             })
             .flex_row()
             .items_center()
-            .gap(px(5.5))
+            .flex_shrink_0()
+            .gap(px(5.0))
             .h(px(28.0))
-            .px(px(10.5))
+            .px(px(tab_px))
             .rounded(px(7.5))
             .bg(bg)
             .transition_all()
             .duration(140.0)
             .ease_out()
             .hover(move |s| s.bg(hover))
-            .child(svg(tab_icon(tab)).size(px(13.5)).text_color(fg))
             .child(
-                text(tab_label(tab, locale))
+                svg(tab_icon(tab))
+                    .size(px(13.5))
+                    .flex_shrink_0()
+                    .text_color(fg),
+            );
+
+        if show_label {
+            item = item.child(
+                text(tab_text)
                     .text_size(px(12.5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
@@ -116,6 +224,7 @@ pub fn render_header(
                     .text_color(fg)
                     .truncate(),
             );
+        }
 
         if let Some(count) = badge_count.filter(|c| *c > 0) {
             item = item.child(
@@ -124,6 +233,7 @@ pub fn render_header(
                     .px(px(5.0))
                     .h(px(16.0))
                     .rounded_full()
+                    .flex_shrink_0()
                     .bg(if active {
                         theme.surface_active
                     } else {
@@ -150,12 +260,119 @@ pub fn render_header(
     let scope_open = header_popover.get() == HeaderPopover::Scope;
 
     let steward_capsule: AnyElement = if can_create {
-        render_steward_header_capsule(snap, theme, bridge.clone(), header_popover)
+        render_steward_header_capsule(snap, theme, bridge.clone(), header_popover, layout_tier)
     } else {
         view().into_element()
     };
 
-    view()
+    let new_action: AnyElement = if can_create {
+        if layout_tier == HeaderLayoutTier::Compact {
+            button()
+                .disabled(snap.busy_action)
+                .on_press(move || {
+                    let next = if header_popover.get_untracked() == HeaderPopover::Create {
+                        HeaderPopover::None
+                    } else {
+                        HeaderPopover::Create
+                    };
+                    header_popover.set(next);
+                })
+                .size(px(30.0))
+                .flex_shrink_0()
+                .rounded(px(8.0))
+                .items_center()
+                .justify_center()
+                .bg(theme.surface_card)
+                .border(px(1.0))
+                .border_color(theme.border)
+                .opacity(if snap.busy_action { 0.48 } else { 1.0 })
+                .transition_all()
+                .duration(130.0)
+                .ease_out()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(svg(icons::plus()).size(px(14.0)).text_color(theme.fg))
+                .into_element()
+        } else {
+            secondary_btn(
+                locale.tr("New", "新建", "新建"),
+                Some(icons::plus()),
+                snap.busy_action,
+                theme,
+                move || {
+                    let next = if header_popover.get_untracked() == HeaderPopover::Create {
+                        HeaderPopover::None
+                    } else {
+                        HeaderPopover::Create
+                    };
+                    header_popover.set(next);
+                },
+            )
+            .into_element()
+        }
+    } else {
+        view().into_element()
+    };
+
+    let scope_max_w = match layout_tier {
+        HeaderLayoutTier::Wide => 260.0,
+        HeaderLayoutTier::Medium => 204.0,
+        HeaderLayoutTier::Compact => 148.0,
+    };
+
+    let scope_button = button()
+        .on_press(move || {
+            let next = if header_popover.get_untracked() == HeaderPopover::Scope {
+                HeaderPopover::None
+            } else {
+                HeaderPopover::Scope
+            };
+            header_popover.set(next);
+        })
+        .flex_row()
+        .items_center()
+        .min_w(px(0.0))
+        .max_w(px(scope_max_w))
+        .overflow_hidden()
+        .gap(px(7.0))
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .bg(if scope_open {
+            theme.surface_active
+        } else {
+            theme.surface_subtle
+        })
+        .transition_all()
+        .duration(120.0)
+        .ease_out()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .child(
+            svg(if snap.all_projects_scope {
+                icons::layers()
+            } else {
+                icons::git_branch()
+            })
+            .size(px(14.0))
+            .flex_shrink_0()
+            .text_color(theme.fg_secondary),
+        )
+        .child(
+            text(scope_label)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        )
+        .child(
+            svg(icons::chevron_down())
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+        );
+
+    let mut header = view()
         .relative()
         .w_full()
         .h(px(52.0))
@@ -163,100 +380,78 @@ pub fn render_header(
         .px(px(16.0))
         .flex_row()
         .items_center()
-        .gap(px(12.0))
+        .gap(px(if layout_tier == HeaderLayoutTier::Compact {
+            8.0
+        } else {
+            12.0
+        }))
         .bg(theme.canvas_bg)
         .border_b(px(1.0))
-        .border_color(theme.border_subtle)
-        // Left: Repo / Scope selector (flex_1 so center tab strip stays pinned)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .justify_start()
-                .gap(px(8.0))
-                .child(
-                    button()
-                        .on_press(move || {
-                            let next = if header_popover.get_untracked() == HeaderPopover::Scope {
-                                HeaderPopover::None
-                            } else {
-                                HeaderPopover::Scope
-                            };
-                            header_popover.set(next);
-                        })
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .h(px(32.0))
-                        .px(px(10.0))
-                        .max_w(px(260.0))
-                        .rounded(px(8.0))
-                        .bg(if scope_open {
-                            theme.surface_active
-                        } else {
-                            theme.surface_subtle
-                        })
-                        .transition_all()
-                        .duration(120.0)
-                        .ease_out()
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .child(
-                            svg(if snap.all_projects_scope {
-                                icons::layers()
-                            } else {
-                                icons::git_branch()
-                            })
-                            .size(px(14.0))
-                            .text_color(theme.fg_secondary),
-                        )
-                        .child(
-                            text(scope_label)
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .child(
-                            svg(icons::chevron_down())
-                                .size(px(13.0))
-                                .text_color(theme.fg_muted),
-                        ),
-                ),
-        )
-        // Center: Segmented Tab Bar (pinned at horizontal center)
-        .child(tab_strip)
-        // Right: Steward capsule + "+ New" menu
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(steward_capsule)
-                .child(if can_create {
-                    secondary_btn(
-                        locale.tr("New", "新建", "新建"),
-                        Some(icons::plus()),
-                        snap.busy_action,
-                        theme,
-                        move || {
-                            let next = if header_popover.get_untracked() == HeaderPopover::Create {
-                                HeaderPopover::None
-                            } else {
-                                HeaderPopover::Create
-                            };
-                            header_popover.set(next);
-                        },
-                    )
-                    .into_element()
-                } else {
-                    view().into_element()
-                }),
-        )
+        .border_color(theme.border_subtle);
+
+    if layout_tier == HeaderLayoutTier::Wide {
+        // Wide viewports have guaranteed space for symmetric centering without overlap.
+        header = header
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex_row()
+                    .items_center()
+                    .justify_start()
+                    .gap(px(8.0))
+                    .child(scope_button),
+            )
+            .child(tab_strip)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(steward_capsule)
+                    .child(new_action),
+            );
+    } else {
+        // Medium & Compact viewports drop rigid symmetric centering so the right-side
+        // Steward capsule + New button keep their intrinsic width without colliding
+        // leftward into the tab strip, while the center strip scrolls gracefully if tight.
+        header = header
+            .child(
+                view()
+                    .flex_shrink(1.0)
+                    .min_w(px(88.0))
+                    .max_w(px(scope_max_w))
+                    .overflow_hidden()
+                    .flex_row()
+                    .items_center()
+                    .justify_start()
+                    .child(scope_button),
+            )
+            .child(
+                scroll()
+                    .horizontal()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(tab_strip),
+            )
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(steward_capsule)
+                    .child(new_action),
+            );
+    }
+
+    header
 }
 
 fn render_steward_header_capsule(
@@ -264,6 +459,7 @@ fn render_steward_header_capsule(
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     header_popover: Signal<HeaderPopover>,
+    layout_tier: HeaderLayoutTier,
 ) -> AnyElement {
     let locale = snap.locale;
     let bot_name = snap.steward_binding.as_ref().and_then(|binding| {
@@ -282,16 +478,21 @@ fn render_steward_header_capsule(
 
     if !summary.bound {
         let b_open = bridge.clone();
-        return button()
+        let mut btn = button()
             .on_press(move || {
                 header_popover.set(HeaderPopover::None);
                 b_open.send(ForgeHubCommand::SelectTab(vibex_ui::RepoHubTab::Automation));
             })
             .flex_row()
             .items_center()
+            .justify_center()
             .gap(px(5.5))
             .h(px(30.0))
-            .px(px(10.0))
+            .px(px(if layout_tier == HeaderLayoutTier::Compact {
+                8.0
+            } else {
+                10.0
+            }))
             .rounded(px(8.0))
             .flex_shrink_0()
             .bg(theme.surface_subtle)
@@ -301,15 +502,29 @@ fn render_steward_header_capsule(
             .duration(120.0)
             .ease_out()
             .hover(move |s| s.bg(theme.surface_hover))
-            .child(svg(icons::bot()).size(px(13.5)).text_color(theme.fg_muted))
             .child(
-                text(locale.tr("Assign Steward", "指派管家", "指派管家"))
+                svg(icons::bot())
+                    .size(px(13.5))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_muted),
+            );
+
+        if layout_tier != HeaderLayoutTier::Compact {
+            let label = match layout_tier {
+                HeaderLayoutTier::Wide => locale.tr("Assign Steward", "指派管家", "指派管家"),
+                HeaderLayoutTier::Medium | HeaderLayoutTier::Compact => {
+                    locale.tr("Steward", "管家", "管家")
+                }
+            };
+            btn = btn.child(
+                text(label)
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg_secondary)
                     .truncate(),
-            )
-            .into_element();
+            );
+        }
+        return btn.into_element();
     }
 
     let health = vibex_ui::project_steward_health(
@@ -331,6 +546,12 @@ fn render_steward_header_capsule(
     let hover = theme.surface_hover;
     let pause_bg = with_alpha(tone_color, if theme.dark { 0.16 } else { 0.11 });
 
+    let summary_max_w = match layout_tier {
+        HeaderLayoutTier::Wide => 268.0,
+        HeaderLayoutTier::Medium => 164.0,
+        HeaderLayoutTier::Compact => 84.0,
+    };
+
     let mut summary_btn = button()
         .on_press(move || {
             header_popover.set(HeaderPopover::None);
@@ -340,8 +561,13 @@ fn render_steward_header_capsule(
         .items_center()
         .gap(px(6.0))
         .h_full()
-        .px(px(9.0))
-        .max_w(px(268.0))
+        .px(px(if layout_tier == HeaderLayoutTier::Compact {
+            7.5
+        } else {
+            9.0
+        }))
+        .max_w(px(summary_max_w))
+        .overflow_hidden()
         .transition_all()
         .duration(120.0)
         .ease_out()
@@ -352,20 +578,32 @@ fn render_steward_header_capsule(
                 .rounded_full()
                 .flex_shrink_0()
                 .bg(tone_color),
-        )
-        .child(
+        );
+
+    if layout_tier == HeaderLayoutTier::Compact {
+        summary_btn = summary_btn.child(
+            svg(icons::bot())
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_secondary),
+        );
+    } else {
+        summary_btn = summary_btn.child(
             text(summary.bot_name.unwrap_or_default())
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg)
                 .truncate(),
-        )
-        .child(
-            text(summary.capsule_metric)
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted)
-                .truncate(),
         );
+        if layout_tier == HeaderLayoutTier::Wide {
+            summary_btn = summary_btn.child(
+                text(summary.capsule_metric)
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            );
+        }
+    }
 
     if health.pending_approval_count > 0 {
         summary_btn = summary_btn.child(
@@ -441,6 +679,7 @@ pub fn render_header_popover_overlay(
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     header_popover: Signal<HeaderPopover>,
+    scope_search: Signal<String>,
 ) -> AnyElement {
     let active = header_popover.get();
     if active == HeaderPopover::None {
@@ -468,11 +707,17 @@ pub fn render_header_popover_overlay(
                     }
                 })
             });
+            let search_query = scope_search.get();
+            let filtered_workspaces =
+                filter_workspace_options(&snap.available_workspaces, &search_query);
+            let show_search =
+                snap.available_workspaces.len() >= 5 || !search_query.trim().is_empty();
             let b_curr = bridge.clone();
             let b_all = bridge.clone();
+            let b_open_folder = bridge.clone();
 
             let mut menu = view()
-                .w(px(268.0))
+                .w(px(308.0))
                 .p(px(6.0))
                 .rounded(px(12.0))
                 .bg(theme.surface_elevated)
@@ -483,24 +728,13 @@ pub fn render_header_popover_overlay(
                 .gap(px(2.0))
                 .on_press(|_ev: &PressEvent| {})
                 .child(
-                    view().px(px(10.0)).pt(px(4.0)).pb(px(5.0)).child(
+                    view().px(px(10.0)).pt(px(4.0)).pb(px(4.0)).child(
                         text(locale.tr("Scope", "仓库范围", "倉庫範圍"))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.fg_muted),
                     ),
                 )
-                .child(menu_row(
-                    repo_label,
-                    icons::git_branch(),
-                    !snap.all_projects_scope,
-                    false,
-                    theme,
-                    move || {
-                        header_popover.set(HeaderPopover::None);
-                        b_curr.send(ForgeHubCommand::SetAllProjectsScope(false));
-                    },
-                ))
                 .child(menu_row(
                     locale.tr("All Projects", "全部项目", "全部專案"),
                     icons::layers(),
@@ -509,7 +743,250 @@ pub fn render_header_popover_overlay(
                     theme,
                     move || {
                         header_popover.set(HeaderPopover::None);
+                        scope_search.set(String::new());
                         b_all.send(ForgeHubCommand::SetAllProjectsScope(true));
+                    },
+                ))
+                .child(
+                    view()
+                        .my(px(4.0))
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(theme.border_subtle),
+                )
+                .child(
+                    view()
+                        .px(px(10.0))
+                        .pt(px(2.0))
+                        .pb(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(locale.tr("Repositories", "项目与仓库", "專案與倉庫"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(snap.available_workspaces.len().to_string())
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_muted),
+                        ),
+                );
+
+            if show_search {
+                let has_query = !search_query.is_empty();
+                let mut search_box = view()
+                    .w_full()
+                    .h(px(30.0))
+                    .mb(px(4.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(theme.input_bg)
+                    .border(px(1.0))
+                    .border_color(theme.border_subtle)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        svg(icons::search())
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(
+                            input()
+                                .w_full()
+                                .value(search_query)
+                                .placeholder(locale.tr(
+                                    "Filter repositories",
+                                    "搜索项目或仓库",
+                                    "搜尋專案或倉庫",
+                                ))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(12.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| {
+                                    scope_search.set(v.to_string());
+                                }),
+                        ),
+                    );
+                if has_query {
+                    search_box = search_box.child(icon_btn(
+                        icons::x_mark(),
+                        18.0,
+                        11.0,
+                        theme.fg_muted,
+                        None,
+                        false,
+                        theme,
+                        move || scope_search.set(String::new()),
+                    ));
+                }
+                menu = menu.child(search_box);
+            }
+
+            if snap.available_workspaces.is_empty() {
+                if snap.workspace_id.is_some() {
+                    menu = menu.child(menu_row(
+                        repo_label,
+                        icons::git_branch(),
+                        !snap.all_projects_scope,
+                        false,
+                        theme,
+                        move || {
+                            header_popover.set(HeaderPopover::None);
+                            scope_search.set(String::new());
+                            b_curr.send(ForgeHubCommand::SetAllProjectsScope(false));
+                        },
+                    ));
+                } else {
+                    menu = menu.child(
+                        view().px(px(10.0)).py(px(8.0)).child(
+                            text(locale.tr(
+                                "No registered repositories yet",
+                                "暂无已添加的项目或仓库",
+                                "尚無已新增的專案或倉庫",
+                            ))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                    );
+                }
+            } else if filtered_workspaces.is_empty() {
+                menu = menu.child(
+                    view().px(px(10.0)).py(px(10.0)).child(
+                        text(locale.tr(
+                            "No matching repositories",
+                            "未找到匹配的项目或仓库",
+                            "找不到相符的專案或倉庫",
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                    ),
+                );
+            } else {
+                let mut list = view().w_full().flex_col().gap(px(2.0));
+                for opt in filtered_workspaces {
+                    let is_selected = !snap.all_projects_scope
+                        && snap.workspace_id.as_ref() == Some(&opt.workspace_id);
+                    let title = opt
+                        .repo_full_name
+                        .clone()
+                        .unwrap_or_else(|| opt.project_name.clone());
+                    let subtitle = match opt.git_branch.as_deref().filter(|b| !b.is_empty()) {
+                        Some(branch) if opt.is_worktree => {
+                            format!("{branch} · worktree · {}", opt.display_path)
+                        }
+                        Some(branch) => format!("{branch} · {}", opt.display_path),
+                        None => opt.display_path.clone(),
+                    };
+                    let ws_id = opt.workspace_id.clone();
+                    let b_sel = bridge.clone();
+                    let hover = theme.surface_hover;
+                    let mut row = button()
+                        .on_press(move || {
+                            header_popover.set(HeaderPopover::None);
+                            scope_search.set(String::new());
+                            b_sel.send(ForgeHubCommand::SelectWorkspace(ws_id.clone()));
+                        })
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .rounded(px(7.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .bg(if is_selected {
+                            theme.surface_subtle
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .transition_all()
+                        .duration(100.0)
+                        .ease_out()
+                        .hover(move |s| s.bg(hover))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .child(
+                                    svg(icons::git_branch())
+                                        .size(px(13.5))
+                                        .flex_shrink_0()
+                                        .text_color(if is_selected {
+                                            theme.fg
+                                        } else {
+                                            theme.fg_muted
+                                        }),
+                                )
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .min_w(px(0.0))
+                                        .flex_1()
+                                        .gap(px(1.5))
+                                        .child(
+                                            text(title)
+                                                .text_size(px(12.5))
+                                                .font_weight(if is_selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(subtitle)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.fg_muted)
+                                                .truncate(),
+                                        ),
+                                ),
+                        );
+                    if is_selected {
+                        row = row.child(
+                            svg(icons::check())
+                                .size(px(13.5))
+                                .flex_shrink_0()
+                                .text_color(theme.fg),
+                        );
+                    }
+                    list = list.child(row);
+                }
+                menu = menu.child(scroll().w_full().max_h(px(268.0)).child(list));
+            }
+
+            menu = menu
+                .child(
+                    view()
+                        .my(px(4.0))
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(theme.border_subtle),
+                )
+                .child(menu_row(
+                    locale.tr(
+                        "Open Repository Folder",
+                        "打开本地仓库目录",
+                        "開啟本機倉庫目錄",
+                    ),
+                    icons::folder(),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        header_popover.set(HeaderPopover::None);
+                        scope_search.set(String::new());
+                        b_open_folder.send(ForgeHubCommand::OpenProjectFolder);
                     },
                 ));
 
@@ -554,7 +1031,10 @@ pub fn render_header_popover_overlay(
                 .justify_start()
                 .pt(px(56.0))
                 .pl(px(16.0))
-                .on_press(move || header_popover.set(HeaderPopover::None))
+                .on_press(move || {
+                    header_popover.set(HeaderPopover::None);
+                    scope_search.set(String::new());
+                })
                 .child(menu)
                 .into_element()
         }
@@ -646,7 +1126,7 @@ pub fn render_header_popover_overlay(
                 .items_end()
                 .justify_start()
                 .pt(px(56.0))
-                .pr(px(52.0))
+                .pr(px(16.0))
                 .on_press(move || header_popover.set(HeaderPopover::None))
                 .child(menu)
                 .into_element()

@@ -4,6 +4,7 @@
 //! using a typed bidirectional [`ForgeHubBridge`]. Owns zero runtime or GPUI
 //! dependencies and renders a calm, Apple / Linear-grade master–detail workbench.
 
+pub mod branches;
 pub mod bridge;
 pub mod ci_release;
 pub mod controls;
@@ -25,15 +26,17 @@ use vibex_ui::RepoHubTab;
 
 pub use crate::bridge::{
     CreateComposerMode, DEFAULT_LIST_PANE_WIDTH, ForgeHubAppearance, ForgeHubBridge,
-    ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette, ForgeStewardBotOption,
-    MAX_LIST_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_LIST_PANE_WIDTH,
-    PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba,
-    clamp_list_pane_width,
+    ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette,
+    ForgeHubWorkspaceOption, ForgeStewardBotOption, MAX_LIST_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH,
+    MIN_LIST_PANE_WIDTH, PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter,
+    PrSubTab, ThemeRgba, clamp_list_pane_width,
 };
+pub use crate::header::{HeaderLayoutTier, filter_workspace_options, resolve_header_layout_tier};
 
 use crate::{
+    branches::BranchesSignals,
     ci_release::{CiDetailSignals, ProjectsBoardSignals, ReleaseDetailSignals},
-    controls::{empty_state, icon_btn},
+    controls::{empty_state, icon_btn, primary_btn, secondary_btn},
     header::{HeaderPopover, render_header, render_header_popover_overlay},
     issue_detail::IssueDetailSignals,
     master_list::CiListFilterSignals,
@@ -199,6 +202,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let list_resizing = signal(false);
 
     let header_popover = signal(HeaderPopover::None);
+    let scope_search = signal(String::new());
     let search_draft = signal(String::new());
     let quick_filter_open = signal(false);
     let ci_filters = CiListFilterSignals::new();
@@ -208,6 +212,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let pr_signals = PrDetailSignals::new();
     let issue_signals = IssueDetailSignals::new();
     let steward_signals = StewardDraftSignals::new();
+    let branches_signals = BranchesSignals::new();
     let create_title_draft = signal(String::new());
     let create_body_draft = signal(String::new());
     let dispatch_workflow_id = signal(String::new());
@@ -219,6 +224,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let release_notes_draft = signal(String::new());
     let release_prerelease_draft = signal(false);
 
+    let last_workspace_id = stored(Option::<vibex_core::WorkspaceId>::None);
     let last_pr = stored(Option::<u64>::None);
     let last_issue = stored(Option::<u64>::None);
     let last_ci_run = stored(Option::<u64>::None);
@@ -234,6 +240,19 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     ));
 
     let theme_memo = computed(move || snapshot.with(ForgeTheme::from_snapshot));
+    let header_tier_memo = computed(move || {
+        let stage_w = stage_size.get().0;
+        snapshot.with(|snap| {
+            let tab_count = vibex_ui::visible_repo_hub_tabs_for_workspace(
+                &snap.capabilities,
+                snap.repo.is_some(),
+                snap.is_git_repo,
+                snap.all_projects_scope,
+            )
+            .len();
+            header::resolve_header_layout_tier(stage_w, tab_count, snap.steward_binding.is_some())
+        })
+    });
     let show_inspector_memo = computed(move || {
         let stage_w = stage_size.get().0;
         let clamped_list_w = clamp_list_pane_width(list_width.get(), stage_w);
@@ -257,6 +276,11 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             snap_ref.steward_binding.clone(),
         );
 
+        let prev_ws =
+            last_workspace_id.with(|slot| std::mem::replace(slot, snap_ref.workspace_id.clone()));
+        if prev_ws != snap_ref.workspace_id {
+            branches_signals.reset_for_workspace();
+        }
         let prev_pr = last_pr.with(|slot| std::mem::replace(slot, sel_pr));
         if prev_pr != sel_pr {
             pr_signals.reset_for_pr();
@@ -351,20 +375,104 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 .or_else(|| snap.readiness.as_ref().map(|r| r.host.as_str())),
         );
 
-        let header_el = render_header(&snap, theme, b_main.clone(), header_popover);
+        let header_el = render_header(
+            &snap,
+            theme,
+            b_main.clone(),
+            header_popover,
+            header_tier_memo.get(),
+        );
 
         let body_el: AnyElement = if snap.workspace_id.is_none() {
-            empty_state(
-                icons::git_branch(),
-                locale.tr("No Workspace Selected", "未选择工作区", "未選擇工作區"),
-                locale.tr(
-                    "Select a Git workspace or session to browse pull requests, issues, CI runs, and releases.",
-                    "请先选择一个 Git 工作区或会话，以浏览拉取请求、议题、CI 运行与发布版本。",
-                    "請先選擇一個 Git 工作區或會話，以瀏覽拉取請求、議題、CI 執行與發佈版本。",
-                ),
-                theme,
-            )
-            .into_element()
+            let b_open_folder = b_main.clone();
+            let has_workspaces = !snap.available_workspaces.is_empty();
+            let mut actions = view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0));
+            if has_workspaces {
+                actions = actions.child(primary_btn(
+                    locale.tr("Select Repository", "选择仓库", "選擇倉庫"),
+                    Some(icons::git_branch()),
+                    false,
+                    theme,
+                    move || header_popover.set(HeaderPopover::Scope),
+                ));
+                actions = actions.child(secondary_btn(
+                    locale.tr(
+                        "Open Repository Folder",
+                        "打开本地仓库目录",
+                        "開啟本機倉庫目錄",
+                    ),
+                    Some(icons::folder()),
+                    false,
+                    theme,
+                    move || b_open_folder.send(ForgeHubCommand::OpenProjectFolder),
+                ));
+            } else {
+                actions = actions.child(primary_btn(
+                    locale.tr(
+                        "Open Repository Folder",
+                        "打开本地仓库目录",
+                        "開啟本機倉庫目錄",
+                    ),
+                    Some(icons::folder()),
+                    false,
+                    theme,
+                    move || b_open_folder.send(ForgeHubCommand::OpenProjectFolder),
+                ));
+            }
+            view()
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .p(px(32.0))
+                .child(
+                    view()
+                        .max_w(px(380.0))
+                        .flex_col()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .size(px(44.0))
+                                .rounded(px(12.0))
+                                .bg(theme.surface_subtle)
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg(icons::git_branch())
+                                        .size(px(20.0))
+                                        .text_color(theme.fg_muted),
+                                ),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "No Repository Selected",
+                                "未选择仓库",
+                                "未選擇倉庫",
+                            ))
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Choose a configured repository from the switcher or open a local Git folder to browse pull requests, issues, CI runs, and releases.",
+                                "在顶部切换器中选择已有项目，或打开一个本地 Git 目录，无需创建会话即可浏览 PR、议题、CI 与发布版本。",
+                                "在頂部切換器中選擇已有專案，或開啟一個本機 Git 目錄，無須建立會話即可瀏覽 PR、議題、CI 與發佈版本。",
+                            ))
+                            .text_size(px(12.5))
+                            .line_height(px(19.0))
+                            .text_color(theme.fg_muted),
+                        )
+                        .child(actions),
+                )
+                .into_element()
+        } else if snap.active_tab == RepoHubTab::Branches {
+            branches::render_branches_workspace(&snap, theme, b_main.clone(), branches_signals)
         } else if let Some(readiness) = snap.readiness.as_ref()
             && !readiness.is_ready()
         {
@@ -459,6 +567,12 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                     b_main.clone(),
                     projects_signals,
                 ),
+                RepoHubTab::Branches => branches::render_branches_workspace(
+                    &snap,
+                    theme,
+                    b_main.clone(),
+                    branches_signals,
+                ),
                 RepoHubTab::Automation => {
                     steward::render_steward_console(&snap, theme, b_main.clone(), steward_signals)
                 }
@@ -547,6 +661,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 theme,
                 b_overlays.clone(),
                 header_popover,
+                scope_search,
             ));
         }
         if snap.create_mode != CreateComposerMode::None {
@@ -858,5 +973,88 @@ mod tests {
         let compact = compact_toast_message(repeated, 220);
         assert_eq!(compact, "line one error line two error");
         assert!(compact_toast_message(&"a ".repeat(200), 80).chars().count() <= 80);
+    }
+
+    #[test]
+    fn header_layout_tier_adapts_before_controls_can_collide() {
+        assert_eq!(
+            resolve_header_layout_tier(800.0, 6, false),
+            HeaderLayoutTier::Compact
+        );
+        // Default desktop stage width (~1020-1120px) uses Medium flow layout
+        // instead of symmetric centering so Steward capsule never overlaps Automation.
+        assert_eq!(
+            resolve_header_layout_tier(1040.0, 6, false),
+            HeaderLayoutTier::Medium
+        );
+        assert_eq!(
+            resolve_header_layout_tier(1180.0, 6, true),
+            HeaderLayoutTier::Medium
+        );
+        assert_eq!(
+            resolve_header_layout_tier(1280.0, 6, false),
+            HeaderLayoutTier::Wide
+        );
+        // With a bound steward (wider right capsule), Wide requires extra headroom.
+        assert_eq!(
+            resolve_header_layout_tier(1320.0, 6, true),
+            HeaderLayoutTier::Medium
+        );
+        assert_eq!(
+            resolve_header_layout_tier(1450.0, 6, true),
+            HeaderLayoutTier::Wide
+        );
+        assert_eq!(
+            resolve_header_layout_tier(f32::NAN, 6, false),
+            HeaderLayoutTier::Medium
+        );
+    }
+
+    #[test]
+    fn filter_workspace_options_matches_repo_project_path_and_branch() {
+        let ws1 = vibex_core::WorkspaceId::new();
+        let ws2 = vibex_core::WorkspaceId::new();
+        let workspaces = vec![
+            ForgeHubWorkspaceOption {
+                workspace_id: ws1.clone(),
+                project_name: "vibex".to_string(),
+                display_path: "~/code/vibex".to_string(),
+                repo_full_name: Some("PeatBoy/vibex".to_string()),
+                git_branch: Some("feat/repo-hub".to_string()),
+                is_worktree: false,
+            },
+            ForgeHubWorkspaceOption {
+                workspace_id: ws2.clone(),
+                project_name: "local-notes".to_string(),
+                display_path: "~/work/notes".to_string(),
+                repo_full_name: None,
+                git_branch: Some("main".to_string()),
+                is_worktree: false,
+            },
+        ];
+
+        assert_eq!(filter_workspace_options(&workspaces, "").len(), 2);
+        assert_eq!(
+            filter_workspace_options(&workspaces, "peatboy")
+                .into_iter()
+                .map(|w| w.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![ws1.as_str()]
+        );
+        assert_eq!(
+            filter_workspace_options(&workspaces, "notes")
+                .into_iter()
+                .map(|w| w.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![ws2.as_str()]
+        );
+        assert_eq!(
+            filter_workspace_options(&workspaces, "repo-hub")
+                .into_iter()
+                .map(|w| w.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![ws1.as_str()]
+        );
+        assert!(filter_workspace_options(&workspaces, "nonexistent").is_empty());
     }
 }

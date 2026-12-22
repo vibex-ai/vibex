@@ -728,8 +728,8 @@ impl ForgeHandle {
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Issues not supported"))?;
 
         let cache_key = format!(
-            "issues:{:?}:{:?}:{:?}:{:?}:{:?}",
-            query.state, query.assignee, query.label, query.search, query.cursor
+            "issues:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            query.state, query.author, query.assignee, query.label, query.search, query.cursor
         );
 
         let mut page = match issue_provider.list_issues(&repo, &query, &ctx).await {
@@ -1907,10 +1907,19 @@ impl ForgeHandle {
             policy.downgrade_to_remote_only();
         }
 
+        let existing_binding = ForgeStewardRepository::get_steward_binding(&conn, &repo_key)?;
         let account_login = input
             .account_login
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                existing_binding
+                    .as_ref()
+                    .and_then(|b| b.account_login.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .or_else(|| {
                 ForgeRepository::find_account_login_for_repo(
                     &conn,
@@ -1967,7 +1976,22 @@ impl ForgeHandle {
         enabled: bool,
     ) -> VibexResult<Option<RepoStewardBinding>> {
         let conn = open_database(&self.inner.db_path)?;
-        ForgeStewardRepository::set_steward_enabled(&conn, repo_key, enabled)
+        let updated = ForgeStewardRepository::set_steward_enabled(&conn, repo_key, enabled)?;
+        if let Some(ref binding) = updated {
+            let next_level = if enabled {
+                ForgeRepoAccessLevel::PolicyAutoWrite
+            } else {
+                // Keep approval-gated write assistance working while automation is paused.
+                ForgeRepoAccessLevel::AskToWrite
+            };
+            let _ = ForgeStewardRepository::upsert_bot_repo_grant(
+                &conn,
+                &binding.bot_id,
+                &binding.repo_key,
+                next_level,
+            );
+        }
+        Ok(updated)
     }
 
     pub fn set_bot_repo_grant(

@@ -9,12 +9,13 @@ use vibex_core::{
     ChangeRequestState, ChangeRequestSummary, CheckRollupState, ForgeAutomationPolicyDecision,
     ForgeAutomationRun, ForgeAutomationRunStatus, ForgeCapabilities, ForgeEntityKind,
     ForgeIssueSummary, ForgeRepoRef, ForgeReviewThread, ForgeStewardWorkflow,
-    ForgeUsageAttribution, RedactedLogTail, RepoAutomationPolicy, RepoStewardBinding,
-    ReviewStrictness, StewardWorkflowStage,
+    ForgeUsageAttribution, GitRefDecoration, GitRefKind, RedactedLogTail, RepoAutomationPolicy,
+    RepoStewardBinding, ReviewStrictness, StewardWatchScope, StewardWorkflowStage,
 };
 use vibex_locale::locale::Locale;
 
-/// Top-level Repo Hub workspace tabs (filtered dynamically by `ForgeCapabilities`).
+/// Top-level Repo Hub workspace tabs (filtered dynamically by `ForgeCapabilities`
+/// and local Git repository availability).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RepoHubTab {
     ChangeRequests,
@@ -22,6 +23,7 @@ pub enum RepoHubTab {
     CiRuns,
     Releases,
     Projects,
+    Branches,
     Automation,
 }
 
@@ -78,6 +80,231 @@ pub fn visible_repo_hub_tabs(caps: &ForgeCapabilities) -> Vec<RepoHubTabDescript
         });
     }
     tabs
+}
+
+/// Computes visible Repo Hub tabs taking local Git availability and remote
+/// forge presence into account.
+///
+/// - Local-only Git repositories (`!has_remote_forge && is_git_repo`) expose a
+///   dedicated `Branches` tab without gating behind remote CLI setup.
+/// - Remote repositories with local Git include `Branches` alongside remote
+///   forge tabs (omitted in `All Projects` cross-repo scope).
+pub fn visible_repo_hub_tabs_for_workspace(
+    caps: &ForgeCapabilities,
+    has_remote_forge: bool,
+    is_git_repo: bool,
+    all_projects_scope: bool,
+) -> Vec<RepoHubTabDescriptor> {
+    if !all_projects_scope && !has_remote_forge && is_git_repo {
+        return vec![RepoHubTabDescriptor {
+            tab: RepoHubTab::Branches,
+            label: "Branches".to_string(),
+        }];
+    }
+    let mut tabs = visible_repo_hub_tabs(caps);
+    if is_git_repo && !all_projects_scope {
+        let insert_pos = tabs
+            .iter()
+            .position(|d| d.tab == RepoHubTab::Automation)
+            .unwrap_or(tabs.len());
+        tabs.insert(
+            insert_pos,
+            RepoHubTabDescriptor {
+                tab: RepoHubTab::Branches,
+                label: "Branches".to_string(),
+            },
+        );
+    }
+    tabs
+}
+
+/// Visual classification of a rendered commit ref badge (IDEA-style Git Log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommitRefBadgeKind {
+    Head,
+    LocalBranch,
+    RemoteBranch,
+    Tag,
+}
+
+/// Projected commit ref badge shared by Desktop Git History and Repo Hub Branches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRefBadge {
+    pub label: String,
+    pub kind: CommitRefBadgeKind,
+    pub is_head: bool,
+    /// When a local branch and one or more remote tracking branches point to the
+    /// exact same commit, the matching remote names (e.g. `"origin"`) are folded
+    /// onto the local badge to save horizontal space.
+    pub folded_remotes: Vec<String>,
+}
+
+/// Orders, deduplicates, and folds commit ref decorations into concise badges
+/// (`HEAD` / current branch -> local branches -> remote branches -> tags) and
+/// returns `(visible_badges, overflow_count)`.
+pub fn project_commit_ref_badges(
+    decorations: &[GitRefDecoration],
+    fallback_refs: &[String],
+    max_visible: usize,
+) -> (Vec<CommitRefBadge>, usize) {
+    let parsed_fallback: Vec<GitRefDecoration>;
+    let source: &[GitRefDecoration] = if !decorations.is_empty() {
+        decorations
+    } else {
+        parsed_fallback = fallback_refs
+            .iter()
+            .filter_map(|raw| parse_fallback_short_ref(raw))
+            .collect();
+        &parsed_fallback
+    };
+
+    let mut head_detached: Option<CommitRefBadge> = None;
+    let mut locals: Vec<CommitRefBadge> = Vec::new();
+    let mut remotes: Vec<GitRefDecoration> = Vec::new();
+    let mut tags: Vec<CommitRefBadge> = Vec::new();
+
+    for dec in source {
+        match dec.kind {
+            GitRefKind::Head => {
+                head_detached = Some(CommitRefBadge {
+                    label: dec.name.clone(),
+                    kind: CommitRefBadgeKind::Head,
+                    is_head: true,
+                    folded_remotes: Vec::new(),
+                });
+            }
+            GitRefKind::LocalBranch => {
+                if !locals.iter().any(|b| b.label == dec.name) {
+                    locals.push(CommitRefBadge {
+                        label: dec.name.clone(),
+                        kind: if dec.is_head {
+                            CommitRefBadgeKind::Head
+                        } else {
+                            CommitRefBadgeKind::LocalBranch
+                        },
+                        is_head: dec.is_head,
+                        folded_remotes: Vec::new(),
+                    });
+                }
+            }
+            GitRefKind::RemoteBranch => {
+                remotes.push(dec.clone());
+            }
+            GitRefKind::Tag => {
+                if !tags.iter().any(|b| b.label == dec.name) {
+                    tags.push(CommitRefBadge {
+                        label: dec.name.clone(),
+                        kind: CommitRefBadgeKind::Tag,
+                        is_head: false,
+                        folded_remotes: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Fold matching remote branches (e.g. `origin/main`) onto the local branch
+    // (`main`) when both point to this commit.
+    let mut remaining_remotes: Vec<CommitRefBadge> = Vec::new();
+    for rem in remotes {
+        let mut folded = false;
+        if let Some(remote_name) = rem.remote.as_deref()
+            && let Some(branch_tail) = rem.name.strip_prefix(&format!("{remote_name}/"))
+            && let Some(local) = locals.iter_mut().find(|l| l.label == branch_tail)
+        {
+            if !local.folded_remotes.iter().any(|r| r == remote_name) {
+                local.folded_remotes.push(remote_name.to_string());
+            }
+            folded = true;
+        }
+        if !folded && !remaining_remotes.iter().any(|b| b.label == rem.name) {
+            remaining_remotes.push(CommitRefBadge {
+                label: rem.name,
+                kind: CommitRefBadgeKind::RemoteBranch,
+                is_head: false,
+                folded_remotes: Vec::new(),
+            });
+        }
+    }
+
+    locals.sort_by(|a, b| {
+        b.is_head.cmp(&a.is_head).then_with(|| {
+            a.label
+                .to_ascii_lowercase()
+                .cmp(&b.label.to_ascii_lowercase())
+        })
+    });
+    remaining_remotes.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+    });
+    tags.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+    });
+
+    let mut all = Vec::with_capacity(
+        usize::from(head_detached.is_some()) + locals.len() + remaining_remotes.len() + tags.len(),
+    );
+    if let Some(head) = head_detached {
+        all.push(head);
+    }
+    all.extend(locals);
+    all.extend(remaining_remotes);
+    all.extend(tags);
+
+    let limit = max_visible.max(1);
+    if all.len() > limit {
+        let overflow = all.len() - limit;
+        all.truncate(limit);
+        (all, overflow)
+    } else {
+        (all, 0)
+    }
+}
+
+fn parse_fallback_short_ref(raw: &str) -> Option<GitRefDecoration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(branch) = trimmed.strip_prefix("HEAD -> ") {
+        let branch = branch.trim();
+        return (!branch.is_empty()).then(|| GitRefDecoration {
+            name: branch.to_string(),
+            kind: GitRefKind::LocalBranch,
+            remote: None,
+            is_head: true,
+        });
+    }
+    if trimmed == "HEAD" {
+        return Some(GitRefDecoration {
+            name: "HEAD".to_string(),
+            kind: GitRefKind::Head,
+            remote: None,
+            is_head: true,
+        });
+    }
+    if let Some(tag) = trimmed.strip_prefix("tag: ") {
+        let tag = tag.trim();
+        return (!tag.is_empty()).then(|| GitRefDecoration {
+            name: tag.to_string(),
+            kind: GitRefKind::Tag,
+            remote: None,
+            is_head: false,
+        });
+    }
+    if trimmed.ends_with("/HEAD") {
+        return None;
+    }
+    Some(GitRefDecoration {
+        name: trimmed.to_string(),
+        kind: GitRefKind::LocalBranch,
+        remote: None,
+        is_head: false,
+    })
 }
 
 /// Semantic tone for status badges across Desktop (`cx.theme()`) and Mobile (`Palette`).
@@ -793,16 +1020,23 @@ pub enum StewardPolicyPreset {
     Conservative,
     Balanced,
     Autonomous,
+    Contributor,
 }
 
 impl StewardPolicyPreset {
-    pub const ALL: [Self; 3] = [Self::Conservative, Self::Balanced, Self::Autonomous];
+    pub const ALL: [Self; 4] = [
+        Self::Conservative,
+        Self::Balanced,
+        Self::Autonomous,
+        Self::Contributor,
+    ];
 
     pub fn label(self, locale: Locale) -> &'static str {
         match self {
             Self::Conservative => locale.text("Conservative", "保守模式", "保守模式"),
             Self::Balanced => locale.text("Balanced", "平衡模式", "平衡模式"),
             Self::Autonomous => locale.text("Autonomous", "自主模式", "自主模式"),
+            Self::Contributor => locale.text("Contributor", "贡献者模式", "貢獻者模式"),
         }
     }
 
@@ -823,6 +1057,11 @@ impl StewardPolicyPreset {
                 "自动实现带标签议题、深度 AI 评审并持续保持 PR CI 绿灯。",
                 "自動實作帶標籤議題、深度 AI 評審並持續保持 PR CI 綠燈。",
             ),
+            Self::Contributor => locale.text(
+                "Watch only your own Issues & PRs: handle review feedback, conflicts, and flaky PR CI without touching other users' items.",
+                "仅监听自己提交的议题与 PR：响应评审意见、解冲突与处理本人 PR CI，绝不干扰他人单子。",
+                "僅監聽自己提交的議題與 PR：回應評審意見、解衝突與處理本人 PR CI，絕不干擾他人單子。",
+            ),
         }
     }
 
@@ -838,6 +1077,7 @@ impl StewardPolicyPreset {
     pub fn apply_to_policy(self, policy: &mut RepoAutomationPolicy) {
         match self {
             Self::Conservative => {
+                policy.watch_scope = StewardWatchScope::Repository;
                 policy.issue_triage_and_label = AutomationRuleMode::DraftOrAsk;
                 policy.issue_auto_reply = AutomationRuleMode::Off;
                 policy.issue_implement_mode = AutomationRuleMode::Off;
@@ -854,6 +1094,7 @@ impl StewardPolicyPreset {
                 policy.workflow_dispatch = AutomationRuleMode::Off;
             }
             Self::Balanced => {
+                policy.watch_scope = StewardWatchScope::Repository;
                 policy.issue_triage_and_label = AutomationRuleMode::Auto;
                 policy.issue_auto_reply = AutomationRuleMode::Auto;
                 policy.issue_implement_mode = AutomationRuleMode::DraftOrAsk;
@@ -870,6 +1111,7 @@ impl StewardPolicyPreset {
                 policy.workflow_dispatch = AutomationRuleMode::DraftOrAsk;
             }
             Self::Autonomous => {
+                policy.watch_scope = StewardWatchScope::Repository;
                 policy.issue_triage_and_label = AutomationRuleMode::Auto;
                 policy.issue_auto_reply = AutomationRuleMode::Auto;
                 policy.issue_implement_mode = AutomationRuleMode::Auto;
@@ -885,6 +1127,24 @@ impl StewardPolicyPreset {
                 policy.ci_watch_default_branch = AutomationRuleMode::Auto;
                 policy.workflow_dispatch = AutomationRuleMode::DraftOrAsk;
             }
+            Self::Contributor => {
+                policy.watch_scope = StewardWatchScope::AuthoredByMe;
+                policy.issue_triage_and_label = AutomationRuleMode::Off;
+                policy.issue_auto_reply = AutomationRuleMode::DraftOrAsk;
+                policy.issue_implement_mode = AutomationRuleMode::Off;
+                policy.pr_ai_review = AutomationRuleMode::Off;
+                policy.pr_review_strictness = ReviewStrictness::Standard;
+                policy.pr_address_owner_feedback = AutomationRuleMode::DraftOrAsk;
+                policy.pr_address_trusted_bot_feedback = AutomationRuleMode::Auto;
+                policy.pr_address_external_feedback = AutomationRuleMode::DraftOrAsk;
+                policy.pr_resolve_conflicts = AutomationRuleMode::Auto;
+                policy.pr_merge_when_green = AutomationRuleMode::Off;
+                policy.ci_triage_and_rerun_flake = AutomationRuleMode::Auto;
+                policy.ci_auto_fix_pr = AutomationRuleMode::DraftOrAsk;
+                policy.ci_watch_default_branch = AutomationRuleMode::Off;
+                policy.workflow_dispatch = AutomationRuleMode::Off;
+                policy.emoji_progress_reactions = false;
+            }
         }
     }
 
@@ -894,7 +1154,8 @@ impl StewardPolicyPreset {
         Self::ALL.into_iter().find(|preset| {
             let mut probe = policy.clone();
             preset.apply_to_policy(&mut probe);
-            probe.issue_triage_and_label == policy.issue_triage_and_label
+            probe.watch_scope == policy.watch_scope
+                && probe.issue_triage_and_label == policy.issue_triage_and_label
                 && probe.issue_auto_reply == policy.issue_auto_reply
                 && probe.issue_implement_mode == policy.issue_implement_mode
                 && probe.pr_ai_review == policy.pr_ai_review
@@ -906,6 +1167,30 @@ impl StewardPolicyPreset {
                 && probe.ci_triage_and_rerun_flake == policy.ci_triage_and_rerun_flake
                 && probe.ci_auto_fix_pr == policy.ci_auto_fix_pr
         })
+    }
+}
+
+pub fn steward_watch_scope_label(scope: StewardWatchScope, locale: Locale) -> &'static str {
+    match scope {
+        StewardWatchScope::Repository => locale.text("All repo", "整个仓库", "整個倉庫"),
+        StewardWatchScope::AuthoredByMe => {
+            locale.text("My Issues & PRs", "仅我的议题与 PR", "僅我的議題與 PR")
+        }
+    }
+}
+
+pub fn steward_watch_scope_description(scope: StewardWatchScope, locale: Locale) -> &'static str {
+    match scope {
+        StewardWatchScope::Repository => locale.text(
+            "Watch all open Issues, PRs, and CI runs in this repository (for maintainers).",
+            "监听仓库内全部开放的议题、PR 与 CI 运行（适合仓库维护者）。",
+            "監聽倉庫內全部開放的議題、PR 與 CI 執行（適合倉庫維護者）。",
+        ),
+        StewardWatchScope::AuthoredByMe => locale.text(
+            "Only react to Issues & PRs authored by your bound account and CI on those PR branches.",
+            "仅响应当前绑定账号创建的议题、PR 及对应 PR 分支的 CI，绝不触碰他人内容。",
+            "僅回應目前綁定帳號建立的議題、PR 及對應 PR 分支的 CI，絕不觸碰他人內容。",
+        ),
     }
 }
 
@@ -1660,10 +1945,34 @@ pub fn project_steward_health(
         }
     }
 
+    let contributor_missing_login = binding.is_some_and(|b| {
+        b.policy.watch_scope == StewardWatchScope::AuthoredByMe
+            && b.account_login
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+    });
+
     let (effective_tone, effective_status_label, alert_message) = if !status.bound
         || !status.enabled
     {
         (status.status_tone, status.status_label.clone(), None)
+    } else if contributor_missing_login {
+        (
+            ForgeStatusTone::Warning,
+            locale
+                .text("Login Required", "缺少账号", "缺少帳號")
+                .to_string(),
+            Some(
+                locale
+                    .text(
+                        "Contributor scope is fail-closed because no Forge account login is resolved. Re-authenticate CLI and save policy to resume.",
+                        "贡献者模式因未解析到登录账号已安全静默。请确认 CLI 已登录并重新保存策略。",
+                        "貢獻者模式因未解析到登入帳號已安全靜默。請確認 CLI 已登入並重新儲存策略。",
+                    )
+                    .to_string(),
+            ),
+        )
     } else if status.status_tone == ForgeStatusTone::Danger {
         (
             ForgeStatusTone::Danger,
@@ -2337,5 +2646,122 @@ mod tests {
             automation_event_kind_label("ci_run_stuck", Locale::ZhCn),
             "CI 运行卡死"
         );
+    }
+
+    #[test]
+    fn contributor_preset_and_watch_scope_projection_behave_safely() {
+        let mut policy = StewardPolicyPreset::Contributor.to_policy();
+        assert_eq!(policy.watch_scope, StewardWatchScope::AuthoredByMe);
+        assert_eq!(policy.issue_triage_and_label, AutomationRuleMode::Off);
+        assert_eq!(policy.issue_implement_mode, AutomationRuleMode::Off);
+        assert_eq!(policy.pr_ai_review, AutomationRuleMode::Off);
+        assert_eq!(policy.ci_watch_default_branch, AutomationRuleMode::Off);
+        assert!(!policy.emoji_progress_reactions);
+        assert_eq!(
+            StewardPolicyPreset::infer_from_policy(&policy),
+            Some(StewardPolicyPreset::Contributor)
+        );
+
+        // Remote-only downgrade must preserve Off rules rather than re-enabling them.
+        policy.downgrade_to_remote_only();
+        assert_eq!(policy.issue_implement_mode, AutomationRuleMode::Off);
+        assert_eq!(policy.pr_resolve_conflicts, AutomationRuleMode::DraftOrAsk);
+
+        // Switching scope to Repository no longer matches Contributor preset.
+        let mut custom = StewardPolicyPreset::Contributor.to_policy();
+        custom.watch_scope = StewardWatchScope::Repository;
+        assert_eq!(StewardPolicyPreset::infer_from_policy(&custom), None);
+
+        // Missing login under Contributor scope surfaces a warning alert.
+        let binding = RepoStewardBinding {
+            repo_key: "github.com/upstream/repo".to_string(),
+            repo: ForgeRepoRef {
+                kind: vibex_core::ForgeKind::GitHub,
+                host: "github.com".to_string(),
+                owner: "upstream".to_string(),
+                name: "repo".to_string(),
+                remote_name: "origin".to_string(),
+            },
+            primary_project_id: None,
+            primary_workspace_id: None,
+            account_login: None,
+            bot_id: BotId::new(),
+            enabled: true,
+            policy: StewardPolicyPreset::Contributor.to_policy(),
+            poll_interval_secs: 120,
+            daily_budget_micro_usd: None,
+            max_concurrent_workers: 2,
+            webhook_secret_ref: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let status = project_steward_status(Some(&binding), Some("Steward"), &[], 1000, Locale::En);
+        let health = project_steward_health(
+            &status,
+            Some(&binding),
+            &[],
+            &[],
+            0,
+            0,
+            None,
+            1000,
+            Locale::En,
+        );
+        assert_eq!(health.effective_tone, ForgeStatusTone::Warning);
+        assert!(health.alert_message.is_some());
+    }
+
+    #[test]
+    fn commit_ref_badges_prioritize_head_fold_matching_remotes_and_count_overflow() {
+        let decorations = vec![
+            GitRefDecoration {
+                name: "v1.0.0".to_string(),
+                kind: GitRefKind::Tag,
+                remote: None,
+                is_head: false,
+            },
+            GitRefDecoration {
+                name: "origin/main".to_string(),
+                kind: GitRefKind::RemoteBranch,
+                remote: Some("origin".to_string()),
+                is_head: false,
+            },
+            GitRefDecoration {
+                name: "main".to_string(),
+                kind: GitRefKind::LocalBranch,
+                remote: None,
+                is_head: true,
+            },
+            GitRefDecoration {
+                name: "origin/release".to_string(),
+                kind: GitRefKind::RemoteBranch,
+                remote: Some("origin".to_string()),
+                is_head: false,
+            },
+            GitRefDecoration {
+                name: "feat/alpha".to_string(),
+                kind: GitRefKind::LocalBranch,
+                remote: None,
+                is_head: false,
+            },
+        ];
+
+        let (visible, overflow) = project_commit_ref_badges(&decorations, &[], 3);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(overflow, 1);
+        assert_eq!(visible[0].label, "main");
+        assert!(visible[0].is_head);
+        assert_eq!(visible[0].kind, CommitRefBadgeKind::Head);
+        assert_eq!(visible[0].folded_remotes, vec!["origin"]);
+        assert_eq!(visible[1].label, "feat/alpha");
+        assert_eq!(visible[1].kind, CommitRefBadgeKind::LocalBranch);
+        assert_eq!(visible[2].label, "origin/release");
+        assert_eq!(visible[2].kind, CommitRefBadgeKind::RemoteBranch);
+
+        // Local-only Git repo exposes Branches tab cleanly without remote forge tabs.
+        let local_tabs =
+            visible_repo_hub_tabs_for_workspace(&ForgeCapabilities::github(), false, true, false);
+        assert_eq!(local_tabs.len(), 1);
+        assert_eq!(local_tabs[0].tab, RepoHubTab::Branches);
     }
 }

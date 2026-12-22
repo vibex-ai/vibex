@@ -786,6 +786,8 @@ pub struct IssueListQuery {
     #[serde(default)]
     pub state: Option<String>, // "open" | "closed" | "all"
     #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
     pub assignee: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
@@ -1245,10 +1247,25 @@ pub fn default_trusted_review_bot_logins() -> Vec<String> {
     .collect()
 }
 
+/// Scope controlling which repository Issues, PRs, and CI runs a Repo Steward
+/// watches and automates.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum StewardWatchScope {
+    /// Monitor all open Issues, PRs, and CI runs across the repository (owners/maintainers).
+    #[default]
+    Repository,
+    /// Monitor only Issues and PRs authored by the bound `account_login` and CI runs
+    /// belonging to those PR branches (contributors working on upstream/team repos).
+    AuthoredByMe,
+}
+
 /// Per-repository automation policy owned by the L3 primary steward binding.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoAutomationPolicy {
+    #[serde(default)]
+    pub watch_scope: StewardWatchScope,
     #[serde(default = "default_auto_mode")]
     pub issue_triage_and_label: AutomationRuleMode,
     #[serde(default = "default_auto_mode")]
@@ -1295,6 +1312,7 @@ pub struct RepoAutomationPolicy {
 impl Default for RepoAutomationPolicy {
     fn default() -> Self {
         Self {
+            watch_scope: StewardWatchScope::Repository,
             issue_triage_and_label: AutomationRuleMode::Auto,
             issue_auto_reply: AutomationRuleMode::Auto,
             issue_implement_on_label: default_implement_label(),
@@ -1319,14 +1337,20 @@ impl Default for RepoAutomationPolicy {
 }
 
 impl RepoAutomationPolicy {
-    /// Disables local code-mutation rules when a steward runs in remote-only
-    /// mode (no bound local project / worktree).
+    /// Downgrades `Auto` local code-mutation rules to `DraftOrAsk` when a steward
+    /// runs in remote-only mode (no bound local project / worktree), while keeping
+    /// rules that are explicitly `Off` disabled.
     pub fn downgrade_to_remote_only(&mut self) {
-        self.issue_implement_mode = AutomationRuleMode::DraftOrAsk;
-        self.pr_address_owner_feedback = AutomationRuleMode::DraftOrAsk;
-        self.pr_address_trusted_bot_feedback = AutomationRuleMode::DraftOrAsk;
-        self.pr_resolve_conflicts = AutomationRuleMode::DraftOrAsk;
-        self.ci_auto_fix_pr = AutomationRuleMode::DraftOrAsk;
+        fn downgrade(mode: &mut AutomationRuleMode) {
+            if *mode == AutomationRuleMode::Auto {
+                *mode = AutomationRuleMode::DraftOrAsk;
+            }
+        }
+        downgrade(&mut self.issue_implement_mode);
+        downgrade(&mut self.pr_address_owner_feedback);
+        downgrade(&mut self.pr_address_trusted_bot_feedback);
+        downgrade(&mut self.pr_resolve_conflicts);
+        downgrade(&mut self.ci_auto_fix_pr);
     }
 }
 

@@ -15758,6 +15758,8 @@ impl SessionService {
                         limit: Some(GIT_HISTORY_PAGE),
                         before_commit,
                         ref_name,
+                        all_branches: false,
+                        skip: None,
                         author: None,
                         query,
                         authored_after_ms: None,

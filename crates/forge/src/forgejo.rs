@@ -494,6 +494,7 @@ impl IssueProvider for ForgejoForgeProvider {
                     workspace_id: None,
                     repo: Some(repo.clone()),
                     state: Some("all".to_string()),
+                    author: None,
                     assignee: None,
                     label: None,
                     search: None,

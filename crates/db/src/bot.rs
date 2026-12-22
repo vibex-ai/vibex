@@ -2805,7 +2805,11 @@ fn resolve_bot_forge_repo_access_with_map(
         grant.access_level
     } else if steward_enabled {
         ForgeRepoAccessLevel::PolicyAutoWrite
-    } else if has_local_project_access || is_primary_steward {
+    } else if is_primary_steward {
+        // Pausing a bound Steward halts automated background runs while preserving
+        // approval-gated on-demand write assistance instead of downgrading to ReadOnly.
+        ForgeRepoAccessLevel::AskToWrite
+    } else if has_local_project_access {
         ForgeRepoAccessLevel::ReadOnly
     } else {
         ForgeRepoAccessLevel::None

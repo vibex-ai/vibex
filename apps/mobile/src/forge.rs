@@ -625,6 +625,7 @@ impl ForgeController {
                         workspace_id: Some(ws_id),
                         repo: effective_repo,
                         state: Some(issue_state.to_string()),
+                        author: None,
                         assignee: None,
                         label: None,
                         search,
@@ -901,6 +902,7 @@ impl ForgeController {
                     StewardPolicyPreset::Conservative => 0,
                     StewardPolicyPreset::Balanced => 1,
                     StewardPolicyPreset::Autonomous => 2,
+                    StewardPolicyPreset::Contributor => 3,
                 })
             });
             let rules = binding
@@ -1084,12 +1086,27 @@ impl ForgeController {
         policy: RepoAutomationPolicy,
         notice_label: &'static str,
     ) {
-        let (repo, ws_id, poll_interval_secs, daily_budget_micro_usd, max_concurrent_workers) = {
+        let (
+            repo,
+            ws_id,
+            account_login,
+            poll_interval_secs,
+            daily_budget_micro_usd,
+            max_concurrent_workers,
+        ) = {
             let cache = self.cache.borrow();
             let existing = cache.steward_binding.as_ref();
+            let login = existing.and_then(|b| b.account_login.clone()).or_else(|| {
+                cache
+                    .branch_status
+                    .as_ref()
+                    .and_then(|s| s.readiness.as_ref())
+                    .and_then(|r| r.active_login.clone())
+            });
             (
                 cache.repo.clone(),
                 cache.workspace_id.clone(),
+                login,
                 existing.map(|b| b.poll_interval_secs).unwrap_or(120),
                 existing
                     .map(|b| b.daily_budget_micro_usd)
@@ -1110,7 +1127,7 @@ impl ForgeController {
             bot_id,
             primary_project_id: None,
             primary_workspace_id: ws_id,
-            account_login: None,
+            account_login,
             also_grant_project: true,
             policy: Some(policy),
             poll_interval_secs: Some(poll_interval_secs),
@@ -1164,11 +1181,23 @@ impl ForgeController {
     }
 
     fn create_and_bind_steward(&self) {
-        let (repo, ws_id, existing_policy) = {
+        let (repo, ws_id, account_login, existing_policy) = {
             let cache = self.cache.borrow();
+            let login = cache
+                .steward_binding
+                .as_ref()
+                .and_then(|b| b.account_login.clone())
+                .or_else(|| {
+                    cache
+                        .branch_status
+                        .as_ref()
+                        .and_then(|s| s.readiness.as_ref())
+                        .and_then(|r| r.active_login.clone())
+                });
             (
                 cache.repo.clone(),
                 cache.workspace_id.clone(),
+                login,
                 cache
                     .steward_binding
                     .as_ref()
@@ -1217,7 +1246,7 @@ impl ForgeController {
                             bot_id: bot.id,
                             primary_project_id: None,
                             primary_workspace_id: ws_id,
-                            account_login: None,
+                            account_login,
                             also_grant_project: true,
                             policy: Some(existing_policy),
                             poll_interval_secs: Some(120),
@@ -1949,7 +1978,7 @@ fn map_visible_tabs(caps: &ForgeCapabilities) -> Vec<ForgeTabView> {
             RepoHubTab::Issues => Some(ForgeTabView::Issues),
             RepoHubTab::CiRuns => Some(ForgeTabView::CiRuns),
             RepoHubTab::Automation => Some(ForgeTabView::Automation),
-            RepoHubTab::Releases | RepoHubTab::Projects => None,
+            RepoHubTab::Releases | RepoHubTab::Projects | RepoHubTab::Branches => None,
         })
         .collect()
 }

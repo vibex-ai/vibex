@@ -2591,10 +2591,11 @@ fn render_steward_console_snapshot(
             move || {
                 let on_apply_steward_preset = on_apply_steward_preset.clone();
                 let on_cycle_steward_rule = on_cycle_steward_rule.clone();
-                let presets: [(u8, &'static str); 3] = [
+                let presets: [(u8, &'static str); 4] = [
                     (0, copy::text("Conservative", "保守", "保守")),
                     (1, copy::text("Balanced", "平衡", "平衡")),
                     (2, copy::text("Autonomous", "全自动", "全自動")),
+                    (3, copy::text("Contributor", "贡献者", "貢獻者")),
                 ];
                 let summary_text = copy::fill(
                     "{auto} Auto · {ask} Ask · {off} Off",

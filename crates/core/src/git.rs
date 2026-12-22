@@ -106,6 +106,28 @@ pub struct GitSnapshot {
     pub captured_at_ms: i64,
 }
 
+/// Classification of a Git ref decoration parsed from `git log --decorate=full`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitRefKind {
+    Head,
+    LocalBranch,
+    RemoteBranch,
+    Tag,
+}
+
+/// Structured Git ref decoration attached to a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRefDecoration {
+    pub name: String,
+    pub kind: GitRefKind,
+    #[serde(default)]
+    pub remote: Option<String>,
+    #[serde(default)]
+    pub is_head: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHistoryRequest {
@@ -114,6 +136,14 @@ pub struct GitHistoryRequest {
     pub before_commit: Option<String>,
     #[serde(default)]
     pub ref_name: Option<String>,
+    /// When true, walks commits across all local branches, remote branches, and
+    /// tags in topological order (excluding `refs/stash`).
+    #[serde(default)]
+    pub all_branches: bool,
+    /// Offset-based pagination for `all_branches` mode so parallel branch tips
+    /// are not dropped across pages.
+    #[serde(default)]
+    pub skip: Option<u32>,
     #[serde(default)]
     pub author: Option<String>,
     #[serde(default)]
@@ -137,6 +167,8 @@ pub struct GitCommitSummary {
     pub authored_at_ms: Option<i64>,
     pub subject: String,
     pub refs: Vec<String>,
+    #[serde(default)]
+    pub ref_decorations: Vec<GitRefDecoration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +295,23 @@ pub struct GitBranchCreateRequest {
 pub struct GitBranchCheckoutRequest {
     pub workspace_id: WorkspaceId,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchDeleteRequest {
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchRenameRequest {
+    pub workspace_id: WorkspaceId,
+    pub old_name: String,
+    pub new_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

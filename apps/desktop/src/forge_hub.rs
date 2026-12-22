@@ -21,7 +21,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
-use vibex_backend::{BackendFacade, DisconnectedBackend};
+use vibex_backend::{BackendFacade, DisconnectedBackend, MutationRequest};
 use vibex_core::{
     AddProjectDraftIssueInput, AutomationRuleMode, BindRepoStewardInput, BotId, BotTemplateId,
     BranchForgeLifecycle, BranchForgeStatus, CancelCiRunInput, ChangeRequestDetail,
@@ -32,18 +32,22 @@ use vibex_core::{
     ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
     ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
     ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow,
-    ForgeWorkflowDefinition, ForgeWorkflowRun, IssueListQuery, MergeChangeRequestInput,
+    ForgeWorkflowDefinition, ForgeWorkflowRun, GitBranchCheckoutRequest, GitBranchCreateRequest,
+    GitBranchDeleteRequest, GitBranchRenameRequest, GitBranchSummary, GitCommitDetail,
+    GitCommitDetailRequest, GitCommitSummary, GitHistoryRequest, GitRemoteActionKind,
+    GitRemoteActionRequest, GitRemoteSummary, IssueListQuery, MergeChangeRequestInput,
     MergeCleanupStatus, MergeMethod, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
     RedactedLogTail, ReplyReviewThreadInput, RepoAutomationPolicy, RepoStewardBinding,
     RerunCiInput, ReviewEvent, ReviewStrictness, RunAiPrReviewInput, SetIssueStateInput,
     SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput, TriageCiRunInput,
     UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexSessionId, WorkspaceId,
-    unix_timestamp_ms,
+    WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_forge_ui::{
     CreateComposerMode, ForgeHubAppearance, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale,
-    ForgeHubRoot, ForgeHubSnapshot, ForgeHubThemePalette, ForgeStewardBotOption,
-    PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba,
+    ForgeHubRoot, ForgeHubSnapshot, ForgeHubThemePalette, ForgeHubWorkspaceOption,
+    ForgeStewardBotOption, PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter,
+    PrSubTab, ThemeRgba,
 };
 use vibex_ui::{
     BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab, StewardPendingOffer,
@@ -153,6 +157,10 @@ pub(crate) enum ForgeHubEvent {
         message: String,
         is_error: bool,
     },
+    WorkspaceSelected {
+        workspace_id: WorkspaceId,
+    },
+    RequestOpenProjectFolder,
 }
 
 struct ForgeNshHostState {
@@ -173,6 +181,7 @@ pub(crate) struct ForgeHubView {
     focus_handle: FocusHandle,
     backend: Arc<BackendFacade>,
     workspace_id: Option<WorkspaceId>,
+    available_workspaces: Vec<ForgeHubWorkspaceOption>,
     all_projects_scope: bool,
     readiness: Option<ForgeReadiness>,
     capabilities: ForgeCapabilities,
@@ -230,6 +239,20 @@ pub(crate) struct ForgeHubView {
     project_boards: Vec<ForgeProjectBoard>,
     selected_board_id: Option<String>,
 
+    is_git_repo: bool,
+    git_branches: Vec<GitBranchSummary>,
+    git_remotes: Vec<GitRemoteSummary>,
+    git_history: Vec<GitCommitSummary>,
+    git_history_has_more: bool,
+    git_history_all_branches: bool,
+    git_history_branch_filter: Option<String>,
+    git_history_search: String,
+    git_loading: bool,
+    git_mutating: bool,
+    selected_commit_hash: Option<String>,
+    selected_commit_detail: Option<GitCommitDetail>,
+    commit_detail_loading: bool,
+
     steward_binding: Option<RepoStewardBinding>,
     steward_runs: Vec<ForgeAutomationRun>,
     steward_workflows: Vec<ForgeStewardWorkflow>,
@@ -270,6 +293,9 @@ pub(crate) struct ForgeHubView {
     jobs_seq: u64,
     release_detail_seq: u64,
     steward_seq: u64,
+    workspaces_seq: u64,
+    git_seq: u64,
+    commit_detail_seq: u64,
     _load_task: Option<Task<()>>,
     _detail_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
@@ -280,6 +306,10 @@ pub(crate) struct ForgeHubView {
     _workflows_task: Option<Task<()>>,
     _triage_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
+    _workspaces_task: Option<Task<()>>,
+    _git_task: Option<Task<()>>,
+    _commit_detail_task: Option<Task<()>>,
+    _git_mutation_task: Option<Task<()>>,
 }
 
 impl gpui::EventEmitter<ForgeHubEvent> for ForgeHubView {}
@@ -296,6 +326,7 @@ impl ForgeHubView {
             focus_handle: cx.focus_handle(),
             backend: Arc::new(DisconnectedBackend::facade()),
             workspace_id: None,
+            available_workspaces: Vec::new(),
             all_projects_scope: false,
             readiness: None,
             capabilities: ForgeCapabilities::github(),
@@ -346,6 +377,19 @@ impl ForgeHubView {
             create_release_draft_open: false,
             project_boards: Vec::new(),
             selected_board_id: None,
+            is_git_repo: false,
+            git_branches: Vec::new(),
+            git_remotes: Vec::new(),
+            git_history: Vec::new(),
+            git_history_has_more: false,
+            git_history_all_branches: true,
+            git_history_branch_filter: None,
+            git_history_search: String::new(),
+            git_loading: false,
+            git_mutating: false,
+            selected_commit_hash: None,
+            selected_commit_detail: None,
+            commit_detail_loading: false,
             steward_binding: None,
             steward_runs: Vec::new(),
             steward_workflows: Vec::new(),
@@ -381,6 +425,9 @@ impl ForgeHubView {
             jobs_seq: 0,
             release_detail_seq: 0,
             steward_seq: 0,
+            workspaces_seq: 0,
+            git_seq: 0,
+            commit_detail_seq: 0,
             _load_task: None,
             _detail_task: None,
             _diff_task: None,
@@ -391,13 +438,26 @@ impl ForgeHubView {
             _workflows_task: None,
             _triage_task: None,
             _action_task: None,
+            _workspaces_task: None,
+            _git_task: None,
+            _commit_detail_task: None,
+            _git_mutation_task: None,
         }
+    }
+
+    pub(crate) fn backend(&self) -> Arc<BackendFacade> {
+        self.backend.clone()
+    }
+
+    pub(crate) fn current_workspace_id(&self) -> Option<WorkspaceId> {
+        self.workspace_id.clone()
     }
 
     pub(crate) fn set_backend(&mut self, backend: Arc<BackendFacade>, cx: &mut Context<Self>) {
         self.backend = backend;
         self.clear_all_caches();
         self.clear_displayed_workspace_state();
+        self.available_workspaces.clear();
         self.loading = self.workspace_id.is_some();
         self.refreshing = false;
         self.detail_loading = false;
@@ -405,17 +465,136 @@ impl ForgeHubView {
         self.error_message = None;
         self.notice_message = None;
         self.load_seq = self.load_seq.saturating_add(1);
+        self.workspaces_seq = self.workspaces_seq.saturating_add(1);
         self._load_task = None;
+        self._workspaces_task = None;
         cx.notify();
-        if let Some(ws) = self.workspace_id.clone() {
-            self.activate(Some(ws), None, false, cx);
-        }
+        self.refresh_available_workspaces(true, cx);
+    }
+
+    pub(crate) fn refresh_available_workspaces(
+        &mut self,
+        auto_select_fallback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspaces_seq = self.workspaces_seq.saturating_add(1);
+        let seq = self.workspaces_seq;
+        let backend = self.backend.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.workspace().list_workspaces().await },
+            );
+        self._workspaces_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.workspaces_seq != seq {
+                    return;
+                }
+                let Ok(Ok(summaries)) = outcome else {
+                    if auto_select_fallback && let Some(ws) = view.workspace_id.clone() {
+                        view.activate(Some(ws), None, false, cx);
+                    }
+                    return;
+                };
+
+                let mut options: Vec<ForgeHubWorkspaceOption> = summaries
+                    .into_iter()
+                    .filter(|summary| {
+                        !summary.project.is_temporary()
+                            && !vibex_core::is_bot_home_root_path(
+                                &summary.workspace.root_path,
+                                None,
+                            )
+                            && !vibex_core::is_bot_home_root_path(&summary.project.root_path, None)
+                    })
+                    .map(|summary| {
+                        let repo_full_name =
+                            if view.workspace_id.as_ref() == Some(&summary.workspace.id) {
+                                view.repo.as_ref().map(ForgeRepoRef::full_name)
+                            } else {
+                                None
+                            }
+                            .or_else(|| {
+                                view.workspace_meta_cache
+                                    .get(&summary.workspace.id)
+                                    .and_then(|meta| meta.repo.as_ref())
+                                    .map(ForgeRepoRef::full_name)
+                            });
+                        ForgeHubWorkspaceOption {
+                            workspace_id: summary.workspace.id,
+                            project_name: summary.project.name,
+                            display_path: compact_workspace_display_path(
+                                &summary.workspace.root_path,
+                            ),
+                            repo_full_name,
+                            git_branch: summary.git_branch,
+                            is_worktree: summary.workspace.mode != WorkspaceMode::CurrentCheckout,
+                        }
+                    })
+                    .collect();
+
+                options.sort_by(|a, b| {
+                    a.project_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.project_name.to_ascii_lowercase())
+                        .then_with(|| a.is_worktree.cmp(&b.is_worktree))
+                        .then_with(|| a.display_path.cmp(&b.display_path))
+                });
+
+                view.available_workspaces = options;
+
+                if auto_select_fallback {
+                    let current_valid = view.workspace_id.as_ref().is_some_and(|ws_id| {
+                        view.available_workspaces
+                            .iter()
+                            .any(|opt| &opt.workspace_id == ws_id)
+                    });
+                    if current_valid {
+                        if let Some(ws) = view.workspace_id.clone() {
+                            view.activate(Some(ws), None, false, cx);
+                        }
+                    } else if let Some(fallback) = view
+                        .available_workspaces
+                        .iter()
+                        .find(|opt| !opt.is_worktree && opt.git_branch.is_some())
+                        .or_else(|| {
+                            view.available_workspaces
+                                .iter()
+                                .find(|opt| !opt.is_worktree)
+                        })
+                        .or_else(|| view.available_workspaces.first())
+                        .map(|opt| opt.workspace_id.clone())
+                    {
+                        view.all_projects_scope = false;
+                        view.activate(Some(fallback.clone()), None, false, cx);
+                        cx.emit(ForgeHubEvent::WorkspaceSelected {
+                            workspace_id: fallback,
+                        });
+                    } else {
+                        view.workspace_id = None;
+                        view.clear_displayed_workspace_state();
+                        view.loading = false;
+                        view.refreshing = false;
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub(crate) fn clear_backend(&mut self, cx: &mut Context<Self>) {
         self.backend = Arc::new(DisconnectedBackend::facade());
         self.clear_all_caches();
         self.clear_displayed_workspace_state();
+        self.available_workspaces.clear();
+        self.workspaces_seq = self.workspaces_seq.saturating_add(1);
+        self.git_seq = self.git_seq.saturating_add(1);
+        self.commit_detail_seq = self.commit_detail_seq.saturating_add(1);
+        self._workspaces_task = None;
+        self._git_task = None;
+        self._commit_detail_task = None;
+        self._git_mutation_task = None;
         self.create_mode = CreateComposerMode::None;
         self.ai_review_running = false;
         self.ai_draft_running = false;
@@ -501,6 +680,19 @@ impl ForgeHubView {
         self.create_release_draft_open = false;
         self.project_boards.clear();
         self.selected_board_id = None;
+        self.is_git_repo = false;
+        self.git_branches.clear();
+        self.git_remotes.clear();
+        self.git_history.clear();
+        self.git_history_has_more = false;
+        self.git_history_all_branches = true;
+        self.git_history_branch_filter = None;
+        self.git_history_search.clear();
+        self.git_loading = false;
+        self.git_mutating = false;
+        self.selected_commit_hash = None;
+        self.selected_commit_detail = None;
+        self.commit_detail_loading = false;
         self.steward_binding = None;
         self.steward_runs.clear();
         self.steward_workflows.clear();
@@ -552,7 +744,7 @@ impl ForgeHubView {
                 self.project_boards.clear();
                 self.selected_board_id = None;
             }
-            RepoHubTab::Automation => {}
+            RepoHubTab::Branches | RepoHubTab::Automation => {}
         }
     }
 
@@ -573,6 +765,7 @@ impl ForgeHubView {
             RepoHubTab::CiRuns
             | RepoHubTab::Releases
             | RepoHubTab::Projects
+            | RepoHubTab::Branches
             | RepoHubTab::Automation => (String::new(), None, String::new(), false),
         };
         ListCacheKey {
@@ -592,6 +785,7 @@ impl ForgeHubView {
             RepoHubTab::CiRuns => self.ci_runs.is_empty(),
             RepoHubTab::Releases => self.releases.is_empty(),
             RepoHubTab::Projects => self.project_boards.is_empty(),
+            RepoHubTab::Branches => self.git_history.is_empty(),
             RepoHubTab::Automation => self.steward_runs.is_empty(),
         }
     }
@@ -773,8 +967,25 @@ impl ForgeHubView {
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         let focus_pr = self.selected_pr_number;
-        self.load_active_tab(focus_pr, true, cx);
-        self.load_steward_state(true, cx);
+        self.refresh_available_workspaces(false, cx);
+        if self.active_tab == RepoHubTab::Branches {
+            self.load_local_git_state(false, cx);
+        } else {
+            self.load_active_tab(focus_pr, true, cx);
+            self.load_steward_state(true, cx);
+        }
+    }
+
+    pub(crate) fn activate_tab(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        tab: RepoHubTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_explicitly_chosen = true;
+        self.active_tab = tab;
+        self.all_projects_scope = false;
+        self.activate(workspace_id, None, false, cx);
     }
 
     /// Activates Repo Hub for a workspace, optionally jumping straight to a PR
@@ -829,7 +1040,23 @@ impl ForgeHubView {
             self.active_tab = self.default_tab;
         }
 
-        self.load_active_tab(focus_pr_number, false, cx);
+        if self.available_workspaces.is_empty() || workspace_id.is_none() {
+            self.refresh_available_workspaces(workspace_id.is_none(), cx);
+        }
+
+        if self.workspace_id.is_some()
+            && (workspace_changed || self.active_tab == RepoHubTab::Branches)
+        {
+            self.load_local_git_state(false, cx);
+        }
+
+        if self.active_tab != RepoHubTab::Branches {
+            self.load_active_tab(focus_pr_number, false, cx);
+        } else {
+            self.loading = false;
+            self.refreshing = false;
+            cx.notify();
+        }
     }
 
     pub(crate) fn cached_prs(&self) -> &[ChangeRequestSummary] {
@@ -1238,6 +1465,7 @@ impl ForgeHubView {
                                                 workspace_id: Some(target_ws),
                                                 repo: Some(ws_repo),
                                                 state: Some(state_filter),
+                                                author: None,
                                                 assignee: None,
                                                 label: None,
                                                 search,
@@ -1265,6 +1493,7 @@ impl ForgeHubView {
                                     workspace_id: Some(ws_for_fetch.clone()),
                                     repo: repo.clone(),
                                     state: Some(state_filter),
+                                    author: None,
                                     assignee: None,
                                     label: None,
                                     search,
@@ -1325,7 +1554,7 @@ impl ForgeHubView {
                             Err(err) => fetch_error = Some(err.message),
                         }
                     }
-                    RepoHubTab::Automation => {}
+                    RepoHubTab::Branches | RepoHubTab::Automation => {}
                 }
             }
 
@@ -1369,6 +1598,15 @@ impl ForgeHubView {
                 view.repo = repo.clone();
                 view.error_message = fetch_error.clone();
 
+                if let Some(resolved_repo) = repo.as_ref()
+                    && let Some(opt) = view
+                        .available_workspaces
+                        .iter_mut()
+                        .find(|opt| opt.workspace_id == ws_id)
+                {
+                    opt.repo_full_name = Some(resolved_repo.full_name());
+                }
+
                 if probed_fresh {
                     let existing_conventions = view
                         .workspace_meta_cache
@@ -1402,6 +1640,16 @@ impl ForgeHubView {
                     view.load_steward_state(force_steward, cx);
                     if active_tab == RepoHubTab::CiRuns {
                         view.load_ci_workflows(force_refresh, cx);
+                    }
+                } else if !view.all_projects_scope
+                    && view.is_git_repo
+                    && !view.tab_explicitly_chosen
+                {
+                    // Local-only Git repositories open directly into Branches & History
+                    // instead of dead-ending on missing remote forge / CLI setup.
+                    view.active_tab = RepoHubTab::Branches;
+                    if view.git_history.is_empty() && !view.git_loading {
+                        view.load_local_git_state(false, cx);
                     }
                 }
                 cx.notify();
@@ -1629,6 +1877,7 @@ impl ForgeHubView {
             },
             now_ms: self.snapshot_now_ms,
             workspace_id: self.workspace_id.clone(),
+            available_workspaces: self.available_workspaces.clone(),
             all_projects_scope: self.all_projects_scope,
             readiness: self.readiness.clone(),
             capabilities: self.capabilities.clone(),
@@ -1678,6 +1927,19 @@ impl ForgeHubView {
             create_release_draft_open: self.create_release_draft_open,
             project_boards: self.project_boards.clone(),
             selected_board_id: self.selected_board_id.clone(),
+            is_git_repo: self.is_git_repo,
+            git_branches: self.git_branches.clone(),
+            git_remotes: self.git_remotes.clone(),
+            git_history: self.git_history.clone(),
+            git_history_has_more: self.git_history_has_more,
+            git_history_all_branches: self.git_history_all_branches,
+            git_history_branch_filter: self.git_history_branch_filter.clone(),
+            git_history_search: self.git_history_search.clone(),
+            git_loading: self.git_loading,
+            git_mutating: self.git_mutating,
+            selected_commit_hash: self.selected_commit_hash.clone(),
+            selected_commit_detail: self.selected_commit_detail.clone(),
+            commit_detail_loading: self.commit_detail_loading,
             steward_binding: self.steward_binding.clone(),
             steward_runs: self.steward_runs.clone(),
             steward_workflows: self.steward_workflows.clone(),
@@ -1700,6 +1962,20 @@ impl ForgeHubView {
         match cmd {
             ForgeHubCommand::Refresh => self.refresh(cx),
             ForgeHubCommand::SetAllProjectsScope(all) => self.toggle_all_projects_scope(all, cx),
+            ForgeHubCommand::SelectWorkspace(ws_id) => {
+                self.all_projects_scope = false;
+                self.pr_next_cursor = None;
+                self.issue_next_cursor = None;
+                self.selected_pr_number = None;
+                self.selected_issue_number = None;
+                self.activate(Some(ws_id.clone()), None, false, cx);
+                cx.emit(ForgeHubEvent::WorkspaceSelected {
+                    workspace_id: ws_id,
+                });
+            }
+            ForgeHubCommand::OpenProjectFolder => {
+                cx.emit(ForgeHubEvent::RequestOpenProjectFolder);
+            }
             ForgeHubCommand::SelectTab(tab) => self.select_tab(tab, cx),
             ForgeHubCommand::SelectStateFilter(state) => self.select_filter(&state, cx),
             ForgeHubCommand::ToggleQuickFilter(filter) => self.toggle_quick_filter(filter, cx),
@@ -1951,6 +2227,43 @@ impl ForgeHubView {
             ForgeHubCommand::DispatchBoardIssueToBot { issue_number } => {
                 self.dispatch_board_issue_to_bot(issue_number, cx);
             }
+
+            ForgeHubCommand::RefreshLocalGit => self.load_local_git_state(false, cx),
+            ForgeHubCommand::SelectGitHistoryScope {
+                all_branches,
+                ref_name,
+            } => {
+                self.git_history_all_branches = all_branches;
+                self.git_history_branch_filter = if all_branches { None } else { ref_name };
+                self.selected_commit_hash = None;
+                self.selected_commit_detail = None;
+                self.load_local_git_state(false, cx);
+            }
+            ForgeHubCommand::SearchGitHistory(query) => {
+                self.git_history_search = query.trim().to_string();
+                self.selected_commit_hash = None;
+                self.selected_commit_detail = None;
+                self.load_local_git_state(false, cx);
+            }
+            ForgeHubCommand::LoadMoreGitHistory => {
+                if self.git_history_has_more && !self.git_loading && !self.loading_more {
+                    self.load_local_git_state(true, cx);
+                }
+            }
+            ForgeHubCommand::SelectGitCommit(hash) => self.select_git_commit(hash, cx),
+            ForgeHubCommand::CheckoutGitBranch(name) => self.checkout_git_branch(name, cx),
+            ForgeHubCommand::CreateGitBranch {
+                name,
+                base_ref,
+                checkout,
+            } => self.create_git_branch(name, base_ref, checkout, cx),
+            ForgeHubCommand::RenameGitBranch { old_name, new_name } => {
+                self.rename_git_branch(old_name, new_name, cx);
+            }
+            ForgeHubCommand::DeleteGitBranch { name, force } => {
+                self.delete_git_branch(name, force, cx);
+            }
+            ForgeHubCommand::FetchGitRemotes => self.fetch_git_remotes(cx),
 
             ForgeHubCommand::BindRepoSteward {
                 bot_id,
@@ -2514,6 +2827,9 @@ impl ForgeHubView {
             return;
         }
         self.all_projects_scope = all_projects;
+        if all_projects && self.active_tab == RepoHubTab::Branches {
+            self.active_tab = RepoHubTab::ChangeRequests;
+        }
         self.pr_next_cursor = None;
         self.issue_next_cursor = None;
         self.selected_pr_number = None;
@@ -2533,9 +2849,397 @@ impl ForgeHubView {
         if tab == RepoHubTab::Automation {
             self.load_steward_state(true, cx);
             cx.notify();
+        } else if tab == RepoHubTab::Branches {
+            self.load_local_git_state(false, cx);
+            cx.notify();
         } else {
             self.load_active_tab(None, false, cx);
         }
+    }
+
+    fn load_local_git_state(&mut self, append_history: bool, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        self.git_seq = self.git_seq.saturating_add(1);
+        let seq = self.git_seq;
+        if append_history {
+            self.loading_more = true;
+        } else {
+            self.git_loading = true;
+        }
+        let all_branches = self.git_history_all_branches;
+        let ref_name = if all_branches {
+            None
+        } else {
+            self.git_history_branch_filter.clone()
+        };
+        let before_commit = (!all_branches && append_history)
+            .then(|| self.git_history.last().map(|c| c.hash.clone()))
+            .flatten();
+        let skip = (all_branches && append_history).then_some(self.git_history.len() as u32);
+        let query = {
+            let trimmed = self.git_history_search.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let backend = self.backend.clone();
+        let ws_for_task = ws_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let branch_res = backend.git().git_branch_list(ws_for_task.clone()).await;
+            let Ok(branch_list) = branch_res else {
+                return Ok::<_, String>(None);
+            };
+            let history = backend
+                .git()
+                .git_history(GitHistoryRequest {
+                    workspace_id: ws_for_task,
+                    limit: Some(60),
+                    before_commit,
+                    ref_name,
+                    all_branches,
+                    skip,
+                    author: None,
+                    query,
+                    authored_after_ms: None,
+                    authored_before_ms: None,
+                })
+                .await
+                .map_err(|err| err.message)?;
+            Ok(Some((branch_list, history)))
+        });
+        cx.notify();
+
+        self._git_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.git_seq != seq || view.workspace_id.as_ref() != Some(&ws_id) {
+                    return;
+                }
+                view.git_loading = false;
+                view.loading_more = false;
+                view.snapshot_now_ms = unix_timestamp_ms();
+                match outcome {
+                    Ok(Ok(Some((branch_list, history)))) => {
+                        view.is_git_repo = true;
+                        view.git_branches = branch_list.branches;
+                        view.git_remotes = branch_list.remotes;
+                        view.git_history_has_more = history.has_more;
+                        if append_history {
+                            for commit in history.commits {
+                                if !view.git_history.iter().any(|c| c.hash == commit.hash) {
+                                    view.git_history.push(commit);
+                                }
+                            }
+                        } else {
+                            view.git_history = history.commits;
+                        }
+                        if view.repo.is_none()
+                            && !view.all_projects_scope
+                            && !view.tab_explicitly_chosen
+                        {
+                            view.active_tab = RepoHubTab::Branches;
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        view.is_git_repo = false;
+                        view.git_branches.clear();
+                        view.git_remotes.clear();
+                        view.git_history.clear();
+                        view.git_history_has_more = false;
+                    }
+                    Ok(Err(msg)) => {
+                        view.error_message = Some(msg);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn select_git_commit(&mut self, hash: String, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        if self.selected_commit_hash.as_deref() == Some(hash.as_str())
+            && self.selected_commit_detail.is_some()
+        {
+            return;
+        }
+        self.selected_commit_hash = Some(hash.clone());
+        self.selected_commit_detail = None;
+        self.commit_detail_loading = true;
+        self.commit_detail_seq = self.commit_detail_seq.saturating_add(1);
+        let seq = self.commit_detail_seq;
+        let backend = self.backend.clone();
+        let ws_for_task = ws_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .git()
+                .git_commit_detail(GitCommitDetailRequest {
+                    workspace_id: ws_for_task,
+                    commit_hash: hash,
+                    include_patch: false,
+                })
+                .await
+                .map_err(|err| err.message)
+        });
+        cx.notify();
+
+        self._commit_detail_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.commit_detail_seq != seq || view.workspace_id.as_ref() != Some(&ws_id) {
+                    return;
+                }
+                view.commit_detail_loading = false;
+                match outcome {
+                    Ok(Ok(detail)) => view.selected_commit_detail = Some(detail),
+                    Ok(Err(msg)) => view.error_message = Some(msg),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn checkout_git_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        if self.git_mutating {
+            return;
+        }
+        self.git_mutating = true;
+        self.error_message = None;
+        let backend = self.backend.clone();
+        let branch_label = name.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .git()
+                .git_branch_checkout(MutationRequest::new(GitBranchCheckoutRequest {
+                    workspace_id: ws_id,
+                    name,
+                }))
+                .await
+                .map_err(|err| err.message)
+        });
+        cx.notify();
+        self._git_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_mutating = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.notice_message = Some(format!(
+                            "{} {}",
+                            locale::text("Switched to branch", "已切换到分支", "已切換至分支"),
+                            branch_label
+                        ));
+                        view.load_local_git_state(false, cx);
+                        view.refresh_available_workspaces(false, cx);
+                    }
+                    Ok(Err(msg)) => view.error_message = Some(msg),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn create_git_branch(
+        &mut self,
+        name: String,
+        base_ref: Option<String>,
+        checkout: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        if self.git_mutating {
+            return;
+        }
+        self.git_mutating = true;
+        self.error_message = None;
+        let backend = self.backend.clone();
+        let branch_label = name.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .git()
+                .git_branch_create(MutationRequest::new(GitBranchCreateRequest {
+                    workspace_id: ws_id,
+                    name,
+                    base_ref,
+                    checkout,
+                }))
+                .await
+                .map_err(|err| err.message)
+        });
+        cx.notify();
+        self._git_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_mutating = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.notice_message = Some(format!(
+                            "{} {}",
+                            locale::text("Created branch", "已创建分支", "已建立分支"),
+                            branch_label
+                        ));
+                        view.load_local_git_state(false, cx);
+                        view.refresh_available_workspaces(false, cx);
+                    }
+                    Ok(Err(msg)) => view.error_message = Some(msg),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn rename_git_branch(&mut self, old_name: String, new_name: String, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        if self.git_mutating {
+            return;
+        }
+        self.git_mutating = true;
+        self.error_message = None;
+        let backend = self.backend.clone();
+        let new_label = new_name.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .git()
+                .git_branch_rename(MutationRequest::new(GitBranchRenameRequest {
+                    workspace_id: ws_id,
+                    old_name,
+                    new_name,
+                }))
+                .await
+                .map_err(|err| err.message)
+        });
+        cx.notify();
+        self._git_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_mutating = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.notice_message = Some(format!(
+                            "{} {}",
+                            locale::text(
+                                "Renamed branch to",
+                                "已将分支重命名为",
+                                "已將分支重新命名為"
+                            ),
+                            new_label
+                        ));
+                        view.load_local_git_state(false, cx);
+                    }
+                    Ok(Err(msg)) => view.error_message = Some(msg),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn delete_git_branch(&mut self, name: String, force: bool, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        if self.git_mutating {
+            return;
+        }
+        self.git_mutating = true;
+        self.error_message = None;
+        let backend = self.backend.clone();
+        let branch_label = name.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .git()
+                .git_branch_delete(MutationRequest::new(GitBranchDeleteRequest {
+                    workspace_id: ws_id,
+                    name,
+                    force,
+                }))
+                .await
+                .map_err(|err| err.message)
+        });
+        cx.notify();
+        self._git_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_mutating = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        if view.git_history_branch_filter.as_deref() == Some(branch_label.as_str())
+                        {
+                            view.git_history_all_branches = true;
+                            view.git_history_branch_filter = None;
+                        }
+                        view.notice_message = Some(format!(
+                            "{} {}",
+                            locale::text("Deleted branch", "已删除分支", "已刪除分支"),
+                            branch_label
+                        ));
+                        view.load_local_git_state(false, cx);
+                    }
+                    Ok(Err(msg)) => view.error_message = Some(msg),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn fetch_git_remotes(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        if self.git_mutating {
+            return;
+        }
+        self.git_mutating = true;
+        self.error_message = None;
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .git()
+                .git_remote_action(MutationRequest::new(GitRemoteActionRequest {
+                    workspace_id: ws_id,
+                    kind: GitRemoteActionKind::Fetch,
+                    remote: None,
+                    branch: None,
+                    pull_strategy: None,
+                }))
+                .await
+                .map_err(|err| err.message)
+        });
+        cx.notify();
+        self._git_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_mutating = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.notice_message = Some(
+                            locale::text("Fetched remotes", "已拉取远程分支", "已拉取遠端分支")
+                                .to_string(),
+                        );
+                        view.load_local_git_state(false, cx);
+                    }
+                    Ok(Err(msg)) => view.error_message = Some(msg),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn select_filter(&mut self, state: &str, cx: &mut Context<Self>) {
@@ -2629,6 +3333,7 @@ impl ForgeHubView {
                             workspace_id: Some(ws_id),
                             repo: Some(repo),
                             state: Some(state_filter),
+                            author: None,
                             assignee: None,
                             label: None,
                             search,
@@ -5833,4 +6538,24 @@ impl nsh_core::image::loader::Transport for ReqwestNshImageTransport {
             Err("too many redirects".to_string())
         })
     }
+}
+
+fn compact_workspace_display_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        && let Some(home_str) = home.to_str()
+        && !home_str.is_empty()
+        && let Some(rest) = trimmed.strip_prefix(home_str)
+    {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        if rest.starts_with('/') || rest.starts_with('\\') {
+            return format!("~{rest}");
+        }
+    }
+    trimmed.to_string()
 }

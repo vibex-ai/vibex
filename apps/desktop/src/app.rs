@@ -18451,8 +18451,17 @@ impl VibexWorkbench {
                     workspace_id,
                     pr_number,
                     open_create_pr,
+                    target_tab,
                 } => {
                     this.open_forge_hub(workspace_id.clone(), *pr_number, *open_create_pr, cx);
+                    if let Some(tab) = *target_tab {
+                        let resolved = workspace_id
+                            .clone()
+                            .or_else(|| this.resolve_session_forge_workspace_id());
+                        this.forge_hub_view.update(cx, |hub, cx| {
+                            hub.activate_tab(resolved, tab, cx);
+                        });
+                    }
                 }
                 CodeWorkbenchEvent::OpenSideChatRequested { pane_id } => {
                     this.open_side_chat_for_selected(None, pane_id.clone(), window, cx);
@@ -18607,6 +18616,19 @@ impl VibexWorkbench {
                         }
                         hint_layer::push(window, hint_notification(kind, msg).autohide(true), cx);
                     });
+                }
+                crate::forge_hub::ForgeHubEvent::WorkspaceSelected { workspace_id } => {
+                    if this.config_bound_runtime_id.as_deref().is_none()
+                        || this.config_bound_runtime_id.as_deref() == Some(LOCAL_RUNTIME_ID)
+                        || this.workspaces.iter().any(|(_, ws)| ws.id == *workspace_id)
+                    {
+                        this.ui_state.workbench.repo_hub_workspace_id =
+                            Some(workspace_id.as_str().to_string());
+                        this.queue_ui_state();
+                    }
+                }
+                crate::forge_hub::ForgeHubEvent::RequestOpenProjectFolder => {
+                    this.open_project_directory_picker_for_forge_hub(window, cx);
                 }
             },
         ));
@@ -55668,12 +55690,10 @@ impl VibexWorkbench {
         let now = cx.background_executor().now();
         let remaining = self.timeline_distance_to_bottom();
         let viewport_h = f32::from(self.timeline_scroll.viewport_bounds().size.height);
-        match self.timeline_smooth_scroll.step(
-            remaining,
-            viewport_h,
-            now,
-            motion::speed_scale(),
-        ) {
+        match self
+            .timeline_smooth_scroll
+            .step(remaining, viewport_h, now, motion::speed_scale())
+        {
             crate::timeline_motion::SmoothScrollStep::Advance(delta) => {
                 self.timeline_scroll.scroll_by(px(delta));
             }
@@ -75550,24 +75570,22 @@ impl VibexWorkbench {
                         })
                         .into_any_element()
                 }
-                RightRailActivity::Computer => {
-                    right_rail_activity_button(
-                        "activity-computer",
-                        RightRailActivity::Computer.icon(),
+                RightRailActivity::Computer => right_rail_activity_button(
+                    "activity-computer",
+                    RightRailActivity::Computer.icon(),
+                )
+                .tooltip(if panel_open && self.computer_panel_active {
+                    locale::text(
+                        "Collapse computer preview",
+                        "收起电脑控制预览",
+                        "收起電腦控制預覽",
                     )
-                    .tooltip(if panel_open && self.computer_panel_active {
-                        locale::text(
-                            "Collapse computer preview",
-                            "收起电脑控制预览",
-                            "收起電腦控制預覽",
-                        )
-                    } else {
-                        locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
-                    })
-                    .selected(panel_open && self.computer_panel_active)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
-                    .into_any_element()
-                }
+                } else {
+                    locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
+                })
+                .selected(panel_open && self.computer_panel_active)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
+                .into_any_element(),
                 RightRailActivity::Phone => {
                     right_rail_activity_button("activity-phone", RightRailActivity::Phone.icon())
                         .tooltip(if panel_open && self.phone_panel_active {
@@ -75749,25 +75767,267 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn resolve_active_forge_workspace_id(&self) -> Option<vibex_core::WorkspaceId> {
+    fn is_repo_hub_eligible_workspace(
+        &self,
+        project: &vibex_core::ProjectRecord,
+        ws: &vibex_core::WorkspaceRecord,
+    ) -> bool {
+        !project.is_temporary()
+            && !self.is_bot_home_workspace_record(ws)
+            && !self.is_bot_home_root_path(&project.root_path)
+    }
+
+    fn resolve_session_forge_workspace_id(&self) -> Option<vibex_core::WorkspaceId> {
         self.selected_session()
             .filter(|session| !self.is_bot_session_record(session))
+            .filter(|session| {
+                self.workspaces
+                    .iter()
+                    .find(|(_, ws)| ws.id == session.workspace_id)
+                    .is_none_or(|(project, ws)| self.is_repo_hub_eligible_workspace(project, ws))
+            })
             .map(|session| session.workspace_id.clone())
+            .or_else(|| self.resolve_active_forge_workspace_id())
+    }
+
+    fn resolve_active_forge_workspace_id(&self) -> Option<vibex_core::WorkspaceId> {
+        self.ui_state
+            .workbench
+            .repo_hub_workspace_id
+            .as_deref()
+            .and_then(|saved_id| {
+                self.workspaces
+                    .iter()
+                    .find(|(project, ws)| {
+                        ws.id.as_str() == saved_id
+                            && self.is_repo_hub_eligible_workspace(project, ws)
+                    })
+                    .map(|(_, ws)| ws.id.clone())
+            })
+            .or_else(|| {
+                self.selected_session()
+                    .filter(|session| !self.is_bot_session_record(session))
+                    .filter(|session| {
+                        self.workspaces
+                            .iter()
+                            .find(|(_, ws)| ws.id == session.workspace_id)
+                            .is_none_or(|(project, ws)| {
+                                self.is_repo_hub_eligible_workspace(project, ws)
+                            })
+                    })
+                    .map(|session| session.workspace_id.clone())
+            })
             .or_else(|| {
                 let selected_id = self.ui_state.workbench.selected_workspace_id.as_deref()?;
                 self.workspaces
                     .iter()
-                    .find(|(_, ws)| {
-                        ws.id.as_str() == selected_id && !self.is_bot_home_workspace_record(ws)
+                    .find(|(project, ws)| {
+                        ws.id.as_str() == selected_id
+                            && self.is_repo_hub_eligible_workspace(project, ws)
                     })
                     .map(|(_, ws)| ws.id.clone())
             })
             .or_else(|| {
                 self.workspaces
                     .iter()
-                    .find(|(_, ws)| !self.is_bot_home_workspace_record(ws))
+                    .find(|(project, ws)| self.is_repo_hub_eligible_workspace(project, ws))
                     .map(|(_, ws)| ws.id.clone())
             })
+    }
+
+    fn open_project_directory_picker_for_forge_hub(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let locale_mode = self.ui_state.appearance.locale;
+        let workbench = cx.weak_entity();
+        let hub_backend = self.forge_hub_view.read(cx).backend();
+        let targeting_remote = self
+            .config_bound_runtime_id
+            .as_deref()
+            .is_some_and(|id| id != LOCAL_RUNTIME_ID)
+            || self.remote_client.is_some();
+        let source = if targeting_remote
+            && hub_backend
+                .capabilities()
+                .workspace
+                .supports(BackendOperation::WorkspaceBrowseDirectories)
+        {
+            DirectoryBrowseTarget::Authority((*hub_backend).clone())
+        } else {
+            DirectoryBrowseTarget::Local
+        };
+        let initial_dir = (!source.is_authority())
+            .then(|| {
+                self.resolve_active_forge_workspace_id()
+                    .and_then(|ws_id| {
+                        self.workspaces
+                            .iter()
+                            .find(|(_, ws)| ws.id == ws_id)
+                            .map(|(_, ws)| PathBuf::from(&ws.root_path))
+                    })
+                    .filter(|p| p.is_dir())
+            })
+            .flatten();
+        let on_pick: DirectoryPickHandler = Arc::new(move |root_path, window, cx| {
+            workbench
+                .update(cx, |workbench, cx| {
+                    workbench.open_picked_workspace_for_forge_hub(root_path, window, cx);
+                })
+                .is_ok()
+        });
+        let favorites = self.ui_state.workbench.favorite_project_directories.clone();
+        let favorites_workbench = cx.weak_entity();
+        let on_favorites_change: DirectoryFavoritesHandler = Arc::new(move |favorites, cx| {
+            let _ = favorites_workbench.update(cx, |workbench, cx| {
+                workbench.set_favorite_project_directories(favorites, cx);
+            });
+        });
+        let dialog_view: Entity<DirectoryPickerDialog> = cx.new(|cx| {
+            DirectoryPickerDialog::new(
+                locale_mode,
+                initial_dir,
+                favorites,
+                source,
+                on_pick,
+                on_favorites_change,
+                window,
+                cx,
+            )
+        });
+        let title = locale::text(
+            "Open repository directory",
+            "打开本地仓库目录",
+            "開啟本機倉庫目錄",
+        );
+        let viewport = window.viewport_size();
+        let dialog_width = (f32::from(viewport.width) - 48.0).clamp(420.0, 640.0);
+        let dialog_height = (f32::from(viewport.height) - 48.0).clamp(1.0, 520.0);
+        let dialog_entity = dialog_view.downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let is_dark = cx.theme().is_dark();
+            let popover = theme::semantic_color("popover", is_dark);
+            let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
+            let footer = dialog_entity
+                .update(cx, |picker, cx| picker.render_footer(cx).into_any_element())
+                .unwrap_or_else(|_| div().into_any_element());
+            let content_view = dialog_view.clone();
+            dialog
+                .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+                .title(title)
+                .w(px(dialog_width))
+                .max_w(px(dialog_width))
+                .h(px(dialog_height))
+                .rounded(px(14.0))
+                .bg(popover)
+                .text_color(popover_foreground)
+                .border_color(popover_foreground.opacity(0.10))
+                .keyboard(false)
+                .overlay(true)
+                .overlay_closable(true)
+                .content(move |content, _, _| {
+                    content
+                        .min_h_0()
+                        .overflow_hidden()
+                        .pt(px(4.0))
+                        .child(content_view.clone())
+                })
+                .footer(footer)
+        });
+        cx.notify();
+    }
+
+    fn open_picked_workspace_for_forge_hub(
+        &mut self,
+        root_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = self.forge_hub_view.read(cx).backend();
+        let is_primary_backend = self
+            .config_bound_runtime_id
+            .as_deref()
+            .is_none_or(|id| id == LOCAL_RUNTIME_ID);
+        let entity = cx.weak_entity();
+        let opener = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .workspace()
+                .open_workspace(
+                    MutationRequest::new(OpenWorkspaceRequest {
+                        root_path,
+                        mode: Some(WorkspaceMode::CurrentCheckout),
+                    })
+                    .with_idempotency_key(format!("forge-hub-open-workspace:{}", RequestId::new())),
+                )
+                .await
+        });
+        self.sidebar_picker_task = Some(cx.spawn_in(window, async move |_, cx| {
+            let outcome = opener.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.sidebar_picker_task = None;
+                match outcome {
+                    Ok(Ok(summary)) => {
+                        let workspace_id = summary.workspace.id.clone();
+                        if is_primary_backend {
+                            let project_id = summary.project.id.clone();
+                            let is_new_project = this
+                                .workspaces
+                                .iter()
+                                .all(|(project, _)| project.id != project_id);
+                            if is_new_project && !summary.project.is_temporary() {
+                                this.store_sidebar_project_appearance(
+                                    project_id.as_str().to_string(),
+                                    SidebarProjectAppearance {
+                                        logo: sidebar_project_logo_for_new_project(
+                                            &project_id,
+                                            &summary.project.name,
+                                        ),
+                                        color: sidebar_project_logo_color_for_new_project(
+                                            &project_id,
+                                        ),
+                                        custom_logo_file: None,
+                                    },
+                                    cx,
+                                );
+                            }
+                            this.workspaces
+                                .retain(|(_, workspace)| workspace.id != summary.workspace.id);
+                            this.workspaces.push((summary.project, summary.workspace));
+                            this.reconcile_sidebar_state();
+                            this.ui_state.workbench.repo_hub_workspace_id =
+                                Some(workspace_id.as_str().to_string());
+                            this.queue_ui_state();
+                            this.refresh_workspace_contexts(cx);
+                        }
+                        this.forge_hub_view.update(cx, |hub, cx| {
+                            hub.activate(Some(workspace_id), None, false, cx);
+                            hub.refresh_available_workspaces(false, cx);
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        let msg = format!("{}: {}", error.code, error.message);
+                        hint_layer::push(
+                            window,
+                            hint_notification(NotificationType::Error, msg).autohide(true),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        hint_layer::push(
+                            window,
+                            hint_notification(NotificationType::Error, msg).autohide(true),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn open_forge_hub(
@@ -75792,7 +76052,17 @@ impl VibexWorkbench {
         self.new_session_open = false;
         self.new_session_error = None;
         self.clear_suggestions();
-        let resolved_ws = workspace_id.or_else(|| self.resolve_active_forge_workspace_id());
+        let resolved_ws = workspace_id.or_else(|| {
+            if self
+                .config_bound_runtime_id
+                .as_deref()
+                .is_some_and(|id| id != LOCAL_RUNTIME_ID)
+            {
+                self.forge_hub_view.read(cx).current_workspace_id()
+            } else {
+                self.resolve_active_forge_workspace_id()
+            }
+        });
         if self.ui_state.workbench.active_tab == "forge"
             && focus_pr_number.is_none()
             && !open_create_pr
@@ -75824,7 +76094,7 @@ impl VibexWorkbench {
     }
 
     fn open_forge_token(&mut self, token: vibex_ui::ForgeComposerToken, cx: &mut Context<Self>) {
-        let resolved_ws = self.resolve_active_forge_workspace_id();
+        let resolved_ws = self.resolve_session_forge_workspace_id();
         match token {
             vibex_ui::ForgeComposerToken::Pr(num) => {
                 self.open_forge_hub(resolved_ws, Some(num), false, cx);
@@ -78187,47 +78457,54 @@ impl VibexWorkbench {
                     .flatten(),
                 None => None,
             };
-            let (note, driver, driver_update, driver_rollback, availability, wayland) = match outcome
-            {
-                Some((Ok(()), driver, driver_update, driver_rollback, availability, wayland)) => (
-                    None,
-                    driver,
-                    driver_update,
-                    driver_rollback,
-                    Some(availability),
-                    wayland,
-                ),
-                Some((
-                    Err(error),
-                    driver,
-                    driver_update,
-                    driver_rollback,
-                    availability,
-                    wayland,
-                )) => (
-                    Some(format!("{}: {}", error.code, error.message)),
-                    driver,
-                    driver_update,
-                    driver_rollback,
-                    Some(availability),
-                    wayland,
-                ),
-                None => (
-                    Some(
-                        locale::text(
-                            "The runtime did not answer in time.",
-                            "运行时没有及时响应。",
-                            "執行時沒有及時回應。",
-                        )
-                        .to_string(),
+            let (note, driver, driver_update, driver_rollback, availability, wayland) =
+                match outcome {
+                    Some((
+                        Ok(()),
+                        driver,
+                        driver_update,
+                        driver_rollback,
+                        availability,
+                        wayland,
+                    )) => (
+                        None,
+                        driver,
+                        driver_update,
+                        driver_rollback,
+                        Some(availability),
+                        wayland,
                     ),
-                    DriverState::Unknown,
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
-            };
+                    Some((
+                        Err(error),
+                        driver,
+                        driver_update,
+                        driver_rollback,
+                        availability,
+                        wayland,
+                    )) => (
+                        Some(format!("{}: {}", error.code, error.message)),
+                        driver,
+                        driver_update,
+                        driver_rollback,
+                        Some(availability),
+                        wayland,
+                    ),
+                    None => (
+                        Some(
+                            locale::text(
+                                "The runtime did not answer in time.",
+                                "运行时没有及时响应。",
+                                "執行時沒有及時回應。",
+                            )
+                            .to_string(),
+                        ),
+                        DriverState::Unknown,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                };
             let _ = entity.update(cx, |this, cx| {
                 this.computer_status = Some(ComputerSettingsStatus {
                     driver,

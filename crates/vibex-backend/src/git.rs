@@ -155,6 +155,45 @@ pub trait GitBackend: BackendBound {
         })
     }
 
+    fn git_branch_create(
+        &self,
+        request: MutationRequest<vibex_core::GitBranchCreateRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_branch_create_unavailable",
+                "Branch creation is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn git_branch_delete(
+        &self,
+        request: MutationRequest<vibex_core::GitBranchDeleteRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_branch_delete_unavailable",
+                "Branch deletion is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn git_branch_rename(
+        &self,
+        request: MutationRequest<vibex_core::GitBranchRenameRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_branch_rename_unavailable",
+                "Branch rename is unavailable on this backend",
+            ))
+        })
+    }
+
     /// Renames the branch backing a managed worktree.
     fn git_worktree_rename_branch(
         &self,

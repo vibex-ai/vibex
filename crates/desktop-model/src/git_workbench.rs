@@ -140,6 +140,8 @@ pub struct GitMutationScope {
 #[serde(rename_all = "camelCase")]
 pub struct GitHistoryFilter {
     pub ref_name: Option<String>,
+    #[serde(default)]
+    pub all_branches: bool,
     pub author: Option<String>,
     pub query: Option<String>,
     pub authored_after_ms: Option<i64>,
@@ -1472,7 +1474,12 @@ impl GitWorkbenchState {
 
     pub fn set_history_filter(&mut self, filter: GitHistoryFilter) {
         self.history_filter = GitHistoryFilter {
-            ref_name: filter.ref_name.and_then(normalized_optional),
+            ref_name: if filter.all_branches {
+                None
+            } else {
+                filter.ref_name.and_then(normalized_optional)
+            },
+            all_branches: filter.all_branches,
             author: filter.author.and_then(normalized_optional),
             query: filter.query.and_then(normalized_optional),
             authored_after_ms: filter.authored_after_ms,
@@ -2598,6 +2605,7 @@ mod tests {
                 authored_at_ms: Some(1_700_000_000_000),
                 subject: format!("Commit {hash}"),
                 refs: Vec::new(),
+                ref_decorations: Vec::new(),
             },
             body: Some("Commit body".into()),
             files: vec![
@@ -2678,6 +2686,7 @@ mod tests {
         let mut state = GitWorkbenchState::default();
         state.set_history_filter(GitHistoryFilter {
             ref_name: Some("  main  ".into()),
+            all_branches: false,
             author: Some("  Ada  ".into()),
             query: Some("  deadbeef  ".into()),
             authored_after_ms: Some(1_700_000_000_000),

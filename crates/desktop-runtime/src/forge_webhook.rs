@@ -17,13 +17,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vibex_core::{
     AutomationRuleMode, ForgeKind, ForgeRepoRef, RepoStewardBinding, RepoStewardEvent,
-    ReviewCommentAuthorKind, VibexError, VibexResult, classify_review_comment_author,
+    ReviewCommentAuthorKind, StewardWatchScope, VibexError, VibexResult,
+    classify_review_comment_author, is_default_or_release_branch,
 };
 use vibex_db::{BotRepository, ForgeStewardRepository, open_database};
 
 use crate::forge_watcher::{
-    StewardDispatchFuture, StewardDispatchPayload, ingest_steward_events_with_dispatcher,
-    is_self_authored_or_vibex_comment, resolve_effective_steward_binding,
+    StewardDispatchFuture, StewardDispatchPayload, author_matches_steward_scope,
+    ingest_steward_events_with_dispatcher, is_self_authored_or_vibex_comment,
+    resolve_effective_steward_binding, resolve_steward_watch_author,
 };
 use crate::{BotHandle, ForgeHandle};
 
@@ -819,12 +821,25 @@ fn default_entity_url(repo: &ForgeRepoRef, segment: &str, number: u64) -> String
 // GitHub Webhook Translator
 // ---------------------------------------------------------------------------
 
+fn webhook_entity_matches_scope(binding: &RepoStewardBinding, author_login: Option<&str>) -> bool {
+    match resolve_steward_watch_author(binding) {
+        Ok(None) => true,
+        Ok(Some(_)) => {
+            author_login.is_some_and(|login| author_matches_steward_scope(binding, login))
+        }
+        Err(()) => false,
+    }
+}
+
 pub fn translate_github_webhook(
     binding: &RepoStewardBinding,
     event_type: &str,
     payload: &Value,
 ) -> Vec<(RepoStewardEvent, Option<String>)> {
     let mut out = Vec::new();
+    if resolve_steward_watch_author(binding).is_err() {
+        return out;
+    }
     let action = str_at(payload, &["action"]).unwrap_or("");
     let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
 
@@ -833,6 +848,9 @@ pub fn translate_github_webhook(
             let Some(issue) = payload.get("issue") else {
                 return out;
             };
+            if !webhook_entity_matches_scope(binding, str_at(issue, &["user", "login"])) {
+                return out;
+            }
             let Some(number) = u64_at(issue, &["number"]) else {
                 return out;
             };
@@ -893,6 +911,9 @@ pub fn translate_github_webhook(
             let Some(issue) = payload.get("issue") else {
                 return out;
             };
+            if !webhook_entity_matches_scope(binding, str_at(issue, &["user", "login"])) {
+                return out;
+            }
             let Some(comment) = payload.get("comment") else {
                 return out;
             };
@@ -949,6 +970,9 @@ pub fn translate_github_webhook(
             let Some(pr) = payload.get("pull_request") else {
                 return out;
             };
+            if !webhook_entity_matches_scope(binding, str_at(pr, &["user", "login"])) {
+                return out;
+            }
             let Some(number) = u64_at(pr, &["number"]).or_else(|| u64_at(payload, &["number"]))
             else {
                 return out;
@@ -1037,6 +1061,9 @@ pub fn translate_github_webhook(
             let Some(pr) = payload.get("pull_request") else {
                 return out;
             };
+            if !webhook_entity_matches_scope(binding, str_at(pr, &["user", "login"])) {
+                return out;
+            }
             let Some(comment) = payload.get("comment") else {
                 return out;
             };
@@ -1079,6 +1106,9 @@ pub fn translate_github_webhook(
             let Some(pr) = payload.get("pull_request") else {
                 return out;
             };
+            if !webhook_entity_matches_scope(binding, str_at(pr, &["user", "login"])) {
+                return out;
+            }
             let Some(review) = payload.get("review") else {
                 return out;
             };
@@ -1144,6 +1174,17 @@ pub fn translate_github_webhook(
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first())
                 .and_then(|p| u64_at(p, &["number"]));
+            if binding.policy.watch_scope == StewardWatchScope::AuthoredByMe {
+                let run_owner = str_at(run, &["actor", "login"])
+                    .or_else(|| str_at(run, &["triggering_actor", "login"]))
+                    .or_else(|| str_at(run, &["head_repository", "owner", "login"]));
+                if pr_number.is_none()
+                    || is_default_or_release_branch(&branch)
+                    || !webhook_entity_matches_scope(binding, run_owner)
+                {
+                    return out;
+                }
+            }
             let html_url = str_at(run, &["html_url"])
                 .map(str::to_string)
                 .unwrap_or_else(|| default_entity_url(&binding.repo, "actions/runs", run_id));
@@ -1174,6 +1215,16 @@ pub fn translate_github_webhook(
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first())
                 .and_then(|p| u64_at(p, &["number"]));
+            if binding.policy.watch_scope == StewardWatchScope::AuthoredByMe {
+                let suite_owner =
+                    str_at(suite, &["head_commit", "author", "username"]).or(sender.as_deref());
+                if pr_number.is_none()
+                    || is_default_or_release_branch(&branch)
+                    || !webhook_entity_matches_scope(binding, suite_owner)
+                {
+                    return out;
+                }
+            }
 
             if conclusion.eq_ignore_ascii_case("success")
                 && binding.policy.pr_merge_when_green != AutomationRuleMode::Off
@@ -1230,6 +1281,9 @@ pub fn translate_gitlab_webhook(
     payload: &Value,
 ) -> Vec<(RepoStewardEvent, Option<String>)> {
     let mut out = Vec::new();
+    if resolve_steward_watch_author(binding).is_err() {
+        return out;
+    }
     let actor = str_at(payload, &["user", "username"])
         .or_else(|| str_at(payload, &["user_username"]))
         .map(str::to_string);
@@ -1238,6 +1292,9 @@ pub fn translate_gitlab_webhook(
     match event_type {
         "Issue Hook" => {
             let Some(attrs) = attrs else { return out };
+            if !webhook_entity_matches_scope(binding, actor.as_deref()) {
+                return out;
+            }
             let action = str_at(attrs, &["action"]).unwrap_or("");
             let Some(number) = u64_at(attrs, &["iid"]) else {
                 return out;
@@ -1276,6 +1333,9 @@ pub fn translate_gitlab_webhook(
         }
         "Merge Request Hook" => {
             let Some(attrs) = attrs else { return out };
+            if !webhook_entity_matches_scope(binding, actor.as_deref()) {
+                return out;
+            }
             let action = str_at(attrs, &["action"]).unwrap_or("");
             let Some(number) = u64_at(attrs, &["iid"]) else {
                 return out;
@@ -1350,6 +1410,13 @@ pub fn translate_gitlab_webhook(
         }
         "Note Hook" => {
             let Some(attrs) = attrs else { return out };
+            if binding.policy.watch_scope == StewardWatchScope::AuthoredByMe {
+                let entity_author = str_at(payload, &["merge_request", "author", "username"])
+                    .or_else(|| str_at(payload, &["issue", "author", "username"]));
+                if !webhook_entity_matches_scope(binding, entity_author) {
+                    return out;
+                }
+            }
             let body = str_at(attrs, &["note"]).unwrap_or("");
             let author = actor.as_deref().unwrap_or("unknown");
             if is_self_authored_or_vibex_comment(
@@ -1407,6 +1474,13 @@ pub fn translate_gitlab_webhook(
             let branch = str_at(attrs, &["ref"]).unwrap_or("main").to_string();
             let head_sha = str_at(attrs, &["sha"]).unwrap_or("").to_string();
             let pr_number = u64_at(payload, &["merge_request", "iid"]);
+            if binding.policy.watch_scope == StewardWatchScope::AuthoredByMe
+                && (pr_number.is_none()
+                    || is_default_or_release_branch(&branch)
+                    || !webhook_entity_matches_scope(binding, actor.as_deref()))
+            {
+                return out;
+            }
             let html_url = str_at(attrs, &["url"])
                 .map(str::to_string)
                 .unwrap_or_else(|| default_entity_url(&binding.repo, "-/pipelines", run_id));
@@ -1920,5 +1994,51 @@ mod tests {
                 .await
                 .expect("poll runs cleanly");
         assert_eq!(poll_report.repos_polled, 1);
+    }
+
+    #[test]
+    fn contributor_scope_webhook_filters_other_authors_and_default_branch_ci() {
+        let mut binding = test_binding(ForgeKind::GitHub, "github.com", "upstream", "repo");
+        binding.policy.watch_scope = StewardWatchScope::AuthoredByMe;
+        binding.policy.issue_triage_and_label = AutomationRuleMode::Auto;
+        binding.policy.pr_ai_review = AutomationRuleMode::Auto;
+        binding.policy.ci_triage_and_rerun_flake = AutomationRuleMode::Auto;
+        binding.account_login = Some("StillMoon".to_string());
+
+        let other_issue = serde_json::json!({
+            "action": "opened",
+            "sender": { "login": "alice" },
+            "issue": { "number": 10, "title": "Other user issue", "user": { "login": "alice" } }
+        });
+        assert!(translate_github_webhook(&binding, "issues", &other_issue).is_empty());
+
+        let own_issue_comment = serde_json::json!({
+            "action": "created",
+            "sender": { "login": "maintainer" },
+            "issue": { "number": 11, "user": { "login": "stillmoon" } },
+            "comment": { "id": 99, "body": "Thanks for reporting!", "user": { "login": "maintainer" } }
+        });
+        assert_eq!(
+            translate_github_webhook(&binding, "issue_comment", &own_issue_comment).len(),
+            1
+        );
+
+        let default_ci_fail = serde_json::json!({
+            "action": "completed",
+            "workflow_run": {
+                "id": 500,
+                "name": "CI",
+                "conclusion": "failure",
+                "head_branch": "main",
+                "head_sha": "abc123",
+                "actor": { "login": "stillmoon" },
+                "pull_requests": []
+            }
+        });
+        assert!(translate_github_webhook(&binding, "workflow_run", &default_ci_fail).is_empty());
+
+        // Missing login fails closed even on own issue.
+        binding.account_login = None;
+        assert!(translate_github_webhook(&binding, "issue_comment", &own_issue_comment).is_empty());
     }
 }

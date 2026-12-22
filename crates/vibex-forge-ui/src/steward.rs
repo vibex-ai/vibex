@@ -7,7 +7,7 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{
     AutomationRuleMode, BotId, ForgeAutomationRun, ForgeStewardWorkflow, RepoAutomationPolicy,
-    RepoStewardBinding, ReviewStrictness, StewardWorkflowStage,
+    RepoStewardBinding, ReviewStrictness, StewardWatchScope, StewardWorkflowStage,
 };
 use vibex_ui::{
     ForgeStatusTone, StewardActivityFilter, StewardHealthSummary, StewardPendingOffer,
@@ -16,8 +16,8 @@ use vibex_ui::{
     automation_run_status_tone, format_compact_tokens, format_micro_usd,
     parse_automation_entity_target, project_steward_health, project_steward_status,
     review_strictness_label, steward_offer_kind_label, steward_offer_kind_tone,
-    steward_workflow_sort_rank, steward_workflow_stage_label, steward_workflow_stage_step,
-    steward_workflow_stage_tone,
+    steward_watch_scope_description, steward_watch_scope_label, steward_workflow_sort_rank,
+    steward_workflow_stage_label, steward_workflow_stage_step, steward_workflow_stage_tone,
 };
 
 use crate::{
@@ -322,10 +322,20 @@ fn render_config_column(
     ));
 
     // 4. Policy Presets & Rule Matrix Card
+    let resolved_login = binding
+        .and_then(|b| b.account_login.as_deref())
+        .or_else(|| {
+            snap.readiness
+                .as_ref()
+                .and_then(|r| r.active_login.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     content = content.child(render_policy_card(
         &draft_policy,
         active_preset,
         !also_grant,
+        resolved_login,
         poll_secs,
         daily_budget,
         max_workers,
@@ -467,6 +477,16 @@ fn render_health_card(
                             tone_color,
                             theme.dark,
                         ))
+                        .child(
+                            if binding.is_some_and(|b| {
+                                b.policy.watch_scope == StewardWatchScope::AuthoredByMe
+                            }) {
+                                muted_chip(locale.tr("Contributor", "贡献者", "貢獻者"), theme)
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            },
+                        )
                         .child(if summary.remote_only {
                             muted_chip(locale.tr("Remote-only", "仅远程模式", "僅遠端模式"), theme)
                                 .into_element()
@@ -1182,6 +1202,7 @@ fn render_policy_card(
     policy: &RepoAutomationPolicy,
     active_preset: Option<StewardPolicyPreset>,
     remote_only: bool,
+    resolved_login: Option<&str>,
     poll_interval_secs: u32,
     daily_budget_micro_usd: Option<u64>,
     max_concurrent_workers: u32,
@@ -1190,6 +1211,114 @@ fn render_policy_card(
     draft: StewardDraftSignals,
 ) -> impl IntoElement {
     let shared_locale = locale.shared();
+
+    let scope_options = [
+        StewardWatchScope::Repository,
+        StewardWatchScope::AuthoredByMe,
+    ];
+    let mut scope_seg = view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(theme.pill_track)
+        .flex_shrink_0();
+    for scope_opt in scope_options {
+        let is_selected = policy.watch_scope == scope_opt;
+        let mut item = button()
+            .on_press(move || {
+                let mut next = draft.policy.get_untracked();
+                next.watch_scope = scope_opt;
+                draft.policy.set(next);
+            })
+            .h(px(24.0))
+            .px(px(10.0))
+            .rounded(px(5.5))
+            .items_center()
+            .justify_center()
+            .bg(if is_selected {
+                theme.surface_card
+            } else {
+                rgba(0x00000000).into()
+            })
+            .transition_all()
+            .duration(110.0)
+            .ease_out()
+            .child(
+                text(steward_watch_scope_label(scope_opt, shared_locale))
+                    .text_size(px(11.5))
+                    .font_weight(if is_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_selected {
+                        theme.fg
+                    } else {
+                        theme.fg_muted
+                    }),
+            );
+        if is_selected {
+            item = item.shadow_xs();
+        }
+        scope_seg = scope_seg.child(item);
+    }
+
+    let scope_detail_text = match (policy.watch_scope, resolved_login) {
+        (StewardWatchScope::AuthoredByMe, Some(login)) => locale.tr_fmt(
+            "Scoped to @{login}'s Issues, PRs, and PR CI runs. Other contributors' items are ignored.",
+            "仅监听 @{login} 创建的议题、PR 及对应 PR CI；他人的议题与 PR 将完全忽略。",
+            "僅監聽 @{login} 建立的議題、PR 及對應 PR CI；他人的議題與 PR 將完全忽略。",
+            &[("login", login.to_string())],
+        ),
+        (StewardWatchScope::AuthoredByMe, None) => locale
+            .tr(
+                "No Forge account login detected yet. Automation fails closed until CLI authentication resolves your username.",
+                "尚未检测到已登录的账号名；在 CLI 解析到账号前自动化将安全静默。",
+                "尚未偵測到已登入的帳號名；在 CLI 解析到帳號前自動化將安全靜默。",
+            )
+            .to_string(),
+        (StewardWatchScope::Repository, _) => {
+            steward_watch_scope_description(StewardWatchScope::Repository, shared_locale)
+                .to_string()
+        }
+    };
+    let scope_missing_login =
+        policy.watch_scope == StewardWatchScope::AuthoredByMe && resolved_login.is_none();
+
+    let scope_section = view()
+        .w_full()
+        .pt(px(10.0))
+        .border_t(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text(locale.tr("Watch Scope", "监听范围", "監聽範圍"))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                )
+                .child(scope_seg),
+        )
+        .child(
+            text(scope_detail_text)
+                .text_size(px(11.5))
+                .line_height(px(16.5))
+                .text_color(if scope_missing_login {
+                    theme.warning
+                } else {
+                    theme.fg_muted
+                }),
+        );
 
     let mut preset_bar = view()
         .w_full()
@@ -1300,7 +1429,8 @@ fn render_policy_card(
                         .text_size(px(12.0))
                         .text_color(theme.fg_muted),
                 ),
-        );
+        )
+        .child(scope_section);
 
     // Per-group rule rows
     for group in StewardRuleGroup::ALL {

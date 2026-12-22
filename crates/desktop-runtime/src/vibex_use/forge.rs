@@ -287,6 +287,7 @@ impl VibexUseService {
             workspace_id: access.primary_workspace_id,
             repo: Some(repo),
             state: optional_string(arguments, "state", 32),
+            author: optional_string(arguments, "author", 128),
             assignee: optional_string(arguments, "assignee", 128),
             label: optional_string(arguments, "label", 128),
             search: optional_string(arguments, "search", 256),

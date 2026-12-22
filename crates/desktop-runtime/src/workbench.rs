@@ -7,12 +7,13 @@ use std::time::{Duration, Instant, SystemTime};
 use vibex_core::{
     FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
     FileTreeEntry, FileTreeRequest, FileWriteRequest, GitBlameRequest, GitBlameResponse,
-    GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse, GitCommitDetail,
-    GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
-    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest,
-    GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
-    GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest, GitStashResult,
-    GitStatusSummary, VibexError, VibexResult, WorkspaceId, WorkspaceRecord,
+    GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchDeleteRequest,
+    GitBranchListResponse, GitBranchRenameRequest, GitCommitDetail, GitCommitDetailRequest,
+    GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
+    GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest, GitRebaseResult,
+    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStashAction, GitStashDetail,
+    GitStashDetailRequest, GitStashRequest, GitStashResult, GitStatusSummary, VibexError,
+    VibexResult, WorkspaceId, WorkspaceRecord,
 };
 use vibex_db::{GitSnapshotRepository, WorkspaceRepository, open_database};
 use vibex_fs::{
@@ -497,6 +498,30 @@ impl GitHandle {
         let connection = open_database(&self.db_path)?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let status = vibex_git::branch_checkout(workspace.id, &workspace.root_path, request)?;
+        persist_git_snapshot(&connection, &status)?;
+        Ok(status)
+    }
+
+    pub fn branch_delete(&self, request: &GitBranchDeleteRequest) -> VibexResult<GitStatusSummary> {
+        let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
+        self.worktrees
+            .assert_target_operation_fence(&request.workspace_id, "branch_delete")?;
+        let connection = open_database(&self.db_path)?;
+        let workspace = workspace_record(&connection, &request.workspace_id)?.1;
+        vibex_git::branch_delete(&workspace.root_path, &request.name, request.force)?;
+        let status = vibex_git::status(workspace.id, &workspace.root_path)?;
+        persist_git_snapshot(&connection, &status)?;
+        Ok(status)
+    }
+
+    pub fn branch_rename(&self, request: &GitBranchRenameRequest) -> VibexResult<GitStatusSummary> {
+        let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
+        self.worktrees
+            .assert_target_operation_fence(&request.workspace_id, "branch_rename")?;
+        let connection = open_database(&self.db_path)?;
+        let workspace = workspace_record(&connection, &request.workspace_id)?.1;
+        vibex_git::branch_rename(&workspace.root_path, &request.old_name, &request.new_name)?;
+        let status = vibex_git::status(workspace.id, &workspace.root_path)?;
         persist_git_snapshot(&connection, &status)?;
         Ok(status)
     }
