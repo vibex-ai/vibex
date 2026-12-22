@@ -9832,6 +9832,8 @@ fn fork_timeline_appends(items: &[TimelineItem]) -> Vec<TimelineAppend> {
             }),
             redaction_state: item.redaction_state,
             execution_attribution: None,
+            // The copy reads like its source, full detail included.
+            full_detail_from: Some(item.id.clone()),
         })
         .collect()
 }
@@ -16357,6 +16359,9 @@ mod tests {
         assert!(projected.iter().all(|item| item.correlation_id.is_none()
             && item.provider_correlation_id.is_none()
             && item.execution_attribution.is_none()));
+        // Each copy names its source, so a stored full detail goes with it.
+        assert_eq!(projected[0].full_detail_from.as_ref(), Some(&items[1].id));
+        assert_eq!(projected[1].full_detail_from.as_ref(), Some(&items[4].id));
     }
 
     /// A mid-timeline fork anchors its copy — and any native cut request — to

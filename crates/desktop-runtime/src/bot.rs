@@ -16051,6 +16051,7 @@ mod tests {
                         provider_correlation_id: None,
                         redaction_state: vibex_core::TimelineRedactionState::None,
                         execution_attribution: None,
+                        full_detail_from: None,
                     }],
                 )
                 .expect("seed dream session timeline");

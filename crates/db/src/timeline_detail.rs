@@ -9,8 +9,9 @@
 //!
 //! Rows go when their timeline item or session goes (`ON DELETE CASCADE`), so
 //! deleting a session, rewinding its timeline or compacting its updates
-//! cleans the details with them. A cloned session starts without them: its
-//! rows keep their bounded text.
+//! cleans the details with them. A local fork copies them with its rows; a
+//! session cloned from another instance starts without them, and its rows
+//! drop the marker and keep their bounded text.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use vibex_core::{AgentEventFullDetail, TimelineItemId, VibexResult, VibexSessionId};
@@ -146,6 +147,50 @@ impl TimelineDetailRepository {
             "timeline_detail_decode_failed",
             "failed to decode the tool call's full detail",
         ))
+    }
+
+    /// Whether storage keeps a full detail for an item.
+    pub(crate) fn exists(conn: &Connection, item_id: &TimelineItemId) -> VibexResult<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_timeline_item_details WHERE timeline_item_id = ?1)",
+            params![item_id.as_str()],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(storage_err(
+            "timeline_detail_read_failed",
+            "failed to look up the tool call's full detail",
+        ))
+    }
+
+    /// Gives `target` a copy of the full detail stored for `source`, as a
+    /// fork does for the rows it copies. The text is copied as stored.
+    pub(crate) fn copy(
+        tx: &Transaction<'_>,
+        source: &TimelineItemId,
+        session_id: &VibexSessionId,
+        target: &TimelineItemId,
+    ) -> VibexResult<()> {
+        tx.execute(
+            "
+            INSERT INTO agent_timeline_item_details (
+                timeline_item_id, session_id, detail_json, byte_len, updated_at_ms
+            )
+            SELECT ?2, ?3, detail_json, byte_len, ?4
+            FROM agent_timeline_item_details
+            WHERE timeline_item_id = ?1
+            ",
+            params![
+                source.as_str(),
+                target.as_str(),
+                session_id.as_str(),
+                unix_timestamp_ms()
+            ],
+        )
+        .map_err(storage_err(
+            "timeline_detail_write_failed",
+            "failed to copy the tool call's full detail",
+        ))?;
+        Ok(())
     }
 
     /// Bytes of full detail a session holds.
