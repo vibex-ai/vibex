@@ -146,26 +146,30 @@ unnecessarily:
     bottom edge of project-session timelines, inside the `py_4 + pb_5` (36 px)
     bottom breathing room. It performs zero scroll-offset reads (preserving
     `splice_cached`) and dissolves lines gliding upward above the composer.
-- **Adaptive streaming reveal pacer & `TextViewMotion` (`StreamingRevealPacer`)**:
+- **Strictly monotonic adaptive streaming reveal pacer (`StreamingRevealPacer`)**:
   - For the active streaming prose row on the main timeline,
     `StreamingRevealPacer` drains uneven SSE/ACP chunk bursts on a 30 Hz
-    (`33 ms`) cadence aligned with `RUNTIME_UI_STREAMING_COALESCE_DELAY` and
-    `gpui-base`'s `STREAM_FADE_TICK`, using backlog-proportional catch-up with
-    UTF-8, ASCII-word, and same-line inline-Markdown delimiter lookahead.
-    Existing rows longer than 96 bytes seed immediately (no replay on session
-    switch), and completion / reduced motion / frame-gate degradation bypass the
-    pacer immediately.
-  - `markdown::timeline_text_motion_for_tier` enables `gpui-base`'s built-in
-    `TextViewMotion` (`140 ms` + `14 ms` word/CJK stagger over `EASE_OUT_EXPO`
-    for prose; `85 ms` non-staggered `EaseOut` inside open fenced code blocks;
-    `Duration::ZERO` under reduced motion, inactive pause, child-agent rail, or
-    frame-gate degradation).
+    (`33 ms`) cadence aligned with `RUNTIME_UI_STREAMING_COALESCE_DELAY`, using
+    backlog-proportional catch-up with UTF-8, ASCII-word, and same-line
+    inline-Markdown delimiter lookahead. Existing rows longer than 96 bytes seed
+    immediately (no replay on session switch), and a per-row monotonic
+    high-water mark (`high_water_bytes`, preserved across temporary frame-gate
+    or focus pauses and updated by fallback renders) guarantees already-shown
+    text can never shrink or replay.
+  - `markdown::timeline_text_motion` keeps `gpui-base`'s `StreamFadeTracker`
+    disabled (`Duration::ZERO`) on timeline Markdown surfaces so closing inline
+    delimiters (`**`, `` ` ``, `[...]`), CJK emphasis rewrites, inline-token
+    annotations, or block restructures never reset already-rendered text to
+    `fade_out = 1.0` (invisible) and re-fade it back in.
 - **One-shot live process row entrances (`LiveRowEntranceTracker`)**:
-  - Newly arriving process units in a live turn play a single `150 ms`
-    `EASE_OUT_EXPO` opacity + `4 px` relative `top` rise (zero sibling layout
-    shift), keyed on the first underlying `TimelineRow::id` so merging into an
-    activity group never replays. Session loads, switches, authoritative
-    replaces, and bulk arrivals (> 4 unseen rows in one frame) seed silently.
+  - Newly arriving non-prose process units (tool, command, reasoning, file
+    operation, web search, collaboration — excluding `AgentMessage` prose rows)
+    in a live turn play a single `150 ms` `EASE_OUT_EXPO` opacity + `4 px`
+    relative `top` rise (zero sibling layout shift), keyed on the first
+    underlying `TimelineRow::id` so merging into an activity group never
+    replays. Session loads, switches, authoritative replaces, and bulk arrivals
+    (> 4 unseen rows in one frame) seed silently, and `seen_ids` is never wiped
+    mid-session.
 
 ### Reopen under load
 

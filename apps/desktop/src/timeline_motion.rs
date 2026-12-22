@@ -300,11 +300,17 @@ const STREAMING_PACER_WORD_LOOKAHEAD_BYTES: usize = 10;
 /// when its closing delimiter has already arrived in the committed buffer.
 const STREAMING_PACER_INLINE_MD_LOOKAHEAD_BYTES: usize = 28;
 
+/// Maximum per-row monotonic high-water marks retained per session so
+/// long sessions stay memory-bounded without ever resetting active rows.
+const STREAMING_PACER_HIGH_WATER_CAPACITY: usize = 64;
+
 /// Per-session adaptive reveal pacer for the active streaming Markdown row.
 ///
 /// Smooths uneven SSE/ACP chunk bursts into a continuous 30Hz flow while
-/// keeping visual lag bounded (~≤140ms) and preserving `Arc<str>` pointer
-/// identity when the displayed prefix has not advanced.
+/// keeping visual lag bounded (~≤140ms), preserving `Arc<str>` pointer
+/// identity when the displayed prefix has not advanced, and enforcing a strict
+/// per-row monotonic high-water mark so already-shown text can never disappear
+/// and replay when frame-gate / focus / throttle flags toggle.
 #[derive(Debug, Default)]
 pub(crate) struct StreamingRevealPacer {
     row_id: Option<String>,
@@ -313,9 +319,14 @@ pub(crate) struct StreamingRevealPacer {
     last_advance_at: Option<Instant>,
     cached_slice: Option<(usize, Arc<str>)>,
     timer_armed: bool,
+    /// Strict monotonic high-water byte count already handed to the UI per row
+    /// in the current session. Cleared only on session switch (`reset`).
+    high_water_bytes: BTreeMap<String, usize>,
 }
 
 impl StreamingRevealPacer {
+    /// Clears all state including per-row high-water marks (session switch /
+    /// full timeline cache clear only).
     pub(crate) fn reset(&mut self) {
         self.row_id = None;
         self.displayed_bytes = 0;
@@ -323,6 +334,72 @@ impl StreamingRevealPacer {
         self.last_advance_at = None;
         self.cached_slice = None;
         self.timer_armed = false;
+        self.high_water_bytes.clear();
+    }
+
+    /// Stops active timer scheduling (e.g. reduced motion, inactive window, or
+    /// frame-gate degradation) WITHOUT erasing per-row high-water marks so
+    /// resuming later never rewinds already-displayed text.
+    pub(crate) fn pause(&mut self) {
+        self.row_id = None;
+        self.displayed_bytes = 0;
+        self.committed_bytes = 0;
+        self.last_advance_at = None;
+        self.cached_slice = None;
+        self.timer_armed = false;
+    }
+
+    /// Records that at least `displayed_bytes` of `row_id` have already been
+    /// rendered to the user (including fallback / unthrottled renders), raising
+    /// the monotonic floor so future pacer ticks can never shrink below it.
+    pub(crate) fn note_displayed(&mut self, row_id: &str, displayed_bytes: usize) {
+        if displayed_bytes == 0 {
+            return;
+        }
+        if let Some(entry) = self.high_water_bytes.get_mut(row_id) {
+            if displayed_bytes > *entry {
+                *entry = displayed_bytes;
+            }
+        } else {
+            if self.high_water_bytes.len() >= STREAMING_PACER_HIGH_WATER_CAPACITY
+                && let Some(oldest_key) = self
+                    .high_water_bytes
+                    .keys()
+                    .find(|key| self.row_id.as_deref() != Some(key.as_str()))
+                    .cloned()
+            {
+                self.high_water_bytes.remove(&oldest_key);
+            }
+            self.high_water_bytes
+                .insert(row_id.to_string(), displayed_bytes);
+        }
+        if self.row_id.as_deref() == Some(row_id) && displayed_bytes > self.displayed_bytes {
+            self.displayed_bytes = displayed_bytes;
+            self.cached_slice = None;
+        }
+    }
+
+    /// Updates the known authoritative length of the active streaming row
+    /// during `render_timeline_surface` (before `gpui::list` lazily prepaints
+    /// row items) so `next_tick_delay` arms the 33ms timer on the same frame.
+    pub(crate) fn sync_committed(&mut self, row_id: &str, committed_bytes: usize) {
+        if committed_bytes == 0 {
+            return;
+        }
+        if self.row_id.as_deref() == Some(row_id) {
+            self.committed_bytes = committed_bytes;
+            return;
+        }
+        let floor = self.high_water_bytes.get(row_id).copied().unwrap_or(0);
+        if committed_bytes > floor
+            && (floor > 0 || committed_bytes <= STREAMING_PACER_COLD_SEED_THRESHOLD_BYTES)
+        {
+            self.row_id = Some(row_id.to_string());
+            self.displayed_bytes = floor;
+            self.committed_bytes = committed_bytes;
+            self.last_advance_at = None;
+            self.cached_slice = None;
+        }
     }
 
     pub(crate) fn has_backlog(&self) -> bool {
@@ -358,7 +435,8 @@ impl StreamingRevealPacer {
     ///
     /// Returns `None` when pacing is bypassed (row not streaming, smooth motion
     /// disabled, or empty source) so the caller falls through to the full
-    /// authoritative source snapshot with zero overhead.
+    /// authoritative source snapshot with zero overhead while recording the
+    /// monotonic high-water mark.
     pub(crate) fn resolve_source(
         &mut self,
         row_id: &str,
@@ -368,11 +446,21 @@ impl StreamingRevealPacer {
         now: Instant,
     ) -> Option<Arc<str>> {
         if !streaming || !smooth_enabled || full_source.is_empty() {
+            self.note_displayed(row_id, full_source.len());
             if self.row_id.as_deref() == Some(row_id) || !streaming {
-                self.reset();
+                self.pause();
             }
             return None;
         }
+
+        let floor = floor_char_boundary(
+            full_source,
+            self.high_water_bytes
+                .get(row_id)
+                .copied()
+                .unwrap_or(0)
+                .min(full_source.len()),
+        );
 
         let switched_row = self.row_id.as_deref() != Some(row_id);
         if switched_row {
@@ -381,13 +469,18 @@ impl StreamingRevealPacer {
             self.last_advance_at = None;
             // Entering an already-populated streaming row (e.g. session switch)
             // seeds immediately at the current length so existing text never
-            // replays from byte 0; subsequent chunks still pace smoothly.
-            self.displayed_bytes = if full_source.len() > STREAMING_PACER_COLD_SEED_THRESHOLD_BYTES
-            {
-                full_source.len()
-            } else {
-                0
-            };
+            // replays from byte 0; returning to a previously seen row never
+            // drops below its recorded monotonic high-water mark.
+            let cold_seed =
+                if floor == 0 && full_source.len() > STREAMING_PACER_COLD_SEED_THRESHOLD_BYTES {
+                    full_source.len()
+                } else {
+                    0
+                };
+            self.displayed_bytes = floor.max(cold_seed);
+        } else if self.displayed_bytes < floor {
+            self.displayed_bytes = floor;
+            self.cached_slice = None;
         }
 
         // If an upstream correction shortened or rewrote the prefix, snap to
@@ -402,6 +495,8 @@ impl StreamingRevealPacer {
             self.displayed_bytes = full_source.len();
             self.cached_slice = None;
             self.last_advance_at = Some(now);
+            self.high_water_bytes
+                .insert(row_id.to_string(), full_source.len());
         }
 
         self.committed_bytes = full_source.len();
@@ -413,13 +508,15 @@ impl StreamingRevealPacer {
                 });
             if ready {
                 let next = next_paced_boundary(full_source, self.displayed_bytes);
-                if next != self.displayed_bytes {
+                if next > self.displayed_bytes {
                     self.displayed_bytes = next;
                     self.cached_slice = None;
                 }
                 self.last_advance_at = Some(now);
             }
         }
+
+        self.note_displayed(row_id, self.displayed_bytes);
 
         if let Some((cached_len, cached)) = &self.cached_slice
             && *cached_len == self.displayed_bytes
@@ -552,33 +649,6 @@ fn extend_past_inline_markdown_delimiter(source: &str, start: usize, candidate: 
     candidate
 }
 
-/// Returns `true` when `source` currently ends inside an unclosed fenced code
-/// block (odd number of leading ```` ``` ```` or `~~~` fence lines).
-///
-/// Used to choose the crisp non-staggered stream fade tier while code streams,
-/// keeping fast code output sharp and scannable while prose uses word/CJK stagger.
-pub(crate) fn source_ends_in_fenced_code_block(source: &str) -> bool {
-    let mut open_fence: Option<u8> = None;
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        let fence_byte = if trimmed.starts_with("```") {
-            Some(b'`')
-        } else if trimmed.starts_with("~~~") {
-            Some(b'~')
-        } else {
-            None
-        };
-        if let Some(byte) = fence_byte {
-            match open_fence {
-                None => open_fence = Some(byte),
-                Some(active) if active == byte => open_fence = None,
-                Some(_) => {}
-            }
-        }
-    }
-    open_fence.is_some()
-}
-
 // ---------------------------------------------------------------------------
 // P2: One-shot entrance tracker for newly arriving live process rows
 // ---------------------------------------------------------------------------
@@ -691,8 +761,10 @@ impl LiveRowEntranceTracker {
         }
 
         if !self.seen_ids.contains(row_id) {
+            // Never wipe `seen_ids` mid-session: clearing the set would make
+            // already-visible rows appear "unseen" and flash back to opacity 0.08.
             if self.seen_ids.len() >= LIVE_ROW_SEEN_CAPACITY {
-                self.seen_ids.clear();
+                return None;
             }
             self.seen_ids.insert(row_id.to_string());
             if live_turn {
@@ -898,15 +970,70 @@ mod tests {
     }
 
     #[test]
-    fn fenced_code_block_detector_tracks_open_and_closed_fences() {
-        assert!(!source_ends_in_fenced_code_block("plain prose"));
-        assert!(source_ends_in_fenced_code_block(
-            "intro\n```rust\nfn main() {"
-        ));
-        assert!(!source_ends_in_fenced_code_block(
-            "intro\n```rust\nfn main() {}\n```\nafter"
-        ));
-        assert!(source_ends_in_fenced_code_block("~~~\nline 1\n"));
+    fn streaming_pacer_never_regresses_after_pause_or_fallback_display() {
+        let mut pacer = StreamingRevealPacer::default();
+        let t0 = Instant::now();
+        let part1 = "Already visible text that must never disappear or replay.";
+        let part2 =
+            "Already visible text that must never disappear or replay. More arriving words.";
+
+        // Simulate fallback display (e.g. unthrottled frame or frame-gate pause)
+        // showing all of `part1`.
+        pacer.note_displayed("row-1", part1.len());
+
+        // Temporary pause (frame gate / focus loss) must NOT wipe high-water mark.
+        pacer.pause();
+        assert!(!pacer.has_backlog());
+
+        // Resuming with `part2` must start at or past `part1.len()` — never back at 0.
+        let resumed = pacer
+            .resolve_source("row-1", part2, true, true, t0)
+            .expect("resumed row paces only new tail");
+        assert!(
+            resumed.len() >= part1.len(),
+            "already-displayed prefix must never shrink: {} < {}",
+            resumed.len(),
+            part1.len()
+        );
+        assert!(resumed.starts_with(part1));
+
+        // Toggling smooth_enabled false -> true on a short row (<= 96 bytes)
+        // must also keep the monotonic floor instead of rewinding to 0.
+        assert!(
+            pacer
+                .resolve_source("row-1", part2, true, false, t0 + Duration::from_millis(16))
+                .is_none()
+        );
+        let part3 = format!("{part2} End.");
+        let after_recover = pacer
+            .resolve_source("row-1", &part3, true, true, t0 + Duration::from_millis(50))
+            .expect("paces only newly appended bytes");
+        assert!(after_recover.len() >= part2.len());
+        assert!(after_recover.starts_with(part2));
+
+        // `sync_committed` exposes backlog ahead of lazy list prepaint.
+        let part4 = format!("{part3} Trailing sentence arriving now.");
+        pacer.sync_committed("row-1", part4.len());
+        assert!(pacer.has_backlog());
+    }
+
+    #[test]
+    fn live_row_entrance_never_clears_seen_ids_at_capacity() {
+        let mut tracker = LiveRowEntranceTracker::default();
+        let t0 = Instant::now();
+        tracker.seed_existing((0..LIVE_ROW_SEEN_CAPACITY).map(|_| "seed"));
+        tracker.seed_existing(["already-visible"].into_iter());
+        for i in 0..LIVE_ROW_SEEN_CAPACITY {
+            let id = format!("row-{i}");
+            let _ = tracker.observe(&id, false, true, t0, 1.0);
+        }
+        // Existing seen row must remain seen and never flash back to opacity 0.08.
+        assert_eq!(
+            tracker.observe("already-visible", true, true, t0, 1.0),
+            None
+        );
+        // Beyond capacity, new rows safely skip entrance instead of wiping seen_ids.
+        assert_eq!(tracker.observe("overflow-row", true, true, t0, 1.0), None);
     }
 
     #[test]

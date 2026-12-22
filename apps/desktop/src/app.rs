@@ -5027,7 +5027,6 @@ struct MarkdownTextState {
     /// selection source ranges back to `source`.
     prepared_edits: Vec<crate::markdown::MarkdownSourceEdit>,
     streaming: bool,
-    motion_tier: crate::markdown::TimelineTextMotionTier,
     query: Option<Arc<str>>,
     active: bool,
     /// The rendered text the highlights were last searched against, so a parse
@@ -55616,7 +55615,7 @@ impl VibexWorkbench {
     ) -> TimelineSurfaceMotionSchedule {
         if !self.timeline_smooth_motion_allowed() {
             self.timeline_smooth_scroll.cancel();
-            self.timeline_streaming_pacer.reset();
+            self.timeline_streaming_pacer.pause();
             return TimelineSurfaceMotionSchedule::default();
         }
         let now = cx.background_executor().now();
@@ -62969,19 +62968,6 @@ impl VibexWorkbench {
         let query = search.map(|highlight| highlight.query.clone());
         let active = search.is_some_and(|highlight| highlight.active);
         let owner = self.markdown_surface_owner();
-        let smooth_motion_allowed =
-            self.timeline_smooth_motion_allowed() && owner == MarkdownSurfaceOwner::BorrowedView;
-        let motion_tier = if !smooth_motion_allowed {
-            crate::markdown::TimelineTextMotionTier::Snap
-        } else if streaming {
-            if crate::timeline_motion::source_ends_in_fenced_code_block(source.as_ref()) {
-                crate::markdown::TimelineTextMotionTier::Crisp
-            } else {
-                crate::markdown::TimelineTextMotionTier::Smooth
-            }
-        } else {
-            crate::markdown::TimelineTextMotionTier::Smooth
-        };
         let last_painted = self.next_markdown_surface_stamp();
         if let Some(entry) = markdown_surface_entry(self, &owner, id) {
             entry.last_painted = last_painted;
@@ -62994,7 +62980,7 @@ impl VibexWorkbench {
             }
             let unchanged =
                 entry.source.len() == source.len() && Arc::ptr_eq(&entry.source, source);
-            if !unchanged || entry.streaming != streaming || entry.motion_tier != motion_tier {
+            if !unchanged || entry.streaming != streaming {
                 let (prepared_source, prepared_edits) = if unchanged {
                     (entry.prepared_source.clone(), None)
                 } else {
@@ -63007,11 +62993,11 @@ impl VibexWorkbench {
                     source_changed && prepared_source.starts_with(entry.prepared_source.as_ref());
                 let before_committed = state.read(cx).rendered_text();
                 state.update(cx, |state, cx| {
-                    crate::markdown::update_timeline_text_with_motion(
+                    crate::markdown::update_timeline_text(
                         state,
                         &entry.prepared_source,
                         &prepared_source,
-                        motion_tier,
+                        streaming,
                         cx,
                     )
                 });
@@ -63034,7 +63020,6 @@ impl VibexWorkbench {
                     entry.prepared_edits = edits;
                 }
                 entry.streaming = streaming;
-                entry.motion_tier = motion_tier;
             }
             if query_changed || !unchanged {
                 // The parse may already have landed (small documents parse on
@@ -63049,7 +63034,7 @@ impl VibexWorkbench {
         let state = cx.new(|cx| {
             TextViewState::markdown(&prepared_source, cx)
                 .hit_testable(true)
-                .motion(crate::markdown::timeline_text_motion_for_tier(motion_tier))
+                .motion(crate::markdown::timeline_text_motion(streaming))
         });
         let (last_committed, parse_pending) = {
             let read = state.read(cx);
@@ -63085,7 +63070,6 @@ impl VibexWorkbench {
                 prepared_source,
                 prepared_edits,
                 streaming,
-                motion_tier,
                 query,
                 active,
                 searched: None,
@@ -98025,6 +98009,23 @@ impl VibexWorkbench {
                     .iter()
                     .flat_map(|turn| turn.process_rows.iter().map(|row| row.id.as_str())),
             );
+            if let Some(active_stream) = self.streaming_row_state.as_ref()
+                && let Some(row) = turns.last().and_then(|turn| {
+                    turn.conclusion_row
+                        .as_ref()
+                        .filter(|row| row.id == active_stream.row_id)
+                        .or_else(|| {
+                            turn.process_rows
+                                .iter()
+                                .rev()
+                                .find(|row| row.id == active_stream.row_id)
+                        })
+                })
+                && self.row_is_arriving(row)
+            {
+                self.timeline_streaming_pacer
+                    .sync_committed(row.id.as_str(), row.body.len());
+            }
         }
         let rendered_turns = self.conversation_turns_render_cache.clone();
         let rendered_row_sizes = self.timeline_row_sizes.clone();
@@ -106679,8 +106680,11 @@ impl VibexWorkbench {
         };
         let head = row.body.get(..cut).unwrap_or(row.body.as_str());
         let allow_throttle = self.timeline_markdown_allow_throttle(row);
+        let is_active_streaming_row = self.streaming_row_state.as_ref().is_some_and(|state| {
+            row.turn_id.as_deref() == Some(state.turn_id.as_str()) && state.row_id == row.id
+        });
         let arriving = self.row_is_arriving(row);
-        if allow_throttle && !self.rendering_child_agent_timeline() {
+        if is_active_streaming_row && !self.rendering_child_agent_timeline() {
             let smooth_enabled = self.timeline_smooth_motion_allowed();
             if let Some(paced) = self.timeline_streaming_pacer.resolve_source(
                 row.id.as_str(),
@@ -106701,6 +106705,10 @@ impl VibexWorkbench {
             Instant::now(),
             allow_throttle,
         );
+        if !self.rendering_child_agent_timeline() {
+            self.timeline_streaming_pacer
+                .note_displayed(row.id.as_str(), source.len());
+        }
         (source, row.body.len() - head.len())
     }
 
@@ -107781,6 +107789,7 @@ impl VibexWorkbench {
         };
         let element = if !self.rendering_child_agent_timeline()
             && let Some(first_row) = rows.first()
+            && first_row.kind != TimelineRowKind::AgentMessage
         {
             let smooth_enabled = self.timeline_smooth_motion_allowed()
                 && !self.timeline_disclosure_animating
@@ -145545,7 +145554,6 @@ mod tests {
                     prepared_source: Arc::from("alpha beta"),
                     prepared_edits: Vec::new(),
                     streaming: false,
-                    motion_tier: crate::markdown::TimelineTextMotionTier::Snap,
                     // The close already dropped both the query and the search
                     // bookkeeping; the surface itself still paints the hits.
                     query: None,
