@@ -215,6 +215,20 @@ fn hook_report(message: &Value) -> ClaudeHookReport {
     }
 }
 
+/// A status that ends a task. Claude Code reports a stopped task as `stopped`
+/// or `cancelled`; both spellings of the latter are accepted.
+fn task_status_is_terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "killed" | "stopped" | "cancelled" | "canceled"
+    )
+}
+
+/// A status that says the task is still under way.
+fn task_status_is_active(status: &str) -> bool {
+    matches!(status, "pending" | "running" | "paused" | "in_progress")
+}
+
 fn text(value: &Value, key: &str) -> Option<String> {
     let value = value.get(key)?.as_str()?.trim();
     (!value.is_empty()).then(|| bounded(value, CLAUDE_SDK_TEXT_LIMIT))
@@ -255,9 +269,11 @@ impl ClaudeBackgroundWorkHolds {
                 self.hold_task(&task.task_id, now)
             }
             ClaudeSdkSystemMessage::TaskUpdated { task_id, status } => match status.as_deref() {
-                Some("completed" | "failed" | "killed") => self.release(task_id),
-                Some(_) => self.hold_task(task_id, now),
-                None => self.renew(task_id, now),
+                Some(status) if task_status_is_terminal(status) => self.release(task_id),
+                Some(status) if task_status_is_active(status) => self.hold_task(task_id, now),
+                // No status, or one this build does not know: renew a task
+                // already held, never start holding a new one.
+                _ => self.renew(task_id, now),
             },
             ClaudeSdkSystemMessage::TaskNotification { task_id, .. } => self.release(task_id),
             ClaudeSdkSystemMessage::BackgroundTasksChanged(tasks) => {
@@ -456,6 +472,46 @@ mod tests {
             later,
         );
         assert!(!holds.holds(later));
+    }
+
+    #[test]
+    fn every_terminal_status_releases_and_an_unknown_one_never_starts_a_hold() {
+        let now = Instant::now();
+        let update = |status: &str| {
+            decode(json!({
+                "type": "system", "subtype": "task_updated", "task_id": "t1",
+                "patch": { "status": status }
+            }))
+        };
+        for terminal in [
+            "completed",
+            "failed",
+            "killed",
+            "stopped",
+            "cancelled",
+            "canceled",
+        ] {
+            let mut holds = ClaudeBackgroundWorkHolds::default();
+            holds.apply(
+                &decode(json!({
+                    "type": "system", "subtype": "task_started", "task_id": "t1",
+                    "description": "d"
+                })),
+                now,
+            );
+            holds.apply(&update(terminal), now);
+            assert!(!holds.holds(now), "{terminal} ends the task");
+        }
+
+        for active in ["pending", "running", "paused", "in_progress"] {
+            let mut holds = ClaudeBackgroundWorkHolds::default();
+            holds.apply(&update(active), now);
+            assert!(holds.holds(now), "{active} is work under way");
+        }
+
+        let mut holds = ClaudeBackgroundWorkHolds::default();
+        holds.apply(&update("something_new"), now);
+        assert!(!holds.holds(now), "an unknown status starts no hold");
     }
 
     #[test]
