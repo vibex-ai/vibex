@@ -226,6 +226,27 @@ fn effective_watch_pr_expires_at_ms(wait: &BotWait, trigger: &BotPrWatchTrigger)
         .max(wait.due_at_ms)
 }
 
+fn sanitize_http_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let lower_prefix: String = trimmed
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower_prefix.starts_with("https://") || lower_prefix.starts_with("http://") {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 fn truncate_escalation_snippet(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -6671,8 +6692,7 @@ impl BotService {
             let linked_pr_url = item.linked_pr_refs.iter().rev().find_map(|pr| {
                 pr.url
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|u| !u.is_empty())
+                    .and_then(sanitize_http_url)
                     .map(ToString::to_string)
             });
             let options = item
@@ -8678,6 +8698,20 @@ impl BotService {
     ) -> VibexResult<BotWait> {
         let conn = self.open()?;
         let _ = self.get_bot(bot_id)?;
+        let pending_session = BotWaitRepository::count_pending_for_session(&conn, &session_id)?;
+        if pending_session >= BOT_CHECK_BACK_MAX_PER_SESSION {
+            return Err(VibexError::validation(
+                "bot_wait_session_limit_reached",
+                "pending wait limit reached for this session",
+            ));
+        }
+        let pending_bot = BotWaitRepository::count_pending_for_bot(&conn, bot_id)?;
+        if pending_bot >= BOT_CHECK_BACK_MAX_PER_BOT {
+            return Err(VibexError::validation(
+                "bot_wait_bot_limit_reached",
+                "pending wait limit reached for this bot",
+            ));
+        }
         let now = unix_timestamp_ms();
         let timeout_ms = (timeout_seconds.max(60) as i64).saturating_mul(1000);
         if trigger.expires_at_ms.is_none() {
@@ -8794,6 +8828,16 @@ impl BotService {
                 worker_session_id,
                 instruction,
             } => {
+                // Guard against concurrently canceled/completed waits before
+                // dispatching a new autofix turn.
+                {
+                    let conn = self.open()?;
+                    let still_pending = BotWaitRepository::get(&conn, &wait.id)?
+                        .is_some_and(|current| current.status == BotWaitStatus::Pending);
+                    if !still_pending {
+                        return Ok(decision);
+                    }
+                }
                 let initial_target = worker_session_id
                     .clone()
                     .or_else(|| Some(wait.session_id.clone()));
@@ -8840,19 +8884,46 @@ impl BotService {
                             serde_json::to_value(&trigger).unwrap_or_else(|_| wait.trigger.clone());
                         let next_due = now_ms.saturating_add(BOT_WATCH_PR_AUTOFIX_BACKOFF_MS);
                         let conn = self.open()?;
-                        BotWaitRepository::set_attempt_trigger_and_reschedule_at(
-                            &conn,
-                            &wait.id,
-                            *next_attempt,
-                            &updated_trigger_json,
-                            next_due,
-                            now_ms,
-                        )?;
-                        if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
+                        let transitioned =
+                            BotWaitRepository::set_attempt_trigger_and_reschedule_at(
+                                &conn,
+                                &wait.id,
+                                *next_attempt,
+                                &updated_trigger_json,
+                                next_due,
+                                now_ms,
+                            )?;
+                        if transitioned
+                            && let Some(updated) = BotWaitRepository::get(&conn, &wait.id)?
+                        {
                             self.emit(BotEvent::WaitUpdated { wait: updated });
                         }
                     }
                     Err(err) => {
+                        if now_ms >= effective_watch_pr_expires_at_ms(wait, &trigger) {
+                            tracing::warn!(
+                                wait_id = %wait.id.as_str(),
+                                repo = %trigger.repo,
+                                pr_number = trigger.pr_number,
+                                error_code = %err.code,
+                                "watch_pr autofix dispatch failed at or past expires_at_ms; escalating to NeedsYou"
+                            );
+                            let escalated = PrWatchDecision::EscalateToNeedsYou {
+                                reason: format!(
+                                    "PR {}#{} watch expired while autofix dispatch failed",
+                                    trigger.repo, trigger.pr_number
+                                ),
+                                detail: format!(
+                                    "Autofix dispatch error ({}): {}",
+                                    err.code, err.message
+                                ),
+                                mark_wait_status: BotWaitStatus::Expired,
+                            };
+                            return Box::pin(self.apply_pr_watch_decision(
+                                wait, trigger, signal, escalated, failed_ci, now_ms,
+                            ))
+                            .await;
+                        }
                         tracing::warn!(
                             wait_id = %wait.id.as_str(),
                             repo = %trigger.repo,
@@ -8998,12 +9069,7 @@ impl BotService {
                 };
 
                 if !was_already_needs_you {
-                    let pr_label = match trigger
-                        .pr_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|u| !u.is_empty())
-                    {
+                    let pr_label = match trigger.pr_url.as_deref().and_then(sanitize_http_url) {
                         Some(url) => format!("[{}#{}]({})", trigger.repo, trigger.pr_number, url),
                         None => format!("{}#{}", trigger.repo, trigger.pr_number),
                     };
@@ -10161,7 +10227,9 @@ impl BotService {
             && let Ok(Some(session)) = SessionRepository::get(&conn, worker_session_id)
             && matches!(
                 session.state,
-                AgentSessionState::Initializing | AgentSessionState::Running
+                AgentSessionState::Initializing
+                    | AgentSessionState::Running
+                    | AgentSessionState::NeedsInput
             )
         {
             return true;
@@ -10174,6 +10242,7 @@ impl BotService {
                 vibex_core::AgentDelegationStatus::Queued
                     | vibex_core::AgentDelegationStatus::Starting
                     | vibex_core::AgentDelegationStatus::Running
+                    | vibex_core::AgentDelegationStatus::NeedsInput
             ) {
                 return true;
             }
@@ -10181,7 +10250,9 @@ impl BotService {
                 && let Ok(Some(session)) = SessionRepository::get(&conn, child_session_id)
                 && matches!(
                     session.state,
-                    AgentSessionState::Initializing | AgentSessionState::Running
+                    AgentSessionState::Initializing
+                        | AgentSessionState::Running
+                        | AgentSessionState::NeedsInput
                 )
             {
                 return true;
@@ -27162,5 +27233,21 @@ mod tests {
             let q = persisted.question.as_ref().expect("question set");
             assert!(q.prompt.contains("merge conflicts"));
         }
+    }
+
+    #[test]
+    fn sanitize_http_url_only_accepts_http_and_https_schemes() {
+        assert_eq!(
+            sanitize_http_url("  https://github.com/vibex-ai/vibex/pull/115  "),
+            Some("https://github.com/vibex-ai/vibex/pull/115")
+        );
+        assert_eq!(
+            sanitize_http_url("HTTP://example.com/pr/1"),
+            Some("HTTP://example.com/pr/1")
+        );
+        assert_eq!(sanitize_http_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_http_url("file:///etc/passwd"), None);
+        assert_eq!(sanitize_http_url("https://example.com/has space"), None);
+        assert_eq!(sanitize_http_url(""), None);
     }
 }

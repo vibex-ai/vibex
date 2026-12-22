@@ -2456,7 +2456,12 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             "properties": {
                 "repo": string("Repository identifier (for example owner/repo)."),
                 "prNumber": { "type": "integer", "minimum": 1 },
-                "note": string("What condition to check when woken."),
+                "prUrl": string("Optional pull request web URL (http:// or https://)."),
+                "headSha": string("Optional current PR head commit SHA."),
+                "workerSessionId": string("Optional worker session ID to receive autofix instructions."),
+                "delegationId": string("Optional AgentDelegationId associated with this PR."),
+                "ownerLogin": string("Optional PR owner login whose review comments trigger autofix."),
+                "note": string("Optional note describing what condition to check when woken."),
                 "maxAttempts": { "type": "integer", "minimum": 1, "maximum": 5 },
                 "timeoutMinutes": { "type": "integer", "minimum": 5, "maximum": 1440 },
                 "itemId": string("Optional BotItemId associated with this pull request.")
