@@ -3881,6 +3881,54 @@ fn direct_banners_memo(
     })
 }
 
+const NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS: usize = 280;
+const NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_LINES: usize = 4;
+
+fn format_needs_you_question_detail(detail: &str, question_detail: Option<&str>) -> Option<String> {
+    let detail_trimmed = detail.trim();
+    let trimmed = question_detail?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(detail_trimmed) {
+        return None;
+    }
+    let mut lines_iter = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let kept_lines: Vec<&str> = lines_iter
+        .by_ref()
+        .take(NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_LINES)
+        .collect();
+    let lines_truncated = lines_iter.next().is_some();
+    let compact = kept_lines.join("\n");
+    if compact.is_empty() || compact.eq_ignore_ascii_case(detail_trimmed) {
+        return None;
+    }
+    let mut chars = compact.chars();
+    let bounded: String = chars
+        .by_ref()
+        .take(NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS)
+        .collect();
+    let chars_truncated = chars.next().is_some();
+    if chars_truncated || lines_truncated {
+        Some(format!("{}…", bounded.trim_end()))
+    } else {
+        Some(bounded)
+    }
+}
+
+fn validated_needs_you_pr_url(url: Option<&str>) -> Option<String> {
+    url.map(str::trim)
+        .filter(|u| {
+            !u.is_empty()
+                && !u.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                && matches!(
+                    vibex_ui::markdown::markdown_link_kind(u),
+                    vibex_ui::markdown::MarkdownLinkKind::Web
+                )
+        })
+        .map(ToOwned::to_owned)
+}
+
 #[derive(Clone, PartialEq)]
 struct DirectNeedsYouMemo {
     bot_id: BotId,
@@ -8068,6 +8116,27 @@ pub fn render_direct_chat_stage(
                                     .text_color(theme.fg_secondary),
                             );
                         }
+                        if let Some(q_detail) = format_needs_you_question_detail(
+                            &entry.detail,
+                            entry.question_detail.as_deref(),
+                        ) {
+                            item_box = item_box.child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface_subtle)
+                                    .child(
+                                        text(q_detail)
+                                            .min_w(px(0.0))
+                                            .whitespace_normal()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg_muted),
+                                    ),
+                            );
+                        }
 
                         // Primary reply actions (left) + honest lifecycle controls (right).
                         let mut primary_group =
@@ -8164,6 +8233,22 @@ pub fn render_direct_chat_stage(
 
                         let mut secondary_group =
                             view().flex_row().flex_wrap().items_center().gap(px(5.0));
+                        if let Some(pr_url) =
+                            validated_needs_you_pr_url(entry.linked_pr_url.as_deref())
+                        {
+                            let b_pr = bridge.clone();
+                            secondary_group = secondary_group.child(pill_button(
+                                locale.tr("Open PR", "打开 PR", "開啟 PR"),
+                                Some(icons::external_link()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    b_pr.send(BotSpaceCommand::OpenExternalUrl(pr_url.clone()));
+                                },
+                            ));
+                        }
                         if let Some(ref iid) = item_id {
                             let b_snz = bridge.clone();
                             let bid_snz = memo.bot_id.clone();
@@ -25096,5 +25181,410 @@ mod tests {
             ax > input_x && mx > ax && mx < rt_x,
             "expected input ({input_x}) < attach ({ax}) < mic ({mx}) < runtime chip ({rt_x})"
         );
+    }
+
+    #[test]
+    fn needs_you_tray_question_detail_and_pr_url_validation() {
+        assert_eq!(
+            super::format_needs_you_question_detail("Pick a plan", Some("  Pick a plan ")),
+            None
+        );
+        assert_eq!(
+            super::format_needs_you_question_detail("Pick a plan", Some("  PICK A PLAN  ")),
+            None
+        );
+        assert_eq!(
+            super::format_needs_you_question_detail("Pick a plan", Some("  Line 1\n\n  Line 2  ")),
+            Some("Line 1\nLine 2".to_string())
+        );
+        assert_eq!(
+            super::format_needs_you_question_detail("Prompt", Some("l1\nl2\nl3\nl4\nl5\nl6")),
+            Some("l1\nl2\nl3\nl4…".to_string())
+        );
+
+        let long = "a".repeat(super::NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS + 20);
+        let bounded =
+            super::format_needs_you_question_detail("Prompt", Some(&long)).expect("bounded detail");
+        assert!(bounded.ends_with('…'));
+        assert_eq!(
+            bounded.chars().count(),
+            super::NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS + 1
+        );
+
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some(" https://github.com/vibex-ai/vibex/pull/115 ")),
+            Some("https://github.com/vibex-ai/vibex/pull/115".to_string())
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("http://example.com/pr/1")),
+            Some("http://example.com/pr/1".to_string())
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("javascript:alert(1)")),
+            None
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("file:///etc/passwd")),
+            None
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("https://example.com/has space")),
+            None
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("https://example.com/a\nb")),
+            None
+        );
+        assert_eq!(super::validated_needs_you_pr_url(Some("   ")), None);
+    }
+
+    #[test]
+    fn needs_you_tray_renders_question_detail_and_open_pr_without_clearing_composer_draft() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotItemId, BotLookAroundConfig, BotMemoryConfig,
+            BotNeedsYouEntry, BotRecord, BotReplyStyle, BotStatusSnapshot, SessionToolSettings,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32 * 8.0).min(max_width.map_or(f32::INFINITY, |m| m.0));
+                Size {
+                    width: Points(w),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_tray_pr").unwrap();
+        let sid_main = VibexSessionId::parse("session_tray_pr_main").unwrap();
+        let item_pr = BotItemId::new();
+        let item_bad_url = BotItemId::new();
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "fang".into(),
+                name: "Fang".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![
+                BotNeedsYouEntry {
+                    id: format!("item:{}", item_pr.as_str()),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: Some(item_pr.clone()),
+                    item_number: Some(115),
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "#115 Split NeedsYou PR".into(),
+                    detail: "Approve the split?".into(),
+                    question_detail: Some("CI passed; ready for review.".into()),
+                    linked_pr_url: Some("https://github.com/vibex-ai/vibex/pull/115".into()),
+                    options: vec!["Ship it".into()],
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 2_000,
+                },
+                BotNeedsYouEntry {
+                    id: format!("item:{}", item_bad_url.as_str()),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: Some(item_bad_url.clone()),
+                    item_number: Some(116),
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "#116 Bad scheme".into(),
+                    detail: "Check link".into(),
+                    question_detail: None,
+                    linked_pr_url: Some("javascript:alert(1)".into()),
+                    options: Vec::new(),
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 1_000,
+                },
+            ],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main.clone());
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        let observed_draft = Arc::new(std::sync::Mutex::new(String::new()));
+        type TrayPrSetup = (
+            BotId,
+            BotSpaceSnapshot,
+            Arc<BotSpaceBridge>,
+            Arc<std::sync::Mutex<String>>,
+        );
+        thread_local! {
+            static TRAY_PR_SETUP: RefCell<Option<TrayPrSetup>> = const { RefCell::new(None) };
+        }
+        TRAY_PR_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge, observed_draft.clone()))
+        });
+
+        #[component]
+        fn TrayPrStage() -> impl IntoElement {
+            let (bot_id, snap, bridge, observed_draft) = TRAY_PR_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("tray pr setup");
+            let snapshot = signal(snap);
+            let draft_sig = signal("unsent composer draft".to_string());
+            effect(move || {
+                *observed_draft.lock().unwrap() = draft_sig.get();
+            });
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                draft_sig,
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<TrayPrStage>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        let mut mounted: HashSet<NodeId> = HashSet::new();
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>,
+                    mounted: &mut HashSet<NodeId>| {
+            for _ in 0..6 {
+                let mut evs = Vec::new();
+                core.take_events(&mut evs);
+                for ev in evs {
+                    if let JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } = ev
+                    {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                }
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Create { id, .. } => {
+                            mounted.insert(id);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                            mounted.insert(child);
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            parents.remove(&id);
+                            mounted.remove(&id);
+                            texts.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let find_pressable = |needle: &str,
+                              parents: &HashMap<NodeId, NodeId>,
+                              texts: &HashMap<NodeId, String>,
+                              pressable: &HashSet<NodeId>,
+                              mounted: &HashSet<NodeId>|
+         -> Option<NodeId> {
+            let mut cur = texts
+                .iter()
+                .find(|&(&id, txt)| mounted.contains(&id) && txt.as_str() == needle)
+                .map(|(&id, _)| id)?;
+            for _ in 0..24 {
+                if pressable.contains(&cur) {
+                    return Some(cur);
+                }
+                cur = *parents.get(&cur)?;
+            }
+            None
+        };
+
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+
+        // Expand multi-item tray first.
+        let toggle = find_pressable("Expand", &parents, &texts, &pressable, &mounted)
+            .expect("multi-item tray should render Expand toggle");
+        core.component_event(toggle, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+
+        // Bounded question_detail is rendered.
+        assert!(
+            texts
+                .iter()
+                .any(|(&id, t)| mounted.contains(&id) && t == "CI passed; ready for review."),
+            "question_detail should be visible in expanded tray"
+        );
+
+        // Exactly one Open PR button is rendered (the javascript: URL is rejected).
+        let open_pr_count = texts
+            .iter()
+            .filter(|&(&id, t)| mounted.contains(&id) && t == "Open PR")
+            .count();
+        assert_eq!(
+            open_pr_count, 1,
+            "only http/https linked_pr_url should render Open PR"
+        );
+
+        // Pressing Open PR emits OpenExternalUrl without clearing composer draft.
+        let open_pr_btn = find_pressable("Open PR", &parents, &texts, &pressable, &mounted)
+            .expect("Open PR button should be pressable");
+        core.component_event(open_pr_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+        let cmd_pr = rx.try_recv().expect("OpenExternalUrl command");
+        assert!(matches!(
+            cmd_pr,
+            BotSpaceCommand::OpenExternalUrl(ref u) if u == "https://github.com/vibex-ai/vibex/pull/115"
+        ));
+        assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
+
+        // Pressing quick-option emits ReplyNeedsYouItem without clearing composer draft.
+        let ship_btn = find_pressable("Ship it", &parents, &texts, &pressable, &mounted)
+            .expect("quick option button should be pressable");
+        core.component_event(ship_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+        let cmd_reply = rx.try_recv().expect("ReplyNeedsYouItem command");
+        assert!(matches!(
+            cmd_reply,
+            BotSpaceCommand::ReplyNeedsYouItem {
+                ref item_id,
+                ref reply_text,
+                ..
+            } if *item_id == item_pr && reply_text == "Ship it"
+        ));
+        assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
     }
 }
