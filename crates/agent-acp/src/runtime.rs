@@ -10518,18 +10518,14 @@ impl AcpProcess {
     /// [`Self::record_agent_mode_adoption`].
     fn handle_notification(&self, method: &str, value: &Value) -> Option<AgentModeAdoption> {
         if method.starts_with("_claude/") {
-            let Some(params) = value.get("params") else {
-                return None;
-            };
+            let params = value.get("params")?;
             let _ = self.with_routed_params(params, method, |attachment| {
                 attachment.handle_claude_extension(method, params)
             });
             return None;
         }
         if method.starts_with("_codex/") {
-            let Some(params) = value.get("params") else {
-                return None;
-            };
+            let params = value.get("params")?;
             let _ = self.with_routed_params(params, method, |attachment| {
                 attachment.handle_codex_extension(method, params)
             });
@@ -10537,15 +10533,11 @@ impl AcpProcess {
         }
         match AcpOperation::from_method(method) {
             AcpOperation::SessionUpdate => {
-                let Some(params) = value.get("params") else {
-                    return None;
-                };
+                let params = value.get("params")?;
                 return self.handle_session_update(params);
             }
             AcpOperation::QuotaStatusUpdate => {
-                let Some(params) = value.get("params") else {
-                    return None;
-                };
+                let params = value.get("params")?;
                 let Ok(notification) =
                     serde_json::from_value::<AcpQuotaStatusUpdateNotification>(params.clone())
                 else {
@@ -10564,9 +10556,7 @@ impl AcpProcess {
                 let _ = self.quota_updates.send(snapshot);
             }
             AcpOperation::ElicitationComplete => {
-                let Some(params) = value.get("params") else {
-                    return None;
-                };
+                let params = value.get("params")?;
                 if let Ok(notification) =
                     serde_json::from_value::<AcpCompleteElicitationNotification>(params.clone())
                 {
@@ -46547,6 +46537,45 @@ for line in sys.stdin:
         payload.state.lock().unwrap().agent_mode_consents.clone()
     }
 
+    #[test]
+    fn every_plan_approval_option_maps_to_its_mode_and_published_kind() {
+        for (option_id, mode, kind) in [
+            ("exit-plan-bypass", "bypassPermissions", "allow_always"),
+            (
+                "exit-plan-clear-bypass",
+                "bypassPermissions",
+                "allow_always",
+            ),
+            ("exit-plan-auto", "auto", "allow_always"),
+            ("exit-plan-clear-auto", "auto", "allow_always"),
+            ("exit-plan-accept-edits", "acceptEdits", "allow_always"),
+            (
+                "exit-plan-clear-accept-edits",
+                "acceptEdits",
+                "allow_always",
+            ),
+            ("exit-plan-default", "default", "allow_once"),
+        ] {
+            assert_eq!(
+                mode_granted_by_permission_option(option_id),
+                Some((mode, kind)),
+                "{option_id}"
+            );
+        }
+        for option_id in [
+            "allow-once",
+            "allow-with-updates",
+            "reject",
+            "bypassPermissions",
+        ] {
+            assert_eq!(
+                mode_granted_by_permission_option(option_id),
+                None,
+                "{option_id}"
+            );
+        }
+    }
+
     /// A plan approval lets the Agent widen the session only when a person
     /// chose that mode, with the option kind the adapter publishes for it. A
     /// narrower later choice takes the broader one back.
@@ -46863,17 +46892,18 @@ for line in sys.stdin:
             "sessionId": payload.native_session_id,
             "update": { "sessionUpdate": "current_mode_update", "currentModeId": "review" }
         }));
-        let state = payload.state.lock().unwrap();
-        assert_eq!(state.current_mode_id.as_deref(), Some("review"));
-        assert_eq!(
-            state
-                .session_config_state
-                .as_ref()
-                .and_then(|discovery| discovery.current_mode.as_ref())
-                .map(|mode| mode.value.as_str()),
-            Some("review")
-        );
-        drop(state);
+        {
+            let state = payload.state.lock().unwrap();
+            assert_eq!(state.current_mode_id.as_deref(), Some("review"));
+            assert_eq!(
+                state
+                    .session_config_state
+                    .as_ref()
+                    .and_then(|discovery| discovery.current_mode.as_ref())
+                    .map(|mode| mode.value.as_str()),
+                Some("review")
+            );
+        }
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
