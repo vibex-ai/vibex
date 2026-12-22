@@ -34,7 +34,7 @@ fn a_catalogue_needle_matches_the_joined_identity() {
         Some(mark!("agents/deepseek-harness.svg", false))
     );
     assert_eq!(agent_mark("DeepSeek Harness"), None);
-    assert_eq!(agent_mark("harn"), Some(mark!("agents/harn.svg", true)));
+    assert_eq!(agent_mark("harn"), Some(mark!("agents/harn.svg", false)));
     assert_eq!(
         agent_mark("zcode"),
         Some(mark!("agents/glm-acp-agent.svg", true))
@@ -196,6 +196,48 @@ fn antigravity_mark_uses_no_masks_or_filters() {
         !source.contains("<filter"),
         "antigravity.svg must not rely on <filter> elements"
     );
+}
+
+#[cfg(feature = "raster")]
+#[test]
+fn every_catalog_agent_mark_rasters_with_visible_pixels() {
+    for (needle, mark) in CATALOG_AGENT_BRANDS {
+        let color = mark.uses_current_color.then_some(0xff_ffff);
+        let png = mark_png(*mark, 48, color)
+            .unwrap_or_else(|| panic!("agent mark {needle} ({}) failed to rasterize", mark.path));
+        let image = image::load_from_memory(&png)
+            .expect("rendered mark should decode as PNG")
+            .to_rgba8();
+        assert_eq!(image.dimensions(), (48, 48), "{needle}");
+        assert!(
+            image.pixels().any(|pixel| pixel.0[3] > 0),
+            "agent mark {needle} ({}) rendered completely transparent",
+            mark.path
+        );
+    }
+}
+
+/// Every catalog agent SVG must render without `<text>` elements, because
+/// `usvg` in GPUI/TUI/mobile does not resolve system fonts and would drop
+/// text glyphs silently.
+#[test]
+fn catalog_agent_marks_avoid_text_elements() {
+    for (needle, mark) in CATALOG_AGENT_BRANDS {
+        let bytes = mark_bytes(mark.path).expect("catalog mark should be bundled");
+        let source = std::str::from_utf8(bytes).expect("catalog mark should be UTF-8");
+        assert!(
+            !source.contains("<text"),
+            "agent mark {needle} ({}) must use vector paths instead of <text>",
+            mark.path
+        );
+        if mark.uses_current_color {
+            assert!(
+                source.contains("currentColor"),
+                "themed agent mark {needle} ({}) must reference currentColor",
+                mark.path
+            );
+        }
+    }
 }
 
 #[cfg(feature = "raster")]

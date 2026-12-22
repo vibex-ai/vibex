@@ -2263,7 +2263,7 @@ const fn themed_model_asset(path: &'static str) -> BrandAsset {
 }
 
 const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
-    ("aider", themed_agent_asset("icons/vibex/agents/aider.svg")),
+    ("aider", colored_agent_asset("icons/vibex/agents/aider.svg")),
     (
         "antigravity",
         colored_agent_asset("icons/vibex/agents/antigravity.svg"),
@@ -2278,7 +2278,7 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
     ),
     (
         "autodev",
-        themed_agent_asset("icons/vibex/agents/autodev.svg"),
+        colored_agent_asset("icons/vibex/agents/autodev.svg"),
     ),
     (
         "autohand",
@@ -2300,7 +2300,7 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
     ),
     (
         "codewhale",
-        colored_agent_asset("icons/vibex/agents/codewhale.svg"),
+        themed_agent_asset("icons/vibex/agents/codewhale.svg"),
     ),
     (
         "command-code",
@@ -2318,7 +2318,7 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
         "crow-cli",
         colored_agent_asset("icons/vibex/agents/crow-cli.svg"),
     ),
-    ("crush", themed_agent_asset("icons/vibex/agents/crush.svg")),
+    ("crush", colored_agent_asset("icons/vibex/agents/crush.svg")),
     (
         "cursor",
         themed_agent_asset("icons/vibex/agents/cursor.svg"),
@@ -2343,7 +2343,7 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
     ),
     (
         "fast-agent",
-        themed_agent_asset("icons/vibex/agents/fast-agent.svg"),
+        colored_agent_asset("icons/vibex/agents/fast-agent.svg"),
     ),
     (
         "gitlab-duo",
@@ -2359,7 +2359,7 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
     ),
     ("goose", themed_agent_asset("icons/vibex/agents/goose.svg")),
     ("grok", themed_agent_asset("icons/vibex/agents/grok.svg")),
-    ("harn", themed_agent_asset("icons/vibex/agents/harn.svg")),
+    ("harn", colored_agent_asset("icons/vibex/agents/harn.svg")),
     (
         "hermes",
         themed_agent_asset("icons/vibex/agents/hermes.svg"),
@@ -2368,13 +2368,13 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
     ("kilo", themed_agent_asset("icons/vibex/agents/kilo.svg")),
     (
         "kimchi",
-        themed_agent_asset("icons/vibex/agents/kimchi.svg"),
+        colored_agent_asset("icons/vibex/agents/kimchi.svg"),
     ),
     ("kiro", colored_agent_asset("icons/vibex/agents/kiro.svg")),
     ("kimi", colored_agent_asset("icons/vibex/agents/kimi.svg")),
     (
         "minimax-code",
-        themed_agent_asset("icons/vibex/agents/minimax-code.svg"),
+        colored_agent_asset("icons/vibex/agents/minimax-code.svg"),
     ),
     (
         "minion-code",
@@ -2389,14 +2389,14 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
         themed_agent_asset("icons/vibex/agents/muse-code.svg"),
     ),
     ("nova", themed_agent_asset("icons/vibex/agents/nova.svg")),
-    ("omp", themed_agent_asset("icons/vibex/agents/omp.svg")),
+    ("omp", colored_agent_asset("icons/vibex/agents/omp.svg")),
     (
         "openclaw",
-        themed_agent_asset("icons/vibex/agents/openclaw.svg"),
+        colored_agent_asset("icons/vibex/agents/openclaw.svg"),
     ),
     (
         "openhands",
-        themed_agent_asset("icons/vibex/agents/openhands.svg"),
+        colored_agent_asset("icons/vibex/agents/openhands.svg"),
     ),
     ("pi", themed_agent_asset("icons/vibex/agents/pi.svg")),
     (
@@ -2408,12 +2408,12 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
         colored_agent_asset("icons/vibex/agents/qoder.svg"),
     ),
     ("qoder", colored_agent_asset("icons/vibex/agents/qoder.svg")),
-    ("sigit", themed_agent_asset("icons/vibex/agents/sigit.svg")),
+    ("sigit", colored_agent_asset("icons/vibex/agents/sigit.svg")),
     (
         "stakpak",
         themed_agent_asset("icons/vibex/agents/stakpak.svg"),
     ),
-    ("trae", themed_agent_asset("icons/vibex/agents/trae.svg")),
+    ("trae", colored_agent_asset("icons/vibex/agents/trae.svg")),
     (
         "vtcode",
         themed_agent_asset("icons/vibex/agents/vtcode.svg"),
@@ -2751,17 +2751,30 @@ fn exact_size_polychrome_svg(path: &'static str, size: Pixels, intrinsic_width: 
 
 fn agent_brand_intrinsic_width(path: &str) -> Option<u16> {
     match path {
-        "icons/vibex/opencode.svg" | "icons/vibex/agents/antigravity.svg" => Some(16),
+        "icons/vibex/opencode.svg"
+        | "icons/vibex/agents/antigravity.svg"
+        | "icons/vibex/agents/harn.svg" => Some(16),
+        "icons/vibex/agents/deepseek-harness.svg"
+        | "icons/vibex/agents/minimax-code.svg"
+        | "icons/vibex/agents/openhands.svg"
+        | "icons/vibex/agents/trae.svg" => Some(24),
         "icons/vibex/gemini.svg" => Some(32),
-        "icons/vibex/qwen.svg" | "icons/vibex/claude.svg" => Some(256),
-        "icons/vibex/agents/crow-cli.svg" | "icons/vibex/agents/kimi.svg" => Some(100),
-        "icons/vibex/agents/amp-acp.svg" => Some(28),
-        "icons/vibex/agents/codebuddy-code.svg" => Some(40),
-        "icons/vibex/agents/codewhale.svg" | "icons/vibex/agents/qoder.svg" => Some(180),
-        "icons/vibex/agents/deepseek-harness.svg" => Some(24),
-        "icons/vibex/agents/dimcode.svg" => Some(256),
+        "icons/vibex/agents/autodev.svg" | "icons/vibex/agents/codebuddy-code.svg" => Some(40),
+        "icons/vibex/agents/aider.svg"
+        | "icons/vibex/agents/dimcode.svg"
+        | "icons/vibex/agents/omp.svg" => Some(64),
+        "icons/vibex/agents/crush.svg" => Some(84),
+        "icons/vibex/agents/crow-cli.svg"
+        | "icons/vibex/agents/fast-agent.svg"
+        | "icons/vibex/agents/kimi.svg" => Some(100),
+        "icons/vibex/agents/openclaw.svg" => Some(120),
         "icons/vibex/agents/junie.svg" => Some(128),
+        "icons/vibex/agents/qoder.svg" => Some(180),
+        "icons/vibex/agents/kimchi.svg" => Some(240),
+        "icons/vibex/qwen.svg" | "icons/vibex/claude.svg" => Some(256),
         "icons/vibex/agents/mistral-vibe.svg" => Some(512),
+        "icons/vibex/agents/sigit.svg" => Some(960),
+        "icons/vibex/agents/amp-acp.svg" => Some(1024),
         "icons/vibex/agents/kiro.svg" => Some(1200),
         _ => None,
     }
@@ -3204,14 +3217,25 @@ mod tests {
             "Google Antigravity",
             "OpenCode",
             "Qwen Code",
+            "aider",
             "amp-acp",
+            "autodev",
             "codebuddy-code",
-            "codewhale",
+            "crush",
             "deepseek-harness",
             "dimcode",
+            "fast-agent",
+            "harn",
+            "kimchi",
             "kimi",
             "kiro",
+            "minimax-code",
+            "omp",
+            "openclaw",
+            "openhands",
             "qoder",
+            "sigit",
+            "trae",
         ] {
             let mut icon = agent_brand_icon(identity, gpui::px(16.0), None);
             assert!(
@@ -3227,12 +3251,17 @@ mod tests {
 
         for identity in [
             "auggie",
+            "blackbox",
+            "cagent",
             "cline",
+            "codewhale",
+            "command-code",
             "cursor",
             "deepagents",
             "devin",
             "dirac",
             "factory-droid",
+            "gitlab-duo",
             "glm-acp-agent",
             "zcode",
             "goose",
@@ -3329,17 +3358,28 @@ mod tests {
 
         for identity in [
             "OpenCode",
+            "aider",
             "amp-acp",
+            "autodev",
             "codebuddy-code",
-            "codewhale",
+            "crush",
             "deepseek-harness",
             "crow-cli",
             "dimcode",
+            "fast-agent",
+            "harn",
             "junie",
+            "kimchi",
             "kimi",
             "kiro",
+            "minimax-code",
             "mistral-vibe",
+            "omp",
+            "openclaw",
+            "openhands",
             "qoder",
+            "sigit",
+            "trae",
         ] {
             let asset = agent_brand_asset(identity).unwrap();
             let intrinsic_width = agent_brand_intrinsic_width(asset.path).unwrap();

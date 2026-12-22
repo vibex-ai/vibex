@@ -1,4 +1,4 @@
-<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
-  <path d="M0.5 5.5L2.5 8 0.5 10.5" fill="none" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="3.2" y="11.5" font-family="'SF Mono', 'Fira Code', 'Consolas', monospace" font-size="10" font-weight="600" letter-spacing="-0.5" fill="#8b949e">VT</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M0.6 5.2L2.8 8L0.6 10.8" fill="none" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path fill="#8b949e" d="m 5.4805001,11.5 -1.9855,-6.783 h 1.387 l 1.0355,4.028 q 0.0475,0.152 0.1045,0.437 0.0665,0.285 0.1235,0.5795 0.057,0.2945 0.0855,0.5035 h 0.0855 q 0.0285,-0.209 0.076,-0.494 0.057,-0.2945 0.114,-0.57 0.057,-0.285 0.095,-0.456 l 0.9975,-4.028 h 1.406 l -1.9855,6.783 z m 5.2760039,0 V 5.9045 H 8.8850037 V 4.717 h 5.1300003 v 1.1875 h -1.881 V 11.5 Z"/>
 </svg>
