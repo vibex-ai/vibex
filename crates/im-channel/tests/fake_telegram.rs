@@ -115,6 +115,31 @@ impl FakeTelegram {
         None
     }
 
+    /// The text and `callback_data` of the newest button whose text starts
+    /// with `prefix`, and how many buttons that message carries.
+    fn button_starting_with(&self, prefix: &str) -> Option<(String, String, usize)> {
+        let sent = self.sent.lock().expect("sent");
+        for body in sent.iter().rev() {
+            let Some(rows) = body
+                .pointer("/reply_markup/inline_keyboard")
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            let buttons: Vec<&Value> = rows.iter().filter_map(Value::as_array).flatten().collect();
+            for button in &buttons {
+                let Some(text) = button.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                if text.starts_with(prefix) {
+                    let data = button.get("callback_data").and_then(Value::as_str)?;
+                    return Some((text.to_string(), data.to_string(), buttons.len()));
+                }
+            }
+        }
+        None
+    }
+
     fn callback_data(&self) -> Option<String> {
         self.sent.lock().expect("sent").iter().find_map(|body| {
             body.pointer("/reply_markup/inline_keyboard/0/0/callback_data")
@@ -974,6 +999,135 @@ async fn telegram_pairing_commands_and_approval_round_trip() {
     assert_eq!(bindings.len(), 1);
     assert_eq!(agent.prompts.lock().expect("prompts").len(), 2);
     assert_eq!(agent.resolutions.lock().expect("resolutions").len(), 1);
+
+    // Claude's plan approval offers two always-allow options. The chat gets
+    // one button per option under its own label, a kind-only `/always` is
+    // refused rather than guessed, and the button pressed is the option sent.
+    let option = |id: &str, label: &str, response| PermissionResponseOption {
+        option_id: id.to_string(),
+        label: label.to_string(),
+        response,
+    };
+    let plan = PermissionRequest {
+        id: vibex_core::RequestId::new(),
+        session_id: agent.session.id.clone(),
+        project_id: Some(agent.session.project_id.clone()),
+        workspace_id: Some(agent.session.workspace_id.clone()),
+        provider_request_id: Some("plan-request".to_string()),
+        risk_category: vibex_core::PermissionRiskCategory::Command,
+        title: "Ready to code?".to_string(),
+        details: Vec::new(),
+        allowed_responses: vec![
+            PermissionResponseKind::Approve,
+            PermissionResponseKind::AlwaysAllowForSession,
+            PermissionResponseKind::Deny,
+        ],
+        response_options: vec![
+            option(
+                "exit-plan-bypass",
+                "Yes, and bypass permissions",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option(
+                "exit-plan-auto",
+                "Yes, and use auto mode",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option(
+                "exit-plan-default",
+                "Yes, manually approve edits",
+                PermissionResponseKind::Approve,
+            ),
+            option("reject", "No, keep planning", PermissionResponseKind::Deny),
+        ],
+        status: PermissionRequestStatus::Pending,
+        requested_at_ms: unix_timestamp_ms(),
+        expires_at_ms: Some(unix_timestamp_ms() + 60_000),
+    };
+    *agent.pending.lock().expect("pending") = Some(plan.clone());
+    agent
+        .timeline
+        .send(TimelineLiveEvent {
+            session_id: agent.session.id.clone(),
+            sequence: 10,
+            item: agent.item(10, TimelinePayload::PermissionRequest(plan)),
+        })
+        .expect("timeline event");
+    wait_for(
+        || async {
+            fake.button_starting_with("Yes, and use auto mode")
+                .is_some()
+        },
+        "plan approval card",
+    )
+    .await;
+    let (_, auto_action, button_count) = fake
+        .button_starting_with("Yes, and use auto mode")
+        .expect("auto button");
+    assert_eq!(button_count, 4, "one button per option");
+    let (bypass_text, _, _) = fake
+        .button_starting_with("Yes, and bypass permissions")
+        .expect("bypass button");
+    assert!(fake.button_starting_with("No, keep planning").is_some());
+    assert!(
+        fake.button_starting_with("Yes, manually approve edits")
+            .is_some()
+    );
+
+    fake.push(message_update(53, "/always"));
+    wait_for(
+        || async {
+            fake.sent_texts()
+                .iter()
+                .any(|text| text.contains("more than one option of that kind"))
+        },
+        "ambiguous /always refusal",
+    )
+    .await;
+    // A code names one option; `/deny` with an allow option's code is refused.
+    let bypass_code = bypass_text
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .expect("short code")
+        .to_string();
+    fake.push(message_update(54, &format!("/deny {bypass_code}")));
+    wait_for(
+        || async {
+            fake.sent_texts()
+                .iter()
+                .any(|text| text.contains("an option of the other kind"))
+        },
+        "mismatched code refusal",
+    )
+    .await;
+    assert_eq!(
+        agent.resolutions.lock().expect("resolutions").len(),
+        1,
+        "neither refused command answered the card"
+    );
+
+    fake.push(callback_update(55, &auto_action));
+    wait_for(
+        || async { agent.resolutions.lock().expect("resolutions").len() >= 2 },
+        "plan approval resolution",
+    )
+    .await;
+    let resolution = agent
+        .resolutions
+        .lock()
+        .expect("resolutions")
+        .last()
+        .cloned()
+        .expect("resolution");
+    assert_eq!(
+        resolution.response,
+        PermissionResponseKind::AlwaysAllowForSession
+    );
+    assert_eq!(
+        resolution.provider_resolution_id.as_deref(),
+        Some("exit-plan-auto"),
+        "the auto button answers auto, never bypass"
+    );
 
     // `/new` takes the same prompt path as a bound session, so it has to
     // survive the same reasoning-effort check.
