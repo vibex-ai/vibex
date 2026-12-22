@@ -6858,6 +6858,7 @@ enum RightRailActivity {
     ChildAgents,
     SideChat,
     Computer,
+    Phone,
 }
 
 impl RightRailActivity {
@@ -6866,13 +6867,14 @@ impl RightRailActivity {
     /// The rail carries panel toggles only. The terminal and the embedded
     /// browser are preview surfaces, not rail panels, so they open from the
     /// editor panel's own tool menus instead of from here.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Editor,
         Self::Files,
         Self::Git,
         Self::ChildAgents,
         Self::SideChat,
         Self::Computer,
+        Self::Phone,
     ];
 
     fn id(self) -> &'static str {
@@ -6883,6 +6885,7 @@ impl RightRailActivity {
             Self::ChildAgents => "rail_activity_child_agents",
             Self::SideChat => "rail_activity_side_chat",
             Self::Computer => "rail_activity_computer",
+            Self::Phone => "rail_activity_phone",
         }
     }
 
@@ -6894,6 +6897,7 @@ impl RightRailActivity {
             Self::ChildAgents => Icon::new(IconName::Bot),
             Self::SideChat => Icon::default().path("icons/vibex/message-square.svg"),
             Self::Computer => Icon::default().path("icons/vibex/monitor.svg"),
+            Self::Phone => Icon::default().path("icons/vibex/smartphone.svg"),
         }
     }
 }
@@ -15782,6 +15786,13 @@ pub struct VibexWorkbench {
     phone_panel_window: Option<AnyWindowHandle>,
     /// In-flight async window creation for the phone preview panel.
     phone_panel_open_task: Option<Task<()>>,
+    /// Embedded phone live preview surface hosted inside the right rail.
+    phone_panel_embedded: Option<Entity<crate::phone_surface::PhoneSurface>>,
+    /// Device id currently streamed by `phone_panel_embedded`, so hiding or
+    /// switching sessions can cleanly stop the stream even without a `Context`.
+    phone_panel_embedded_device_id: Option<String>,
+    /// Whether the right rail is currently showing the embedded phone preview.
+    phone_panel_active: bool,
     /// Frameless always-on-top Floating Bot Companion Pill window.
     pub(super) bot_live_pill_window: Option<AnyWindowHandle>,
     /// In-flight async window creation for the Floating Bot Companion Pill.
@@ -18660,6 +18671,9 @@ impl VibexWorkbench {
             computer_panel_active: false,
             phone_panel_window: None,
             phone_panel_open_task: None,
+            phone_panel_embedded: None,
+            phone_panel_embedded_device_id: None,
+            phone_panel_active: false,
             bot_live_pill_window: None,
             bot_live_pill_open_task: None,
             bot_live_overlay_window: None,
@@ -19548,6 +19562,7 @@ impl VibexWorkbench {
         }
 
         self.child_agent_panel_active = false;
+        self.drop_embedded_phone_panel(true);
         self.computer_panel_active = true;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
@@ -19863,6 +19878,214 @@ impl VibexWorkbench {
         self.open_phone_panel_in(device_id, ComputerPanelMode::Floating, false, cx);
     }
 
+    fn record_phone_session_device(&mut self, device_id: &str) {
+        let Some(selected) = self.selected_session_id.as_ref() else {
+            return;
+        };
+        let sid = selected.as_str().to_string();
+        let trimmed = device_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let changed = self
+            .ui_state
+            .phone_panel_session_devices
+            .get(&sid)
+            .map(String::as_str)
+            != Some(trimmed);
+        if changed {
+            self.ui_state
+                .phone_panel_session_devices
+                .insert(sid, trimmed.to_string());
+            while self.ui_state.phone_panel_session_devices.len() > 200 {
+                if let Some(first_key) = self
+                    .ui_state
+                    .phone_panel_session_devices
+                    .keys()
+                    .next()
+                    .cloned()
+                {
+                    self.ui_state.phone_panel_session_devices.remove(&first_key);
+                } else {
+                    break;
+                }
+            }
+            self.queue_ui_state();
+        }
+    }
+
+    fn selected_session_phone_device_id(&self) -> Option<String> {
+        let selected = self.selected_session_id.as_ref()?;
+        self.ui_state
+            .phone_panel_session_devices
+            .get(selected.as_str())
+            .cloned()
+    }
+
+    fn stop_phone_stream_background(&self, device_id: String) {
+        if let Some(runtime) = self.local_authority()
+            && let Some(tokio) = self.computer_tokio.clone()
+        {
+            let phone = runtime.phone();
+            tokio.spawn(async move {
+                let _ = phone.stream_stop(&device_id).await;
+            });
+        }
+    }
+
+    fn drop_embedded_phone_panel(&mut self, stop_stream: bool) {
+        self.phone_panel_active = false;
+        self.phone_panel_embedded = None;
+        if let Some(device_id) = self.phone_panel_embedded_device_id.take()
+            && stop_stream
+        {
+            self.stop_phone_stream_background(device_id);
+        }
+    }
+
+    fn dock_phone_panel(&mut self, device_id: String, cx: &mut Context<Self>) {
+        if !self.ui_state.phone.live_preview_enabled {
+            if let Some(handle) = self.window_handle {
+                let message = locale::text(
+                    "Live phone preview is off. Turn it on in Settings › Phone control.",
+                    "手机实时画面已关闭。可在 设置 › 手机控制 中开启。",
+                    "手機即時畫面已關閉。可在 設定 › 手機控制 中開啟。",
+                );
+                let _ = handle.update(cx, |_, window, cx| {
+                    hint_layer::push(
+                        window,
+                        hint_notification(NotificationType::Info, message),
+                        cx,
+                    );
+                });
+            }
+            return;
+        }
+        let (Some(runtime), Some(tokio)) = (self.local_authority(), self.computer_tokio.clone())
+        else {
+            return;
+        };
+        self.record_phone_session_device(&device_id);
+
+        // Drop any standalone floating/full phone window. Clear
+        // `phone_panel_device_id` before removing the window when keeping the
+        // same device so `on_window_closed` does not stop the stream we hand
+        // over to the embedded surface.
+        self.phone_panel_open_task = None;
+        let previous_window = self.phone_panel_window.take();
+        let previous_device = self.phone_panel_device_id.take();
+        self.phone_panel_open_mode = None;
+        if let Some(prev_id) = previous_device
+            && prev_id != device_id
+        {
+            self.stop_phone_stream_background(prev_id);
+        }
+        if let Some(prev_handle) = previous_window {
+            let _ = prev_handle.update(cx, |_, window, _| window.remove_window());
+        }
+
+        let reuse = self
+            .phone_panel_embedded
+            .as_ref()
+            .is_some_and(|surface| surface.read(cx).device_id() == device_id);
+        if !reuse {
+            let stop_old = self
+                .phone_panel_embedded_device_id
+                .as_deref()
+                .is_some_and(|existing| existing != device_id);
+            self.drop_embedded_phone_panel(stop_old);
+
+            let phone = runtime.phone();
+            let preview_max_width = self.ui_state.phone.live_preview_max_width;
+            let relay_allowed = self.ui_state.phone.live_preview_route.allows_relay();
+            runtime.set_relay_live_preview(relay_allowed);
+
+            let device_for_panel = device_id.clone();
+            let surface = cx.new(|cx| {
+                let mut s = crate::phone_surface::PhoneSurface::new_in(
+                    phone,
+                    tokio,
+                    ComputerPanelMode::Window,
+                    device_for_panel,
+                    None,
+                    preview_max_width,
+                    cx,
+                );
+                s.set_docked(true, cx);
+                s
+            });
+            cx.subscribe(
+                &surface,
+                |workbench, _, event: &crate::phone_surface::PhoneSurfaceEvent, cx| match event {
+                    crate::phone_surface::PhoneSurfaceEvent::DockRequested(false) => {
+                        workbench.detach_phone_panel(cx);
+                    }
+                    crate::phone_surface::PhoneSurfaceEvent::DockRequested(true) => {}
+                    crate::phone_surface::PhoneSurfaceEvent::ModeRequested(next_mode) => {
+                        workbench.detach_phone_panel_to(*next_mode, cx);
+                    }
+                    crate::phone_surface::PhoneSurfaceEvent::Closed => {
+                        workbench.phone_panel_embedded = None;
+                        workbench.phone_panel_embedded_device_id = None;
+                        if workbench.phone_panel_active {
+                            workbench.phone_panel_active = false;
+                            workbench.close_right_rail(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                },
+            )
+            .detach();
+            self.phone_panel_embedded = Some(surface);
+            self.phone_panel_embedded_device_id = Some(device_id);
+        }
+
+        self.child_agent_panel_active = false;
+        self.computer_panel_active = false;
+        self.phone_panel_active = true;
+        let visibility_changed = !self.ui_state.workbench.right_rail_visible;
+        self.ui_state.workbench.right_rail_visible = true;
+        if !self.right_rail_docks_when_open(cx) {
+            self.right_rail_overlay_open = true;
+            self.preview_overlay_open = false;
+        } else {
+            self.right_rail_overlay_open = false;
+        }
+        if visibility_changed {
+            self.queue_ui_state();
+        }
+        cx.notify();
+    }
+
+    fn detach_phone_panel(&mut self, cx: &mut Context<Self>) {
+        self.detach_phone_panel_to(ComputerPanelMode::Floating, cx);
+    }
+
+    fn detach_phone_panel_to(&mut self, mode: ComputerPanelMode, cx: &mut Context<Self>) {
+        let device_id = self
+            .phone_panel_embedded
+            .take()
+            .map(|surface| surface.read(cx).device_id().to_string())
+            .or_else(|| self.phone_panel_embedded_device_id.take());
+        self.phone_panel_embedded_device_id = None;
+        if self.phone_panel_active {
+            self.phone_panel_active = false;
+            self.close_right_rail(cx);
+        }
+        if let Some(device_id) = device_id {
+            self.open_phone_panel_in(device_id, mode, true, cx);
+        }
+    }
+
+    fn toggle_phone_rail_panel(&mut self, cx: &mut Context<Self>) {
+        if self.right_rail_panel_open() && self.phone_panel_active {
+            self.close_right_rail(cx);
+        } else if let Some(device_id) = self.selected_session_phone_device_id() {
+            self.dock_phone_panel(device_id, cx);
+        }
+    }
+
     fn open_phone_panel_in(
         &mut self,
         device_id: String,
@@ -19870,6 +20093,7 @@ impl VibexWorkbench {
         replace_open: bool,
         cx: &mut Context<Self>,
     ) {
+        self.record_phone_session_device(&device_id);
         // The reader's own switch decides whether live frames may be spent at
         // all; a panel that opened anyway would be a stream they did not ask
         // for.
@@ -19889,6 +20113,17 @@ impl VibexWorkbench {
                 });
             }
             return;
+        }
+        if self.phone_panel_embedded.is_some() {
+            let stop_old = self
+                .phone_panel_embedded_device_id
+                .as_deref()
+                .is_some_and(|existing| existing != device_id);
+            let was_active = self.phone_panel_active;
+            self.drop_embedded_phone_panel(stop_old);
+            if was_active {
+                self.close_right_rail(cx);
+            }
         }
         if let Some(handle) = self.phone_panel_window {
             let same_device = self.phone_panel_device_id.as_deref() == Some(device_id.as_str());
@@ -20016,6 +20251,13 @@ impl VibexWorkbench {
                                 }
                             });
                         }
+                        crate::phone_surface::PhoneSurfaceEvent::DockRequested(true) => {
+                            let device_id = device_for_events.clone();
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                workbench.dock_phone_panel(device_id, cx);
+                            });
+                        }
+                        crate::phone_surface::PhoneSurfaceEvent::DockRequested(false) => {}
                     }
                 },
             )
@@ -32024,6 +32266,9 @@ impl VibexWorkbench {
         }
         self.computer_panel_open_mode = None;
         self.phone_panel_open_mode = None;
+        self.computer_panel_embedded = None;
+        self.computer_panel_active = false;
+        self.drop_embedded_phone_panel(true);
         self.sessions.clear();
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
@@ -51036,9 +51281,10 @@ impl VibexWorkbench {
         self.child_agent_expanded_delegations.clear();
         self.child_agent_tabs.clear();
         self.child_agent_active_tab = None;
-        if self.child_agent_panel_active || self.computer_panel_active {
+        if self.child_agent_panel_active || self.computer_panel_active || self.phone_panel_active {
             self.child_agent_panel_active = false;
             self.computer_panel_active = false;
+            self.drop_embedded_phone_panel(true);
             self.ui_state.workbench.right_rail_visible = false;
             self.right_rail_overlay_open = false;
         }
@@ -74524,6 +74770,7 @@ impl VibexWorkbench {
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
+        self.drop_embedded_phone_panel(true);
         if visibility_changed {
             self.queue_ui_state();
         }
@@ -74554,6 +74801,7 @@ impl VibexWorkbench {
         }
         self.child_agent_panel_active = true;
         self.computer_panel_active = false;
+        self.drop_embedded_phone_panel(true);
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
         if !self.right_rail_docks_when_open(cx) {
@@ -74623,6 +74871,7 @@ impl VibexWorkbench {
         }
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
+        self.drop_embedded_phone_panel(true);
         let activity_id = right_rail_activity_id(mode).to_string();
         let mode_changed =
             self.ui_state.right_rail.selected_activity_id.as_ref() != Some(&activity_id);
@@ -74658,6 +74907,7 @@ impl VibexWorkbench {
         if panel_open
             && !self.child_agent_panel_active
             && !self.computer_panel_active
+            && !self.phone_panel_active
             && current_mode == mode
         {
             self.close_right_rail(cx);
@@ -74685,7 +74935,7 @@ impl VibexWorkbench {
     }
 
     fn right_rail_panel_open(&self) -> bool {
-        if self.child_agent_panel_active || self.computer_panel_active {
+        if self.child_agent_panel_active || self.computer_panel_active || self.phone_panel_active {
             return if self.last_visibility.right_rail_docked {
                 self.ui_state.workbench.right_rail_visible
             } else {
@@ -74726,6 +74976,13 @@ impl VibexWorkbench {
     /// the workbench's render pass — the panel that owns an element tree also
     /// owns its frame requests. See [`ChildAgentRailView`].
     fn render_right_rail_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.phone_panel_active
+            && let Some(surface) = self.phone_panel_embedded.clone()
+        {
+            return surface
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element();
+        }
         if self.computer_panel_active
             && let Some(surface) = self.computer_panel_embedded.clone()
         {
@@ -74815,6 +75072,7 @@ impl VibexWorkbench {
             || !self.child_agent_tabs.is_empty();
         let side_chat_session_id = self.selected_session_side_chat_id();
         let computer_available = self.selected_session_has_computer();
+        let phone_available = self.selected_session_phone_device_id().is_some();
         let side_chat_active = preview_open
             && side_chat_session_id
                 .as_deref()
@@ -74833,6 +75091,7 @@ impl VibexWorkbench {
                 RightRailActivity::ChildAgents => child_agents_available,
                 RightRailActivity::SideChat => side_chat_session_id.is_some(),
                 RightRailActivity::Computer => computer_available,
+                RightRailActivity::Phone => phone_available,
                 _ => true,
             };
             if !available {
@@ -74859,6 +75118,7 @@ impl VibexWorkbench {
                     panel_open
                         && !self.child_agent_panel_active
                         && !self.computer_panel_active
+                        && !self.phone_panel_active
                         && active_mode == RightRailMode::Files,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -74875,6 +75135,7 @@ impl VibexWorkbench {
                         panel_open
                             && !self.child_agent_panel_active
                             && !self.computer_panel_active
+                            && !self.phone_panel_active
                             && active_mode == RightRailMode::Git,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -74977,6 +75238,21 @@ impl VibexWorkbench {
                     .selected(panel_open && self.computer_panel_active)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
                     .into_any_element()
+                }
+                RightRailActivity::Phone => {
+                    right_rail_activity_button("activity-phone", RightRailActivity::Phone.icon())
+                        .tooltip(if panel_open && self.phone_panel_active {
+                            locale::text(
+                                "Collapse phone preview",
+                                "收起手机控制预览",
+                                "收起手機控制預覽",
+                            )
+                        } else {
+                            locale::text("Phone preview", "手机控制预览", "手機控制預覽")
+                        })
+                        .selected(panel_open && self.phone_panel_active)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_phone_rail_panel(cx)))
+                        .into_any_element()
                 }
             };
             let drop_position = drop_target
@@ -148092,6 +148368,7 @@ mod tests {
                 RightRailActivity::ChildAgents,
                 RightRailActivity::SideChat,
                 RightRailActivity::Computer,
+                RightRailActivity::Phone,
             ]
         );
 
@@ -148110,6 +148387,7 @@ mod tests {
                 RightRailActivity::ChildAgents,
                 RightRailActivity::SideChat,
                 RightRailActivity::Computer,
+                RightRailActivity::Phone,
             ]
         );
     }

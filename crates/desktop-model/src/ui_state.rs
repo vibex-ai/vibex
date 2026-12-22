@@ -2751,6 +2751,10 @@ pub struct DesktopUiStateV1 {
     /// right rail can offer a quick entry button to reopen it embedded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computer_panel_session_ids: Vec<String>,
+    /// Agent sessions that have opened the phone live preview, mapped to their
+    /// last previewed device id so the right rail can reopen it embedded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phone_panel_session_devices: BTreeMap<String, String>,
     /// Phone-control preferences: whether a live preview may stream, and over
     /// which route.
     #[serde(default)]
@@ -2819,6 +2823,7 @@ impl Default for DesktopUiStateV1 {
             speech: crate::SpeechUiState::default(),
             computer: crate::ComputerUiState::default(),
             computer_panel_session_ids: Vec::new(),
+            phone_panel_session_devices: BTreeMap::new(),
             helper_ai: crate::HelperAiUiState::default(),
             right_rail: RightRailUiState::default(),
             session: SessionUiState::default(),
@@ -2935,6 +2940,15 @@ impl DesktopUiStateV1 {
             bounded_optional(self.terminal.selected_terminal_id.take(), 256);
         normalize_ids(&mut self.right_rail.activity_order, 200);
         normalize_ids(&mut self.computer_panel_session_ids, 200);
+        self.phone_panel_session_devices = std::mem::take(&mut self.phone_panel_session_devices)
+            .into_iter()
+            .filter_map(|(session_id, device_id)| {
+                let session_id = bounded_optional(Some(session_id), 256)?;
+                let device_id = bounded_optional(Some(device_id), 256)?;
+                Some((session_id, device_id))
+            })
+            .take(200)
+            .collect();
         self.right_rail.selected_activity_id =
             bounded_optional(self.right_rail.selected_activity_id.take(), 256);
         normalize_ids(&mut self.composer.terminal_ids, 64);
