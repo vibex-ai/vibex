@@ -27999,18 +27999,33 @@ fn decode_quota_model_usage_total(
 
 /// Takes the all-model counters when they cover more than the main loop's.
 ///
-/// They are the accounting-grade figure; a smaller sum means the rows are
-/// partial (an adapter that reported only some models), so the main-loop
-/// reading is kept.
+/// They are the accounting-grade figure, but only when they cover the main
+/// loop: the main loop must state its own total, and the all-model reading
+/// must be at least as large in the total and in every counter the main loop
+/// reported. Anything less means the rows are partial (an adapter that
+/// reported only some models, or a counter it left out), so the main-loop
+/// reading is kept whole rather than mixed.
 fn prefer_all_model_usage(
     main_loop: &mut AgentUsageTokenValues,
     all_models: AgentUsageTokenValues,
 ) {
-    let main_total = main_loop.total_tokens.unwrap_or(0);
-    let Some(all_total) = all_models.total_tokens else {
+    let (Some(main_total), Some(all_total)) = (main_loop.total_tokens, all_models.total_tokens)
+    else {
         return;
     };
     if all_total <= main_total {
+        return;
+    }
+    let covers = |main: Option<u64>, all: Option<u64>| match (main, all) {
+        (Some(main), Some(all)) => all >= main,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    if !covers(main_loop.input_tokens, all_models.input_tokens)
+        || !covers(main_loop.output_tokens, all_models.output_tokens)
+        || !covers(main_loop.cached_read_tokens, all_models.cached_read_tokens)
+        || !covers(main_loop.cached_write_tokens, all_models.cached_write_tokens)
+    {
         return;
     }
     main_loop.input_tokens = all_models.input_tokens.or(main_loop.input_tokens);
@@ -32015,6 +32030,62 @@ mod tests {
         );
         assert_eq!(kept.total_tokens, Some(2_000));
         assert!(decode_quota_model_usage_total(&json!({ "usage": {} }), &mut diagnostics).is_none());
+    }
+
+    /// The all-model reading replaces the main loop's only when it covers it:
+    /// a main loop with no total, or a counter the rows report lower or not
+    /// at all, keeps the main-loop reading whole.
+    #[test]
+    fn claude_all_model_usage_never_lowers_a_main_loop_counter() {
+        let main = AgentUsageTokenValues {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            cached_read_tokens: Some(1_000),
+            total_tokens: Some(1_150),
+            ..AgentUsageTokenValues::default()
+        };
+        let all = AgentUsageTokenValues {
+            input_tokens: Some(500),
+            output_tokens: Some(70),
+            cached_read_tokens: Some(1_000),
+            cached_write_tokens: Some(30),
+            total_tokens: Some(1_600),
+            ..AgentUsageTokenValues::default()
+        };
+        let kept = |main: AgentUsageTokenValues, all: AgentUsageTokenValues| {
+            let mut merged = main.clone();
+            prefer_all_model_usage(&mut merged, all);
+            assert_eq!(merged, main, "the main-loop reading is kept whole");
+        };
+
+        // No main-loop total: nothing to compare against.
+        kept(
+            AgentUsageTokenValues {
+                total_tokens: None,
+                ..main.clone()
+            },
+            all.clone(),
+        );
+        // A larger total, but one counter below the main loop's.
+        kept(
+            main.clone(),
+            AgentUsageTokenValues {
+                output_tokens: Some(49),
+                ..all.clone()
+            },
+        );
+        // A larger total, but a counter the main loop reported is missing.
+        kept(
+            main.clone(),
+            AgentUsageTokenValues {
+                cached_read_tokens: None,
+                ..all.clone()
+            },
+        );
+
+        let mut merged = main.clone();
+        prefer_all_model_usage(&mut merged, all.clone());
+        assert_eq!(merged, all);
     }
 
     /// A sum that would pass the storage bound, or rows that are partial, are
