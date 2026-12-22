@@ -4926,15 +4926,47 @@ impl AcpSessionAttachment {
     /// Remembers the mode a permission answer chose, so the Agent's switch to
     /// it may be adopted as the session's mode. See
     /// [`Self::begin_agent_mode_adoption`].
-    fn record_permission_mode_grant(&self, option_id: &str) {
-        let Some(mode) = mode_granted_by_permission_option(option_id) else {
+    ///
+    /// Any answer to a plan approval first drops every earlier consent, so a
+    /// narrower choice ("manually approve edits") also takes back a broader
+    /// one given before. The chosen mode is then consented only when a person
+    /// gave the answer, with the response kind the option itself carries, and
+    /// the option is published with the kind the adapter gives that choice:
+    /// a parent Agent, a scheduled policy or an answer read as something else
+    /// never lets the Agent widen the session.
+    fn record_permission_mode_grant(
+        &self,
+        option: &PermissionOptionSummary,
+        resolution: &vibex_core::PermissionResolution,
+    ) {
+        let Some((mode, published_kind)) = mode_granted_by_permission_option(&option.option_id)
+        else {
             return;
         };
-        if let Ok(mut state) = self.state.lock() {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.agent_mode_consents.clear();
+        let person = matches!(
+            resolution.responder,
+            Some(vibex_core::ApprovalResponder::Human)
+        );
+        if person
+            && option.kind == published_kind
+            && permission_option_response(option) == Some(resolution.response)
+        {
             state.agent_mode_consents.insert(
                 agent_mode_key(mode),
                 vibex_core::AgentModeConsent::PersonChoice,
             );
+        }
+    }
+
+    /// Drops every consent for the Agent to widen the session on its own; the
+    /// user chose the session's mode themselves.
+    fn revoke_agent_mode_consents(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.agent_mode_consents.clear();
         }
     }
 
@@ -19510,11 +19542,18 @@ impl AcpRuntimeClient {
         // leaves its preference recorded for a later replay.
         let mut preferred_state = payload.runtime_config_state();
         let mut preferred_changed = false;
+        let mut mode_changed = false;
         for field in &fields {
             if runtime_config_preferred_value(&preferred_state, field) != field.value {
                 set_runtime_config_preferred(&mut preferred_state, field);
                 preferred_changed = true;
+                mode_changed |= field.kind == SessionConfigFieldKind::Mode;
             }
+        }
+        // The session's mode is the user's choice again: nothing the Agent was
+        // allowed to move into before still stands.
+        if mode_changed {
+            payload.revoke_agent_mode_consents();
         }
         if preferred_changed {
             preferred_state.state_revision = preferred_state
@@ -26248,7 +26287,13 @@ impl AcpClient for AcpRuntimeClient {
             request.resolution.provider_resolution_id.as_deref(),
         ) {
             Some(option_id) => {
-                payload.record_permission_mode_grant(&option_id);
+                if let Some(option) = pending
+                    .options
+                    .iter()
+                    .find(|option| option.option_id == option_id)
+                {
+                    payload.record_permission_mode_grant(option, &request.resolution);
+                }
                 json!({
                     "outcome": {
                         "outcome": "selected",
@@ -28662,12 +28707,21 @@ fn is_sqlite_lock_contention(error: &VibexError) -> bool {
 
 /// The mode a permission option switches the session to, for the options
 /// that do: the Claude adapter's plan approval answers.
-fn mode_granted_by_permission_option(option_id: &str) -> Option<&'static str> {
+///
+/// Returns the mode with the option kind the adapter publishes for it. The ids
+/// are `@agentclientprotocol/claude-agent-acp`'s plan approval answers; the
+/// `exit-plan-clear-*` variants, which also clear the context, are accepted
+/// for the same modes.
+fn mode_granted_by_permission_option(option_id: &str) -> Option<(&'static str, &'static str)> {
     match option_id {
-        "exit-plan-bypass" => Some("bypassPermissions"),
-        "exit-plan-auto" => Some("auto"),
-        "exit-plan-accept-edits" => Some("acceptEdits"),
-        "exit-plan-default" => Some("default"),
+        "exit-plan-bypass" | "exit-plan-clear-bypass" => {
+            Some(("bypassPermissions", "allow_always"))
+        }
+        "exit-plan-auto" | "exit-plan-clear-auto" => Some(("auto", "allow_always")),
+        "exit-plan-accept-edits" | "exit-plan-clear-accept-edits" => {
+            Some(("acceptEdits", "allow_always"))
+        }
+        "exit-plan-default" => Some(("default", "allow_once")),
         _ => None,
     }
 }
@@ -46369,7 +46423,23 @@ for line in sys.stdin:
 
         // The user chose bypass on a plan card, but this session's safety
         // contract does not allow full access.
-        payload.record_permission_mode_grant("exit-plan-bypass");
+        answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-bypass",
+            PermissionResponseKind::AlwaysAllowForSession,
+            Some(vibex_core::ApprovalResponder::Human),
+        )
+        .await;
+        assert_eq!(
+            payload
+                .state
+                .lock()
+                .unwrap()
+                .agent_mode_consents
+                .get("bypasspermissions"),
+            Some(&vibex_core::AgentModeConsent::PersonChoice)
+        );
         agent_switches_mode(&attachment, "bypassPermissions").await;
         let state = payload.runtime_config_state();
         assert_eq!(state.preferred_mode.as_deref(), Some("build"));
@@ -46405,6 +46475,234 @@ for line in sys.stdin:
         assert!(!state.is_applied_to_generation(generation));
         assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
         assert!(changes.try_recv().is_err());
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// The plan approval options `@agentclientprotocol/claude-agent-acp`
+    /// publishes for a session that offers auto and bypass.
+    fn claude_plan_approval_options() -> Vec<PermissionOptionSummary> {
+        [
+            ("exit-plan-auto", "allow_always"),
+            ("exit-plan-bypass", "allow_always"),
+            ("exit-plan-default", "allow_once"),
+            ("reject", "reject_once"),
+        ]
+        .into_iter()
+        .map(|(option_id, kind)| PermissionOptionSummary {
+            option_id: option_id.to_string(),
+            label: option_id.to_string(),
+            kind: kind.to_string(),
+        })
+        .collect()
+    }
+
+    /// Answers a plan approval card on the fixture's session through
+    /// `resolve_permission`, and returns the consents the attachment holds
+    /// afterwards.
+    async fn answer_plan_approval(
+        fixture: &RuntimeSwitchFixture,
+        options: Vec<PermissionOptionSummary>,
+        option_id: &str,
+        response: PermissionResponseKind,
+        responder: Option<vibex_core::ApprovalResponder>,
+    ) -> BTreeMap<String, vibex_core::AgentModeConsent> {
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let request_id = RequestId::new();
+        assert!(payload.insert_pending_permission(
+            &request_id,
+            PendingPermission {
+                rpc_id: json!(9001),
+                options,
+                risk_category: PermissionRiskCategory::CustomTool,
+                title: "ExitPlanMode".to_string(),
+                details: Vec::new(),
+            },
+        ));
+        fixture
+            .client
+            .resolve_permission(AcpPermissionResolution {
+                binding: test_restore_binding(
+                    &fixture.session.id,
+                    &fixture.fixture.profile_id,
+                    &payload.native_session_id,
+                ),
+                resolution: vibex_core::PermissionResolution {
+                    request_id,
+                    session_id: fixture.session.id.clone(),
+                    response,
+                    responder_device_id: None,
+                    provider_resolution_id: Some(option_id.to_string()),
+                    note: None,
+                    responder,
+                    resolved_at_ms: unix_timestamp_ms(),
+                },
+            })
+            .await
+            .unwrap();
+        payload.state.lock().unwrap().agent_mode_consents.clone()
+    }
+
+    /// A plan approval lets the Agent widen the session only when a person
+    /// chose that mode, with the option kind the adapter publishes for it. A
+    /// narrower later choice takes the broader one back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_approval_consents_only_to_a_persons_exact_choice() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-plan-consent").await else {
+            return;
+        };
+        let person = Some(vibex_core::ApprovalResponder::Human);
+        let auto_consent = BTreeMap::from([(
+            "auto".to_string(),
+            vibex_core::AgentModeConsent::PersonChoice,
+        )]);
+
+        // A parent Agent answering its child's card, or a scheduled policy
+        // that names nobody, never lets the Agent widen the session.
+        for responder in [
+            Some(vibex_core::ApprovalResponder::ParentAgent {
+                session_id: VibexSessionId::new(),
+                task_id: vibex_core::AgentDelegationId::new(),
+            }),
+            None,
+        ] {
+            let consents = answer_plan_approval(
+                &fixture,
+                claude_plan_approval_options(),
+                "exit-plan-auto",
+                PermissionResponseKind::AlwaysAllowForSession,
+                responder,
+            )
+            .await;
+            assert!(consents.is_empty(), "{consents:?}");
+        }
+
+        let consents = answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-auto",
+            PermissionResponseKind::AlwaysAllowForSession,
+            person.clone(),
+        )
+        .await;
+        assert_eq!(consents, auto_consent);
+
+        // "Yes, manually approve edits" takes the broader choice back.
+        let consents = answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-default",
+            PermissionResponseKind::Approve,
+            person.clone(),
+        )
+        .await;
+        assert_eq!(
+            consents,
+            BTreeMap::from([(
+                "default".to_string(),
+                vibex_core::AgentModeConsent::PersonChoice
+            )])
+        );
+
+        // An option published under another kind than the adapter gives that
+        // choice is not the choice it claims to be.
+        let mut relabelled = claude_plan_approval_options();
+        relabelled[1].kind = "allow_once".to_string();
+        let consents = answer_plan_approval(
+            &fixture,
+            relabelled,
+            "exit-plan-bypass",
+            PermissionResponseKind::Approve,
+            person.clone(),
+        )
+        .await;
+        assert!(consents.is_empty(), "{consents:?}");
+
+        // The clear-context variant grants the same mode.
+        let mut clearing = claude_plan_approval_options();
+        clearing[0].option_id = "exit-plan-clear-auto".to_string();
+        let consents = answer_plan_approval(
+            &fixture,
+            clearing,
+            "exit-plan-clear-auto",
+            PermissionResponseKind::AlwaysAllowForSession,
+            person,
+        )
+        .await;
+        assert_eq!(consents, auto_consent);
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// The user choosing the session's mode themselves takes back everything
+    /// the Agent was allowed to move into before, including the mode the
+    /// session ran before the Agent last changed it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_users_own_mode_change_revokes_every_agent_consent() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-revoke").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-auto",
+            PermissionResponseKind::AlwaysAllowForSession,
+            Some(vibex_core::ApprovalResponder::Human),
+        )
+        .await;
+        // The Agent leaves `build` on its own: returning to it stays allowed.
+        agent_switches_mode(&attachment, "review").await;
+        assert_eq!(
+            payload
+                .state
+                .lock()
+                .unwrap()
+                .agent_mode_consents
+                .get("build"),
+            Some(&vibex_core::AgentModeConsent::AlreadyHeld)
+        );
+
+        let state = payload.runtime_config_state();
+        let result = fixture
+            .client
+            .apply_runtime_config_mutation(
+                &attachment,
+                SessionRuntimeConfigMutationRequest {
+                    session_id: fixture.session.id.clone(),
+                    expected_revision: state.state_revision,
+                    expected_binding_id: attachment.binding_id().clone(),
+                    expected_activation_generation: generation,
+                    patch: SessionRuntimeConfigPatch {
+                        mode_id: Some("plan".to_string()),
+                        ..Default::default()
+                    },
+                },
+                true,
+                AttachmentMutationMode::Current,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.state.preferred_mode.as_deref(), Some("plan"));
+        assert!(payload.state.lock().unwrap().agent_mode_consents.is_empty());
+
+        for mode in ["auto", "build"] {
+            agent_switches_mode(&attachment, mode).await;
+            assert_eq!(
+                payload.runtime_config_state().preferred_mode.as_deref(),
+                Some("plan"),
+                "{mode}"
+            );
+        }
 
         release_runtime_switch_fixture(fixture);
     }
