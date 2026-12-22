@@ -5573,8 +5573,11 @@ impl AgentManager {
         // A task the user delegated from this session lives in a child session,
         // so the parent Agent never saw the tool response that created it. Put
         // the active children in front of its next prompt; this is context, not
-        // a new turn, and it is bounded by the formatter below.
-        let team_context = team_awareness_context(&conn, &session.id);
+        // a new turn, and it is bounded by the formatter below. A provider
+        // command turn sends no context, so it skips the queries.
+        let team_context = (!request.provider_command)
+            .then(|| team_awareness_context(&conn, &session.id))
+            .flatten();
         let runtime_state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session.id)?
             .ok_or_else(|| {
             VibexError::conflict(
