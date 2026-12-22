@@ -2747,6 +2747,10 @@ pub struct DesktopUiStateV1 {
     /// desktop, how much approval it needs, and how long one call may take.
     #[serde(default)]
     pub computer: crate::ComputerUiState,
+    /// Agent sessions that have opened the computer control preview, so the
+    /// right rail can offer a quick entry button to reopen it embedded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computer_panel_session_ids: Vec<String>,
     /// Phone-control preferences: whether a live preview may stream, and over
     /// which route.
     #[serde(default)]
@@ -2814,6 +2818,7 @@ impl Default for DesktopUiStateV1 {
             phone: crate::PhoneUiState::default(),
             speech: crate::SpeechUiState::default(),
             computer: crate::ComputerUiState::default(),
+            computer_panel_session_ids: Vec::new(),
             helper_ai: crate::HelperAiUiState::default(),
             right_rail: RightRailUiState::default(),
             session: SessionUiState::default(),
@@ -2929,6 +2934,7 @@ impl DesktopUiStateV1 {
         self.terminal.selected_terminal_id =
             bounded_optional(self.terminal.selected_terminal_id.take(), 256);
         normalize_ids(&mut self.right_rail.activity_order, 200);
+        normalize_ids(&mut self.computer_panel_session_ids, 200);
         self.right_rail.selected_activity_id =
             bounded_optional(self.right_rail.selected_activity_id.take(), 256);
         normalize_ids(&mut self.composer.terminal_ids, 64);

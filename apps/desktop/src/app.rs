@@ -6857,6 +6857,7 @@ enum RightRailActivity {
     Git,
     ChildAgents,
     SideChat,
+    Computer,
 }
 
 impl RightRailActivity {
@@ -6865,12 +6866,13 @@ impl RightRailActivity {
     /// The rail carries panel toggles only. The terminal and the embedded
     /// browser are preview surfaces, not rail panels, so they open from the
     /// editor panel's own tool menus instead of from here.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Editor,
         Self::Files,
         Self::Git,
         Self::ChildAgents,
         Self::SideChat,
+        Self::Computer,
     ];
 
     fn id(self) -> &'static str {
@@ -6880,6 +6882,7 @@ impl RightRailActivity {
             Self::Git => right_rail_activity_id(RightRailMode::Git),
             Self::ChildAgents => "rail_activity_child_agents",
             Self::SideChat => "rail_activity_side_chat",
+            Self::Computer => "rail_activity_computer",
         }
     }
 
@@ -6890,6 +6893,7 @@ impl RightRailActivity {
             Self::Git => right_rail_mode_icon(RightRailMode::Git),
             Self::ChildAgents => Icon::new(IconName::Bot),
             Self::SideChat => Icon::default().path("icons/vibex/message-square.svg"),
+            Self::Computer => Icon::default().path("icons/vibex/monitor.svg"),
         }
     }
 }
@@ -15769,6 +15773,10 @@ pub struct VibexWorkbench {
     computer_panel_window: Option<AnyWindowHandle>,
     /// In-flight async window creation for the computer-use panel.
     computer_panel_open_task: Option<Task<()>>,
+    /// Embedded computer-use preview surface hosted inside the right rail.
+    computer_panel_embedded: Option<Entity<crate::computer_surface::ComputerSurface>>,
+    /// Whether the right rail is currently showing the embedded computer preview.
+    computer_panel_active: bool,
     /// The live phone preview window, when one is on screen. A panel owns the
     /// only reason to stream, so this handle is also the stream's lifetime.
     phone_panel_window: Option<AnyWindowHandle>,
@@ -18648,6 +18656,8 @@ impl VibexWorkbench {
             computer_driver_task: None,
             computer_panel_window: None,
             computer_panel_open_task: None,
+            computer_panel_embedded: None,
+            computer_panel_active: false,
             phone_panel_window: None,
             phone_panel_open_task: None,
             bot_live_pill_window: None,
@@ -19423,10 +19433,11 @@ impl VibexWorkbench {
         agent_session_id: VibexSessionId,
         cx: &mut Context<Self>,
     ) {
+        self.record_computer_session(&agent_session_id);
         if !self.ui_state.computer.auto_open_panel {
             return;
         }
-        if self.computer_panel_window.is_some() {
+        if self.computer_panel_window.is_some() || self.computer_panel_embedded.is_some() {
             return;
         }
         // The announcement carries the Agent, so the panel can show that
@@ -19437,6 +19448,144 @@ impl VibexWorkbench {
             Some(agent_session_id),
             cx,
         );
+    }
+
+    fn record_computer_session(&mut self, agent_session_id: &VibexSessionId) {
+        let id = agent_session_id.as_str().to_string();
+        if !self
+            .ui_state
+            .computer_panel_session_ids
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            self.ui_state.computer_panel_session_ids.push(id);
+            if self.ui_state.computer_panel_session_ids.len() > 200 {
+                let excess = self.ui_state.computer_panel_session_ids.len() - 200;
+                self.ui_state.computer_panel_session_ids.drain(0..excess);
+            }
+            self.queue_ui_state();
+        }
+    }
+
+    fn selected_session_has_computer(&self) -> bool {
+        let Some(selected) = self.selected_session_id.as_ref() else {
+            return false;
+        };
+        let sid = selected.as_str();
+        self.ui_state
+            .computer_panel_session_ids
+            .iter()
+            .any(|id| id == sid)
+    }
+
+    fn dock_computer_panel(
+        &mut self,
+        agent_session_id: Option<VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.computer_runtime.clone() else {
+            return;
+        };
+        let Some(tokio) = self.computer_tokio.clone() else {
+            return;
+        };
+        let target_session = agent_session_id.or_else(|| self.selected_session_id.clone());
+        if let Some(ref sid) = target_session {
+            self.record_computer_session(sid);
+        }
+        self.computer_panel_open_task = None;
+        if let Some(handle) = self.computer_panel_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.computer_panel_open_mode = None;
+
+        let reuse = self
+            .computer_panel_embedded
+            .as_ref()
+            .is_some_and(|surface| {
+                let existing = surface.read(cx).agent_session_id();
+                existing == target_session.as_ref()
+            });
+        if !reuse {
+            let backend = self.backend.clone();
+            let surface = cx.new(|cx| {
+                let mut s = crate::computer_surface::ComputerSurface::new_in(
+                    runtime,
+                    tokio,
+                    ComputerPanelMode::Window,
+                    target_session.clone(),
+                    backend,
+                    cx,
+                );
+                s.set_docked(true, cx);
+                s
+            });
+            cx.subscribe(
+                &surface,
+                |workbench, _, event: &crate::computer_surface::ComputerSurfaceEvent, cx| {
+                    match event {
+                        crate::computer_surface::ComputerSurfaceEvent::DockRequested(false) => {
+                            workbench.detach_computer_panel(cx);
+                        }
+                        crate::computer_surface::ComputerSurfaceEvent::DockRequested(true) => {}
+                        crate::computer_surface::ComputerSurfaceEvent::ModeRequested(mode) => {
+                            workbench.detach_computer_panel_to(*mode, cx);
+                        }
+                        crate::computer_surface::ComputerSurfaceEvent::Closed => {
+                            workbench.computer_panel_embedded = None;
+                            if workbench.computer_panel_active {
+                                workbench.computer_panel_active = false;
+                                workbench.close_right_rail(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }
+                },
+            )
+            .detach();
+            self.computer_panel_embedded = Some(surface);
+        }
+
+        self.child_agent_panel_active = false;
+        self.computer_panel_active = true;
+        let visibility_changed = !self.ui_state.workbench.right_rail_visible;
+        self.ui_state.workbench.right_rail_visible = true;
+        if !self.right_rail_docks_when_open(cx) {
+            self.right_rail_overlay_open = true;
+            self.preview_overlay_open = false;
+        } else {
+            self.right_rail_overlay_open = false;
+        }
+        if visibility_changed {
+            self.queue_ui_state();
+        }
+        cx.notify();
+    }
+
+    fn detach_computer_panel(&mut self, cx: &mut Context<Self>) {
+        self.detach_computer_panel_to(ComputerPanelMode::Floating, cx);
+    }
+
+    fn detach_computer_panel_to(&mut self, mode: ComputerPanelMode, cx: &mut Context<Self>) {
+        let agent_session_id = self
+            .computer_panel_embedded
+            .take()
+            .and_then(|surface| surface.read(cx).agent_session_id().cloned());
+        if self.computer_panel_active {
+            self.computer_panel_active = false;
+            self.close_right_rail(cx);
+        }
+        self.open_computer_panel_in(mode, true, agent_session_id, cx);
+    }
+
+    fn toggle_computer_rail_panel(&mut self, cx: &mut Context<Self>) {
+        if self.right_rail_panel_open() && self.computer_panel_active {
+            self.close_right_rail(cx);
+        } else {
+            let target = self.selected_session_id.clone();
+            self.dock_computer_panel(target, cx);
+        }
     }
 
     /// The shell the panel should open in.
@@ -19575,6 +19724,12 @@ impl VibexWorkbench {
         let backdrop = self.backdrop();
         let backend = self.backend.clone();
         let workbench = cx.weak_entity();
+        let dock_session_id = agent_session_id
+            .clone()
+            .or_else(|| self.selected_session_id.clone());
+        if let Some(ref sid) = dock_session_id {
+            self.record_computer_session(sid);
+        }
         let open_window = cx.open_window(options, move |window, cx| {
             // A second window has to carry the same appearance the workbench
             // last applied, or it would repaint every other window's palette.
@@ -19605,6 +19760,13 @@ impl VibexWorkbench {
                                 workbench.set_computer_panel_mode(mode, cx)
                             });
                         }
+                        crate::computer_surface::ComputerSurfaceEvent::DockRequested(true) => {
+                            let dock_session_id = dock_session_id.clone();
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                workbench.dock_computer_panel(dock_session_id, cx);
+                            });
+                        }
+                        crate::computer_surface::ComputerSurfaceEvent::DockRequested(false) => {}
                         crate::computer_surface::ComputerSurfaceEvent::Closed => {
                             let _ = workbench.update(cx, |workbench, cx| {
                                 workbench.computer_panel_open_task = None;
@@ -50874,8 +51036,9 @@ impl VibexWorkbench {
         self.child_agent_expanded_delegations.clear();
         self.child_agent_tabs.clear();
         self.child_agent_active_tab = None;
-        if self.child_agent_panel_active {
+        if self.child_agent_panel_active || self.computer_panel_active {
             self.child_agent_panel_active = false;
+            self.computer_panel_active = false;
             self.ui_state.workbench.right_rail_visible = false;
             self.right_rail_overlay_open = false;
         }
@@ -74360,6 +74523,7 @@ impl VibexWorkbench {
         self.ui_state.workbench.right_rail_visible = false;
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
+        self.computer_panel_active = false;
         if visibility_changed {
             self.queue_ui_state();
         }
@@ -74389,6 +74553,7 @@ impl VibexWorkbench {
             self.ensure_child_agent_timeline(child_session_id, false, cx);
         }
         self.child_agent_panel_active = true;
+        self.computer_panel_active = false;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
         if !self.right_rail_docks_when_open(cx) {
@@ -74457,6 +74622,7 @@ impl VibexWorkbench {
             return;
         }
         self.child_agent_panel_active = false;
+        self.computer_panel_active = false;
         let activity_id = right_rail_activity_id(mode).to_string();
         let mode_changed =
             self.ui_state.right_rail.selected_activity_id.as_ref() != Some(&activity_id);
@@ -74489,7 +74655,11 @@ impl VibexWorkbench {
         } else {
             self.right_rail_overlay_open
         };
-        if panel_open && !self.child_agent_panel_active && current_mode == mode {
+        if panel_open
+            && !self.child_agent_panel_active
+            && !self.computer_panel_active
+            && current_mode == mode
+        {
             self.close_right_rail(cx);
         } else {
             self.open_right_rail_mode(mode, cx);
@@ -74515,7 +74685,7 @@ impl VibexWorkbench {
     }
 
     fn right_rail_panel_open(&self) -> bool {
-        if self.child_agent_panel_active {
+        if self.child_agent_panel_active || self.computer_panel_active {
             return if self.last_visibility.right_rail_docked {
                 self.ui_state.workbench.right_rail_visible
             } else {
@@ -74556,6 +74726,13 @@ impl VibexWorkbench {
     /// the workbench's render pass — the panel that owns an element tree also
     /// owns its frame requests. See [`ChildAgentRailView`].
     fn render_right_rail_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.computer_panel_active
+            && let Some(surface) = self.computer_panel_embedded.clone()
+        {
+            return surface
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element();
+        }
         if self.child_agent_panel_active {
             // The rail owns its element tree: see [`ChildAgentRailView`]. It is
             // embedded here rather than built inline because everything the rail
@@ -74637,6 +74814,7 @@ impl VibexWorkbench {
         let child_agents_available = has_managed_child_agent_delegations(&self.timeline.items)
             || !self.child_agent_tabs.is_empty();
         let side_chat_session_id = self.selected_session_side_chat_id();
+        let computer_available = self.selected_session_has_computer();
         let side_chat_active = preview_open
             && side_chat_session_id
                 .as_deref()
@@ -74654,6 +74832,7 @@ impl VibexWorkbench {
                 RightRailActivity::Git => git_available,
                 RightRailActivity::ChildAgents => child_agents_available,
                 RightRailActivity::SideChat => side_chat_session_id.is_some(),
+                RightRailActivity::Computer => computer_available,
                 _ => true,
             };
             if !available {
@@ -74679,6 +74858,7 @@ impl VibexWorkbench {
                 .selected(
                     panel_open
                         && !self.child_agent_panel_active
+                        && !self.computer_panel_active
                         && active_mode == RightRailMode::Files,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -74694,6 +74874,7 @@ impl VibexWorkbench {
                     .selected(
                         panel_open
                             && !self.child_agent_panel_active
+                            && !self.computer_panel_active
                             && active_mode == RightRailMode::Git,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -74778,6 +74959,24 @@ impl VibexWorkbench {
                             menu
                         })
                         .into_any_element()
+                }
+                RightRailActivity::Computer => {
+                    right_rail_activity_button(
+                        "activity-computer",
+                        RightRailActivity::Computer.icon(),
+                    )
+                    .tooltip(if panel_open && self.computer_panel_active {
+                        locale::text(
+                            "Collapse computer preview",
+                            "收起电脑控制预览",
+                            "收起電腦控制預覽",
+                        )
+                    } else {
+                        locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
+                    })
+                    .selected(panel_open && self.computer_panel_active)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
+                    .into_any_element()
                 }
             };
             let drop_position = drop_target
@@ -147892,6 +148091,7 @@ mod tests {
                 RightRailActivity::Git,
                 RightRailActivity::ChildAgents,
                 RightRailActivity::SideChat,
+                RightRailActivity::Computer,
             ]
         );
 
@@ -147909,6 +148109,7 @@ mod tests {
                 RightRailActivity::Files,
                 RightRailActivity::ChildAgents,
                 RightRailActivity::SideChat,
+                RightRailActivity::Computer,
             ]
         );
     }

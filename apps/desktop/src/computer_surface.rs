@@ -86,6 +86,9 @@ pub enum ComputerSurfaceEvent {
     /// The reader asked for a different shell. The owner reopens the panel in
     /// the requested mode, since the shell is a property of the window.
     ModeRequested(ComputerPanelMode),
+    /// The reader asked to dock (`true`) the preview into the right rail panel
+    /// or detach (`false`) it back into a standalone floating PiP window.
+    DockRequested(bool),
 }
 
 /// What the panel is doing.
@@ -107,6 +110,9 @@ pub struct ComputerSurface {
     /// The shell this instance draws. The window owns the choice; the panel
     /// only renders it.
     mode: ComputerPanelMode,
+    /// Whether this surface is currently embedded inside the workbench right
+    /// rail panel rather than hosted in its own window.
+    docked: bool,
     /// The Agent session this panel was opened for, when it was opened for one.
     agent_session_id: Option<VibexSessionId>,
     session_id: Option<ComputerSessionId>,
@@ -184,6 +190,7 @@ impl ComputerSurface {
             runtime,
             tokio,
             mode,
+            docked: false,
             agent_session_id,
             session_id: None,
             watched_session_id: None,
@@ -224,6 +231,25 @@ impl ComputerSurface {
     /// The shell this instance draws.
     pub fn mode(&self) -> ComputerPanelMode {
         self.mode
+    }
+
+    /// Whether this instance is embedded in the workbench right rail panel.
+    pub fn is_docked(&self) -> bool {
+        self.docked
+    }
+
+    /// Marks this surface as embedded in the right rail panel (`true`) or
+    /// hosted in a standalone window (`false`).
+    pub fn set_docked(&mut self, docked: bool, cx: &mut Context<Self>) {
+        if self.docked != docked {
+            self.docked = docked;
+            cx.notify();
+        }
+    }
+
+    /// The Agent session this surface is attached to, if any.
+    pub fn agent_session_id(&self) -> Option<&VibexSessionId> {
+        self.agent_session_id.as_ref()
     }
 
     /// Runs one short runtime future on the runtime's own Tokio executor.
@@ -613,6 +639,12 @@ impl ComputerSurface {
     /// Asks the owner to reopen the panel in the other shell.
     fn request_mode(&mut self, mode: ComputerPanelMode, cx: &mut Context<Self>) {
         cx.emit(ComputerSurfaceEvent::ModeRequested(mode));
+    }
+
+    /// Asks the owner to dock into the right rail (`true`) or detach to a
+    /// standalone floating window (`false`).
+    fn request_dock(&mut self, docked: bool, cx: &mut Context<Self>) {
+        cx.emit(ComputerSurfaceEvent::DockRequested(docked));
     }
 
     fn close_surface(&mut self, cx: &mut Context<Self>) {
@@ -1024,6 +1056,21 @@ impl ComputerSurface {
                             )
                         })
                         .child(
+                            Button::new("computer-pip-dock")
+                                .ghost()
+                                .xsmall()
+                                .rounded_full()
+                                .icon(Icon::default().path("icons/vibex/sidebar-right.svg"))
+                                .tooltip(locale::text(
+                                    "Dock to right panel",
+                                    "嵌入右侧面板",
+                                    "嵌入右側面板",
+                                ))
+                                .on_click(cx.listener(|surface, _, _, cx| {
+                                    surface.request_dock(true, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("computer-pip-expand")
                                 .ghost()
                                 .xsmall()
@@ -1207,20 +1254,48 @@ impl ComputerSurface {
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                Button::new("computer-panel-float")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::Minimize))
-                                    .tooltip(locale::text(
-                                        "Switch to mini floating window",
-                                        "切换为悬浮小窗",
-                                        "切換為懸浮小窗",
-                                    ))
-                                    .on_click(cx.listener(|surface, _, _, cx| {
-                                        surface.request_mode(ComputerPanelMode::Floating, cx);
-                                    })),
-                            ),
+                            .when(!self.docked, |bar| {
+                                bar.child(
+                                    Button::new("computer-panel-float")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Minimize))
+                                        .tooltip(locale::text(
+                                            "Switch to mini floating window",
+                                            "切换为悬浮小窗",
+                                            "切換為懸浮小窗",
+                                        ))
+                                        .on_click(cx.listener(|surface, _, _, cx| {
+                                            surface.request_mode(ComputerPanelMode::Floating, cx);
+                                        })),
+                                )
+                            })
+                            .when(self.docked, |bar| {
+                                bar.child(
+                                    Button::new("computer-dock-detach")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::ExternalLink))
+                                        .tooltip(locale::text(
+                                            "Detach to floating window",
+                                            "脱离为悬浮窗口",
+                                            "脫離為懸浮視窗",
+                                        ))
+                                        .on_click(cx.listener(|surface, _, _, cx| {
+                                            surface.request_dock(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("computer-dock-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Close))
+                                        .tooltip(locale::text("Close", "关闭", "關閉"))
+                                        .on_click(cx.listener(|surface, _, _, cx| {
+                                            surface.close_surface(cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -1446,7 +1521,9 @@ impl Render for ComputerSurface {
         for image in std::mem::take(&mut self.pending_drop) {
             let _ = window.drop_image(image);
         }
-        if self.mode.is_floating() {
+        if self.docked {
+            self.render_full_window(cx)
+        } else if self.mode.is_floating() {
             self.render_floating_pip(cx)
         } else {
             self.render_full_window(cx)
