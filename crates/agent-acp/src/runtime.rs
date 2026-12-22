@@ -6827,7 +6827,8 @@ impl AcpSessionAttachment {
         // the same scope as `usage`; other agents keep their main reading.
         if self.process().agent_id.as_str() == CLAUDE_AGENT_ID
             && let Some(usage) = decoded.usage.as_mut()
-            && let Some(all_models) = decode_quota_model_usage_total(response)
+            && let Some(all_models) =
+                decode_quota_model_usage_total(response, &mut decoded.diagnostics)
         {
             prefer_all_model_usage(&mut usage.cumulative, all_models);
         }
@@ -27939,33 +27940,59 @@ const QUOTA_MODEL_USAGE_ROW_LIMIT: usize = 32;
 /// rows also count subagents, compaction and auxiliary calls, over the same
 /// scope (`claude-agent-acp` resets both together). `None` when the response
 /// carries no rows, or no row with a counter.
-fn decode_quota_model_usage_total(response: &Value) -> Option<AgentUsageTokenValues> {
+///
+/// The sum is all or nothing: a row that is not an object with a
+/// `token_count`, a row without `totalTokens`, a counter that fails to decode,
+/// more rows than [`QUOTA_MODEL_USAGE_ROW_LIMIT`], or a sum past
+/// [`MAX_AGENT_USAGE_TOKEN_VALUE`] all give `None`, so a partial or
+/// out-of-range reading never replaces the main loop's. Why goes to
+/// `diagnostics`.
+fn decode_quota_model_usage_total(
+    response: &Value,
+    diagnostics: &mut Vec<AcpUsageDecodeDiagnostic>,
+) -> Option<AgentUsageTokenValues> {
+    const FIELD: &str = "_meta.quota.model_usage";
     let rows = response.pointer("/_meta/quota/model_usage")?.as_array()?;
+    if rows.len() > QUOTA_MODEL_USAGE_ROW_LIMIT {
+        diagnostics.push(AcpUsageDecodeDiagnostic {
+            code: "acp_usage_rows_truncated",
+            field: FIELD,
+        });
+        return None;
+    }
     let mut total = AgentUsageTokenValues::default();
-    let mut ignored = Vec::new();
-    for count in rows
-        .iter()
-        .take(QUOTA_MODEL_USAGE_ROW_LIMIT)
-        .filter_map(|row| row.get("token_count"))
-    {
-        let add = |slot: &mut Option<u64>, field: &'static str, ignored: &mut Vec<_>| {
-            if let Some(value) = bounded_usage_token(count, field, false, false, ignored) {
-                *slot = Some(slot.unwrap_or(0).saturating_add(value));
-            }
+    for row in rows {
+        let Some(count) = row.get("token_count").filter(|count| count.is_object()) else {
+            diagnostics.push(AcpUsageDecodeDiagnostic {
+                code: "acp_usage_row_malformed",
+                field: FIELD,
+            });
+            return None;
         };
-        add(&mut total.input_tokens, "inputTokens", &mut ignored);
-        add(&mut total.output_tokens, "outputTokens", &mut ignored);
-        add(
-            &mut total.cached_read_tokens,
-            "cachedInputTokens",
-            &mut ignored,
-        );
-        add(
-            &mut total.cached_write_tokens,
-            "cachedWriteTokens",
-            &mut ignored,
-        );
-        add(&mut total.total_tokens, "totalTokens", &mut ignored);
+        for (slot, field, required) in [
+            (&mut total.input_tokens, "inputTokens", false),
+            (&mut total.output_tokens, "outputTokens", false),
+            (&mut total.cached_read_tokens, "cachedInputTokens", false),
+            (&mut total.cached_write_tokens, "cachedWriteTokens", false),
+            (&mut total.total_tokens, "totalTokens", true),
+        ] {
+            if count.get(field).is_none() && !required {
+                continue;
+            }
+            let value = bounded_usage_token(count, field, false, required, diagnostics)?;
+            let Some(sum) = slot
+                .unwrap_or(0)
+                .checked_add(value)
+                .filter(|sum| *sum <= MAX_AGENT_USAGE_TOKEN_VALUE)
+            else {
+                diagnostics.push(AcpUsageDecodeDiagnostic {
+                    code: "acp_usage_token_out_of_range",
+                    field,
+                });
+                return None;
+            };
+            *slot = Some(sum);
+        }
     }
     total.any_reported().then_some(total)
 }
@@ -31963,7 +31990,10 @@ mod tests {
             .expect("the response reports usage")
             .cumulative;
         assert_eq!(main.total_tokens, Some(1_150));
-        let all = decode_quota_model_usage_total(&response).expect("model rows are present");
+        let mut diagnostics = Vec::new();
+        let all = decode_quota_model_usage_total(&response, &mut diagnostics)
+            .expect("model rows are present");
+        assert!(diagnostics.is_empty());
         prefer_all_model_usage(&mut main, all);
         assert_eq!(main.total_tokens, Some(1_600));
         assert_eq!(main.input_tokens, Some(500));
@@ -31984,7 +32014,60 @@ mod tests {
             },
         );
         assert_eq!(kept.total_tokens, Some(2_000));
-        assert!(decode_quota_model_usage_total(&json!({ "usage": {} })).is_none());
+        assert!(decode_quota_model_usage_total(&json!({ "usage": {} }), &mut diagnostics).is_none());
+    }
+
+    /// A sum that would pass the storage bound, or rows that are partial, are
+    /// refused whole with a diagnostic, so the turn keeps its main-loop usage.
+    #[test]
+    fn claude_all_model_usage_is_refused_when_out_of_range_or_partial() {
+        let row = |total: Value| json!({ "model": "m", "token_count": { "totalTokens": total } });
+        let response = |rows: Vec<Value>| json!({ "_meta": { "quota": { "model_usage": rows } } });
+        let refused = |response: Value, code: &str| {
+            let mut diagnostics = Vec::new();
+            assert!(decode_quota_model_usage_total(&response, &mut diagnostics).is_none());
+            assert!(
+                diagnostics.iter().any(|diagnostic| diagnostic.code == code),
+                "expected {code}"
+            );
+        };
+
+        let half = MAX_AGENT_USAGE_TOKEN_VALUE / 2 + 1;
+        refused(
+            response(vec![row(json!(half)), row(json!(half))]),
+            "acp_usage_token_out_of_range",
+        );
+        refused(
+            response(vec![row(json!(10)), row(json!(-1))]),
+            "acp_usage_token_malformed",
+        );
+        refused(
+            response(vec![
+                row(json!(10)),
+                json!({ "model": "m", "token_count": { "inputTokens": 5 } }),
+            ]),
+            "acp_usage_field_missing",
+        );
+        refused(
+            response(vec![row(json!(10)), json!({ "model": "m" })]),
+            "acp_usage_row_malformed",
+        );
+        refused(
+            response(vec![row(json!(1)); QUOTA_MODEL_USAGE_ROW_LIMIT + 1]),
+            "acp_usage_rows_truncated",
+        );
+
+        let mut diagnostics = Vec::new();
+        let at_bound = decode_quota_model_usage_total(
+            &response(vec![
+                row(json!(MAX_AGENT_USAGE_TOKEN_VALUE - 1)),
+                row(json!(1)),
+            ]),
+            &mut diagnostics,
+        )
+        .expect("a sum at the bound is kept");
+        assert_eq!(at_bound.total_tokens, Some(MAX_AGENT_USAGE_TOKEN_VALUE));
+        assert!(diagnostics.is_empty());
     }
 
     #[test]
