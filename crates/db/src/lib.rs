@@ -9486,7 +9486,8 @@ impl TimelineRepository {
                 "failed to lookup timeline item by provider correlation id",
             ))?
             .filter(|(item, _)| {
-                item.sequence == run_tail
+                (item.sequence == run_tail
+                    || restates_settled_tool_call(&item.payload, &payload))
                     // A final thought closes a run rather than extending it, so
                     // it is a row of its own: the row it would otherwise
                     // replace is the run's whole accumulation, and folding a
@@ -17672,6 +17673,25 @@ pub(crate) fn append_timeline_in_transaction(
     item.mark_withheld_full_detail();
 
     Ok(item)
+}
+
+/// A settled tool call told again with the same outcome.
+///
+/// Claude Code's late PostToolUse update brings an Edit's final patch after
+/// the call settled, and parallel calls have usually added rows since. It
+/// describes the row the call settled in, wherever that row now sits: a row
+/// of its own would draw the call twice, without the output stored with the
+/// first one.
+fn restates_settled_tool_call(stored: &TimelinePayload, incoming: &TimelinePayload) -> bool {
+    match (stored, incoming) {
+        (TimelinePayload::ToolCall(stored), TimelinePayload::ToolCall(incoming)) => {
+            matches!(
+                stored.status,
+                vibex_core::ToolCallStatus::Completed | vibex_core::ToolCallStatus::Failed
+            ) && stored.status == incoming.status
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn migration_applied(conn: &Connection, version: i64) -> VibexResult<bool> {
@@ -26902,6 +26922,129 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
+        drop(conn);
+        cleanup_db(temp);
+    }
+
+    /// Claude Code's final patch of an Edit arrives after parallel calls
+    /// added rows. It lands on the row the Edit settled in, keeps the output
+    /// stored with it, and draws no second card.
+    #[test]
+    fn a_late_patch_behind_parallel_calls_updates_the_settled_row_in_place() {
+        let (temp, mut conn, session, first_sequence) = seed_session_for_coalescing("late-patch");
+        let edit = |status, location: Option<&str>, detail| {
+            let extension = vibex_core::AgentEventRawExtension::new(
+                Vec::new(),
+                Some("{\"file_path\":\"/w/a.rs\"}".to_string()),
+                None,
+                location
+                    .map(|path| vibex_core::AgentEventLocation::new(path, Some(2), None).0)
+                    .into_iter()
+                    .collect(),
+                BTreeMap::new(),
+                false,
+            )
+            .with_full_detail(detail);
+            TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "edit-1".to_string(),
+                tool_name: "edit".to_string(),
+                status,
+                summary: "Edit /w/a.rs".to_string(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: Some(extension),
+            })
+        };
+        let upsert = |conn: &mut DbConnection, payload, correlation: &str| {
+            TimelineRepository::upsert_by_provider_correlation(
+                conn,
+                &session.id,
+                TimelineSource::Provider,
+                payload,
+                correlation,
+                first_sequence,
+                TimelineRedactionState::None,
+                None,
+            )
+            .unwrap()
+        };
+        let long = "o".repeat(20_000);
+        let settled = upsert(
+            &mut conn,
+            edit(
+                vibex_core::ToolCallStatus::Completed,
+                None,
+                Some(vibex_core::AgentEventFullDetail::new(
+                    None,
+                    Some(long.clone()),
+                    None,
+                    Vec::new(),
+                    false,
+                )),
+            ),
+            "edit-1",
+        );
+        // A parallel call settles after it.
+        let other = upsert(
+            &mut conn,
+            tool_call_with_detail(vibex_core::ToolCallStatus::Completed, None),
+            "bash-1",
+        );
+        assert!(other.sequence > settled.sequence);
+
+        let diff = vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("a".into()), "b").0;
+        let patched = upsert(
+            &mut conn,
+            edit(
+                vibex_core::ToolCallStatus::Completed,
+                Some("/w/a.rs"),
+                Some(vibex_core::AgentEventFullDetail::new(
+                    None,
+                    None,
+                    None,
+                    vec![diff],
+                    false,
+                )),
+            ),
+            "edit-1",
+        );
+        assert_eq!(patched.id, settled.id, "the settled row took the patch");
+        assert_eq!(patched.sequence, settled.sequence);
+        assert_eq!(
+            TimelineRepository::timeline_end_sequence(&conn, &session.id).unwrap(),
+            other.sequence,
+            "no second card"
+        );
+        let stored = TimelineRepository::fetch_item(&conn, &session.id, settled.sequence)
+            .unwrap()
+            .unwrap();
+        let extension = stored.payload.raw_extension().unwrap();
+        assert_eq!(extension.locations.len(), 1);
+        assert!(extension.has_full_detail);
+        let detail = TimelineDetailRepository::fetch(&conn, &settled.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.raw_output.as_deref(), Some(long.as_str()));
+        assert_eq!(detail.diffs.len(), 1);
+
+        // A call that had not settled yet still gets a row of its own when it
+        // settles behind other activity, as before.
+        let started = upsert(
+            &mut conn,
+            edit(vibex_core::ToolCallStatus::Started, None, None),
+            "edit-2",
+        );
+        upsert(
+            &mut conn,
+            tool_call_with_detail(vibex_core::ToolCallStatus::Completed, None),
+            "bash-2",
+        );
+        let finished = upsert(
+            &mut conn,
+            edit(vibex_core::ToolCallStatus::Completed, None, None),
+            "edit-2",
+        );
+        assert!(finished.sequence > started.sequence);
         drop(conn);
         cleanup_db(temp);
     }
