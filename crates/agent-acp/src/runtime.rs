@@ -7854,11 +7854,16 @@ fn is_late_update_for_finished_tool_call(
 }
 
 fn remember_completed_tool_call(state: &mut AcpAttachmentShared, tool_call_id: &str) {
-    if state
+    // A finished id seen again is the newest again, so it is the last to be
+    // forgotten rather than keeping its old place in line.
+    if let Some(index) = state
         .completed_tool_calls
         .iter()
-        .any(|completed| completed == tool_call_id)
+        .position(|completed| completed == tool_call_id)
     {
+        if let Some(id) = state.completed_tool_calls.remove(index) {
+            state.completed_tool_calls.push_back(id);
+        }
         return;
     }
     if state.completed_tool_calls.len() >= ACP_COMPLETED_TOOL_CALL_MEMORY {
@@ -34461,6 +34466,31 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
             &id,
             &hook
         ));
+
+        // An id finished again moves to the back, so it outlives the ids
+        // that finished after its first time.
+        remember_completed_tool_call(&mut state, "toolu_x10");
+        assert_eq!(
+            state.completed_tool_calls.back().map(String::as_str),
+            Some("toolu_x10")
+        );
+        remember_completed_tool_call(&mut state, "toolu_new");
+        assert!(
+            state
+                .completed_tool_calls
+                .iter()
+                .any(|completed| completed == "toolu_x10")
+        );
+        assert!(
+            !state
+                .completed_tool_calls
+                .iter()
+                .any(|completed| completed == "toolu_x11")
+        );
+        assert_eq!(
+            state.completed_tool_calls.len(),
+            ACP_COMPLETED_TOOL_CALL_MEMORY
+        );
     }
 
     /// A fork carries the same session `_meta` as `session/new`, merged with
