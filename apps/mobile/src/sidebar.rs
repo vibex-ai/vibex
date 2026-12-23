@@ -648,7 +648,6 @@ struct ProjectionContext<'a> {
     input: &'a SidebarRowInput<'a>,
     organization: &'a SidebarOrganizationState,
     workspaces_by_project: &'a BTreeMap<String, Vec<&'a SidebarWorkspace>>,
-    unfiltered_sessions_by_project: &'a BTreeMap<String, Vec<&'a AgentSession>>,
     unfiltered_sessions_by_workspace: &'a BTreeMap<String, Vec<&'a AgentSession>>,
     sessions_by_project: &'a BTreeMap<String, Vec<&'a AgentSession>>,
     sessions_by_workspace: &'a BTreeMap<String, Vec<&'a AgentSession>>,
@@ -683,7 +682,6 @@ pub fn sidebar_rows_with(
     let today = chrono::Local::now().date_naive();
     let organization = &input.view.organization;
 
-    let mut unfiltered_sessions_by_project = BTreeMap::<String, Vec<&AgentSession>>::new();
     let mut sessions_by_project = BTreeMap::<String, Vec<&AgentSession>>::new();
     for session in input.sessions.iter().filter(|session| {
         session.deleted_at_ms.is_none()
@@ -692,10 +690,6 @@ pub fn sidebar_rows_with(
                 .side_chat_session_ids
                 .contains(session.id.as_str())
     }) {
-        unfiltered_sessions_by_project
-            .entry(session.project_id.as_str().to_string())
-            .or_default()
-            .push(session);
         if session_matches_filters_on_date(session, input.view, filters, today) {
             sessions_by_project
                 .entry(session.project_id.as_str().to_string())
@@ -824,7 +818,6 @@ pub fn sidebar_rows_with(
         input: &input,
         organization,
         workspaces_by_project: &workspaces_by_project,
-        unfiltered_sessions_by_project: &unfiltered_sessions_by_project,
         unfiltered_sessions_by_workspace: &unfiltered_sessions_by_workspace,
         sessions_by_project: &sessions_by_project,
         sessions_by_workspace: &sessions_by_workspace,
@@ -885,12 +878,9 @@ fn push_root_children(
                     // The badge reports the project's sessions, not its
                     // Worktrees: the desktop sums its per-workspace summaries,
                     // and Compact only changes where the sessions are rendered.
-                    // The list is the unfiltered one, so a search or posture
-                    // filter does not move the real total.
-                    child_count: ctx
-                        .unfiltered_sessions_by_project
-                        .get(&project_id)
-                        .map_or(0, Vec::len),
+                    // It follows the active posture/time filter while staying
+                    // stable across a text search, matching Desktop.
+                    child_count: ctx.sessions_by_project.get(&project_id).map_or(0, Vec::len),
                     lifecycle: None,
                     collapsed,
                     pinned: false,
@@ -1164,20 +1154,13 @@ fn push_project_children(
             .cloned()
             .unwrap_or_default();
         let workspace_sessions = ordered_sessions_by(workspace_sessions, ctx.input.view, ctx.sort);
-        let unfiltered_workspace_sessions = ctx
-            .unfiltered_sessions_by_workspace
-            .get(&workspace.id)
-            .map_or(&[][..], Vec::as_slice);
         let session_ids = workspace_sessions
             .iter()
             .filter(|session| session_matches_query(session, ctx.query))
             .map(|session| session.id.as_str().to_string())
             .collect::<Vec<_>>();
-        let (status_state, status_unread) = workspace_status(
-            unfiltered_workspace_sessions,
-            ctx.input.view,
-            workspace.lifecycle,
-        );
+        let (status_state, status_unread) =
+            workspace_status(&workspace_sessions, ctx.input.view, workspace.lifecycle);
         rows.push(SidebarRow {
             // The shared organization protocol intentionally has no workspace
             // item. This placeholder is never sent as a mutation.
@@ -1205,7 +1188,7 @@ fn push_project_children(
                 .branch
                 .clone()
                 .or_else(|| Some(workspace.detail.clone())),
-            child_count: unfiltered_workspace_sessions.len(),
+            child_count: workspace_sessions.len(),
             collapsed: workspace.collapsed,
             pinned: false,
             selected: ctx.input.selected_session_id.is_some_and(|selected| {
@@ -3035,12 +3018,17 @@ mod tests {
         assert!(!ids.contains(&("folder-empty", SidebarRowKind::Folder)));
         assert!(ids.contains(&("session_s-run", SidebarRowKind::Session)));
         assert!(!ids.contains(&("session_s-wait", SidebarRowKind::Session)));
-        // Surviving project keeps its real unfiltered child_count (4 sessions in Alpha).
+        // Surviving project and workspace report their filtered child_count (1 running session in Alpha).
         let alpha = rows
             .iter()
             .find(|row| row.id() == "project_alpha")
             .expect("alpha row");
-        assert_eq!(alpha.child_count, 4);
+        assert_eq!(alpha.child_count, 1);
+        let ws_a1 = rows
+            .iter()
+            .find(|row| row.id() == "workspace_a1")
+            .expect("workspace_a1 row");
+        assert_eq!(ws_a1.child_count, 1);
 
         // Union: Running + Pinned brings back Beta (and RootEmpty) plus both matching sessions.
         filters.toggle(SidebarSessionFilter::Pinned, true);

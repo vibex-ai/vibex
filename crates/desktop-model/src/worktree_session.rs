@@ -696,7 +696,7 @@ pub struct WorkspaceAgentSummary {
 }
 
 impl WorkspaceAgentSummary {
-    fn from_sessions(sessions: &[AgentSession]) -> Self {
+    pub fn from_sessions(sessions: &[AgentSession]) -> Self {
         let mut summary = Self {
             total: sessions.len(),
             ..Self::default()

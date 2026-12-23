@@ -42979,15 +42979,22 @@ impl VibexWorkbench {
                 // A worktree whose band the filter emptied leaves the column
                 // with it: an empty card would claim that Worktree has no
                 // sessions, which is a statement about the repository rather
-                // than about the filter. Its `agent_summary` stays the real one
-                // wherever the card is still painted.
+                // than about the filter. Recompute `agent_summary` from the
+                // surviving sessions so the project row's session count badge
+                // and running mark match the active filter.
                 let workspaces = group
                     .workspaces
                     .iter()
                     .filter_map(|workspace| {
                         let mut workspace = workspace.clone();
                         workspace.sessions.retain(keep);
-                        (!workspace.sessions.is_empty()).then_some(workspace)
+                        (!workspace.sessions.is_empty()).then(|| {
+                            workspace.agent_summary =
+                                vibex_desktop_model::WorkspaceAgentSummary::from_sessions(
+                                    &workspace.sessions,
+                                );
+                            workspace
+                        })
                     })
                     .collect::<Vec<_>>();
                 let compact_sessions = group
@@ -43000,10 +43007,6 @@ impl VibexWorkbench {
                     row_id: group.row_id.clone(),
                     project: group.project.clone(),
                     workspaces,
-                    // The card's badges keep reporting the project's real
-                    // totals: `agent_summary` is the projection's own count and
-                    // is deliberately left alone here, exactly as it is for a
-                    // search that narrows the visible rows.
                     compact_sessions,
                 })
             })
@@ -43137,7 +43140,13 @@ impl VibexWorkbench {
                     .filter_map(|workspace| {
                         let mut workspace = workspace.clone();
                         workspace.sessions.retain(keep);
-                        (!workspace.sessions.is_empty()).then_some(workspace)
+                        (!workspace.sessions.is_empty()).then(|| {
+                            workspace.agent_summary =
+                                vibex_desktop_model::WorkspaceAgentSummary::from_sessions(
+                                    &workspace.sessions,
+                                );
+                            workspace
+                        })
                     })
                     .collect::<Vec<_>>();
                 let compact_sessions = group
@@ -89781,19 +89790,18 @@ impl VibexWorkbench {
         let project_id = group.project.id.clone();
         let project_id_string = project_id.as_str().to_string();
         let project_name = self.sidebar_project_display_name(&group.project);
-        // The badge next to the project title reports the project's total
+        // The badge next to the project title reports the project's visible
         // session count, summed across every workspace (worktree) it owns.
-        // Per-workspace summaries ignore the active search filter, so the
-        // badge keeps reporting the real total while sessions are filtered.
+        // When a sidebar filter is active, each workspace's summary reflects
+        // the sessions surviving the filter; otherwise it reports the full total.
         let project_session_count = group
             .workspaces
             .iter()
             .map(|workspace| workspace.agent_summary.total)
             .sum::<usize>();
         // The trailing mark reports only the sessions that are running right
-        // now, across every workspace. It is hidden at zero so an idle project
-        // keeps a clean row, and it is deliberately independent of the search
-        // filter for the same reason the total badge is.
+        // now, across every workspace (matching the active sidebar filter when
+        // narrowed). It is hidden at zero so an idle project keeps a clean row.
         let project_running_session_count = group
             .workspaces
             .iter()
@@ -188726,16 +188734,36 @@ mod route_picker_tests {
             this.invalidate_sidebar_projection_cache();
 
             this.set_sidebar_session_filter(bot_filter, cx);
+            let focal_bot_groups = this.sidebar_filtered_groups();
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups()),
+                collect_ids(&focal_bot_groups),
                 expected_bot_ids,
                 "focal remote Bot sessions filter must fall back to mirror while Bot snapshot is pending"
             );
-            this.set_sidebar_session_filter(user_filter, cx);
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups()),
+                focal_bot_groups
+                    .iter()
+                    .flat_map(|g| &g.workspaces)
+                    .map(|ws| ws.agent_summary.total)
+                    .sum::<usize>(),
+                expected_bot_ids.len(),
+                "filtered focal project badge count must reflect Bot sessions filter"
+            );
+            this.set_sidebar_session_filter(user_filter, cx);
+            let focal_user_groups = this.sidebar_filtered_groups();
+            assert_eq!(
+                collect_ids(&focal_user_groups),
                 expected_user_ids,
                 "focal remote User sessions filter must fall back to mirror while Bot snapshot is pending"
+            );
+            assert_eq!(
+                focal_user_groups
+                    .iter()
+                    .flat_map(|g| &g.workspaces)
+                    .map(|ws| ws.agent_summary.total)
+                    .sum::<usize>(),
+                expected_user_ids.len(),
+                "filtered focal project badge count must reflect User sessions filter"
             );
 
             let preserved_mirror = this.snapshot_focal_sidebar_mirror();
@@ -188864,51 +188892,82 @@ mod route_picker_tests {
                 set
             };
 
+            let project_counts = |groups: &Rc<Vec<SidebarProjectProjection>>| -> (usize, usize) {
+                let total = groups
+                    .iter()
+                    .flat_map(|g| &g.workspaces)
+                    .map(|ws| ws.agent_summary.total)
+                    .sum::<usize>();
+                let running = groups
+                    .iter()
+                    .flat_map(|g| &g.workspaces)
+                    .map(|ws| ws.agent_summary.running)
+                    .sum::<usize>();
+                (total, running)
+            };
+
             // Running
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Running), cx);
+            let running_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&running_groups),
                 BTreeSet::from([s_running.as_str().to_string()])
             );
+            assert_eq!(project_counts(&running_groups), (1, 1));
 
             // Waiting for you (outranks running when both flags are set)
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::WaitingForYou), cx);
+            let waiting_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&waiting_groups),
                 BTreeSet::from([s_waiting.as_str().to_string()])
             );
+            assert_eq!(project_counts(&waiting_groups), (1, 0));
 
             // Failed
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Failed), cx);
+            let failed_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&failed_groups),
                 BTreeSet::from([s_failed.as_str().to_string()])
             );
+            assert_eq!(project_counts(&failed_groups), (1, 0));
 
             // Unread (excludes Running)
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Unread), cx);
+            let unread_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&unread_groups),
                 BTreeSet::from([s_unread.as_str().to_string()])
             );
+            assert_eq!(project_counts(&unread_groups), (1, 0));
 
             // Pinned
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Pinned), cx);
+            let pinned_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&pinned_groups),
                 BTreeSet::from([s_pinned.as_str().to_string()])
             );
+            assert_eq!(project_counts(&pinned_groups), (1, 0));
 
             // Today
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Today), cx);
+            let today_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&today_groups),
                 BTreeSet::from([
                     s_running.as_str().to_string(),
                     s_waiting.as_str().to_string(),
                     s_unread.as_str().to_string(),
                 ])
             );
+            assert_eq!(project_counts(&today_groups), (3, 1));
+
+            // Clearing the filter restores the full project counts.
+            this.set_sidebar_session_filter(SidebarSessionFilters::default(), cx);
+            let all_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
+            assert_eq!(project_counts(&all_groups), (6, 1));
 
             // Offline cached mirror still preserves Failed and Pinned filters.
             this.sidebar_mirrors
