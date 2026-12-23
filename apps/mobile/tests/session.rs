@@ -5846,9 +5846,17 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
         assert!(!app.screen().shows("id:mobile-bot-chat-topic-bar"));
     }
 
-    // 5. Opening the Sessions drawer renders the Bot's unarchived direct topics and switches on tap.
+    // 5. Split mode keeps only the compact horizontal Bot strip above Projects
+    //    (no Bot topic sub-list squeezing Projects); collapsing Projects morphs
+    //    into Full Bot Mode where all unarchived direct topics switch on tap.
     app.press("role:button[Sessions]").unwrap();
-    app.wait_for("id:mobile-sidebar-bot-topics").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+    assert!(
+        !app.screen().shows("id:mobile-sidebar-bot-topics"),
+        "split mode must not render per-Bot topic sub-lists under the horizontal Bot strip"
+    );
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
     app.wait_for("id:mobile-sidebar-bot-topic-sess-home")
         .unwrap();
     app.wait_for("id:mobile-sidebar-bot-topic-sess-new-1")
@@ -5857,7 +5865,7 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
         .unwrap();
     app.press("id:mobile-sidebar-bot-topic-sess-home").unwrap();
     app.wait_for_gone(
-        "id:mobile-sidebar-bot-topics",
+        "id:mobile-sidebar-bot-topic-sess-home",
         std::time::Duration::from_secs(3),
     )
     .unwrap();
@@ -7533,8 +7541,19 @@ fn user_message_renders_image_thumbnails_above_bubble_and_opens_preview() {
         "thumbnail strip ({strip_rect:?}) must appear above the user message bubble ({bubble_rect:?})"
     );
 
-    // Tapping the thumbnail opens the Attachment preview sheet.
+    // Image attachments shown in the top thumbnail strip omit redundant filename pills below.
+    assert!(
+        !app.screen().shows("pasted-image.png"),
+        "ready image thumbnail must hide redundant green filename chip below bubble"
+    );
+    assert!(
+        !app.screen().shows("hydrating-image.png"),
+        "hydrating image thumbnail must hide redundant green filename chip below bubble"
+    );
+
+    // Tapping the thumbnail opens the Attachment preview sheet showing the filename & image.
     app.press("id:user-message-image-tile:bot-user:1:0")
         .unwrap();
     app.wait_for("Attachment").unwrap();
+    app.wait_for("pasted-image.png").unwrap();
 }

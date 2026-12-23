@@ -440,30 +440,118 @@ pub fn has_bot_chat_strip(banner: &Option<BotChatBannerView>) -> bool {
     has_bot_chat_notices(banner)
 }
 
-/// Returns whether a Bot should display its compact direct-topics sub-list in
-/// the expanded sidebar `Bots` section.
-pub(crate) fn should_show_sidebar_topics(row: &BotSidebarRowView, total_bots: usize) -> bool {
-    row.topics_supported
-        && !row.topics.is_empty()
-        && (row.active
-            || total_bots == 1
-            || row.topics.iter().any(|t| !t.is_home && !t.is_archived))
+/// Transition intent between the compact horizontal Bot avatar strip (Split Mode)
+/// and the full-height vertical Bot sidebar (Full Bot Mode when Projects are docked).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotSidebarMorph {
+    /// Initial mount or Reduce Motion: snap directly into layout.
+    None,
+    /// Transitioning from Split Mode into the Full vertical Bot list.
+    /// `from_horizontal` is `true` when the horizontal Bot strip was visible
+    /// right before Projects collapsed (false when Bots were collapsed to mini avatars).
+    ToVertical { from_horizontal: bool },
+    /// Transitioning from the Full vertical Bot list back to the horizontal strip.
+    ToHorizontal,
 }
 
-/// Returns topics visible in the sidebar sub-list: main chat first, followed by
-/// unarchived side topics (plus an archived topic if it is currently active).
-pub(crate) fn sidebar_visible_topics(topics: &[BotDirectTopicView]) -> Vec<BotDirectTopicView> {
-    let mut main = Vec::new();
-    let mut side = Vec::new();
-    for topic in topics {
-        if topic.is_home {
-            main.push(topic.clone());
-        } else if !topic.is_archived || topic.is_active {
-            side.push(topic.clone());
+/// Native spring FLIP transform parameters for one Bot during a sidebar layout morph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BotMorphSpec {
+    pub dx: f32,
+    pub dy: f32,
+    pub start_scale: f32,
+    pub response_ms: f32,
+}
+
+const BOT_STRIP_AVATAR_PX: f32 = 48.0;
+const BOT_FULL_AVATAR_PX: f32 = 40.0;
+const BOT_FULL_ROW_PITCH: f32 = 60.0;
+const BOT_FULL_TOPIC_ROW_HEIGHT: f32 = 38.0;
+const BOT_MORPH_SPRING_DAMPING: f32 = 0.88;
+const BOT_MORPH_MAX_DX: f32 = 320.0;
+const BOT_MORPH_MAX_DY: f32 = 260.0;
+
+/// Computes the inverted FLIP start offset (`dx`, `dy`, `start_scale`) and spring
+/// response for Bot at `index` landing in Full vertical mode at `y_offset`.
+pub(crate) fn compute_bot_sidebar_morph_to_vertical(
+    index: usize,
+    y_offset: f32,
+    from_horizontal: bool,
+) -> BotMorphSpec {
+    let stagger = (index.min(5) as f32) * 24.0;
+    if !from_horizontal {
+        return BotMorphSpec {
+            dx: 28.0 + (index.min(4) as f32) * 18.0,
+            dy: -(26.0 + y_offset.min(180.0) * 0.45),
+            start_scale: 0.72,
+            response_ms: 320.0 + stagger,
+        };
+    }
+    let cx_horiz = theme::SPACING_XL + (index as f32) * BOT_TILE_PITCH + BOT_TILE_WIDTH * 0.5;
+    let cy_horiz = theme::SPACING_XS + 2.0 + 29.0;
+    let cx_vert = theme::SIDEBAR_LIST_PADDING + 10.0 + BOT_FULL_AVATAR_PX * 0.5;
+    let cy_vert = 2.0 + y_offset + 28.0;
+    BotMorphSpec {
+        dx: (cx_horiz - cx_vert).clamp(-BOT_MORPH_MAX_DX, BOT_MORPH_MAX_DX),
+        dy: (cy_horiz - cy_vert).clamp(-BOT_MORPH_MAX_DY, 60.0),
+        start_scale: BOT_STRIP_AVATAR_PX / BOT_FULL_AVATAR_PX,
+        response_ms: 340.0 + stagger,
+    }
+}
+
+/// Computes the inverted FLIP start offset (`dx`, `dy`, `start_scale`) and spring
+/// response for Bot at `index` returning from Full vertical mode back to the
+/// compact horizontal Bot strip. Vertical travel is gently bounded to stay
+/// unclipped inside the horizontal scroll strip while sweeping the full X arc.
+pub(crate) fn compute_bot_sidebar_morph_to_horizontal(index: usize) -> BotMorphSpec {
+    let cx_horiz = theme::SPACING_XL + (index as f32) * BOT_TILE_PITCH + BOT_TILE_WIDTH * 0.5;
+    let cx_vert = theme::SIDEBAR_LIST_PADDING + 10.0 + BOT_FULL_AVATAR_PX * 0.5;
+    let stagger = (index.min(5) as f32) * 20.0;
+    BotMorphSpec {
+        dx: (cx_vert - cx_horiz).clamp(-BOT_MORPH_MAX_DX, BOT_MORPH_MAX_DX),
+        dy: (index.min(3) as f32) * 8.0,
+        start_scale: BOT_FULL_AVATAR_PX / BOT_STRIP_AVATAR_PX,
+        response_ms: 320.0 + stagger,
+    }
+}
+
+/// Estimates each Bot row's vertical Y offset in Full Bot Mode before layout
+/// measurement, accounting for auto-expanded direct topics on active Bots.
+pub(crate) fn estimate_full_bot_y_offsets(
+    rows: &[BotSidebarRowView],
+    expanded_bots: &HashSet<String>,
+    collapsed_bots: &HashSet<String>,
+    now_ms: i64,
+) -> Vec<f32> {
+    let mut offsets = Vec::with_capacity(rows.len());
+    let mut y = 0.0f32;
+    for row in rows {
+        offsets.push(y);
+        y += BOT_FULL_ROW_PITCH;
+        if is_full_bot_topics_expanded(row, expanded_bots, collapsed_bots) && !row.topics.is_empty()
+        {
+            let (active, archived) = partition_direct_topics(&row.topics);
+            let mut has_main = false;
+            let mut side = Vec::new();
+            for topic in active {
+                if topic.is_home && !has_main {
+                    has_main = true;
+                } else {
+                    side.push(topic);
+                }
+            }
+            let (recent_side, older_side) = split_recent_and_older_topics(&side, now_ms);
+            let mut sub_rows = usize::from(has_main) + recent_side.len();
+            if !older_side.is_empty() {
+                sub_rows += 1;
+            }
+            if !archived.is_empty() {
+                sub_rows += 1;
+            }
+            y += (sub_rows as f32) * BOT_FULL_TOPIC_ROW_HEIGHT;
         }
     }
-    main.extend(side);
-    main
+    offsets
 }
 
 /// Splits a Bot's direct topics into `(active_topics, archived_topics)` for the
@@ -2361,264 +2449,22 @@ fn collapsed_bot_avatars(
         ))
 }
 
-/// Compact per-Bot direct-topics sub-list rendered beneath the horizontal Bot
-/// strip inside the expanded sidebar `Bots` section.
-fn bot_sidebar_topics_list(
-    bots: Signal<Vec<BotSidebarRowView>>,
-    on_select_topic: BotSelectTopicCallback,
-    on_create_topic: BotCreateTopicCallback,
-    on_long_press_topic: BotTopicLongPressCallback,
-) -> impl IntoElement {
-    let visible_bots = computed(move || {
-        bots.with(|items| {
-            let total = items.len();
-            items
-                .iter()
-                .filter(|row| should_show_sidebar_topics(row, total))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-
-    when(
-        move || visible_bots.with(|items| !items.is_empty()),
-        move || {
-            let on_select_topic = on_select_topic.clone();
-            let on_create_topic = on_create_topic.clone();
-            let on_long_press_topic = on_long_press_topic.clone();
-
-            view()
-                .test_id("mobile-sidebar-bot-topics")
-                .w_full()
-                .flex_col()
-                .gap(px(theme::SPACING_XS))
-                .px(px(theme::SIDEBAR_LIST_PADDING))
-                .pt(px(2.0))
-                .child(each(
-                    move || visible_bots.get(),
-                    |row| row.bot_id.clone(),
-                    move |row, _| {
-                        let bot_id = row.with_untracked(|r| r.bot_id.clone());
-                        let create_bot_id = bot_id.clone();
-                        let new_topic_test_id = format!("mobile-sidebar-bot-new-topic-{bot_id}");
-                        let group_test_id = format!("mobile-sidebar-bot-topics-{bot_id}");
-                        let on_select_topic = on_select_topic.clone();
-                        let on_create_topic = on_create_topic.clone();
-                        let on_long_press_topic = on_long_press_topic.clone();
-
-                        view()
-                            .test_id(&group_test_id)
-                            .w_full()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                view()
-                                    .w_full()
-                                    .min_h(px(28.0))
-                                    .pl(px(theme::SIDEBAR_ROW_INSET))
-                                    .pr(px(4.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(theme::SPACING_XS))
-                                    .child(
-                                        text(move || row.with(|r| r.name.clone()))
-                                            .truncate()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_size(px(theme::font_micro()))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::sidebar_text_muted),
-                                    )
-                                    .child(when(
-                                        move || row.with(|r| r.active),
-                                        move || {
-                                            let on_create_topic = on_create_topic.clone();
-                                            let create_bot_id = create_bot_id.clone();
-                                            button()
-                                                .test_id(&new_topic_test_id)
-                                                .accessibility_label(copy::text(
-                                                    "New topic",
-                                                    "新建旁聊",
-                                                    "新增旁聊",
-                                                ))
-                                                .h(px(28.0))
-                                                .min_w(px(28.0))
-                                                .px(px(6.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                                .items_center()
-                                                .justify_center()
-                                                .active(|style| style.bg(theme::row_pressed_bg()))
-                                                .on_press(move || {
-                                                    crate::motion::tick();
-                                                    on_create_topic(&create_bot_id, None);
-                                                })
-                                                .child(
-                                                    svg(icon!("plus"))
-                                                        .size(px(13.0))
-                                                        .text_color(theme::sidebar_text_muted),
-                                                )
-                                        },
-                                    )),
-                            )
-                            .child(each(
-                                move || row.with(|r| sidebar_visible_topics(&r.topics)),
-                                |topic| topic.session_id.clone(),
-                                move |topic, _| {
-                                    let topic_bot_id = topic.with_untracked(|t| t.bot_id.clone());
-                                    let topic_session_id =
-                                        topic.with_untracked(|t| t.session_id.clone());
-                                    let is_home = topic.with_untracked(|t| t.is_home);
-                                    let topic_label = topic.with_untracked(bot_topic_display_title);
-                                    let row_test_id =
-                                        format!("mobile-sidebar-bot-topic-{topic_session_id}");
-                                    let on_select = on_select_topic.clone();
-                                    let on_long_press = on_long_press_topic.clone();
-
-                                    view()
-                                        .test_id(&row_test_id)
-                                        .role(AccessibilityRole::Button)
-                                        .label(topic_label)
-                                        .focusable(true)
-                                        .w_full()
-                                        .min_h(px(38.0))
-                                        .px(px(theme::SIDEBAR_ROW_INSET))
-                                        .py(px(6.0))
-                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(theme::SPACING_SM))
-                                        .bg(move || {
-                                            if topic.with(|t| t.is_active) {
-                                                theme::sidebar_selected_bg()
-                                            } else {
-                                                transparent_black()
-                                            }
-                                        })
-                                        .active(|style| style.bg(theme::row_pressed_bg()))
-                                        .on_press(move || {
-                                            crate::motion::tick();
-                                            on_select(&topic_bot_id, &topic_session_id);
-                                        })
-                                        .on_long_press(move |event: &PressEvent| {
-                                            crate::motion::tick();
-                                            let snapshot = topic.get_untracked();
-                                            on_long_press(&snapshot, event.page_position.y.0);
-                                        })
-                                        .child(
-                                            svg(if is_home {
-                                                icon!("message-square")
-                                            } else {
-                                                icon!("hash")
-                                            })
-                                            .size(px(14.0))
-                                            .flex_shrink_0()
-                                            .text_color(move || {
-                                                if topic.with(|t| t.is_active) {
-                                                    theme::foreground()
-                                                } else {
-                                                    theme::sidebar_text_muted()
-                                                }
-                                            }),
-                                        )
-                                        .child(
-                                            text(move || topic.with(bot_topic_display_title))
-                                                .truncate()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .text_size(px(theme::font_caption()))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .style_when(
-                                                    move || topic.with(|t| t.is_active),
-                                                    |style| style.font_weight(FontWeight::SEMIBOLD),
-                                                )
-                                                .text_color(move || {
-                                                    if topic.with(|t| t.is_active) {
-                                                        theme::foreground()
-                                                    } else {
-                                                        theme::sidebar_text_secondary()
-                                                    }
-                                                }),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_shrink_0()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .child(when(
-                                                    move || topic.with(|t| t.unread_count > 0),
-                                                    move || {
-                                                        view()
-                                                            .h(px(16.0))
-                                                            .min_w(px(16.0))
-                                                            .px(px(4.0))
-                                                            .rounded_full()
-                                                            .bg(theme::accent_green)
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(
-                                                                text(move || {
-                                                                    let count = topic
-                                                                        .with(|t| t.unread_count);
-                                                                    if count > 99 {
-                                                                        "99+".to_owned()
-                                                                    } else {
-                                                                        count.to_string()
-                                                                    }
-                                                                })
-                                                                .text_size(px(10.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(
-                                                                    theme::primary_foreground,
-                                                                ),
-                                                            )
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    move || {
-                                                        topic.with(|t| {
-                                                            t.pending_attention_count > 0
-                                                                || t.is_running
-                                                        })
-                                                    },
-                                                    move || {
-                                                        view().size(px(7.0)).rounded_full().bg(
-                                                            move || {
-                                                                if topic.with(|t| {
-                                                                    t.pending_attention_count > 0
-                                                                }) {
-                                                                    theme::accent_yellow()
-                                                                } else {
-                                                                    theme::accent_green()
-                                                                }
-                                                            },
-                                                        )
-                                                    },
-                                                )),
-                                        )
-                                },
-                            ))
-                    },
-                ))
-        },
-    )
-}
-
 /// Horizontal animated `Bots` strip rendered above `Projects` inside the mobile
-/// sidebar drawer. Hidden completely when the user has not created any Bots yet.
+/// sidebar drawer (Split Mode). Hidden completely when the user has not created
+/// any Bots yet.
 ///
-/// Supports tap to open a Bot chat, long-press to lift a context action menu,
-/// long-press + horizontal drag to reorder Bots, collapsing the strip into
-/// compact shrunken avatars tucked onto the right of the header row, and
-/// direct-topic switching/creation/management underneath.
+/// Keeps Split Mode compact by showing ONLY the single horizontal avatar strip
+/// (no per-Bot topic sub-list squeezing Projects): tap a Bot to enter its chat
+/// and switch topics there, or collapse Projects to morph smoothly into the
+/// full-height vertical Bots sidebar. Supports long-press menus, horizontal
+/// drag-to-reorder, and collapsing into mini avatars in the header row.
 #[allow(clippy::too_many_arguments)]
 pub fn bot_sidebar_section(
     bots: Signal<Vec<BotSidebarRowView>>,
     needs_you_count: Signal<usize>,
     collapsed: Signal<bool>,
     on_toggle_collapsed: Rc<dyn Fn()>,
+    layout_morph: Signal<BotSidebarMorph>,
     render_avatar: Option<BotAvatarRenderer>,
     armed_menu_key: Rc<dyn Fn() -> Option<String>>,
     on_dismiss_menu: Rc<dyn Fn()>,
@@ -2626,11 +2472,25 @@ pub fn bot_sidebar_section(
     on_long_press_bot: BotSidebarLongPressCallback,
     on_reorder_bot: BotReorderCallback,
     on_open_needs_you: Rc<dyn Fn()>,
-    on_select_topic: BotSelectTopicCallback,
-    on_create_topic: BotCreateTopicCallback,
-    on_long_press_topic: BotTopicLongPressCallback,
 ) -> impl IntoElement {
     let drag: Signal<Option<BotStripDrag>> = signal(None);
+    let entry_morph = if crate::motion::reduce_motion() {
+        BotSidebarMorph::None
+    } else {
+        layout_morph.get_untracked()
+    };
+    let play_morph = Rc::new(std::cell::Cell::new(matches!(
+        entry_morph,
+        BotSidebarMorph::ToHorizontal
+    )));
+    if play_morph.get() {
+        layout_morph.set(BotSidebarMorph::None);
+        let play_morph_clear = play_morph.clone();
+        spawn(async move {
+            nsh_core::element::timer(std::time::Duration::from_millis(50)).await;
+            play_morph_clear.set(false);
+        });
+    }
 
     when(
         move || bots.with(|items| !items.is_empty()),
@@ -2646,9 +2506,7 @@ pub fn bot_sidebar_section(
             let on_open_needs_you = on_open_needs_you.clone();
             let on_toggle_collapsed_btn = on_toggle_collapsed.clone();
             let on_toggle_collapsed_overflow = on_toggle_collapsed.clone();
-            let on_select_topic = on_select_topic.clone();
-            let on_create_topic = on_create_topic.clone();
-            let on_long_press_topic = on_long_press_topic.clone();
+            let play_morph = play_morph.clone();
 
             view()
                 .w_full()
@@ -2779,9 +2637,7 @@ pub fn bot_sidebar_section(
                     let on_select_bot = on_select_bot_expanded.clone();
                     let on_long_press_bot = on_long_press_bot.clone();
                     let on_reorder_bot = on_reorder_bot.clone();
-                    let on_select_topic = on_select_topic.clone();
-                    let on_create_topic = on_create_topic.clone();
-                    let on_long_press_topic = on_long_press_topic.clone();
+                    let play_morph = play_morph.clone();
                     let touch_lock = pager::track_horizontal_scroll();
                     let scroll_lock = pager::track_horizontal_scroll();
                     let drag_lock = pager::track_horizontal_scroll();
@@ -2817,7 +2673,7 @@ pub fn bot_sidebar_section(
                                         .child(each(
                                             move || bots.get(),
                                             |row| row.bot_id.clone(),
-                                            move |row, _| {
+                                            move |row, index| {
                                                 let bot_id =
                                                     row.with_untracked(|r| r.bot_id.clone());
                                                 let menu_key = format!("bot:{bot_id}");
@@ -2827,6 +2683,23 @@ pub fn bot_sidebar_section(
                                                 let on_select = on_select_bot.clone();
                                                 let on_long_press = on_long_press_bot.clone();
                                                 let on_reorder = on_reorder_bot.clone();
+                                                let morph_anim = if play_morph.get() {
+                                                    let spec =
+                                                        compute_bot_sidebar_morph_to_horizontal(
+                                                            index.get_untracked(),
+                                                        );
+                                                    let progress = animated_value(0.0);
+                                                    let _ = progress.spring(
+                                                        1.0,
+                                                        Spring::new(spec.response_ms)
+                                                            .damping_ratio(
+                                                                BOT_MORPH_SPRING_DAMPING,
+                                                            ),
+                                                    );
+                                                    Some((progress, spec))
+                                                } else {
+                                                    None
+                                                };
 
                                                 let claim_key = menu_key.clone();
                                                 let claim_id = bot_id.clone();
@@ -3013,9 +2886,9 @@ pub fn bot_sidebar_section(
                                                             }
                                                         },
                                                     )
-                                                    .child(
-                                                        // Borderless tinted avatar stage
-                                                        view()
+                                                    .child({
+                                                        // Borderless tinted avatar stage (smoothly glides in from left vertical column on ToHorizontal)
+                                                        let avatar_stage = view()
                                                             .relative()
                                                             .size(px(58.0))
                                                             .rounded(px(20.0))
@@ -3047,7 +2920,7 @@ pub fn bot_sidebar_section(
                                                                     &render_avatar,
                                                                     &avatar_id,
                                                                     fallback_svg.as_deref(),
-                                                                    48.0,
+                                                                    BOT_STRIP_AVATAR_PX,
                                                                     false,
                                                                 )
                                                             }))
@@ -3134,10 +3007,35 @@ pub fn bot_sidebar_section(
                                                                             PointerEvents::None,
                                                                         )
                                                                 },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        text(move || row.with(|r| r.name.clone()))
+                                                            ));
+                                                        if let Some((progress, spec)) =
+                                                            morph_anim.as_ref()
+                                                        {
+                                                            let tx = progress.interpolate(
+                                                                &[0.0, 1.0],
+                                                                &[spec.dx, 0.0],
+                                                            );
+                                                            let ty = progress.interpolate(
+                                                                &[0.0, 1.0],
+                                                                &[spec.dy, 0.0],
+                                                            );
+                                                            let scale = progress.interpolate(
+                                                                &[0.0, 1.0],
+                                                                &[spec.start_scale, 1.0],
+                                                            );
+                                                            avatar_stage
+                                                                .bind_translate_x(&tx)
+                                                                .bind_translate_y(&ty)
+                                                                .bind_scale(&scale)
+                                                        } else {
+                                                            avatar_stage
+                                                        }
+                                                    })
+                                                    .child({
+                                                        let name_wrap = view().w_full().child(
+                                                            text(move || {
+                                                                row.with(|r| r.name.clone())
+                                                            })
                                                             .truncate()
                                                             .w_full()
                                                             .text_center()
@@ -3158,17 +3056,24 @@ pub fn bot_sidebar_section(
                                                                     theme::sidebar_text_secondary()
                                                                 }
                                                             }),
-                                                    )
+                                                        );
+                                                        if let Some((progress, _)) =
+                                                            morph_anim.as_ref()
+                                                        {
+                                                            let name_opacity = progress
+                                                                .interpolate(
+                                                                    &[0.0, 0.35, 1.0],
+                                                                    &[0.0, 0.0, 1.0],
+                                                                );
+                                                            name_wrap.bind_opacity(&name_opacity)
+                                                        } else {
+                                                            name_wrap
+                                                        }
+                                                    })
                                             },
                                         )),
                                 ),
                         )
-                        .child(bot_sidebar_topics_list(
-                            bots,
-                            on_select_topic,
-                            on_create_topic,
-                            on_long_press_topic,
-                        ))
                 }))
         },
     )
@@ -3190,6 +3095,7 @@ pub fn bot_sidebar_full_section(
     bots: Signal<Vec<BotSidebarRowView>>,
     needs_you_count: Signal<usize>,
     query: Signal<String>,
+    layout_morph: Signal<BotSidebarMorph>,
     render_avatar: Option<BotAvatarRenderer>,
     on_select_bot: Rc<dyn Fn(&str)>,
     on_long_press_bot: BotSidebarLongPressCallback,
@@ -3205,6 +3111,30 @@ pub fn bot_sidebar_full_section(
     let expanded_archived_bots: Signal<HashSet<String>> = signal(HashSet::new());
     let clock_ms = signal(current_unix_ms());
 
+    let entry_morph = if crate::motion::reduce_motion() {
+        BotSidebarMorph::None
+    } else {
+        layout_morph.get_untracked()
+    };
+    let play_morph = Rc::new(std::cell::Cell::new(matches!(
+        entry_morph,
+        BotSidebarMorph::ToVertical { .. }
+    )));
+    let morph_from_horizontal = matches!(
+        entry_morph,
+        BotSidebarMorph::ToVertical {
+            from_horizontal: true
+        }
+    );
+    if play_morph.get() {
+        layout_morph.set(BotSidebarMorph::None);
+        let play_morph_clear = play_morph.clone();
+        spawn(async move {
+            nsh_core::element::timer(std::time::Duration::from_millis(50)).await;
+            play_morph_clear.set(false);
+        });
+    }
+
     spawn(async move {
         loop {
             nsh_core::element::timer(std::time::Duration::from_secs(30)).await;
@@ -3216,6 +3146,17 @@ pub fn bot_sidebar_full_section(
         let q = query.get();
         let attn = attention_only.get();
         bots.with(|items| filter_full_sidebar_bots(items, &q, attn))
+    });
+    let initial_y_offsets = Rc::new(if play_morph.get() {
+        let now = clock_ms.get_untracked();
+        filtered_bots.with_untracked(|rows| {
+            expanded_bots.with_untracked(|exp| {
+                collapsed_bots
+                    .with_untracked(|col| estimate_full_bot_y_offsets(rows, exp, col, now))
+            })
+        })
+    } else {
+        Vec::new()
     });
 
     view()
@@ -3386,21 +3327,40 @@ pub fn bot_sidebar_full_section(
                     .child(each(
                         move || filtered_bots.get(),
                         |row| row.bot_id.clone(),
-                        move |row, _| {
-                            full_sidebar_bot_entry(
-                                row,
-                                clock_ms,
-                                expanded_bots,
-                                collapsed_bots,
-                                expanded_older_bots,
-                                expanded_archived_bots,
-                                render_avatar.clone(),
-                                on_select_bot.clone(),
-                                on_long_press_bot.clone(),
-                                on_select_topic.clone(),
-                                on_create_topic.clone(),
-                                on_long_press_topic.clone(),
-                            )
+                        {
+                            let play_morph = play_morph.clone();
+                            let initial_y_offsets = initial_y_offsets.clone();
+                            move |row, index| {
+                                let morph_spec = if play_morph.get() {
+                                    let idx = index.get_untracked();
+                                    let y_offset = initial_y_offsets
+                                        .get(idx)
+                                        .copied()
+                                        .unwrap_or((idx as f32) * BOT_FULL_ROW_PITCH);
+                                    Some(compute_bot_sidebar_morph_to_vertical(
+                                        idx,
+                                        y_offset,
+                                        morph_from_horizontal,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                full_sidebar_bot_entry(
+                                    row,
+                                    clock_ms,
+                                    morph_spec,
+                                    expanded_bots,
+                                    collapsed_bots,
+                                    expanded_older_bots,
+                                    expanded_archived_bots,
+                                    render_avatar.clone(),
+                                    on_select_bot.clone(),
+                                    on_long_press_bot.clone(),
+                                    on_select_topic.clone(),
+                                    on_create_topic.clone(),
+                                    on_long_press_topic.clone(),
+                                )
+                            }
                         },
                     )),
             ),
@@ -3411,6 +3371,7 @@ pub fn bot_sidebar_full_section(
 fn full_sidebar_bot_entry(
     row: ReadSignal<BotSidebarRowView>,
     clock_ms: Signal<i64>,
+    morph_spec: Option<BotMorphSpec>,
     expanded_bots: Signal<HashSet<String>>,
     collapsed_bots: Signal<HashSet<String>>,
     expanded_older_bots: Signal<HashSet<String>>,
@@ -3422,6 +3383,15 @@ fn full_sidebar_bot_entry(
     on_create_topic: BotCreateTopicCallback,
     on_long_press_topic: BotTopicLongPressCallback,
 ) -> impl IntoElement {
+    let morph_anim = morph_spec.map(|spec| {
+        let progress = animated_value(0.0);
+        let _ = progress.spring(
+            1.0,
+            Spring::new(spec.response_ms).damping_ratio(BOT_MORPH_SPRING_DAMPING),
+        );
+        (progress, spec)
+    });
+    let topics_morph_progress = morph_anim.as_ref().map(|(progress, _)| *progress);
     let bot_id = row.with_untracked(|r| r.bot_id.clone());
     let avatar_id = bot_id.clone();
     let press_id = bot_id.clone();
@@ -3499,11 +3469,11 @@ fn full_sidebar_bot_entry(
                             let snapshot = row.get_untracked();
                             on_long_press_bot(&snapshot, event.page_position.y.0);
                         })
-                        // Avatar slot: 40px live Bot avatar with attention/quota warning dot ONLY
-                        .child(
-                            view()
+                        // Avatar slot: 40px live Bot avatar with FLIP flight from horizontal strip
+                        .child({
+                            let avatar_slot = view()
                                 .relative()
-                                .size(px(40.0))
+                                .size(px(BOT_FULL_AVATAR_PX))
                                 .flex_shrink_0()
                                 .items_center()
                                 .justify_center()
@@ -3513,7 +3483,7 @@ fn full_sidebar_bot_entry(
                                         &render_avatar,
                                         &avatar_id,
                                         fallback_svg.as_deref(),
-                                        40.0,
+                                        BOT_FULL_AVATAR_PX,
                                         false,
                                     )
                                 }))
@@ -3533,11 +3503,23 @@ fn full_sidebar_bot_entry(
                                             .border_color(theme::sidebar_bg)
                                             .pointer_events(PointerEvents::None)
                                     },
-                                )),
-                        )
+                                ));
+                            if let Some((progress, spec)) = morph_anim.as_ref() {
+                                let tx = progress.interpolate(&[0.0, 1.0], &[spec.dx, 0.0]);
+                                let ty = progress.interpolate(&[0.0, 1.0], &[spec.dy, 0.0]);
+                                let scale =
+                                    progress.interpolate(&[0.0, 1.0], &[spec.start_scale, 1.0]);
+                                avatar_slot
+                                    .bind_translate_x(&tx)
+                                    .bind_translate_y(&ty)
+                                    .bind_scale(&scale)
+                            } else {
+                                avatar_slot
+                            }
+                        })
                         // Center 2-line column: Name + relative time, 5-tier summary + live dot + unread pill
-                        .child(
-                            view()
+                        .child({
+                            let details_col = view()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex_col()
@@ -3718,12 +3700,22 @@ fn full_sidebar_bot_entry(
                                                     },
                                                 )),
                                         ),
-                                ),
-                        ),
+                                );
+                            if let Some((progress, _)) = morph_anim.as_ref() {
+                                let details_opacity =
+                                    progress.interpolate(&[0.0, 0.25, 1.0], &[0.0, 0.0, 1.0]);
+                                let details_x = progress.interpolate(&[0.0, 1.0], &[16.0, 0.0]);
+                                details_col
+                                    .bind_opacity(&details_opacity)
+                                    .bind_translate_x(&details_x)
+                            } else {
+                                details_col
+                            }
+                        }),
                 )
                 // Right action cluster: quick `+` new topic + fold chevron
-                .child(
-                    view()
+                .child({
+                    let actions_cluster = view()
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
@@ -3837,8 +3829,15 @@ fn full_sidebar_bot_entry(
                                         .text_color(theme::sidebar_text_muted)
                                     }))
                             }
-                        })),
-                ),
+                        }));
+                    if let Some((progress, _)) = morph_anim.as_ref() {
+                        let actions_opacity =
+                            progress.interpolate(&[0.0, 0.35, 1.0], &[0.0, 0.0, 1.0]);
+                        actions_cluster.bind_opacity(&actions_opacity)
+                    } else {
+                        actions_cluster
+                    }
+                }),
         )
         // Indented Desktop-style topic sub-tree when expanded
         .child(when(
@@ -3873,7 +3872,7 @@ fn full_sidebar_bot_entry(
                     expanded_archived_bots.with(|set| set.contains(&archived_check_id))
                 });
 
-                view()
+                let topics_tree = view()
                     .w_full()
                     .pl(px(22.0))
                     .pr(px(4.0))
@@ -4083,7 +4082,16 @@ fn full_sidebar_bot_entry(
                                     ))
                             }
                         },
-                    ))
+                    ));
+                if let Some(progress) = topics_morph_progress.as_ref() {
+                    let topics_opacity = progress.interpolate(&[0.0, 0.35, 1.0], &[0.0, 0.0, 1.0]);
+                    let topics_y = progress.interpolate(&[0.0, 1.0], &[-10.0, 0.0]);
+                    topics_tree
+                        .bind_opacity(&topics_opacity)
+                        .bind_translate_y(&topics_y)
+                } else {
+                    topics_tree
+                }
             },
         ))
 }
@@ -4280,7 +4288,9 @@ pub(crate) fn bot_user_bubble(
             }
         })
         .pb(move || {
-            if has_edge_marks.get() && attachments.with(Vec::is_empty) {
+            if has_edge_marks.get()
+                && !attachments.with(|items| crate::screens::session::has_chip_attachments(items))
+            {
                 px(BOT_REACTION_HANG + 2.0)
             } else {
                 px(0.0)
@@ -4307,7 +4317,10 @@ pub(crate) fn bot_user_bubble(
                     .max_w(relative(BOT_USER_BUBBLE_MAX_WIDTH))
                     .relative()
                     .mb(move || {
-                        if has_edge_marks.get() && !attachments.with(Vec::is_empty) {
+                        if has_edge_marks.get()
+                            && attachments
+                                .with(|items| crate::screens::session::has_chip_attachments(items))
+                        {
                             px(BOT_REACTION_HANG)
                         } else {
                             px(0.0)
@@ -4390,7 +4403,7 @@ pub(crate) fn bot_user_bubble(
             }
         }))
         .child(when(
-            move || !attachments.with(|items| items.is_empty()),
+            move || attachments.with(|items| crate::screens::session::has_chip_attachments(items)),
             move || {
                 crate::screens::session::message_attachments(
                     attachments,
@@ -4712,27 +4725,49 @@ mod tests {
         let archived_ids: Vec<&str> = archived.iter().map(|t| t.session_id.as_str()).collect();
         assert_eq!(active_ids, vec!["home-1", "side-1", "side-2"]);
         assert_eq!(archived_ids, vec!["side-3"]);
-
-        // Sidebar hides non-active archived side topics, keeps main chat + unarchived side topics.
-        let visible = sidebar_visible_topics(&[side_named, side_archived, home]);
-        let visible_ids: Vec<&str> = visible.iter().map(|t| t.session_id.as_str()).collect();
-        assert_eq!(visible_ids, vec!["home-1", "side-1"]);
     }
 
     #[test]
-    fn should_show_sidebar_topics_respects_support_active_and_side_topics() {
-        let home = sample_topic("home-1", "Main chat", true, false, false);
-        let side = sample_topic("side-1", "Release", false, false, false);
-        let archived = sample_topic("side-2", "Old", false, true, false);
+    fn bot_sidebar_morph_computes_horizontal_to_vertical_and_back_offsets() {
+        let v0 = compute_bot_sidebar_morph_to_vertical(0, 0.0, true);
+        let v1 = compute_bot_sidebar_morph_to_vertical(1, BOT_FULL_ROW_PITCH, true);
+        let v2 = compute_bot_sidebar_morph_to_vertical(2, BOT_FULL_ROW_PITCH * 2.0, true);
 
-        let base_row = BotSidebarRowView {
+        // Horizontal bots sit further right as index grows, and start above lower vertical rows.
+        assert!(v0.dx > 0.0);
+        assert!(v1.dx > v0.dx);
+        assert!(v2.dx > v1.dx);
+        assert!(v1.dy < 0.0);
+        assert!(v2.dy < v1.dy);
+        assert!(v0.start_scale > 1.0);
+        assert!(v1.response_ms > v0.response_ms);
+
+        // Returning to horizontal reverses X travel from the left column out to each horizontal slot,
+        // while keeping vertical lift gently bounded inside the horizontal scroll strip.
+        let h0 = compute_bot_sidebar_morph_to_horizontal(0);
+        let h1 = compute_bot_sidebar_morph_to_horizontal(1);
+        let h2 = compute_bot_sidebar_morph_to_horizontal(2);
+        assert!(h0.dx < 0.0);
+        assert!(h1.dx < h0.dx);
+        assert!(h2.dx < h1.dx);
+        assert!(h0.start_scale < 1.0);
+        assert!(h2.dy <= 24.0);
+
+        // Expanding from collapsed mini avatars starts from top-right at smaller scale.
+        let from_mini = compute_bot_sidebar_morph_to_vertical(1, BOT_FULL_ROW_PITCH, false);
+        assert!(from_mini.dx > 0.0);
+        assert!(from_mini.dy < 0.0);
+        assert!(from_mini.start_scale < 1.0);
+
+        // Y-offset estimator accounts for auto-expanded active Bot topics.
+        let active_bot = BotSidebarRowView {
             bot_id: "bot-1".to_string(),
             name: "Nova".to_string(),
             avatar_svg: None,
             expression_label: "Idle".to_string(),
-            second_line: "Ready to chat".to_string(),
+            second_line: "Ready".to_string(),
             second_line_tone: BotSecondLineTone::Muted,
-            activity_ts_ms: 0,
+            activity_ts_ms: 1_000,
             active_workers: 0,
             managed_session_count: 0,
             needs_you_count: 0,
@@ -4740,34 +4775,40 @@ mod tests {
             is_running: false,
             is_paused: false,
             is_quota_limited: false,
-            active: false,
+            active: true,
             topics_supported: true,
-            topics: vec![home.clone()],
+            topics: vec![
+                sample_topic("home-1", "Main chat", true, false, true),
+                sample_topic("side-1", "Release", false, false, false),
+            ],
         };
+        let second_bot = BotSidebarRowView {
+            bot_id: "bot-2".to_string(),
+            active: false,
+            topics: Vec::new(),
+            ..active_bot.clone()
+        };
+        let offsets = estimate_full_bot_y_offsets(
+            &[active_bot.clone(), second_bot.clone()],
+            &HashSet::new(),
+            &HashSet::new(),
+            1_000,
+        );
+        assert_eq!(offsets[0], 0.0);
+        assert!(
+            offsets[1] > BOT_FULL_ROW_PITCH,
+            "second Bot y-offset must shift down below active Bot's expanded topics"
+        );
 
-        // Single Bot with topics supported shows its topics section (with + New topic).
-        assert!(should_show_sidebar_topics(&base_row, 1));
-        // Inactive Bot among multiple Bots with only main chat stays compact.
-        assert!(!should_show_sidebar_topics(&base_row, 2));
-
-        // Active Bot among multiple Bots expands its topics.
-        let mut active_row = base_row.clone();
-        active_row.active = true;
-        assert!(should_show_sidebar_topics(&active_row, 2));
-
-        // Inactive Bot with an unarchived side topic expands its topics; archived-only does not.
-        let mut with_side = base_row.clone();
-        with_side.topics.push(side);
-        assert!(should_show_sidebar_topics(&with_side, 2));
-
-        let mut with_archived = base_row.clone();
-        with_archived.topics.push(archived);
-        assert!(!should_show_sidebar_topics(&with_archived, 2));
-
-        // Unsupported host never renders sidebar topics.
-        let mut unsupported = active_row;
-        unsupported.topics_supported = false;
-        assert!(!should_show_sidebar_topics(&unsupported, 1));
+        let mut collapsed = HashSet::new();
+        collapsed.insert("bot-1".to_string());
+        let collapsed_offsets = estimate_full_bot_y_offsets(
+            &[active_bot, second_bot],
+            &HashSet::new(),
+            &collapsed,
+            1_000,
+        );
+        assert_eq!(collapsed_offsets[1], BOT_FULL_ROW_PITCH);
     }
 
     #[test]

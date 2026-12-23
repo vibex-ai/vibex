@@ -5538,7 +5538,9 @@ fn user_bubble(
                     .max_w(relative(0.86))
                     .relative()
                     .mb(move || {
-                        if has_edge_marks.get() && !attachments.with(Vec::is_empty) {
+                        if has_edge_marks.get()
+                            && attachments.with(|items| has_chip_attachments(items))
+                        {
                             px(REACTION_HANG)
                         } else {
                             px(0.0)
@@ -5612,7 +5614,7 @@ fn user_bubble(
             }
         }))
         .child(when(
-            move || !attachments.with(|items| items.is_empty()),
+            move || attachments.with(|items| has_chip_attachments(items)),
             move || message_attachments(attachments, on_open_attachment.clone()),
         ))
         .child(
@@ -5691,6 +5693,26 @@ pub(crate) fn has_thumbnail_attachments(items: &[AttachmentItem]) -> bool {
     items
         .iter()
         .any(|item| attachment_thumbnail_state(item) != AttachmentThumbnailState::None)
+}
+
+/// Returns attachments that should render as pill chips below the user bubble.
+///
+/// Image attachments already rendered in the thumbnail strip above the bubble
+/// (`Ready` or `Hydrating`) omit redundant filename pills below so the bubble
+/// stays clean and never collides with hanging reactions; non-image files and
+/// unpreviewable images remain visible as chips.
+pub(crate) fn chip_attachments(items: &[AttachmentItem]) -> Vec<AttachmentItem> {
+    items
+        .iter()
+        .filter(|item| attachment_thumbnail_state(item) == AttachmentThumbnailState::None)
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn has_chip_attachments(items: &[AttachmentItem]) -> bool {
+    items
+        .iter()
+        .any(|item| attachment_thumbnail_state(item) == AttachmentThumbnailState::None)
 }
 
 /// Right-aligned strip of rounded image thumbnails rendered above a user
@@ -5782,7 +5804,7 @@ pub(crate) fn message_attachments(
         .justify_end()
         .gap(px(theme::SPACING_XS))
         .child(each(
-            move || attachments.get(),
+            move || attachments.with(|items| chip_attachments(items)),
             |item| item.id.clone(),
             move |item, _| {
                 let on_open = on_open.clone();
@@ -12989,8 +13011,24 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let new_project_split = host.on_new_project.clone();
             let new_project_dock = host.on_new_project.clone();
             let root_menu_split = root_menu.clone();
-            let toggle_projects_dock = on_toggle_projects.clone();
-            let toggle_projects_split = on_toggle_projects.clone();
+            let bot_layout_transition = signal(crate::screens::bot_chat::BotSidebarMorph::None);
+            let toggle_projects_with_morph: Action = {
+                let on_toggle_projects = on_toggle_projects.clone();
+                Rc::new(move || {
+                    let collapsing_projects = !projects_collapsed.get_untracked();
+                    let from_horizontal = !bot_collapsed.get_untracked();
+                    bot_layout_transition.set(if crate::motion::reduce_motion() {
+                        crate::screens::bot_chat::BotSidebarMorph::None
+                    } else if collapsing_projects {
+                        crate::screens::bot_chat::BotSidebarMorph::ToVertical { from_horizontal }
+                    } else {
+                        crate::screens::bot_chat::BotSidebarMorph::ToHorizontal
+                    });
+                    on_toggle_projects();
+                })
+            };
+            let toggle_projects_dock = toggle_projects_with_morph.clone();
+            let toggle_projects_split = toggle_projects_with_morph;
 
             view()
                 .flex_1()
@@ -13018,6 +13056,154 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             let on_long_press_topic = on_long_press_topic.clone();
                             let toggle_projects_dock = toggle_projects_dock.clone();
                             let new_project_dock = new_project_dock.clone();
+                            let animate_dock = matches!(
+                                bot_layout_transition.get_untracked(),
+                                crate::screens::bot_chat::BotSidebarMorph::ToVertical { .. }
+                            );
+                            let dock_bar = view()
+                                .test_id("mobile-sidebar-projects-dock")
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(theme::SIDEBAR_LIST_PADDING))
+                                .pt(px(theme::SPACING_XS))
+                                .pb(px(theme::SPACING_XS))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .h(px(44.0))
+                                        .pl(px(theme::SPACING_MD))
+                                        .pr(px(theme::SPACING_XS))
+                                        .rounded(px(14.0))
+                                        .bg(theme::block_surface)
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(
+                                            button()
+                                                .test_id("mobile-sidebar-projects-toggle")
+                                                .accessibility_label(copy::text(
+                                                    "Expand Projects",
+                                                    "展开项目栏",
+                                                    "展開專案欄",
+                                                ))
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .h_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(theme::SPACING_SM))
+                                                .active(|style| style.opacity(0.68))
+                                                .on_press(move || {
+                                                    dismiss_keyboard();
+                                                    crate::motion::tick();
+                                                    toggle_projects_dock();
+                                                })
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(theme::SPACING_SM))
+                                                        .child(
+                                                            svg(icon!("folder"))
+                                                                .size(px(15.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(theme::text_secondary),
+                                                        )
+                                                        .child(
+                                                            text(copy::text(
+                                                                "Projects",
+                                                                "项目",
+                                                                "專案",
+                                                            ))
+                                                            .text_size(px(theme::font_caption()))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme::foreground),
+                                                        )
+                                                        .child(
+                                                            text(move || {
+                                                                let project_count = rows.with(
+                                                                    |list| {
+                                                                        list.iter()
+                                                                            .filter(|row| {
+                                                                                row.kind
+                                                                                    == SidebarRowKind::Project
+                                                                            })
+                                                                            .count()
+                                                                    },
+                                                                );
+                                                                let session_count =
+                                                                    projects_sessions_sig
+                                                                        .with(Vec::len);
+                                                                if project_count > 0 {
+                                                                    format!(
+                                                                        "{project_count} · {session_count}"
+                                                                    )
+                                                                } else {
+                                                                    session_count.to_string()
+                                                                }
+                                                            })
+                                                            .truncate()
+                                                            .text_size(px(theme::font_micro()))
+                                                            .text_color(theme::text_muted),
+                                                        )
+                                                        .child(when(
+                                                            move || {
+                                                                projects_sessions_sig.with(|list| {
+                                                                    list.iter().any(|s| {
+                                                                        s.state
+                                                                            == SessionState::Running
+                                                                    })
+                                                                })
+                                                            },
+                                                            move || {
+                                                                view()
+                                                                    .size(px(7.0))
+                                                                    .rounded_full()
+                                                                    .bg(theme::accent_green)
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    svg(icon!("chevron-up"))
+                                                        .size(px(14.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme::text_secondary),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
+                                                .test_id("mobile-sidebar-projects-dock-new")
+                                                .accessibility_label(copy::text(
+                                                    "New project",
+                                                    "新建项目",
+                                                    "新增專案",
+                                                ))
+                                                .size(px(32.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                .items_center()
+                                                .justify_center()
+                                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                                .on_press(move || {
+                                                    dismiss_keyboard();
+                                                    crate::motion::tick();
+                                                    new_project_dock();
+                                                })
+                                                .child(
+                                                    svg(icon!("plus"))
+                                                        .size(px(15.0))
+                                                        .text_color(theme::text_secondary),
+                                                ),
+                                        ),
+                                );
+                            let dock_bar = if animate_dock {
+                                crate::motion::bind_fade_rise(dock_bar, 260.0, 24.0)
+                            } else {
+                                dock_bar
+                            };
                             view()
                                 .flex_1()
                                 .min_h(px(0.0))
@@ -13035,6 +13221,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             sidebar_bots_sig,
                                             bot_needs_you,
                                             query,
+                                            bot_layout_transition,
                                             bot_render_avatar,
                                             select_and_close,
                                             on_long_press_bot,
@@ -13051,159 +13238,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         )),
                                 )
                                 // Collapsed Projects bar docked cleanly to the bottom of the left screen
-                                .child(
-                                    view()
-                                        .test_id("mobile-sidebar-projects-dock")
-                                        .w_full()
-                                        .flex_shrink_0()
-                                        .px(px(theme::SIDEBAR_LIST_PADDING))
-                                        .pt(px(theme::SPACING_XS))
-                                        .pb(px(theme::SPACING_XS))
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .h(px(44.0))
-                                                .pl(px(theme::SPACING_MD))
-                                                .pr(px(theme::SPACING_XS))
-                                                .rounded(px(14.0))
-                                                .bg(theme::block_surface)
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(theme::SPACING_XS))
-                                                .child(
-                                                    button()
-                                                        .test_id("mobile-sidebar-projects-toggle")
-                                                        .accessibility_label(copy::text(
-                                                            "Expand Projects",
-                                                            "展开项目栏",
-                                                            "展開專案欄",
-                                                        ))
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .h_full()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap(px(theme::SPACING_SM))
-                                                        .active(|style| style.opacity(0.68))
-                                                        .on_press(move || {
-                                                            dismiss_keyboard();
-                                                            crate::motion::tick();
-                                                            toggle_projects_dock();
-                                                        })
-                                                        .child(
-                                                            view()
-                                                                .flex_1()
-                                                                .min_w(px(0.0))
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .gap(px(theme::SPACING_SM))
-                                                                .child(
-                                                                    svg(icon!("folder"))
-                                                                        .size(px(15.0))
-                                                                        .flex_shrink_0()
-                                                                        .text_color(
-                                                                            theme::text_secondary,
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    text(copy::text(
-                                                                        "Projects",
-                                                                        "项目",
-                                                                        "專案",
-                                                                    ))
-                                                                    .text_size(px(
-                                                                        theme::font_caption(),
-                                                                    ))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(theme::foreground),
-                                                                )
-                                                                .child(
-                                                                    text(move || {
-                                                                        let project_count = rows
-                                                                            .with(|list| {
-                                                                                list.iter()
-                                                                                    .filter(|row| {
-                                                                                        row.kind
-                                                                                            == SidebarRowKind::Project
-                                                                                    })
-                                                                                    .count()
-                                                                            });
-                                                                        let session_count =
-                                                                            projects_sessions_sig
-                                                                                .with(Vec::len);
-                                                                        if project_count > 0 {
-                                                                            format!(
-                                                                                "{project_count} · {session_count}"
-                                                                            )
-                                                                        } else {
-                                                                            session_count
-                                                                                .to_string()
-                                                                        }
-                                                                    })
-                                                                    .truncate()
-                                                                    .text_size(px(
-                                                                        theme::font_micro(),
-                                                                    ))
-                                                                    .text_color(theme::text_muted),
-                                                                )
-                                                                .child(when(
-                                                                    move || {
-                                                                        projects_sessions_sig.with(
-                                                                            |list| {
-                                                                                list.iter().any(|s| {
-                                                                                    s.state
-                                                                                        == SessionState::Running
-                                                                                })
-                                                                            },
-                                                                        )
-                                                                    },
-                                                                    move || {
-                                                                        view()
-                                                                            .size(px(7.0))
-                                                                            .rounded_full()
-                                                                            .bg(theme::accent_green)
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            svg(icon!("chevron-up"))
-                                                                .size(px(14.0))
-                                                                .flex_shrink_0()
-                                                                .text_color(theme::text_secondary),
-                                                        ),
-                                                )
-                                                .child(
-                                                    button()
-                                                        .test_id("mobile-sidebar-projects-dock-new")
-                                                        .accessibility_label(copy::text(
-                                                            "New project",
-                                                            "新建项目",
-                                                            "新增專案",
-                                                        ))
-                                                        .size(px(32.0))
-                                                        .flex_shrink_0()
-                                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .active(|style| {
-                                                            style.bg(theme::row_pressed_bg())
-                                                        })
-                                                        .on_press(move || {
-                                                            dismiss_keyboard();
-                                                            crate::motion::tick();
-                                                            new_project_dock();
-                                                        })
-                                                        .child(
-                                                            svg(icon!("plus"))
-                                                                .size(px(15.0))
-                                                                .text_color(theme::text_secondary),
-                                                        ),
-                                                ),
-                                        ),
-                                )
+                                .child(dock_bar)
                         }
                     })
                     .otherwise({
@@ -13214,9 +13249,6 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let on_long_press_bot = on_long_press_bot.clone();
                         let bot_reorder = bot_reorder.clone();
                         let bot_open_needs_you = bot_open_needs_you.clone();
-                        let select_topic_and_close = select_topic_and_close.clone();
-                        let create_topic_and_close = create_topic_and_close.clone();
-                        let on_long_press_topic = on_long_press_topic.clone();
                         let bot_toggle_collapsed = bot_toggle_collapsed.clone();
                         let reveal_active_fn = reveal_active_fn.clone();
                         let new_project_split = new_project_split.clone();
@@ -13230,17 +13262,62 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             let reveal = reveal_active_fn.clone();
                             let new_project = new_project_split.clone();
                             let toggle_projects = toggle_projects_split.clone();
+                            let animate_projects_in = matches!(
+                                bot_layout_transition.get_untracked(),
+                                crate::screens::bot_chat::BotSidebarMorph::ToHorizontal
+                            );
+                            let projects_tree_body = view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex_col()
+                                .relative()
+                                .on_layout(move |bounds: &Bounds<Points>| {
+                                    list.set(Some((bounds.origin.y.0, bounds.size.height.0)));
+                                })
+                                .child(tree::list(
+                                    tree::TreeState {
+                                        pager,
+                                        rows,
+                                        query,
+                                        filters: session_filters,
+                                        select_mode,
+                                        selected,
+                                        locate,
+                                        drag,
+                                        drag_collapse,
+                                        menu: overlays.menu,
+                                        shifts,
+                                        list,
+                                        list_offset,
+                                        scroll_travel,
+                                        auto_scroll,
+                                        list_ref,
+                                    },
+                                    tree_actions.clone(),
+                                ))
+                                .child(edge_fade_between(
+                                    false,
+                                    theme::SPACING_LG,
+                                    theme::page_adaptive,
+                                    theme::page_clear_adaptive,
+                                ));
+                            let projects_tree_body = if animate_projects_in {
+                                crate::motion::bind_fade_rise(projects_tree_body, 260.0, 32.0)
+                            } else {
+                                projects_tree_body
+                            };
                             view()
                                 .flex_1()
                                 .min_h(px(0.0))
                                 .w_full()
                                 .flex_col()
-                                // Existing collapsible horizontal Bots strip above Projects
+                                // Compact horizontal Bots strip above Projects (no topic sub-list)
                                 .child(crate::screens::bot_chat::bot_sidebar_section(
                                     sidebar_bots_sig,
                                     bot_needs_you,
                                     bot_collapsed,
                                     bot_toggle_collapsed.clone(),
+                                    bot_layout_transition,
                                     bot_render_avatar.clone(),
                                     armed_menu_key.clone(),
                                     on_dismiss_menu.clone(),
@@ -13248,9 +13325,6 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     on_long_press_bot.clone(),
                                     bot_reorder.clone(),
                                     bot_open_needs_you.clone(),
-                                    select_topic_and_close.clone(),
-                                    create_topic_and_close.clone(),
-                                    on_long_press_topic.clone(),
                                 ))
                                 // Projects section header with optional collapse toggle when Bots exist
                                 .child(
@@ -13470,46 +13544,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         ),
                                 )
                                 // Projects & sessions tree
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_h(px(0.0))
-                                        .flex_col()
-                                        .relative()
-                                        .on_layout(move |bounds: &Bounds<Points>| {
-                                            list.set(Some((
-                                                bounds.origin.y.0,
-                                                bounds.size.height.0,
-                                            )));
-                                        })
-                                        .child(tree::list(
-                                            tree::TreeState {
-                                                pager,
-                                                rows,
-                                                query,
-                                                filters: session_filters,
-                                                select_mode,
-                                                selected,
-                                                locate,
-                                                drag,
-                                                drag_collapse,
-                                                menu: overlays.menu,
-                                                shifts,
-                                                list,
-                                                list_offset,
-                                                scroll_travel,
-                                                auto_scroll,
-                                                list_ref,
-                                            },
-                                            tree_actions.clone(),
-                                        ))
-                                        .child(edge_fade_between(
-                                            false,
-                                            theme::SPACING_LG,
-                                            theme::page_adaptive,
-                                            theme::page_clear_adaptive,
-                                        )),
-                                )
+                                .child(projects_tree_body)
                         }
                     }),
                 )
@@ -14651,7 +14686,10 @@ mod tests {
 
     #[test]
     fn attachment_thumbnail_state_classifies_ready_hydrating_and_non_image_items() {
-        use super::{AttachmentItem, AttachmentThumbnailState, attachment_thumbnail_state};
+        use super::{
+            AttachmentItem, AttachmentThumbnailState, attachment_thumbnail_state, chip_attachments,
+            has_chip_attachments, has_thumbnail_attachments,
+        };
 
         let ready = AttachmentItem {
             id: "a1".to_owned(),
@@ -14707,5 +14745,20 @@ mod tests {
             attachment_thumbnail_state(&pdf),
             AttachmentThumbnailState::None
         );
+
+        // Ready & hydrating images render in the top thumbnail strip and omit redundant chips below.
+        let image_only = vec![ready.clone(), hydrating.clone()];
+        assert!(has_thumbnail_attachments(&image_only));
+        assert!(!has_chip_attachments(&image_only));
+        assert!(chip_attachments(&image_only).is_empty());
+
+        // Non-image files & failed images stay visible as chips below the bubble.
+        let mixed = vec![ready, hydrating, failed_cleared, pdf];
+        assert!(has_thumbnail_attachments(&mixed));
+        assert!(has_chip_attachments(&mixed));
+        let chips = chip_attachments(&mixed);
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].id, "a4");
+        assert_eq!(chips[1].id, "a5");
     }
 }
