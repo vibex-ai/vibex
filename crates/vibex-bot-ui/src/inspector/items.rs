@@ -23,7 +23,10 @@ use vibex_core::{
 
 use crate::{
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
-    controls::{badge_pill, format_short_relative_time, gradient_button, icon_btn, pill_button},
+    controls::{
+        badge_pill, format_short_relative_time, gradient_button, icon_btn, pill_button,
+        section_header,
+    },
     icons,
     theme::{BotPalette, SpaceTheme, with_alpha},
 };
@@ -34,7 +37,7 @@ use super::{
         build_localized_snooze_presets, format_item_number_badge, format_pr_ref_badge,
         format_wait_due_label_with_offset, local_tz_offset_minutes_at,
     },
-    primitives::{expand_list_toggle_btn, flat_section_box, flat_section_static_header},
+    primitives::{card_box, expand_list_toggle_btn},
 };
 
 const NEEDS_YOU_VISIBLE_LIMIT: usize = 5;
@@ -463,12 +466,37 @@ pub(crate) fn render_bot_items_section(
 
     let total_open =
         status.open_items.len() + grouped.approvals.len() + grouped.unlinked_needs_you.len();
-    let mut section = flat_section_box().child(flat_section_static_header(
-        locale.tr("Follow-ups", "跟进事项", "跟進事項"),
-        (total_open > 0).then(|| total_open.to_string()),
-        Some(header_controls.into_element()),
-        theme,
-    ));
+    let reveal_active = sig.reveal_highlight_active.get();
+    let mut header_left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(section_header(
+            locale.tr("Follow-ups", "跟进事项", "跟進事項"),
+            theme,
+        ));
+    if total_open > 0 {
+        header_left = header_left.child(badge_pill(
+            total_open.to_string(),
+            theme.surface_subtle,
+            theme.fg_muted,
+        ));
+    }
+    let mut section = card_box(theme).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(header_left)
+            .child(header_controls),
+    );
+    if reveal_active {
+        section = section.border_color(with_alpha(theme.primary, 0.55));
+    }
 
     // Inline search input when active
     if search_open || !query_raw.is_empty() {

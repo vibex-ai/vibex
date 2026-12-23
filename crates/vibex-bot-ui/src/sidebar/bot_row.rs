@@ -190,9 +190,9 @@ pub(crate) fn render_bot_row(
 
         return view()
             .w_full()
-            .px(px(8.0))
-            .py(px(5.5))
-            .rounded(px(10.0))
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(12.0))
             .bg(theme.surface_card)
             .border_1()
             .border_color(theme.primary)
@@ -203,7 +203,7 @@ pub(crate) fn render_bot_row(
                 s.bot.id.as_str(),
                 &s.bot.avatar,
                 s.expression,
-                30.0,
+                34.0,
                 theme.dark,
                 false,
                 avatar_clock,
@@ -326,7 +326,7 @@ pub(crate) fn render_bot_row(
             s.bot.id.as_str(),
             &s.bot.avatar,
             s.expression,
-            34.0,
+            38.0,
             theme.dark,
             false,
             avatar_clock,
@@ -433,9 +433,9 @@ pub(crate) fn render_bot_row(
             }));
         })
         .w_full()
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded(px(10.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(move || {
             let is_ctx = signals.context_menu.with(|m| {
@@ -451,6 +451,8 @@ pub(crate) fn render_bot_row(
                 with_alpha(theme.primary, 0.45)
             } else if is_ctx {
                 with_alpha(theme.fg, 0.16)
+            } else if is_highlighted {
+                theme.border_subtle
             } else {
                 Hsla::transparent_black()
             }
@@ -852,9 +854,9 @@ pub(crate) fn render_room_row(
 
         return view()
             .w_full()
-            .px(px(8.0))
-            .py(px(5.5))
-            .rounded(px(10.0))
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(12.0))
             .bg(theme.surface_card)
             .border_1()
             .border_color(theme.primary)
@@ -863,7 +865,7 @@ pub(crate) fn render_room_row(
             .gap(px(8.0))
             .child(view().flex_shrink_0().child(bot_group_avatar(
                 &members,
-                30.0,
+                34.0,
                 theme.surface_card,
                 theme.dark,
             )))
@@ -1013,9 +1015,9 @@ pub(crate) fn render_room_row(
             }));
         })
         .w_full()
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded(px(10.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(move || {
             let is_ctx = signals.context_menu.with(|m| {
@@ -1031,6 +1033,8 @@ pub(crate) fn render_room_row(
                 with_alpha(theme.primary, 0.45)
             } else if is_ctx {
                 with_alpha(theme.fg, 0.16)
+            } else if is_selected {
+                theme.border_subtle
             } else {
                 Hsla::transparent_black()
             }
@@ -1129,7 +1133,7 @@ pub(crate) fn render_room_row(
     row.child(
         view()
             .flex_shrink_0()
-            .child(bot_group_avatar(&members, 34.0, row_bg, theme.dark)),
+            .child(bot_group_avatar(&members, 38.0, row_bg, theme.dark)),
     )
     .child(
         view()
@@ -1176,7 +1180,7 @@ pub(crate) fn render_mirrored_bot_row(
             } else {
                 BotExpressionState::Idle
             },
-            34.0,
+            38.0,
             theme.dark,
             false,
             avatar_clock,
@@ -1368,9 +1372,9 @@ pub(crate) fn render_mirrored_bot_row(
 
     let mut row = view()
         .w_full()
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded(px(10.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(if is_search_highlighted {
             with_alpha(theme.primary, 0.45)
@@ -1591,9 +1595,9 @@ pub(crate) fn render_mirrored_room_row(
             });
         })
         .w_full()
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded(px(10.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(if is_search_highlighted {
             with_alpha(theme.primary, 0.45)
@@ -1616,7 +1620,7 @@ pub(crate) fn render_mirrored_room_row(
         .active(|s| s.scale(0.985))
         .child(bot_group_avatar(
             &members,
-            34.0,
+            38.0,
             theme.sidebar_bg,
             theme.dark,
         ))

@@ -20,7 +20,7 @@ use crate::{
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
     controls::{
         badge_pill, direct_topic_display_title, format_short_relative_time, gradient_button,
-        icon_btn, pill_button,
+        icon_btn, pill_button, section_header,
     },
     icons,
     theme::{SpaceTheme, bot_palette, with_alpha},
@@ -36,7 +36,7 @@ use super::{
         group_bot_items_for_display, item_status_label, render_item_status_icon,
         resolve_item_reply_session_id, validated_web_url,
     },
-    primitives::{flat_section_box, flat_section_static_header, section_hairline},
+    primitives::card_box,
 };
 
 const ALL_ITEM_STATUSES: [BotItemStatus; 6] = [
@@ -129,7 +129,7 @@ pub(crate) fn render_bot_item_detail_view(
                                 .text_color(theme.fg_muted),
                         )
                         .child(
-                            text(locale.tr("Activity", "动态", "動態"))
+                            text(locale.tr("Details", "详情", "詳情"))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg_secondary),
@@ -241,7 +241,7 @@ pub(crate) fn render_bot_item_detail_view(
                         .text_color(theme.fg_muted),
                     )
                     .child(pill_button(
-                        locale.tr("Back to Activity", "返回动态", "返回動態"),
+                        locale.tr("Back to Details", "返回详情", "返回詳情"),
                         Some(icons::chevron_left()),
                         theme.surface_subtle,
                         theme.surface_hover,
@@ -898,45 +898,41 @@ pub(crate) fn render_bot_item_detail_view(
         body = body.child(qa_card);
     }
 
-    // 5. Full summary & context section
-    body = body.child(section_hairline(theme)).child(
-        flat_section_box()
-            .child(flat_section_static_header(
+    // 5. Full summary & context card
+    body = body.child(
+        card_box(theme)
+            .child(section_header(
                 locale.tr("Summary", "摘要与上下文", "摘要與上下文"),
-                None,
-                None,
                 theme,
             ))
             .child(
-                view().px(px(4.0)).child(
-                    text(
-                        item.summary
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| {
-                                locale
-                                    .tr(
-                                        "No additional summary recorded yet.",
-                                        "暂无补充摘要。",
-                                        "尚無補充摘要。",
-                                    )
-                                    .to_string()
-                            }),
-                    )
-                    .text_size(px(12.0))
-                    .text_color(
-                        if item
-                            .summary
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            theme.fg_secondary
-                        } else {
-                            theme.fg_muted
-                        },
-                    ),
+                text(
+                    item.summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            locale
+                                .tr(
+                                    "No additional summary recorded yet.",
+                                    "暂无补充摘要。",
+                                    "尚無補充摘要。",
+                                )
+                                .to_string()
+                        }),
+                )
+                .text_size(px(12.0))
+                .text_color(
+                    if item
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        theme.fg_secondary
+                    } else {
+                        theme.fg_muted
+                    },
                 ),
             ),
     );

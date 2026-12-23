@@ -1692,7 +1692,7 @@ pub struct SidebarHoverPreview {
 pub enum RevealInspectorTarget {
     Activity,
     Item(BotItemId),
-    Settings(crate::inspector::BotSettingsPage),
+    Tab(usize),
 }
 
 /// Cross-root request instructing `BotMainRoot` to open the Right Inspector

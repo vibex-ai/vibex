@@ -176,18 +176,18 @@ fn render_favorite_tile(
     };
 
     let bot_av_size = if single_hero {
-        54.0
+        58.0
+    } else if compact_strip {
+        38.0
+    } else {
+        48.0
+    };
+    let room_av_size = if single_hero {
+        52.0
     } else if compact_strip {
         34.0
     } else {
         44.0
-    };
-    let room_av_size = if single_hero {
-        48.0
-    } else if compact_strip {
-        32.0
-    } else {
-        40.0
     };
 
     let avatar_node = match entry {

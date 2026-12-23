@@ -418,9 +418,9 @@ pub(crate) fn render_sidebar_header(
 
             view()
                 .w_full()
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(8.0))
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded_full()
                 .bg(move || theme_memo.get().surface_subtle)
                 .border_1()
                 .border_color(move || {
@@ -433,7 +433,7 @@ pub(crate) fn render_sidebar_header(
                 })
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .child(nav_keys)
                 .child(
                     svg(icons::search())

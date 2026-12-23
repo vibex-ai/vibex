@@ -4799,6 +4799,86 @@ const ROWS: &[TranslationRow] = &[
         "{failed} com falha · {active} ativos",
         "Ошибок: {failed} · Активных: {active}"
     ),
+    row!(
+        "Back to Details",
+        "詳細に戻る",
+        "상세로 돌아가기",
+        "Zurück zu Details",
+        "Retour aux détails",
+        "Volver a Detalles",
+        "Voltar para Detalhes",
+        "Назад к деталям"
+    ),
+    row!(
+        "Delete this routine?",
+        "この定期タスクを削除しますか？",
+        "이 정기 작업을 삭제하시겠습니까?",
+        "Diese Routine löschen?",
+        "Supprimer cette routine ?",
+        "¿Eliminar esta rutina?",
+        "Excluir esta rotina?",
+        "Удалить эту рутину?"
+    ),
+    row!(
+        "No routines yet. Add one here or ask this Bot in chat.",
+        "定期タスクはまだありません。ここで追加するか、チャットで Bot に依頼してください。",
+        "정기 작업이 아직 없습니다. 여기서 추가하거나 채팅에서 Bot에게 요청하세요.",
+        "Noch keine Routinen. Hier hinzufügen oder den Bot im Chat bitten.",
+        "Aucune routine pour le moment. Ajoutez-en une ici ou demandez au Bot dans le chat.",
+        "Aún no hay rutinas. Agrega una aquí o pídeselo al Bot en el chat.",
+        "Nenhuma rotina ainda. Adicione aqui ou peça ao Bot no chat.",
+        "Рутин пока нет. Добавьте здесь или попросите Bot в чате."
+    ),
+    row!(
+        "Team Activity",
+        "チーム活動",
+        "팀 활동",
+        "Teamaktivität",
+        "Activité d'équipe",
+        "Actividad del equipo",
+        "Atividade da equipe",
+        "Активность команды"
+    ),
+    row!(
+        "Sessions",
+        "セッション履歴",
+        "세션 기록",
+        "Sitzungen",
+        "Sessions",
+        "Sesiones",
+        "Sessões",
+        "Сессии"
+    ),
+    row!(
+        "New session",
+        "新規セッション",
+        "새 세션",
+        "Neue Sitzung",
+        "Nouvelle session",
+        "Nueva sesión",
+        "Nova sessão",
+        "Новая сессия"
+    ),
+    row!(
+        "No sessions yet.",
+        "セッションはまだありません。",
+        "아직 세션이 없습니다.",
+        "Noch keine Sitzungen.",
+        "Aucune session pour le moment.",
+        "Aún no hay sesiones.",
+        "Nenhuma sessão ainda.",
+        "Сессий пока нет."
+    ),
+    row!(
+        "Please schedule a recurring routine for me: ",
+        "定期タスクをスケジュールしてください：",
+        "정기 작업을 예약해 주세요: ",
+        "Bitte plane eine wiederkehrende Routine für mich: ",
+        "Merci de planifier une routine récurrente pour moi : ",
+        "Por favor programa una rutina recurrente para mí: ",
+        "Por favor agende uma rotina recorrente para mim: ",
+        "Пожалуйста, запланируй для меня регулярную задачу: "
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {
