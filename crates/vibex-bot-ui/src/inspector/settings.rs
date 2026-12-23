@@ -3022,6 +3022,30 @@ fn render_saygo_host_subpage(
             },
         ))
         .child(inset_divider(false, theme))
+        .child({
+            let cfg_sub = cfg.clone();
+            let b_sub = bridge.clone();
+            let bid_sub = bot.id.clone();
+            inset_toggle_row(
+                None,
+                locale.tr("Floating subtitles", "悬浮实时字幕", "懸浮即時字幕"),
+                None,
+                None,
+                cfg.show_subtitles,
+                pal.accent,
+                theme,
+                None,
+                move || {
+                    let mut next = cfg_sub.clone();
+                    next.show_subtitles = !next.show_subtitles;
+                    b_sub.send(BotSpaceCommand::UpdateBotLiveConfig {
+                        bot_id: bid_sub.clone(),
+                        config: next,
+                    });
+                },
+            )
+        })
+        .child(inset_divider(false, theme))
         .child(
             view()
                 .p(px(12.0))

@@ -7315,6 +7315,7 @@ mod tests {
             default_capture_scope: vibex_core::BotLiveCaptureScope::VirtualDesktop,
             speak_replies: false,
             pointer_copilot_enabled: true,
+            show_subtitles: false,
             idle_timeout_secs: 99_999, // exceeds max; must clamp
             ..Default::default()
         };
@@ -7343,6 +7344,7 @@ mod tests {
             vibex_core::BotLiveCaptureScope::VirtualDesktop
         );
         assert!(!saved.speak_replies);
+        assert!(!saved.show_subtitles);
         assert!(matches!(
             saved.backend,
             Some(vibex_core::BotLiveBackendSelection::Composed { .. })

@@ -2135,8 +2135,17 @@ impl VibexWorkbench {
                 self.stop_bot_live_copilot_from_ui(cx);
             }
             BotSpaceCommand::UpdateBotLiveConfig { bot_id, config } => {
+                let show_subtitles = config.show_subtitles;
                 self.ui_state.set_bot_live_config(&bot_id, config);
                 self.queue_ui_state();
+                if let Some(handle) = self.bot_live_pill_window {
+                    let target_bot_id = bot_id.clone();
+                    let _ = handle.update(cx, |surface, window, cx| {
+                        if surface.bot_id() == &target_bot_id {
+                            surface.set_show_subtitles(show_subtitles, window, cx);
+                        }
+                    });
+                }
                 cx.notify();
             }
             BotSpaceCommand::RefreshBotLiveCapabilities => {
@@ -6885,6 +6894,10 @@ impl VibexWorkbench {
         let backdrop = self.backdrop();
         let theme_palette = build_bot_theme_palette(cx);
         let bot_appearance = self.build_bot_space_appearance(cx);
+        let initial_show_subtitles = self
+            .ui_state
+            .bot_live_config_for(&bot.id, bot.autonomy_preset)
+            .show_subtitles;
         let tokio = gpui_tokio::Tokio::handle(cx);
         let workbench = cx.weak_entity();
         let fallback_backend = backend.clone();
@@ -6908,6 +6921,7 @@ impl VibexWorkbench {
                     initial_error,
                     theme_palette,
                     bot_appearance,
+                    initial_show_subtitles,
                     fixed_region_mode,
                     canvas_overlay_mode,
                     takeoff_anchor,

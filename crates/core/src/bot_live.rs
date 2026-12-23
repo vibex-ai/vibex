@@ -299,6 +299,10 @@ pub struct BotLiveCoPilotConfig {
     pub speak_replies: bool,
     #[serde(default = "default_true")]
     pub pointer_copilot_enabled: bool,
+    /// Whether recent User & Bot messages appear as translucent floating
+    /// subtitles beneath the collapsed SayGo companion pill. Default `true`.
+    #[serde(default = "default_true")]
+    pub show_subtitles: bool,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u32,
     #[serde(default = "default_hotkey_toggle")]
@@ -347,6 +351,7 @@ impl BotLiveCoPilotConfig {
             default_capture_scope: BotLiveCaptureScope::ActiveWindow,
             speak_replies: false,
             pointer_copilot_enabled: true,
+            show_subtitles: true,
             idle_timeout_secs: BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS,
             hotkey_toggle: default_hotkey_toggle(),
             hotkey_mute: default_hotkey_mute(),

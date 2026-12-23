@@ -47,10 +47,11 @@ pub use crate::live_pill::{
     BotLivePillTranscriptLine, PILL_COLLAPSED_HEIGHT_PX, PILL_COLLAPSED_WIDTH_PX,
     PILL_DOCK_SIDE_HEIGHT_PX, PILL_DOCK_SIDE_WIDTH_PX, PILL_DOCK_TOP_HEIGHT_PX,
     PILL_DOCK_TOP_WIDTH_PX, PILL_DRAG_THRESHOLD_PX, PILL_EDGE_SNAP_THRESHOLD_PX,
-    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
+    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX, PILL_HOVER_WIDTH_PX,
     PILL_MASCOT_DRAG_HEIGHT_PX, PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX,
-    compute_mascot_drag_rect, compute_pill_active_region, is_in_pill_drag_zone,
-    resolve_dock_edge_snap,
+    PILL_MAX_FLOATING_SUBTITLES, PILL_SUBTITLE_COLLAPSED_HEIGHT_PX, PILL_SUBTITLE_HOVER_HEIGHT_PX,
+    compute_mascot_drag_rect, compute_pill_active_region, format_subtitle_excerpt,
+    is_in_pill_drag_zone, recent_floating_subtitles, resolve_dock_edge_snap,
 };
 
 use crate::{
