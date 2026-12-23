@@ -878,3 +878,174 @@ fn an_approval_is_a_blocking_question_too() {
     let screen = frame_text(&mut app, 100, 30);
     assert!(screen.contains("Run the test suite"), "{screen}");
 }
+
+fn approval_app(request: vibex_core::PermissionRequest, columns: u16, rows: u16) -> App {
+    let session_id = request.session_id.clone();
+    let mut app = app_with_items(
+        session_id,
+        vec![(
+            TimelineItemKind::PermissionRequest,
+            TimelinePayload::PermissionRequest(request),
+        )],
+        columns,
+        rows,
+    );
+    assert!(app.sync_pending_question());
+    assert!(matches!(app.overlay, Some(Overlay::Approval { .. })));
+    app
+}
+
+fn permission_request(
+    title: &str,
+    details: Vec<(&str, String)>,
+    options: &[(&str, &str, vibex_core::PermissionResponseKind)],
+) -> vibex_core::PermissionRequest {
+    vibex_core::PermissionRequest {
+        id: RequestId::new(),
+        session_id: VibexSessionId::new(),
+        project_id: None,
+        workspace_id: None,
+        provider_request_id: None,
+        risk_category: vibex_core::PermissionRiskCategory::FileWrite,
+        title: title.to_string(),
+        details: details
+            .into_iter()
+            .map(|(label, value)| vibex_core::PermissionActionDetail {
+                label: label.to_string(),
+                value,
+            })
+            .collect(),
+        allowed_responses: options.iter().map(|(_, _, response)| *response).collect(),
+        response_options: options
+            .iter()
+            .map(
+                |(id, label, response)| vibex_core::PermissionResponseOption {
+                    option_id: (*id).to_string(),
+                    label: (*label).to_string(),
+                    response: *response,
+                },
+            )
+            .collect(),
+        status: vibex_core::PermissionRequestStatus::Pending,
+        requested_at_ms: 1_000,
+        expires_at_ms: None,
+    }
+}
+
+#[test]
+fn a_key_the_card_cannot_answer_leaves_the_card_open() {
+    use vibex_core::PermissionResponseKind::{AlwaysAllowForSession, Deny};
+    // No one-time allow on this card: `a` has nothing to answer with, and
+    // used to close the card anyway while sending nothing.
+    let mut app = approval_app(
+        permission_request(
+            "Run the test suite",
+            Vec::new(),
+            &[
+                ("allow-always", "Always", AlwaysAllowForSession),
+                ("reject", "No", Deny),
+            ],
+        ),
+        100,
+        30,
+    );
+    let outcome = app.perform(Intent::ApprovalApprove);
+    assert!(outcome.effects.is_empty(), "nothing was sent");
+    assert!(
+        matches!(app.overlay, Some(Overlay::Approval { selected: 0 })),
+        "the card is still open"
+    );
+    assert!(app.toast.is_some(), "the reader is told why");
+}
+
+#[test]
+fn a_digit_answers_its_option_but_a_chord_does_not() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use vibex_core::PermissionResponseKind::{AlwaysAllowForSession, Approve, Deny};
+    let mut app = approval_app(
+        permission_request(
+            "Ready to code?",
+            Vec::new(),
+            &[
+                (
+                    "exit-plan-auto",
+                    "Yes, and use auto mode",
+                    AlwaysAllowForSession,
+                ),
+                ("exit-plan-default", "Yes, manually approve edits", Approve),
+                ("reject", "No, keep planning", Deny),
+            ],
+        ),
+        100,
+        30,
+    );
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    assert_eq!(
+        app.approval_option_for_key(key(KeyCode::Char('2'), KeyModifiers::NONE)),
+        Some((0, 1))
+    );
+    assert_eq!(
+        app.approval_option_for_key(key(KeyCode::Char('2'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert_eq!(
+        app.approval_option_for_key(key(KeyCode::Char('2'), KeyModifiers::ALT)),
+        None
+    );
+    assert_eq!(
+        app.approval_option_for_key(key(KeyCode::Char('4'), KeyModifiers::NONE)),
+        None,
+        "past the last option"
+    );
+    assert_eq!(
+        app.approval_option_for_key(key(KeyCode::Char('0'), KeyModifiers::NONE)),
+        None
+    );
+
+    let outcome = app.choose_approval_option(0, 0);
+    let resolution = outcome
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ResolvePermission { resolution, .. } => Some(resolution.clone()),
+            _ => None,
+        })
+        .expect("the option was sent");
+    assert_eq!(resolution.response, AlwaysAllowForSession);
+    assert_eq!(
+        resolution.provider_resolution_id.as_deref(),
+        Some("exit-plan-auto")
+    );
+}
+
+#[test]
+fn a_long_title_and_diff_leave_the_answers_on_the_card() {
+    use vibex_core::PermissionResponseKind::{Approve, Deny};
+    let diff = std::iter::once("--- src/lib.rs\n+++ src/lib.rs\n@@ -1,200 +1,200 @@".to_string())
+        .chain((0..200).map(|index| format!("-old line {index}\n+new line {index}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut app = approval_app(
+        permission_request(
+            &"Write a very long plan step. ".repeat(400),
+            vec![("diff", diff)],
+            &[("allow-once", "Yes", Approve), ("reject", "No", Deny)],
+        ),
+        100,
+        30,
+    );
+    let screen = frame_text(&mut app, 100, 30);
+    assert!(screen.contains("[1] Yes"), "{screen}");
+    assert!(screen.contains("[2] No"), "{screen}");
+    // The diff keeps its lines, one per row, and says how much is left.
+    let rows = screen.lines().collect::<Vec<_>>();
+    assert!(
+        rows.iter().any(|row| row.contains("-old line 0")),
+        "{screen}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("+new line 0")),
+        "{screen}"
+    );
+    assert!(screen.contains("… +"), "{screen}");
+}

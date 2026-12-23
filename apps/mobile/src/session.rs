@@ -2145,8 +2145,8 @@ impl SessionService {
             },
             on_permission: {
                 let service = self.clone();
-                Rc::new(move |request_id: &str, choice: PermissionChoice| {
-                    service.resolve_permission(request_id, choice)
+                Rc::new(move |request_id: &str, option: &PermissionOption| {
+                    service.resolve_permission(request_id, option)
                 })
             },
             on_question: {
@@ -9096,7 +9096,7 @@ impl SessionService {
     }
 
     /// Answers a permission card and re-reads the transcript.
-    fn resolve_permission(&self, request_id: &str, choice: PermissionChoice) {
+    fn resolve_permission(&self, request_id: &str, option: &PermissionOption) {
         if self.resolving.get_untracked() {
             return;
         }
@@ -9109,11 +9109,7 @@ impl SessionService {
         let Ok(request_id) = RequestId::parse(request_id) else {
             return;
         };
-        let response = match choice {
-            PermissionChoice::Allow => PermissionResponseKind::Approve,
-            PermissionChoice::AlwaysAllow => PermissionResponseKind::AlwaysAllowForSession,
-            PermissionChoice::Deny => PermissionResponseKind::Deny,
-        };
+        let resolution = permission_resolution(session_id.clone(), request_id.clone(), option);
         self.resolving.set(true);
         self.error.set(None);
         let service = self.clone();
@@ -9125,18 +9121,9 @@ impl SessionService {
                 .spawn(async move {
                     backend
                         .resolve_permission(MutationRequest::new(ResolvePermissionRequest {
-                            session_id: request_session.clone(),
-                            request_id: request_request.clone(),
-                            resolution: PermissionResolution {
-                                request_id: request_request,
-                                session_id: request_session,
-                                response,
-                                responder_device_id: None,
-                                provider_resolution_id: None,
-                                note: None,
-                                resolved_at_ms: unix_timestamp_ms(),
-                                responder: Some(ApprovalResponder::Human),
-                            },
+                            session_id: request_session,
+                            request_id: request_request,
+                            resolution,
                         }))
                         .await
                 })
@@ -17442,9 +17429,36 @@ fn answers_for(
     Ok(typed)
 }
 
-/// The card the phone shows for a pending request.
-fn permission_pending(request: &PermissionRequest) -> PendingPermission {
-    let options = if request.response_options.is_empty() {
+/// The answer a tap on `option` sends.
+///
+/// It names the exact button, not just its kind: two buttons can share a kind
+/// (plan approval's "auto" and "bypass permissions"), and the runtime refuses
+/// to guess between them.
+fn permission_resolution(
+    session_id: VibexSessionId,
+    request_id: RequestId,
+    option: &PermissionOption,
+) -> PermissionResolution {
+    PermissionResolution {
+        request_id,
+        session_id,
+        response: match option.choice {
+            PermissionChoice::Allow => PermissionResponseKind::Approve,
+            PermissionChoice::AlwaysAllow => PermissionResponseKind::AlwaysAllowForSession,
+            PermissionChoice::Deny => PermissionResponseKind::Deny,
+        },
+        responder_device_id: None,
+        provider_resolution_id: option.provider_id.clone(),
+        note: None,
+        resolved_at_ms: unix_timestamp_ms(),
+        responder: Some(ApprovalResponder::Human),
+    }
+}
+
+/// One button per answer: the provider's own options with their ids, or,
+/// for a provider that answers by kind, one per allowed kind with none.
+fn permission_options(request: &PermissionRequest) -> Vec<PermissionOption> {
+    if request.response_options.is_empty() {
         request
             .allowed_responses
             .iter()
@@ -17452,6 +17466,7 @@ fn permission_pending(request: &PermissionRequest) -> PendingPermission {
                 id: format!("{kind:?}"),
                 label: default_option_label(*kind).to_owned(),
                 choice: choice_of(*kind),
+                provider_id: None,
             })
             .collect()
     } else {
@@ -17462,9 +17477,15 @@ fn permission_pending(request: &PermissionRequest) -> PendingPermission {
                 id: option.option_id.clone(),
                 label: option.label.clone(),
                 choice: choice_of(option.response),
+                provider_id: Some(option.option_id.clone()),
             })
             .collect()
-    };
+    }
+}
+
+/// The card the phone shows for a pending request.
+fn permission_pending(request: &PermissionRequest) -> PendingPermission {
+    let options = permission_options(request);
     let locale = copy::language().locale();
     PendingPermission {
         request_id: request.id.as_str().to_owned(),
@@ -19685,6 +19706,96 @@ mod tests {
             "Agent account"
         );
         super::copy::set_preference(previous);
+    }
+}
+
+#[cfg(test)]
+mod permission_answer_tests {
+    use super::*;
+
+    /// Claude's plan approval, with the option ids `claude-agent-acp` sends.
+    fn plan_approval() -> PermissionRequest {
+        let option = |id: &str, label: &str, response| vibex_core::PermissionResponseOption {
+            option_id: id.to_owned(),
+            label: label.to_owned(),
+            response,
+        };
+        PermissionRequest {
+            id: RequestId::new(),
+            session_id: VibexSessionId::new(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: vibex_core::PermissionRiskCategory::Command,
+            title: "Ready to code?".to_owned(),
+            details: Vec::new(),
+            allowed_responses: vec![
+                PermissionResponseKind::Approve,
+                PermissionResponseKind::AlwaysAllowForSession,
+                PermissionResponseKind::Deny,
+            ],
+            response_options: vec![
+                option(
+                    "exit-plan-bypass",
+                    "Yes, and bypass permissions",
+                    PermissionResponseKind::AlwaysAllowForSession,
+                ),
+                option(
+                    "exit-plan-auto",
+                    "Yes, and use auto mode",
+                    PermissionResponseKind::AlwaysAllowForSession,
+                ),
+                option(
+                    "exit-plan-default",
+                    "Yes, manually approve edits",
+                    PermissionResponseKind::Approve,
+                ),
+                option("reject", "No, keep planning", PermissionResponseKind::Deny),
+            ],
+            status: vibex_core::PermissionRequestStatus::Pending,
+            requested_at_ms: 1,
+            expires_at_ms: None,
+        }
+    }
+
+    /// The tapped button travels as its provider option id, so "auto" can
+    /// never be answered as the "bypass" listed before it.
+    #[test]
+    fn a_tap_sends_the_exact_option_it_was_drawn_for() {
+        let request = plan_approval();
+        let options = permission_options(&request);
+        let auto = options
+            .iter()
+            .find(|option| option.label == "Yes, and use auto mode")
+            .expect("auto button");
+        assert_eq!(auto.provider_id.as_deref(), Some("exit-plan-auto"));
+        let resolution =
+            permission_resolution(request.session_id.clone(), request.id.clone(), auto);
+        assert_eq!(
+            resolution.response,
+            PermissionResponseKind::AlwaysAllowForSession
+        );
+        assert_eq!(
+            resolution.provider_resolution_id.as_deref(),
+            Some("exit-plan-auto")
+        );
+        assert_eq!(resolution.responder, Some(ApprovalResponder::Human));
+    }
+
+    /// A button drawn for a provider that answers by kind sends no id.
+    #[test]
+    fn a_kind_only_button_sends_no_option_id() {
+        let request = plan_approval();
+        let deny = PermissionOption {
+            id: "Deny".to_owned(),
+            label: "Deny".to_owned(),
+            choice: PermissionChoice::Deny,
+            provider_id: None,
+        };
+        let resolution =
+            permission_resolution(request.session_id.clone(), request.id.clone(), &deny);
+        assert_eq!(resolution.response, PermissionResponseKind::Deny);
+        assert_eq!(resolution.provider_resolution_id, None);
     }
 }
 

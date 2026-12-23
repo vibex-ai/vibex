@@ -1624,7 +1624,7 @@ impl ImChannelService {
                 runtime,
                 &binding,
                 &request,
-                &option,
+                &TextApprovalTarget::Option(option),
                 &principal,
                 action.card_id.as_deref(),
             )
@@ -2080,7 +2080,7 @@ impl ImChannelService {
             .await?;
             return Ok(());
         };
-        let (request, action_card) = if code.trim().is_empty() {
+        let (request, target, action_card) = if code.trim().is_empty() {
             let cards =
                 ImApprovalCardRepository::list_pending_for_binding(&conn, &binding.binding_id)?;
             let Some(card) = cards.first() else {
@@ -2112,7 +2112,42 @@ impl ImChannelService {
                 .await?;
                 return Ok(());
             };
-            (request, Some(card.card_id.clone()))
+            // Without a code the command names only a kind. That is enough
+            // when the card has one option of the kind; with two allow
+            // options of one kind (plan approval's "auto" and "bypass
+            // permissions") it is not, and guessing could grant more than
+            // the user meant.
+            let target = text_approval_target(&request, choice);
+            match target {
+                TextApprovalTarget::Ambiguous => {
+                    self.reply(
+                        event,
+                        runtime,
+                        self.locale(event).text(
+                            "This approval has more than one option of that kind. Tap the button you mean, or reply with its code, like /approve <code>.",
+                            "这个审批有不止一个同类选项。请点你要的按钮，或回复它的短码，例如 /approve <短码>。",
+                            "這個審批有不只一個同類選項。請點你要的按鈕，或回覆它的短碼，例如 /approve <短碼>。",
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                TextApprovalTarget::Unavailable => {
+                    self.reply(
+                        event,
+                        runtime,
+                        self.locale(event).text(
+                            "That approval option is not available.",
+                            "那个审批选项不可用。",
+                            "那個審批選項不可用。",
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                TextApprovalTarget::Option(_) | TextApprovalTarget::AnyDeny => {}
+            }
+            (request, target, Some(card.card_id.clone()))
         } else {
             let Some(action) = ImActionRepository::get_pending_by_short_code(
                 &conn,
@@ -2140,6 +2175,55 @@ impl ImChannelService {
                         "approval action payload is invalid",
                     )
                 })?;
+            let Some(request) = self
+                .pending_permission(&binding.session_id, Some(&payload.request_id))
+                .await?
+            else {
+                self.reply(
+                    event,
+                    runtime,
+                    self.locale(event).text(
+                        "That approval request is no longer pending.",
+                        "那个审批请求已不再等待处理。",
+                        "那個審批請求已不再等待處理。",
+                    ),
+                )
+                .await?;
+                return Ok(());
+            };
+            // The code names one exact option; the command word only has to
+            // agree on allowing versus refusing.
+            let Some(option) = request
+                .response_options
+                .iter()
+                .find(|option| option.option_id == payload.option_id)
+                .cloned()
+            else {
+                self.reply(
+                    event,
+                    runtime,
+                    self.locale(event).text(
+                        "That approval option is no longer available.",
+                        "那个审批选项已失效。",
+                        "那個審批選項已失效。",
+                    ),
+                )
+                .await?;
+                return Ok(());
+            };
+            if !choice.agrees_with(option.response) {
+                self.reply(
+                    event,
+                    runtime,
+                    self.locale(event).text(
+                        "That code is for an option of the other kind. Check the code next to the option you mean.",
+                        "这个短码对应的是另一类选项。请核对你要的选项旁边的短码。",
+                        "這個短碼對應的是另一類選項。請核對你要的選項旁邊的短碼。",
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
             if !ImActionRepository::consume(
                 &conn,
                 &action.action_id,
@@ -2158,36 +2242,11 @@ impl ImChannelService {
                 .await?;
                 return Ok(());
             }
-            let Some(request) = self
-                .pending_permission(&binding.session_id, Some(&payload.request_id))
-                .await?
-            else {
-                self.reply(
-                    event,
-                    runtime,
-                    self.locale(event).text(
-                        "That approval request is no longer pending.",
-                        "那个审批请求已不再等待处理。",
-                        "那個審批請求已不再等待處理。",
-                    ),
-                )
-                .await?;
-                return Ok(());
-            };
-            (request, Some(action.card_id.unwrap_or_default()))
-        };
-        let Some(option) = choose_option(&request, choice) else {
-            self.reply(
-                event,
-                runtime,
-                self.locale(event).text(
-                    "That approval option is not available.",
-                    "那个审批选项不可用。",
-                    "那個審批選項不可用。",
-                ),
+            (
+                request,
+                TextApprovalTarget::Option(option),
+                Some(action.card_id.unwrap_or_default()),
             )
-            .await?;
-            return Ok(());
         };
         let status = self
             .apply_resolution(
@@ -2195,7 +2254,7 @@ impl ImChannelService {
                 runtime,
                 &binding,
                 &request,
-                &option,
+                &target,
                 principal,
                 action_card.as_deref(),
             )
@@ -2980,6 +3039,37 @@ impl ApprovalChoice {
             Self::Deny => "deny",
         }
     }
+
+    const fn of(response: PermissionResponseKind) -> Self {
+        match response {
+            PermissionResponseKind::Approve => Self::Approve,
+            PermissionResponseKind::AlwaysAllowForSession => Self::Always,
+            PermissionResponseKind::Deny => Self::Deny,
+        }
+    }
+
+    const fn response_kind(self) -> PermissionResponseKind {
+        match self {
+            Self::Approve => PermissionResponseKind::Approve,
+            Self::Always => PermissionResponseKind::AlwaysAllowForSession,
+            Self::Deny => PermissionResponseKind::Deny,
+        }
+    }
+
+    /// Whether a command word may answer `response` when a code names the
+    /// exact option: `/approve` and `/always` may pick any allow option the
+    /// code names, `/deny` only a refusal. A refusal never answers as an
+    /// allow, and an allow never as a refusal.
+    const fn agrees_with(self, response: PermissionResponseKind) -> bool {
+        matches!(
+            (self, response),
+            (Self::Deny, PermissionResponseKind::Deny)
+                | (
+                    Self::Approve | Self::Always,
+                    PermissionResponseKind::Approve | PermissionResponseKind::AlwaysAllowForSession
+                )
+        )
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3023,36 +3113,60 @@ enum UiSurfaceImButtonKind {
 
 const UI_SURFACE_ACTION_PREFIX: &str = "ui_surface:";
 
-fn choose_option(
-    request: &PermissionRequest,
-    choice: ApprovalChoice,
-) -> Option<PermissionResponseOption> {
-    let kind = match choice {
-        ApprovalChoice::Approve => PermissionResponseKind::Approve,
-        ApprovalChoice::Always => PermissionResponseKind::AlwaysAllowForSession,
-        ApprovalChoice::Deny => PermissionResponseKind::Deny,
-    };
-    request
-        .response_options
-        .iter()
-        .find(|option| option.response == kind)
-        .cloned()
-        .or_else(|| {
-            (choice_is_always(choice))
-                .then(|| {
-                    request
-                        .response_options
-                        .iter()
-                        .find(|option| option.response == PermissionResponseKind::Approve)
-                })
-                .flatten()
-                .cloned()
-        })
+/// What a text approval command answers on one card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TextApprovalTarget {
+    /// Exactly this provider option.
+    Option(PermissionResponseOption),
+    /// The card offers several refusals. Each one refuses, so the runtime's
+    /// narrowest-first deny stands and no option id is sent.
+    AnyDeny,
+    /// More than one allow option shares the kind; only a code can say which.
+    Ambiguous,
+    /// The card offers nothing the command could mean.
+    Unavailable,
 }
 
-const fn choice_is_always(choice: ApprovalChoice) -> bool {
-    matches!(choice, ApprovalChoice::Always)
+/// The option a code-less `/approve`, `/always` or `/deny` stands for.
+///
+/// Only an unambiguous one: a single option of the kind, or several refusals.
+/// `/always` on a card with no always-allow option narrows to its one-time
+/// allow, never the other way round.
+fn text_approval_target(request: &PermissionRequest, choice: ApprovalChoice) -> TextApprovalTarget {
+    let kind = choice.response_kind();
+    let mut matching = request
+        .response_options
+        .iter()
+        .filter(|option| option.response == kind);
+    match (matching.next(), matching.next()) {
+        (Some(option), None) => TextApprovalTarget::Option(option.clone()),
+        (Some(_), Some(_)) if kind == PermissionResponseKind::Deny => TextApprovalTarget::AnyDeny,
+        (Some(_), Some(_)) => TextApprovalTarget::Ambiguous,
+        (None, _) if matches!(choice, ApprovalChoice::Always) => {
+            text_approval_target(request, ApprovalChoice::Approve)
+        }
+        (None, _) => TextApprovalTarget::Unavailable,
+    }
 }
+
+/// A button's text: the provider's label, kept short enough for a chat button.
+fn approval_button_label(option: &PermissionResponseOption) -> String {
+    let label = option.label.trim();
+    if label.is_empty() {
+        return match option.response {
+            PermissionResponseKind::Approve => "Approve",
+            PermissionResponseKind::AlwaysAllowForSession => "Always allow",
+            PermissionResponseKind::Deny => "Deny",
+        }
+        .to_string();
+    }
+    render::truncate(label, APPROVAL_BUTTON_LABEL_CHARS)
+}
+
+/// Room for the adapters' usual labels ("Yes, and bypass permissions"). A
+/// longer one, such as a label quoting a command, is cut on the button; the
+/// card text lists every option with its code in full.
+const APPROVAL_BUTTON_LABEL_CHARS: usize = 48;
 
 fn topic_title(prompt: &str) -> String {
     format!("Vibex · {}", render::truncate(prompt.trim(), 112))
@@ -3442,9 +3556,128 @@ mod tests {
             requested_at_ms: 1,
             expires_at_ms: None,
         };
-        let option = choose_option(&request, ApprovalChoice::Always).expect("fallback option");
+        let TextApprovalTarget::Option(option) =
+            text_approval_target(&request, ApprovalChoice::Always)
+        else {
+            panic!("fallback option");
+        };
         assert_eq!(option.option_id, "allow");
         assert_eq!(option.response, PermissionResponseKind::Approve);
+    }
+
+    /// Claude's plan approval, with the option ids `claude-agent-acp` sends.
+    fn plan_approval() -> PermissionRequest {
+        let option = |id: &str, label: &str, response| PermissionResponseOption {
+            option_id: id.to_string(),
+            label: label.to_string(),
+            response,
+        };
+        PermissionRequest {
+            id: vibex_core::RequestId::new(),
+            session_id: VibexSessionId::new(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: PermissionRiskCategory::Command,
+            title: "Ready to code?".to_string(),
+            details: Vec::new(),
+            allowed_responses: vec![
+                PermissionResponseKind::Approve,
+                PermissionResponseKind::AlwaysAllowForSession,
+                PermissionResponseKind::Deny,
+            ],
+            response_options: vec![
+                option(
+                    "exit-plan-bypass",
+                    "Yes, and bypass permissions",
+                    PermissionResponseKind::AlwaysAllowForSession,
+                ),
+                option(
+                    "exit-plan-auto",
+                    "Yes, and use auto mode",
+                    PermissionResponseKind::AlwaysAllowForSession,
+                ),
+                option(
+                    "exit-plan-default",
+                    "Yes, manually approve edits",
+                    PermissionResponseKind::Approve,
+                ),
+                option("reject", "No, keep planning", PermissionResponseKind::Deny),
+            ],
+            status: PermissionRequestStatus::Pending,
+            requested_at_ms: 1,
+            expires_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_kind_only_command_never_guesses_between_two_allow_options() {
+        let request = plan_approval();
+        assert_eq!(
+            text_approval_target(&request, ApprovalChoice::Always),
+            TextApprovalTarget::Ambiguous,
+            "/always must not pick bypass for a user who meant auto"
+        );
+        assert_eq!(
+            text_approval_target(&request, ApprovalChoice::Approve),
+            TextApprovalTarget::Option(request.response_options[2].clone())
+        );
+        assert_eq!(
+            text_approval_target(&request, ApprovalChoice::Deny),
+            TextApprovalTarget::Option(request.response_options[3].clone())
+        );
+    }
+
+    #[test]
+    fn several_refusals_leave_the_choice_to_the_runtime() {
+        let mut request = plan_approval();
+        request.response_options.push(PermissionResponseOption {
+            option_id: "reject-forever".to_string(),
+            label: "No, never".to_string(),
+            response: PermissionResponseKind::Deny,
+        });
+        assert_eq!(
+            text_approval_target(&request, ApprovalChoice::Deny),
+            TextApprovalTarget::AnyDeny
+        );
+        request.response_options.clear();
+        assert_eq!(
+            text_approval_target(&request, ApprovalChoice::Approve),
+            TextApprovalTarget::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_code_answers_only_with_a_command_of_the_same_direction() {
+        use PermissionResponseKind::{AlwaysAllowForSession, Approve, Deny};
+        assert!(ApprovalChoice::Approve.agrees_with(AlwaysAllowForSession));
+        assert!(ApprovalChoice::Always.agrees_with(Approve));
+        assert!(ApprovalChoice::Deny.agrees_with(Deny));
+        assert!(!ApprovalChoice::Deny.agrees_with(Approve));
+        assert!(!ApprovalChoice::Deny.agrees_with(AlwaysAllowForSession));
+        assert!(!ApprovalChoice::Approve.agrees_with(Deny));
+        assert!(!ApprovalChoice::Always.agrees_with(Deny));
+    }
+
+    #[test]
+    fn a_button_carries_the_provider_label() {
+        let request = plan_approval();
+        assert_eq!(
+            approval_button_label(&request.response_options[1]),
+            "Yes, and use auto mode"
+        );
+        let unnamed = PermissionResponseOption {
+            option_id: "x".to_string(),
+            label: "  ".to_string(),
+            response: PermissionResponseKind::AlwaysAllowForSession,
+        };
+        assert_eq!(approval_button_label(&unnamed), "Always allow");
+        let long = PermissionResponseOption {
+            option_id: "x".to_string(),
+            label: "y".repeat(200),
+            response: PermissionResponseKind::Approve,
+        };
+        assert!(approval_button_label(&long).chars().count() <= APPROVAL_BUTTON_LABEL_CHARS + 1);
     }
 
     #[test]

@@ -1672,6 +1672,7 @@ impl VibexUseService {
                 fenced: fence_untrusted_approval(&body),
                 truncated,
                 may_answer: false,
+                options: Vec::new(),
                 escalate_reason: Some(
                     "remote worker approvals bubble to the owner's Needs You queue for human decision"
                         .to_string(),

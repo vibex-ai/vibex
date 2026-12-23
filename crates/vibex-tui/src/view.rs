@@ -10773,61 +10773,166 @@ fn render_approval(
         return;
     };
 
+    let content = layout.content;
+    let width = usize::from(content.width);
+
+    // The answers are laid out first and pinned to the bottom, so a long
+    // command, plan or diff above them can never push them off the card. The
+    // response options are provider-advertised, so the card never invents an
+    // allow/deny pair the Agent would reject.
+    let option_labels = approval
+        .response_options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| format!("[{}] {}", index + 1, option.label))
+        .collect::<Vec<_>>();
+    let option_style = theme.accent().add_modifier(Modifier::BOLD);
+    let mut footer = if display_width(&option_labels.join("  ")) <= width {
+        vec![Line::from(Span::styled(
+            option_labels.join("  "),
+            option_style,
+        ))]
+    } else {
+        option_labels
+            .iter()
+            .map(|label| {
+                Line::from(Span::styled(
+                    truncate_to_width(label, width, "…"),
+                    option_style,
+                ))
+            })
+            .collect()
+    };
+    if approval.pending {
+        footer.push(Line::from(Span::styled(
+            strings.approval_pending(),
+            theme.muted(),
+        )));
+    }
+    let footer_height = u16::try_from(footer.len())
+        .unwrap_or(u16::MAX)
+        .min(content.height);
+    let body_area = Rect::new(
+        content.x,
+        content.y,
+        content.width,
+        content.height - footer_height,
+    );
+    let footer_area = Rect::new(
+        content.x,
+        content.y + body_area.height,
+        content.width,
+        footer_height,
+    );
+
     let localized_title =
         vibex_ui::permission_copy::localize_permission_title(strings.locale, &approval.title)
             .unwrap_or_else(|| approval.title.clone());
-    let mut lines = vec![
-        Line::from(Span::styled(localized_title, theme.strong())),
-        Line::from(vec![
-            Span::styled(format!("{}: ", strings.approval_risk()), theme.muted()),
-            Span::styled(risk, theme.warning()),
-        ]),
-        Line::from(""),
-    ];
+    let mut lines = approval_title_lines(&localized_title, width)
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, theme.strong())))
+        .collect::<Vec<_>>();
+    lines.push(Line::from(vec![
+        Span::styled(format!("{}: ", strings.approval_risk()), theme.muted()),
+        Span::styled(risk, theme.warning()),
+    ]));
+    lines.push(Line::from(""));
+    let body_height = usize::from(body_area.height);
+    let mut hidden = 0_usize;
     for (label, value) in approval.details.iter().take(6) {
         let localized_label =
             vibex_ui::permission_copy::localize_permission_detail_label(strings.locale, label);
         let localized_value =
             vibex_ui::permission_copy::localize_permission_detail_value(strings.locale, value);
-        lines.push(Line::from(vec![
-            Span::styled(format!("{localized_label}: "), theme.muted()),
-            Span::styled(
-                truncate_to_width(
-                    &localized_value,
-                    usize::from(layout.content.width)
-                        .saturating_sub(display_width(&localized_label) + 4),
-                    "…",
+        if !localized_value.contains('\n') {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{localized_label}: "), theme.muted()),
+                Span::styled(
+                    truncate_to_width(
+                        &localized_value,
+                        width.saturating_sub(display_width(&localized_label) + 4),
+                        "…",
+                    ),
+                    theme.base(),
                 ),
-                theme.base(),
-            ),
-        ]));
-    }
-    lines.push(Line::from(""));
-    // The response options are provider-advertised, so the card never invents
-    // an allow/deny pair the Agent would reject.
-    let options = approval
-        .response_options
-        .iter()
-        .enumerate()
-        .map(|(index, option)| {
-            let key = index + 1;
-            Span::styled(
-                format!("[{key}] {}  ", option.label),
-                theme.accent().add_modifier(Modifier::BOLD),
-            )
-        })
-        .collect::<Vec<_>>();
-    lines.push(Line::from(options));
-    if approval.pending {
+            ]));
+            continue;
+        }
+        // A diff or a multi-line command keeps its lines, one per row, with
+        // a diff's added and removed lines coloured. Rows past the card are
+        // counted rather than built.
         lines.push(Line::from(Span::styled(
-            strings.approval_pending(),
+            format!("{localized_label}:"),
+            theme.muted(),
+        )));
+        for (index, row) in localized_value.lines().enumerate() {
+            if lines.len() >= body_height {
+                hidden += localized_value.lines().count() - index;
+                break;
+            }
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(row, width, "…"),
+                approval_detail_row_style(label, row, theme),
+            )));
+        }
+    }
+    // Whatever does not fit is counted on the last row, "… +N".
+    if lines.len() > body_height || hidden > 0 {
+        let keep = body_height.saturating_sub(1);
+        hidden += lines.len().saturating_sub(keep);
+        lines.truncate(keep);
+        lines.push(Line::from(Span::styled(
+            format!("… +{hidden}"),
             theme.muted(),
         )));
     }
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
-        layout.content,
-    );
+    frame.render_widget(Paragraph::new(Text::from(lines)), body_area);
+    frame.render_widget(Paragraph::new(Text::from(footer)), footer_area);
+}
+
+/// How many rows an approval's title may take before it is cut.
+const APPROVAL_TITLE_ROWS: usize = 4;
+
+/// An approval title wrapped to `width`, at most [`APPROVAL_TITLE_ROWS`]
+/// rows; a longer one ends in an ellipsis. Only the head of a very long
+/// title is wrapped.
+fn approval_title_lines(title: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let head: String = title
+        .chars()
+        .take(width.saturating_mul(APPROVAL_TITLE_ROWS + 1))
+        .collect();
+    let mut rows = crate::text::wrap_text(&head, width)
+        .into_iter()
+        .map(|line| truncate_to_width(&line.text, width, "…"))
+        .collect::<Vec<_>>();
+    let cut = rows.len() > APPROVAL_TITLE_ROWS || head.len() < title.len();
+    rows.truncate(APPROVAL_TITLE_ROWS);
+    if cut && let Some(last) = rows.last_mut() {
+        *last = truncate_to_width(&format!("{last}…"), width, "…");
+    }
+    rows
+}
+
+/// The colour of one row of a multi-line approval detail: a diff's added
+/// and removed lines, and its hunk headers, stand out.
+fn approval_detail_row_style(label: &str, row: &str, theme: &TuiTheme) -> Style {
+    if label != "diff" {
+        return theme.base();
+    }
+    if row.starts_with("+++ ") || row.starts_with("--- ") {
+        theme.muted()
+    } else if row.starts_with("@@") {
+        theme.accent()
+    } else if row.starts_with('+') {
+        theme.success()
+    } else if row.starts_with('-') {
+        theme.danger()
+    } else {
+        theme.base()
+    }
 }
 
 fn render_ui_surface_modal(

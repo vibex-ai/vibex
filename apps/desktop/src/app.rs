@@ -112668,8 +112668,15 @@ impl VibexWorkbench {
                     .gap_2()
                     .px_3()
                     .py_3()
+                    // A plan or a long command can be the whole title, and
+                    // every box below is bounded too, so the answer buttons
+                    // stay on screen however much the Agent sends.
                     .child(
                         div()
+                            .min_w_0()
+                            .max_h(px(160.0))
+                            .overflow_y_lazy_scrollbar(format!("permission-title:{}", row.id))
+                            .scroll_gutter()
                             .text_sm()
                             .font_medium()
                             .text_color(cx.theme().foreground)
@@ -112682,9 +112689,20 @@ impl VibexWorkbench {
                             cx,
                         ))
                     })
+                    .when_some(projection.diff, |this, diff| {
+                        this.child(render_permission_diff(
+                            format!("permission-diff:{}", row.id),
+                            &diff,
+                            cx,
+                        ))
+                    })
                     .when(!projection.details.is_empty(), |this| {
                         this.child(
                             v_flex()
+                                .min_w_0()
+                                .max_h(px(200.0))
+                                .overflow_y_lazy_scrollbar(format!("permission-details:{}", row.id))
+                                .scroll_gutter()
                                 .gap(px(6.0))
                                 .text_color(cx.theme().muted_foreground)
                                 .children(projection.details.iter().map(|(label, value)| {
@@ -112771,11 +112789,17 @@ impl VibexWorkbench {
                 |(index, (option_id, label, response))| {
                     let resolve_id = request_id.clone();
                     let resolve_session_id = resolve_session_id.clone();
+                    // A key is shown only on the button it answers exactly:
+                    // with two options of a kind, `Y` names neither.
                     let keycap = match response {
                         PermissionResponseKind::Approve => Some("Y"),
                         PermissionResponseKind::Deny => Some("N"),
                         PermissionResponseKind::AlwaysAllowForSession => None,
-                    };
+                    }
+                    .filter(|_| {
+                        bare_key_permission_option(&request.response_options, response)
+                            == Some(option_id.clone())
+                    });
                     let display_label = match keycap {
                         Some(key) => format!("{label} [{key}]"),
                         None => label.clone(),
@@ -122140,6 +122164,8 @@ fn plan_step_status_text(status: vibex_core::PlanStepStatus) -> &'static str {
 struct PermissionCardProjection {
     action: Option<String>,
     details: Vec<(String, String)>,
+    /// The change an Edit or Write would make, as a unified diff.
+    diff: Option<String>,
 }
 
 fn permission_request_is_pending(
@@ -122426,6 +122452,7 @@ fn permission_card_projection(request: &vibex_core::PermissionRequest) -> Permis
     let mut projection = PermissionCardProjection {
         action: None,
         details: Vec::new(),
+        diff: None,
     };
     for detail in &request.details {
         let value = detail.value.trim();
@@ -122446,6 +122473,9 @@ fn permission_card_projection(request: &vibex_core::PermissionRequest) -> Permis
             "args" | "arguments" => {
                 push_permission_detail(&mut projection.details, "args", value);
             }
+            "diff" => {
+                projection.diff.get_or_insert_with(|| value.to_string());
+            }
             label if label.contains("env") => {
                 push_permission_detail(&mut projection.details, "env", value);
             }
@@ -122454,12 +122484,45 @@ fn permission_card_projection(request: &vibex_core::PermissionRequest) -> Permis
             _ => push_permission_detail(&mut projection.details, &detail.label, value),
         }
     }
+    // An Edit or Write card's raw input is the diff again, as JSON.
+    if projection.diff.is_some() {
+        projection.details.retain(|(label, _)| label != "input");
+    }
     projection
+}
+
+/// The option a bare `Y` or `N` answers with, if the key names one.
+///
+/// `Some(Some(id))` is the single option of that kind; `Some(None)` sends the
+/// kind alone, for a provider without options or a card with several deny
+/// options (each refuses, and the runtime takes the narrowest). `None` means
+/// the key names nothing: the card offers no option of the kind, or offers
+/// two allow options of it, and guessing could grant more than was meant.
+fn bare_key_permission_option(
+    options: &[vibex_core::PermissionResponseOption],
+    response: PermissionResponseKind,
+) -> Option<Option<String>> {
+    if options.is_empty() {
+        return Some(None);
+    }
+    let mut matching = options.iter().filter(|option| option.response == response);
+    let first = matching.next()?;
+    if matching.next().is_none() {
+        return Some(Some(first.option_id.clone()));
+    }
+    (response == PermissionResponseKind::Deny).then_some(None)
 }
 
 fn project_permission_input(value: &str, projection: &mut PermissionCardProjection) {
     let Ok(input) = serde_json::from_str::<serde_json::Value>(value) else {
-        projection.action.get_or_insert_with(|| value.to_string());
+        // JSON that does not parse is a raw input the runtime cut at its
+        // size limit, not a command; it is listed as a detail rather than
+        // shown as the action. Anything else is the adapter's own text.
+        if value.starts_with(['{', '[']) {
+            push_permission_detail(&mut projection.details, "input", value);
+        } else {
+            projection.action.get_or_insert_with(|| value.to_string());
+        }
         return;
     };
     let Some(object) = input.as_object() else {
@@ -122490,6 +122553,88 @@ fn project_permission_input(value: &str, projection: &mut PermissionCardProjecti
             push_permission_detail(&mut projection.details, "args", &args);
         }
     }
+}
+
+/// An Edit or Write card's unified diff, one coloured line per row, in a
+/// bounded scroll box so a large change does not push the answer buttons off
+/// screen.
+fn render_permission_diff(id: String, diff: &str, cx: &App) -> AnyElement {
+    let rows = permission_diff_lines(diff).into_iter().map(|(line, kind)| {
+        let color = match kind {
+            PermissionDiffLine::Header | PermissionDiffLine::Hunk => cx.theme().muted_foreground,
+            PermissionDiffLine::Added => cx.theme().success,
+            PermissionDiffLine::Removed => cx.theme().danger,
+            PermissionDiffLine::Context => cx.theme().foreground.opacity(0.82),
+        };
+        div().min_w_0().text_color(color).child(if line.is_empty() {
+            " ".to_string()
+        } else {
+            line.to_string()
+        })
+    });
+    v_flex()
+        .min_w_0()
+        .max_h(px(320.0))
+        .overflow_y_lazy_scrollbar(id)
+        .rounded_md()
+        .bg(cx.theme().muted.opacity(0.55))
+        .px(px(10.0))
+        .py_2()
+        .scroll_gutter()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(cx.theme().mono_font_size)
+        .font_weight(code_font_weight(cx))
+        .line_height(gpui::relative(1.5))
+        .children(rows)
+        .into_any_element()
+}
+
+/// What one line of a permission diff is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionDiffLine {
+    /// `--- path` / `+++ path`.
+    Header,
+    /// `@@ -a,b +c,d @@`.
+    Hunk,
+    Added,
+    Removed,
+    Context,
+}
+
+/// Each line of a unified diff with what it is.
+///
+/// A file header is a `--- ` line directly followed by a `+++ ` line (and
+/// that `+++ ` line). Matching the prefix alone coloured a removed line whose
+/// own text starts with `--` (a SQL or Lua comment) as a header.
+fn permission_diff_lines(diff: &str) -> Vec<(&str, PermissionDiffLine)> {
+    let lines = diff.lines().collect::<Vec<_>>();
+    let mut kinds = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.starts_with("--- ")
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with("+++ "))
+        {
+            kinds.push((line, PermissionDiffLine::Header));
+            kinds.push((lines[index + 1], PermissionDiffLine::Header));
+            index += 2;
+            continue;
+        }
+        let kind = if line.starts_with("@@") {
+            PermissionDiffLine::Hunk
+        } else if line.starts_with('+') {
+            PermissionDiffLine::Added
+        } else if line.starts_with('-') {
+            PermissionDiffLine::Removed
+        } else {
+            PermissionDiffLine::Context
+        };
+        kinds.push((line, kind));
+        index += 1;
+    }
+    kinds
 }
 
 fn push_permission_detail(details: &mut Vec<(String, String)>, label: &str, value: &str) {
@@ -139030,19 +139175,20 @@ impl Render for VibexWorkbench {
                         && let Some((session_id, request)) =
                             this.active_pending_permission_request()
                     {
-                        let option_id = request
-                            .response_options
-                            .iter()
-                            .find(|option| option.response == response_kind)
-                            .map(|option| option.option_id.clone());
-                        this.resolve_permission(
-                            session_id,
-                            request.id.to_string(),
-                            response_kind,
-                            option_id,
-                            cx,
-                        );
-                        cx.stop_propagation();
+                        // A key that names no single option does nothing;
+                        // the card's buttons are still there to choose from.
+                        if let Some(option_id) =
+                            bare_key_permission_option(&request.response_options, response_kind)
+                        {
+                            this.resolve_permission(
+                                session_id,
+                                request.id.to_string(),
+                                response_kind,
+                                option_id,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
                     }
                 }
             }))
@@ -158599,6 +158745,154 @@ mod tests {
         assert!(answerable.contains("self.permission_alert_is_dismissed(Some(session_id))"));
         assert!(answerable.contains("session_awaits_user_input("));
         assert!(answerable.contains("session.display_state()"));
+    }
+
+    /// A raw input the runtime cut at its size limit no longer parses. It is
+    /// not a command, so it is not shown as the card's action, and next to a
+    /// diff it is dropped as the same change again.
+    #[test]
+    fn a_truncated_raw_input_is_not_the_cards_action() {
+        let mut request = vibex_core::PermissionRequest {
+            id: RequestId::new(),
+            session_id: VibexSessionId::parse("session_permission_truncated").unwrap(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: vibex_core::PermissionRiskCategory::FileWrite,
+            title: "Write `big.txt`".into(),
+            details: vec![vibex_core::PermissionActionDetail {
+                label: "input".into(),
+                value: format!(
+                    "{{\"file_path\":\"big.txt\",\"content\":\"{}...(truncated)",
+                    "x".repeat(64)
+                ),
+            }],
+            allowed_responses: vec![PermissionResponseKind::Approve],
+            response_options: Vec::new(),
+            status: vibex_core::PermissionRequestStatus::Pending,
+            requested_at_ms: 1,
+            expires_at_ms: None,
+        };
+        let projection = permission_card_projection(&request);
+        assert_eq!(projection.action, None);
+        assert_eq!(projection.details.len(), 1);
+        assert_eq!(projection.details[0].0, "input");
+
+        request.details.push(vibex_core::PermissionActionDetail {
+            label: "diff".into(),
+            value: "--- big.txt\n+++ big.txt\n@@ -0,0 +1,1 @@\n+xxxx\n".into(),
+        });
+        let projection = permission_card_projection(&request);
+        assert_eq!(projection.action, None);
+        assert!(projection.details.is_empty(), "{:?}", projection.details);
+        assert!(projection.diff.is_some());
+    }
+
+    /// Only a `--- `/`+++ ` pair is a file header: a removed `-- comment`
+    /// or an added `++i` is a change.
+    #[test]
+    fn permission_diff_headers_are_told_from_changed_lines() {
+        let diff = "--- a.sql\n+++ a.sql\n@@ -1,2 +1,2 @@\n--- old comment\n+++i;\n context";
+        assert_eq!(
+            permission_diff_lines(diff)
+                .into_iter()
+                .map(|(_, kind)| kind)
+                .collect::<Vec<_>>(),
+            vec![
+                PermissionDiffLine::Header,
+                PermissionDiffLine::Header,
+                PermissionDiffLine::Hunk,
+                PermissionDiffLine::Removed,
+                PermissionDiffLine::Added,
+                PermissionDiffLine::Context,
+            ]
+        );
+    }
+
+    /// `Y` and `N` answer only an option they name exactly.
+    #[test]
+    fn a_bare_key_answers_only_the_option_it_names() {
+        let option = |id: &str, response| vibex_core::PermissionResponseOption {
+            option_id: id.to_string(),
+            label: id.to_string(),
+            response,
+        };
+        // Claude's plan approval, with the option ids `claude-agent-acp` sends.
+        let plan = vec![
+            option(
+                "exit-plan-bypass",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option(
+                "exit-plan-auto",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option("exit-plan-default", PermissionResponseKind::Approve),
+            option("reject", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            bare_key_permission_option(&plan, PermissionResponseKind::Approve),
+            Some(Some("exit-plan-default".to_string()))
+        );
+        assert_eq!(
+            bare_key_permission_option(&plan, PermissionResponseKind::Deny),
+            Some(Some("reject".to_string()))
+        );
+        let two_approves = vec![
+            option("once", PermissionResponseKind::Approve),
+            option("once-here", PermissionResponseKind::Approve),
+            option("no", PermissionResponseKind::Deny),
+            option("never", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            bare_key_permission_option(&two_approves, PermissionResponseKind::Approve),
+            None,
+            "Y cannot say which approve was meant"
+        );
+        assert_eq!(
+            bare_key_permission_option(&two_approves, PermissionResponseKind::Deny),
+            Some(None),
+            "N leaves the narrowest refusal to the runtime"
+        );
+        let always_only = vec![
+            option("always", PermissionResponseKind::AlwaysAllowForSession),
+            option("no", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            bare_key_permission_option(&always_only, PermissionResponseKind::Approve),
+            None,
+            "Y never becomes an always-allow"
+        );
+        assert_eq!(
+            bare_key_permission_option(&[], PermissionResponseKind::Approve),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn permission_projection_carries_an_edit_diff_apart_from_the_details() {
+        let request = vibex_core::PermissionRequest {
+            id: RequestId::new(),
+            session_id: VibexSessionId::parse("session_permission_diff").unwrap(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: vibex_core::PermissionRiskCategory::FileWrite,
+            title: "Edit `src/lib.rs`".into(),
+            details: vec![vibex_core::PermissionActionDetail {
+                label: "diff".into(),
+                value: "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn b() {}\n"
+                    .into(),
+            }],
+            allowed_responses: vec![PermissionResponseKind::Approve],
+            response_options: Vec::new(),
+            status: vibex_core::PermissionRequestStatus::Pending,
+            requested_at_ms: 1,
+            expires_at_ms: None,
+        };
+        let projection = permission_card_projection(&request);
+        assert!(projection.diff.as_deref().unwrap().contains("+fn b() {}"));
+        assert!(projection.details.is_empty());
     }
 
     #[test]

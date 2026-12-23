@@ -789,7 +789,7 @@ pub use usage::{
     MAX_AGENT_USAGE_TOKEN_VALUE, agent_usage_counter_scope, agent_usage_reporting_contract,
 };
 pub use vibex_use::{
-    AppliedGroupLayout, ApprovalCardView, ApprovalListPage, DelegationAccepted,
+    AppliedGroupLayout, ApprovalCardView, ApprovalListPage, ApprovalOptionView, DelegationAccepted,
     DelegationBlockedOn, DelegationCompletionPolicy, DelegationContextRef, DelegationExecution,
     DelegationOwnershipKind, DelegationResultRef, DelegationRuntimeSummary, DelegationTaskEvent,
     DelegationTaskEventKind, DelegationTaskPhase, DelegationTaskView, DiscoverResponse,

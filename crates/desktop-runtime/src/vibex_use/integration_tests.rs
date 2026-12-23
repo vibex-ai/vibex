@@ -1606,6 +1606,383 @@ async fn a_parent_reads_its_childs_card_inside_an_untrusted_fence() {
     assert!(page.notice.contains("untrusted"));
 }
 
+/// A parent sees the card's one-card options and can name one exactly; an
+/// always-allow option is neither listed nor accepted under `approve`.
+#[tokio::test]
+async fn a_parent_names_the_exact_option_but_never_an_always_allow() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Parent");
+    let child = fixture.session("Child");
+    let task = fixture.task(&parent, &child, "exact-option", None);
+    let actor = fixture.actor(&parent);
+    let option = |id: &str, response| vibex_core::PermissionResponseOption {
+        option_id: id.to_string(),
+        label: id.to_string(),
+        response,
+    };
+    let card = PermissionRequest {
+        id: RequestId::new(),
+        session_id: child.id.clone(),
+        project_id: None,
+        workspace_id: None,
+        provider_request_id: None,
+        risk_category: PermissionRiskCategory::Command,
+        title: "Run the test suite".to_string(),
+        details: Vec::new(),
+        allowed_responses: vec![
+            PermissionResponseKind::Approve,
+            PermissionResponseKind::AlwaysAllowForSession,
+            PermissionResponseKind::Deny,
+        ],
+        response_options: vec![
+            option("once", PermissionResponseKind::Approve),
+            option("always", PermissionResponseKind::AlwaysAllowForSession),
+            option("no", PermissionResponseKind::Deny),
+        ],
+        status: PermissionRequestStatus::Pending,
+        requested_at_ms: unix_timestamp_ms(),
+        expires_at_ms: None,
+    };
+    let conn = fixture.service.open().unwrap();
+    PermissionRepository::insert_request(&conn, &card).unwrap();
+    vibex_db::set_delegation_blocked_on(
+        &conn,
+        &task.id,
+        Some(&DelegationBlockedOn::Permission {
+            request_id: card.id.as_str().to_string(),
+        }),
+    )
+    .unwrap();
+    drop(conn);
+
+    let page: vibex_core::ApprovalListPage = serde_json::from_value(
+        fixture
+            .call(&actor, VibexUseTool::ReadApprovals, json!({}))
+            .await,
+    )
+    .unwrap();
+    let options = &page.cards[0].options;
+    assert_eq!(
+        options
+            .iter()
+            .map(|option| (option.option_id.as_str(), option.decision.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("once", "approve"), ("no", "deny")],
+        "an always-allow option is not the parent's to give"
+    );
+
+    let error = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::DecideApproval,
+            json!({
+                "idempotencyKey": "smuggle-always",
+                "taskRef": VibexUseRef::task(&task.id),
+                "requestId": card.id.as_str(),
+                "decision": "approve",
+                "optionId": "always",
+            }),
+        )
+        .await
+        .expect_err("an always-allow option must not ride in under approve");
+    assert_eq!(error.code, "permission_response_option_invalid");
+    let conn = fixture.service.open().unwrap();
+    assert_eq!(
+        PermissionRepository::get_request(&conn, &card.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        PermissionRequestStatus::Pending
+    );
+}
+
+/// A parent answers Claude's plan approval with the exact one-time option it
+/// read off the card, and that id is what reaches the provider. An unusable
+/// `optionId` is refused, not read as "no option".
+#[tokio::test]
+async fn a_parent_answers_with_the_exact_option_it_read() {
+    use async_trait::async_trait;
+    use vibex_agent::{
+        AgentProvider, ProviderCreateRequest, ProviderPermissionResolution, ProviderSessionHandle,
+        ProviderTurnRequest, ProviderTurnResult,
+    };
+    use vibex_core::{
+        AcpAdapterId, AgentRuntimeRouteKey, BindingState, NativeStateHomeId, ProviderBinding,
+        ProviderCapabilities, ProviderKind, ProviderProfileId, RuntimeBinding, RuntimeBindingId,
+        SessionRuntimeConfigState, SessionRuntimeSelection, TransportKind,
+    };
+    use vibex_db::{AgentSessionRuntimeRepository, ProviderProfileRepository};
+
+    /// Answers permission callbacks and remembers them.
+    struct RecordingProvider {
+        resolutions: Arc<std::sync::Mutex<Vec<vibex_core::PermissionResolution>>>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for RecordingProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Acp
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            let mut capabilities =
+                ProviderCapabilities::conservative(ProviderKind::Acp, "vibex-exact-option");
+            capabilities.permission_requests = true;
+            capabilities
+        }
+
+        async fn create_session(
+            &self,
+            _request: ProviderCreateRequest,
+        ) -> VibexResult<ProviderSessionHandle> {
+            unreachable!("binding is pre-seeded in test")
+        }
+
+        async fn resume_session(
+            &self,
+            binding: ProviderBinding,
+        ) -> VibexResult<ProviderSessionHandle> {
+            Ok(ProviderSessionHandle {
+                binding,
+                capabilities: self.capabilities(),
+            })
+        }
+
+        async fn send_turn(
+            &self,
+            _handle: ProviderSessionHandle,
+            _request: ProviderTurnRequest,
+        ) -> VibexResult<ProviderTurnResult> {
+            unreachable!("no turn runs in this test")
+        }
+
+        async fn interrupt(&self, _handle: ProviderSessionHandle) -> VibexResult<()> {
+            Ok(())
+        }
+
+        async fn resolve_permission(
+            &self,
+            request: ProviderPermissionResolution,
+        ) -> VibexResult<()> {
+            self.resolutions.lock().unwrap().push(request.resolution);
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("runtime.db");
+    let agent_id = AgentId::parse("codex").unwrap();
+    let adapter_id = AcpAdapterId::parse("exact-option-acp").unwrap();
+    let resolutions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut manager = AgentManager::new(&db_path).unwrap();
+    manager
+        .register_runtime(
+            AgentRuntimeRouteKey {
+                agent_id: agent_id.clone(),
+                transport_kind: TransportKind::Acp,
+                adapter_id: adapter_id.clone(),
+            },
+            Arc::new(RecordingProvider {
+                resolutions: resolutions.clone(),
+            }),
+        )
+        .unwrap();
+    let manager = Arc::new(manager);
+    let catalog = Arc::new(RuntimeOptionCatalogService::new(
+        manager.clone(),
+        ProviderConfigService::new(&db_path),
+    ));
+    let service = VibexUseService::new(
+        &db_path,
+        TEST_AUTHORITY,
+        manager,
+        catalog,
+        SessionGroupPresentationBridge::new(),
+        SidebarOrganizationBridge::new(),
+        1,
+    );
+    let fixture = Fixture { service, directory };
+    let parent = fixture.session("Parent");
+    let child = fixture.session("Child");
+    {
+        let mut conn = fixture.service.open().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap(),
+            "exact-option-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: child.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id,
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "exact-option-acp@1".to_string(),
+            native_session_id: Some("native-exact-option".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "exact-option-test".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+    }
+    let task = fixture.task(&parent, &child, "plan-option", None);
+    let actor = fixture.actor(&parent);
+    let option = |id: &str, label: &str, response| vibex_core::PermissionResponseOption {
+        option_id: id.to_string(),
+        label: label.to_string(),
+        response,
+    };
+    // The ids `claude-agent-acp` sends for plan approval.
+    let card = PermissionRequest {
+        id: RequestId::new(),
+        session_id: child.id.clone(),
+        project_id: None,
+        workspace_id: None,
+        provider_request_id: None,
+        risk_category: PermissionRiskCategory::Command,
+        title: "Ready to code?".to_string(),
+        details: Vec::new(),
+        allowed_responses: vec![
+            PermissionResponseKind::Approve,
+            PermissionResponseKind::AlwaysAllowForSession,
+            PermissionResponseKind::Deny,
+        ],
+        response_options: vec![
+            option(
+                "exit-plan-bypass",
+                "Yes, and bypass permissions",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option(
+                "exit-plan-auto",
+                "Yes, and use auto mode",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option(
+                "exit-plan-default",
+                "Yes, manually approve edits",
+                PermissionResponseKind::Approve,
+            ),
+            option(
+                &"x".repeat(300),
+                "Too long to send back",
+                PermissionResponseKind::Approve,
+            ),
+            option("reject", "No, keep planning", PermissionResponseKind::Deny),
+        ],
+        status: PermissionRequestStatus::Pending,
+        requested_at_ms: unix_timestamp_ms(),
+        expires_at_ms: None,
+    };
+    let conn = fixture.service.open().unwrap();
+    PermissionRepository::insert_request(&conn, &card).unwrap();
+    vibex_db::set_delegation_blocked_on(
+        &conn,
+        &task.id,
+        Some(&DelegationBlockedOn::Permission {
+            request_id: card.id.as_str().to_string(),
+        }),
+    )
+    .unwrap();
+    drop(conn);
+
+    let page: vibex_core::ApprovalListPage = serde_json::from_value(
+        fixture
+            .call(&actor, VibexUseTool::ReadApprovals, json!({}))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        page.cards[0]
+            .options
+            .iter()
+            .map(|option| (option.option_id.as_str(), option.decision.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("exit-plan-default", "approve"), ("reject", "deny")],
+        "always-allow options and ids too long to send back are not offered"
+    );
+
+    for (key, option_id) in [
+        ("empty", json!("  ")),
+        ("number", json!(5)),
+        ("too-long", json!("x".repeat(300))),
+    ] {
+        let error = fixture
+            .call_result(
+                &actor,
+                VibexUseTool::DecideApproval,
+                json!({
+                    "idempotencyKey": key,
+                    "taskRef": VibexUseRef::task(&task.id),
+                    "requestId": card.id.as_str(),
+                    "decision": "approve",
+                    "optionId": option_id,
+                }),
+            )
+            .await
+            .expect_err("an unusable optionId is refused");
+        assert_eq!(error.code, use_codes::REQUEST_INVALID, "{key}");
+    }
+    assert!(resolutions.lock().unwrap().is_empty());
+
+    fixture
+        .call_result(
+            &actor,
+            VibexUseTool::DecideApproval,
+            json!({
+                "idempotencyKey": "manual",
+                "taskRef": VibexUseRef::task(&task.id),
+                "requestId": card.id.as_str(),
+                "decision": "approve",
+                "optionId": "exit-plan-default",
+            }),
+        )
+        .await
+        .expect("the named one-time option answers the card");
+    let sent = resolutions.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].response, PermissionResponseKind::Approve);
+    assert_eq!(
+        sent[0].provider_resolution_id.as_deref(),
+        Some("exit-plan-default"),
+        "the provider is told exactly which option"
+    );
+    let conn = fixture.service.open().unwrap();
+    assert_eq!(
+        PermissionRepository::get_request(&conn, &card.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        PermissionRequestStatus::Approved
+    );
+}
+
 /// An irreversible card is readable but marked as needing a human.
 #[tokio::test]
 async fn an_irreversible_card_reads_as_escalated() {

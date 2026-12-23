@@ -8,16 +8,34 @@ impl ImChannelService {
         runtime: &ChannelRuntime,
         binding: &ImBindingRecord,
         request: &PermissionRequest,
-        option: &PermissionResponseOption,
+        answer: &TextApprovalTarget,
         principal: &ImPrincipalRecord,
         card_id: Option<&str>,
     ) -> VibexResult<String> {
+        // Only an exact option or "any of several refusals" reaches here; the
+        // latter leaves the narrowest-first deny to the runtime.
+        let (response, provider_resolution_id) = match answer {
+            TextApprovalTarget::Option(option) => (option.response, Some(option.option_id.clone())),
+            TextApprovalTarget::AnyDeny => (PermissionResponseKind::Deny, None),
+            TextApprovalTarget::Ambiguous => {
+                return Err(VibexError::validation(
+                    "permission_response_option_ambiguous",
+                    "this request offers more than one option of that kind; choose the exact option",
+                ));
+            }
+            TextApprovalTarget::Unavailable => {
+                return Err(VibexError::validation(
+                    "permission_response_option_invalid",
+                    "the selected permission response is not available for this request",
+                ));
+            }
+        };
         let resolution = PermissionResolution {
             request_id: request.id.clone(),
             session_id: request.session_id.clone(),
-            response: option.response,
+            response,
             responder_device_id: None,
-            provider_resolution_id: Some(option.option_id.clone()),
+            provider_resolution_id,
             responder: Some(vibex_core::ApprovalResponder::Human),
             note: Some(format!(
                 "via IM channel ({}, {})",
@@ -36,12 +54,12 @@ impl ImChannelService {
             .await?;
         // The row keeps a stable word so a locale change never rewrites history;
         // only the chat text is translated.
-        let stored = match option.response {
+        let stored = match response {
             PermissionResponseKind::Approve => "approved",
             PermissionResponseKind::Deny => "denied",
             PermissionResponseKind::AlwaysAllowForSession => "always_allowed",
         };
-        let status = render::approval_result(self.locale(event), option.response);
+        let status = render::approval_result(self.locale(event), response);
         let conn = self.open()?;
         if let Some(card_id) = card_id.filter(|id| !id.is_empty()) {
             ImApprovalCardRepository::set_status(&conn, card_id, stored, unix_timestamp_ms())?;
@@ -133,26 +151,14 @@ impl ImChannelService {
         }
         let mut buttons = Vec::new();
         let mut codes = Vec::new();
-        for (choice, kind, label) in [
-            (
-                ApprovalChoice::Approve,
-                PermissionResponseKind::Approve,
-                "Approve",
-            ),
-            (
-                ApprovalChoice::Always,
-                PermissionResponseKind::AlwaysAllowForSession,
-                "Always allow",
-            ),
-            (ApprovalChoice::Deny, PermissionResponseKind::Deny, "Deny"),
-        ] {
-            let Some(option) = request
-                .response_options
-                .iter()
-                .find(|option| option.response == kind)
-            else {
-                continue;
-            };
+        // One button per option the provider offers, under the provider's own
+        // label, like Desktop, Mobile and the TUI. Two options can share a kind
+        // (plan approval offers "auto" and "bypass permissions" as two
+        // always-allow options), so a button per kind would hide one of them
+        // and answer for the other.
+        for option in &request.response_options {
+            let choice = ApprovalChoice::of(option.response);
+            let label = approval_button_label(option);
             let action_id = ImActionId::new();
             let short_code = action_short_code(&action_id);
             let payload = ApprovalActionPayload {
@@ -187,15 +193,21 @@ impl ImChannelService {
                 action_id,
                 label: format!("{label} ({short_code})"),
             });
-            codes.push(format!("{label}: {short_code}"));
+            let full_label = match option.label.trim() {
+                "" => label,
+                full => render::truncate(full, 200),
+            };
+            codes.push(format!("{full_label}: {short_code}"));
         }
         if buttons.is_empty() {
             return Ok(());
         }
         let mut text =
             render::permission_text(request, self.locale_for_channel(&binding.channel_id));
-        text.push('\n');
-        text.push_str(&codes.join(" · "));
+        for code in &codes {
+            text.push('\n');
+            text.push_str(code);
+        }
         let target = ImTarget {
             chat_id: binding.external_chat_id.clone(),
             thread_key: binding.thread_key.clone(),

@@ -6056,6 +6056,28 @@ impl VibexUseService {
                 }),
                 requested_at_ms: request.requested_at_ms,
                 expires_at_ms: request.expires_at_ms,
+                options: request
+                    .response_options
+                    .iter()
+                    // An id longer than `optionId` accepts could not be sent
+                    // back, so it is not offered.
+                    .filter(|option| option.option_id.chars().count() <= VIBEX_USE_OPTION_ID_CHARS)
+                    .filter_map(|option| {
+                        let decision = match option.response {
+                            vibex_core::PermissionResponseKind::Approve => "approve",
+                            vibex_core::PermissionResponseKind::Deny => "deny",
+                            vibex_core::PermissionResponseKind::AlwaysAllowForSession => {
+                                return None;
+                            }
+                        };
+                        Some(vibex_core::ApprovalOptionView {
+                            option_id: option.option_id.clone(),
+                            label: vibex_core::bounded_chars(&option.label, VIBEX_USE_TITLE_CHARS)
+                                .0,
+                            decision: decision.to_string(),
+                        })
+                    })
+                    .collect(),
             });
         }
         let remote_cards = self.remote_approval_cards(
@@ -6099,6 +6121,10 @@ impl VibexUseService {
         let request_id = required_string(arguments, "requestId", 256)?;
         let decision = required_string(arguments, "decision", 32)?;
         let reason = optional_string(arguments, "reason", 2_000);
+        // The exact option, when the card offers more than one per decision.
+        // The manager checks that it belongs to this card and to `decision`,
+        // so an always-allow option cannot ride in under `approve`.
+        let option_id = optional_option_id(arguments)?;
         let response = match decision.as_str() {
             "approve" => vibex_core::PermissionResponseKind::Approve,
             "deny" => vibex_core::PermissionResponseKind::Deny,
@@ -6194,13 +6220,26 @@ impl VibexUseService {
             )
             .with_diagnostic("riskCategory", format!("{:?}", request.risk_category)));
         }
+        // The named option has to be this card's, and of the kind decided: an
+        // always-allow option is a category, which a parent never answers.
+        if let Some(option_id) = option_id.as_deref()
+            && !request
+                .response_options
+                .iter()
+                .any(|option| option.option_id == option_id && option.response == response)
+        {
+            return Err(VibexError::validation(
+                "permission_response_option_invalid",
+                "optionId is not one of this card's options for that decision",
+            ));
+        }
         self.record_operation_resource(&conn, &operation, "task", VibexUseRef::task(&task.id))?;
         let resolution = vibex_core::PermissionResolution {
             request_id: request.id.clone(),
             session_id: child.clone(),
             response,
             responder_device_id: None,
-            provider_resolution_id: None,
+            provider_resolution_id: option_id,
             note: reason
                 .clone()
                 .or_else(|| Some("answered by the owning Agent".to_string())),
@@ -9637,6 +9676,21 @@ fn parse_layout_intent(arguments: &serde_json::Value) -> VibexResult<SessionGrou
         )?,
         preferred_live_panes,
     })
+}
+
+/// The longest provider option id `vibex_decide_approval` accepts.
+const VIBEX_USE_OPTION_ID_CHARS: usize = 256;
+
+/// `optionId`, when given: a non-empty string of at most
+/// [`VIBEX_USE_OPTION_ID_CHARS`] characters. A value that is present but not
+/// usable is refused rather than read as "no option", which would leave the
+/// runtime to pick by kind; a long one is refused rather than cut to some
+/// other id.
+fn optional_option_id(arguments: &serde_json::Value) -> VibexResult<Option<String>> {
+    match arguments.get("optionId") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(_) => required_string(arguments, "optionId", VIBEX_USE_OPTION_ID_CHARS).map(Some),
+    }
 }
 
 fn optional_string(arguments: &serde_json::Value, key: &str, limit: usize) -> Option<String> {

@@ -656,6 +656,8 @@ strings! {
     approval_deny => { "Deny", "拒绝", "拒絕" },
     approval_always => { "Always this session", "本会话总是允许", "本次工作階段總是允許" },
     approval_pending => { "Submitting…", "提交中…", "提交中…" },
+    approval_pick_option => { "More than one option fits that key: press the option's number", "有多个选项对应此按键：请按选项编号", "有多個選項對應此按鍵：請按選項編號" },
+    approval_unavailable => { "This card has no option for that key: press an option's number", "此卡片没有对应此按键的选项：请按选项编号", "此卡片沒有對應此按鍵的選項：請按選項編號" },
     approval_resolved => { "Approval resolved", "审批已处理", "審批已處理" },
     approval_none => { "No approvals waiting", "没有待处理审批", "沒有待處理審批" },
     approval_waiting => {

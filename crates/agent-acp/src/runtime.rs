@@ -265,9 +265,24 @@ const ACP_FS_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_FS_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const ACP_IMAGE_ATTACHMENT_BYTE_LIMIT: u64 = 5 * 1024 * 1024;
 const ACP_SUMMARY_LIMIT: usize = 2000;
+/// The bound on one permission card's title or detail, in characters.
+///
+/// A person approves from this text, so it is kept whole up to a size no real
+/// command, plan or edit reaches; the old 300-character summary bound cut long
+/// Bash commands and plans mid-line. The bound only keeps a misbehaving adapter
+/// from parking megabytes in a card.
+const ACP_PERMISSION_TEXT_LIMIT: usize = 32 * 1024;
+/// How many changes one permission card's diff shows.
+const ACP_PERMISSION_DIFF_ITEM_LIMIT: usize = 16;
+/// How much old and new text, in bytes, one permission card diffs in all.
+/// The diff runs on the ACP reader; a larger change is named, not diffed.
+const ACP_PERMISSION_DIFF_INPUT_LIMIT: usize = 2 * ACP_PERMISSION_TEXT_LIMIT;
 const ACP_ACTIVE_MESSAGE_LIMIT: usize = 64 * 1024;
 const ACP_ACTIVE_TOOL_CALL_LIMIT: usize = 32;
 const ACP_PENDING_PERMISSION_LIMIT: usize = 32;
+/// How many finished tool-call ids an attachment remembers, to recognise late
+/// updates for them. See `AcpAttachmentShared::completed_tool_calls`.
+const ACP_COMPLETED_TOOL_CALL_MEMORY: usize = 256;
 const ACP_PENDING_ELICITATION_LIMIT: usize = 32;
 const ACP_ELICITATION_FIELD_LIMIT: usize = 32;
 const ACP_ELICITATION_OPTION_LIMIT: usize = 64;
@@ -1116,6 +1131,13 @@ fn build_session_fork_params(
     mcp_servers: &[AcpMcpServerDescriptor],
 ) -> Value {
     protocol::build_session_fork_params(native_session_id, cwd, mcp_servers_json(mcp_servers))
+}
+
+/// `session/fork` params with the process's session `_meta` merged in, next
+/// to any fork extension block already there.
+fn with_fork_session_meta(mut params: Value, session_request_meta: Option<&Value>) -> Value {
+    protocol::attach_session_request_meta(&mut params, session_request_meta);
+    params
 }
 
 fn build_inclusive_session_fork_params(
@@ -3859,6 +3881,15 @@ struct AcpAttachmentShared {
     /// `session_config_not_converged`.
     last_config_replay_failure: Option<SessionRuntimeConfigFieldOutcome>,
     tool_calls: HashMap<String, ToolCallSnapshot>,
+    /// Ids of tool calls that already completed or failed, newest last,
+    /// bounded by [`ACP_COMPLETED_TOOL_CALL_MEMORY`]. Kept across turns.
+    ///
+    /// The Claude adapter sends a status-less `tool_call_update` from its
+    /// PostToolUse hook after every tool result. By then the call has left
+    /// `tool_calls`, so without this memory the update rebuilt a nameless
+    /// "Started" snapshot under the same correlation id and overwrote the
+    /// finished row.
+    completed_tool_calls: VecDeque<String>,
     compactions: HashMap<String, CompactionRecord>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
@@ -7715,12 +7746,16 @@ impl AcpSessionAttachment {
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
+        if is_late_update_for_finished_tool_call(&state, kind, &tool_call_id, update) {
+            return Vec::new();
+        }
         let snapshot = state.tool_calls.entry(tool_call_id.clone()).or_default();
         let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
         let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
         let mut snapshot = snapshot.clone();
         if completed {
             state.tool_calls.remove(&tool_call_id);
+            remember_completed_tool_call(&mut state, &tool_call_id);
         }
         if status == ToolCallStatus::Started
             && let Some(turn) = state.active_turn.as_mut()
@@ -7795,6 +7830,48 @@ impl AcpSessionAttachment {
         }
         events
     }
+}
+
+/// Whether `update` is a status-less follow-up for a call that already
+/// finished, such as the Claude adapter's PostToolUse hook update.
+///
+/// Such an update must not reopen the call: the snapshot is gone, so merging
+/// it would start a new, nameless one in `Started` state under the same id.
+/// An update that carries a status is still applied, as before.
+fn is_late_update_for_finished_tool_call(
+    state: &AcpAttachmentShared,
+    kind: &str,
+    tool_call_id: &str,
+    update: &Value,
+) -> bool {
+    kind == "tool_call_update"
+        && update.get("status").is_none_or(Value::is_null)
+        && !state.tool_calls.contains_key(tool_call_id)
+        && state
+            .completed_tool_calls
+            .iter()
+            .any(|completed| completed == tool_call_id)
+}
+
+fn remember_completed_tool_call(state: &mut AcpAttachmentShared, tool_call_id: &str) {
+    // A finished id seen again is the newest again, so it is the last to be
+    // forgotten rather than keeping its old place in line.
+    if let Some(index) = state
+        .completed_tool_calls
+        .iter()
+        .position(|completed| completed == tool_call_id)
+    {
+        if let Some(id) = state.completed_tool_calls.remove(index) {
+            state.completed_tool_calls.push_back(id);
+        }
+        return;
+    }
+    if state.completed_tool_calls.len() >= ACP_COMPLETED_TOOL_CALL_MEMORY {
+        state.completed_tool_calls.pop_front();
+    }
+    state
+        .completed_tool_calls
+        .push_back(tool_call_id.to_string());
 }
 
 fn antigravity_snapshot_needs_description(snapshot: &ToolCallSnapshot) -> bool {
@@ -9723,8 +9800,16 @@ impl AcpProcess {
                 }) {
                     push_detail(&mut details, "input", &input_text);
                 }
+                if let Some(diff) = permission_diff_text(tool_call) {
+                    push_detail(&mut details, "diff", &diff);
+                }
                 let locations = tool_call_location_paths(tool_call);
                 if !locations.is_empty() {
+                    // One path per line, so a path cannot carry a line break.
+                    let locations: Vec<String> = locations
+                        .iter()
+                        .map(|path| single_line_path(path))
+                        .collect();
                     push_detail(&mut details, "path", &locations.join("\n"));
                 }
                 if !options.is_empty() {
@@ -18292,6 +18377,12 @@ impl AcpRuntimeClient {
                 &process.wire_mcp_servers(),
             )
         };
+        // The fork is a new session on the same process, so it carries the
+        // same session `_meta` as `session/new` and `session/load`: for Claude
+        // that is the provider Profile's settings (endpoint, model aliases,
+        // environment). Without it the forked session fell back to the
+        // adapter's defaults and could talk to a different endpoint or model.
+        let params = with_fork_session_meta(params, process.session_request_meta());
         let (result, registration_barrier) = process
             .request_with_registration_barrier(
                 AcpOperation::SessionFork.method(),
@@ -26800,50 +26891,86 @@ fn select_resolution_permission_option(
             })
             .map(|option| option.option_id.clone());
     }
+    // Without an id, answer only with an option that is unambiguously what
+    // was asked, and never with a broader grant: a one-time approval must not
+    // become an always-allow, and when two always-allow options exist (plan
+    // approval's "auto" and "bypass permissions") neither is guessed. Nothing
+    // chosen answers the request as cancelled, which the agent treats as a
+    // refusal.
     match response {
         PermissionResponseKind::Approve => {
-            select_permission_option(options, &["allow_once", "allow_always", "approve"])
+            select_unique_permission_option(options, &["allow_once", "approve"])
         }
         PermissionResponseKind::AlwaysAllowForSession => {
-            select_permission_option(options, &["allow_always", "allow_once", "approve"])
+            match select_unique_permission_option(
+                options,
+                &["allow_always", "always_allow", "alwaysAllow"],
+            ) {
+                // A narrower one-time allow is a safe reading when the request
+                // offers no always-allow at all.
+                PermissionOptionPick::None => {
+                    select_unique_permission_option(options, &["allow_once", "approve"])
+                }
+                pick => pick,
+            }
         }
         PermissionResponseKind::Deny => {
-            select_permission_option(options, &["reject_once", "reject_always", "deny", "reject"])
+            for kind in ["reject_once", "reject", "deny", "reject_always"] {
+                if let Some(option) = options.iter().find(|option| option.kind == kind) {
+                    return Some(option.option_id.clone());
+                }
+            }
+            PermissionOptionPick::None
+        }
+    }
+    .into()
+}
+
+/// The outcome of picking a provider option by kind.
+#[derive(Debug, PartialEq, Eq)]
+enum PermissionOptionPick {
+    One(String),
+    None,
+    Ambiguous,
+}
+
+impl From<PermissionOptionPick> for Option<String> {
+    fn from(pick: PermissionOptionPick) -> Self {
+        match pick {
+            PermissionOptionPick::One(option_id) => Some(option_id),
+            PermissionOptionPick::None | PermissionOptionPick::Ambiguous => None,
         }
     }
 }
 
+/// The first option of the first listed kind that the request offers.
+///
+/// Only for answers Vibex gives itself (its own internal tools); a person's
+/// answer goes through [`select_resolution_permission_option`].
 fn select_permission_option(
     options: &[PermissionOptionSummary],
     preferred_kinds: &[&str],
 ) -> Option<String> {
-    for preferred in preferred_kinds {
-        if let Some(option) = options.iter().find(|option| option.kind == *preferred) {
-            return Some(option.option_id.clone());
-        }
-    }
-    // Approvals fall back to the first allow-flavored option before giving up.
-    if preferred_kinds
-        .first()
-        .map(|kind| kind.starts_with("allow"))
-        .unwrap_or(false)
-    {
-        return options
+    preferred_kinds.iter().find_map(|preferred| {
+        options
             .iter()
-            .find(|option| option.kind.starts_with("allow"))
-            .map(|option| option.option_id.clone());
+            .find(|option| option.kind == *preferred)
+            .map(|option| option.option_id.clone())
+    })
+}
+
+fn select_unique_permission_option(
+    options: &[PermissionOptionSummary],
+    kinds: &[&str],
+) -> PermissionOptionPick {
+    let mut matching = options
+        .iter()
+        .filter(|option| kinds.contains(&option.kind.as_str()));
+    match (matching.next(), matching.next()) {
+        (Some(option), None) => PermissionOptionPick::One(option.option_id.clone()),
+        (None, _) => PermissionOptionPick::None,
+        (Some(_), Some(_)) => PermissionOptionPick::Ambiguous,
     }
-    if preferred_kinds
-        .first()
-        .map(|kind| kind.starts_with("reject") || *kind == "deny")
-        .unwrap_or(false)
-    {
-        return options
-            .iter()
-            .find(|option| option.kind.starts_with("reject") || option.kind == "deny")
-            .map(|option| option.option_id.clone());
-    }
-    None
 }
 
 fn parse_permission_options(value: Option<&Value>) -> Vec<PermissionOptionSummary> {
@@ -26944,7 +27071,7 @@ fn permission_title(tool_call: Option<&Value>, params: &Value) -> String {
     let Some(raw) = raw else {
         return "ACP permission request".to_string();
     };
-    let title = bounded_text(&raw);
+    let title = permission_text(&raw);
     if title.is_empty() {
         "ACP permission request".to_string()
     } else {
@@ -27137,17 +27264,140 @@ fn string_field(value: Option<&Value>, keys: &[&str]) -> Option<String> {
     })
 }
 
+/// Permission text kept whole up to [`ACP_PERMISSION_TEXT_LIMIT`] characters.
+fn permission_text(value: &str) -> String {
+    let value = value.trim();
+    if value.chars().count() <= ACP_PERMISSION_TEXT_LIMIT {
+        return value.to_string();
+    }
+    let prefix: String = value.chars().take(ACP_PERMISSION_TEXT_LIMIT).collect();
+    format!("{prefix}...(truncated)")
+}
+
+/// The change an Edit or Write permission would make, as a unified diff.
+///
+/// The adapter sends Write's preview as a `diff` content item (`path`,
+/// `oldText`, `newText`). Edit sends only its input (`file_path`,
+/// `old_string`, `new_string`, or `edits` for several), so the diff is built
+/// from that: the replaced fragment, which is what Claude Code shows too.
+/// Anything else has no diff.
+///
+/// This runs on the ACP reader, so the work is bounded: at most
+/// [`ACP_PERMISSION_DIFF_ITEM_LIMIT`] changes are diffed, and only while
+/// their text fits in [`ACP_PERMISSION_DIFF_INPUT_LIMIT`]. The rest are
+/// counted in a closing line instead of being dropped silently.
+fn permission_diff_text(tool_call: Option<&Value>) -> Option<String> {
+    let tool_call = tool_call?;
+    let mut changes: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+    if let Some(items) = tool_call.get("content").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("diff") {
+                continue;
+            }
+            changes.push((
+                item.get("path").and_then(Value::as_str).unwrap_or_default(),
+                item.get("oldText").and_then(Value::as_str),
+                item.get("newText").and_then(Value::as_str),
+            ));
+        }
+    }
+    if changes.is_empty()
+        && let Some(input) = tool_call.get("rawInput").and_then(Value::as_object)
+    {
+        let path = ["file_path", "path", "filePath"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .unwrap_or_default();
+        match input.get("edits") {
+            Some(Value::Array(edits)) => {
+                changes.extend(edits.iter().filter_map(Value::as_object).map(|edit| {
+                    (
+                        path,
+                        edit.get("old_string").and_then(Value::as_str),
+                        edit.get("new_string").and_then(Value::as_str),
+                    )
+                }));
+            }
+            _ => changes.push((
+                path,
+                input.get("old_string").and_then(Value::as_str),
+                input.get("new_string").and_then(Value::as_str),
+            )),
+        }
+    }
+    let mut patches = Vec::new();
+    let mut budget = ACP_PERMISSION_DIFF_INPUT_LIMIT;
+    let mut omitted = 0_usize;
+    for (path, old_text, new_text) in changes {
+        if old_text.is_none() && new_text.is_none() {
+            continue;
+        }
+        let size = old_text.map_or(0, str::len) + new_text.map_or(0, str::len);
+        if patches.len() >= ACP_PERMISSION_DIFF_ITEM_LIMIT || size > budget {
+            omitted += 1;
+            continue;
+        }
+        budget -= size;
+        if let Some(patch) = permission_patch(path, old_text, new_text) {
+            patches.push(patch);
+        }
+    }
+    if omitted > 0 {
+        patches.push(format!(
+            "... {omitted} more change{} not shown",
+            if omitted == 1 { "" } else { "s" }
+        ));
+    }
+    (!patches.is_empty()).then(|| patches.join("\n"))
+}
+
+/// One change as a unified diff whose headers name `path`.
+///
+/// A side the adapter did not send stays `None`, so a new file's preview is
+/// written out line by line instead of being diffed against an empty file.
+fn permission_patch(path: &str, old_text: Option<&str>, new_text: Option<&str>) -> Option<String> {
+    let payload = vibex_core::FileOperationPayload {
+        operation: vibex_core::FileOperationKind::Edit,
+        path: path.to_string(),
+        summary: String::new(),
+        old_text: old_text.map(str::to_string),
+        new_text: new_text.map(str::to_string),
+        patch: None,
+        raw_extension: None,
+    };
+    let patch = payload.canonical_patch()?.text;
+    if path.is_empty() {
+        return Some(patch);
+    }
+    // Name the file in the header, so a card with several files reads right.
+    // A line break in the path would start a forged diff line, so control
+    // characters are written escaped.
+    let path = single_line_path(path);
+    Some(
+        patch
+            .replacen("--- old\n", &format!("--- {path}\n"), 1)
+            .replacen("+++ new\n", &format!("+++ {path}\n"), 1),
+    )
+}
+
+/// `path` on one line: control characters (`\n`, `\r`, ...) escaped.
+fn single_line_path(path: &str) -> String {
+    let mut line = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch.is_control() {
+            line.extend(ch.escape_default());
+        } else {
+            line.push(ch);
+        }
+    }
+    line
+}
+
 fn push_detail(details: &mut Vec<PermissionActionDetail>, label: &str, value: &str) {
-    let value = bounded_text(value);
+    let value = permission_text(value);
     if value.is_empty() {
         return;
     }
-    let value = if value.len() > ACP_SUMMARY_LIMIT {
-        let prefix: String = value.chars().take(ACP_SUMMARY_LIMIT).collect();
-        format!("{prefix}...(truncated)")
-    } else {
-        value
-    };
     details.push(PermissionActionDetail {
         label: label.to_string(),
         value,
@@ -34015,6 +34265,341 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
                 Some("allow-prefix"),
             ),
             None
+        );
+        // Two always-allow options and no id: neither is guessed.
+        assert_eq!(
+            select_resolution_permission_option(
+                &scoped,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            ),
+            None
+        );
+    }
+
+    /// A permission card keeps a long command whole, and an Edit or Write
+    /// card carries the change as a unified diff.
+    #[test]
+    fn permission_cards_keep_long_text_and_show_edit_diffs() {
+        let command = format!("bash -c '{}'", "echo step && ".repeat(100));
+        assert!(command.len() > 1_000);
+        assert_eq!(permission_text(&command), command.trim());
+        let huge = "x".repeat(ACP_PERMISSION_TEXT_LIMIT + 10);
+        assert!(permission_text(&huge).ends_with("...(truncated)"));
+
+        let edit = json!({
+            "toolCallId": "toolu_1",
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "rawInput": {
+                "file_path": "src/lib.rs",
+                "old_string": "fn a() {}\n",
+                "new_string": "fn b() {}\n"
+            }
+        });
+        let diff = permission_diff_text(Some(&edit)).unwrap();
+        assert!(diff.contains("--- src/lib.rs"), "{diff}");
+        assert!(diff.contains("-fn a() {}"), "{diff}");
+        assert!(diff.contains("+fn b() {}"), "{diff}");
+
+        let write = json!({
+            "toolCallId": "toolu_2",
+            "kind": "edit",
+            "content": [{ "type": "diff", "path": "new.txt", "oldText": null, "newText": "hello\n" }],
+            "rawInput": { "file_path": "new.txt", "content": "hello\n" }
+        });
+        let diff = permission_diff_text(Some(&write)).unwrap();
+        assert!(diff.contains("+++ new.txt"), "{diff}");
+        assert!(diff.contains("+hello"), "{diff}");
+
+        let multi = json!({
+            "rawInput": {
+                "file_path": "a.rs",
+                "edits": [
+                    { "old_string": "one", "new_string": "uno" },
+                    { "old_string": "two", "new_string": "dos" }
+                ]
+            }
+        });
+        let diff = permission_diff_text(Some(&multi)).unwrap();
+        assert!(diff.contains("+uno") && diff.contains("+dos"), "{diff}");
+
+        let bash = json!({ "kind": "execute", "rawInput": { "command": "ls" } });
+        assert_eq!(permission_diff_text(Some(&bash)), None);
+    }
+
+    /// The diff runs on the ACP reader: a new file is written out rather
+    /// than diffed, a flood of edits is cut to a count, and a path cannot
+    /// forge diff lines.
+    #[test]
+    fn permission_diffs_are_bounded_and_single_line_headed() {
+        // A one-sided Write keeps its missing side as `None`.
+        let write = json!({
+            "content": [{ "type": "diff", "path": "new.txt", "oldText": null, "newText": "a\nb\n" }]
+        });
+        let diff = permission_diff_text(Some(&write)).unwrap();
+        assert!(diff.contains("@@ -0,0 +1,2 @@"), "{diff}");
+
+        let edits: Vec<Value> = (0..100)
+            .map(|index| json!({ "old_string": format!("old {index}"), "new_string": format!("new {index}") }))
+            .collect();
+        let many = json!({ "rawInput": { "file_path": "a.rs", "edits": edits } });
+        let diff = permission_diff_text(Some(&many)).unwrap();
+        assert_eq!(
+            diff.matches("+++ a.rs").count(),
+            ACP_PERMISSION_DIFF_ITEM_LIMIT
+        );
+        assert!(
+            diff.ends_with(&format!(
+                "... {} more changes not shown",
+                100 - ACP_PERMISSION_DIFF_ITEM_LIMIT
+            )),
+            "{diff}"
+        );
+
+        let huge = json!({
+            "rawInput": {
+                "file_path": "big.rs",
+                "old_string": "a\n".repeat(ACP_PERMISSION_DIFF_INPUT_LIMIT),
+                "new_string": "b\n"
+            }
+        });
+        assert_eq!(
+            permission_diff_text(Some(&huge)).as_deref(),
+            Some("... 1 more change not shown")
+        );
+
+        let forged = json!({
+            "rawInput": {
+                "file_path": "a.rs\n+++ b.rs\n@@ -1 +1 @@\n+evil",
+                "old_string": "x",
+                "new_string": "y"
+            }
+        });
+        let diff = permission_diff_text(Some(&forged)).unwrap();
+        assert!(
+            diff.starts_with("--- a.rs\\n+++ b.rs\\n@@ -1 +1 @@\\n+evil\n"),
+            "{diff}"
+        );
+        assert_eq!(
+            diff.lines().filter(|line| line.starts_with("+++")).count(),
+            1
+        );
+        assert!(!diff.lines().any(|line| line == "+evil"), "{diff}");
+        assert_eq!(single_line_path("a\r\nb"), "a\\r\\nb");
+    }
+
+    /// The Claude adapter's PostToolUse hook sends a status-less
+    /// `tool_call_update` after the result. It must not reopen the finished
+    /// call as a nameless running row.
+    #[test]
+    fn late_hook_update_does_not_reopen_a_finished_tool_call() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_1".to_string();
+        let started = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "status": "pending"
+        });
+        let finished = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": "completed"
+        });
+        let hook = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "_meta": { "claudeCode": { "toolName": "Edit", "toolResponse": { "filePath": "src/lib.rs" } } }
+        });
+        for (kind, update) in [("tool_call", &started), ("tool_call_update", &finished)] {
+            assert!(!is_late_update_for_finished_tool_call(
+                &state, kind, &id, update
+            ));
+            let snapshot = state.tool_calls.entry(id.clone()).or_default();
+            let (status, _) = merge_tool_call_snapshot(snapshot, kind, update);
+            if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                state.tool_calls.remove(&id);
+                remember_completed_tool_call(&mut state, &id);
+            }
+        }
+        assert!(state.tool_calls.is_empty());
+        assert!(is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
+        // A different call, or an update that states a status, is applied.
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            "toolu_2",
+            &hook
+        ));
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &finished
+        ));
+        // A fresh `tool_call` with the same id is a new call, not a late update.
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call",
+            &id,
+            &started
+        ));
+
+        // The memory is bounded and keeps the newest ids.
+        for index in 0..(ACP_COMPLETED_TOOL_CALL_MEMORY + 10) {
+            remember_completed_tool_call(&mut state, &format!("toolu_x{index}"));
+        }
+        assert_eq!(
+            state.completed_tool_calls.len(),
+            ACP_COMPLETED_TOOL_CALL_MEMORY
+        );
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
+
+        // An id finished again moves to the back, so it outlives the ids
+        // that finished after its first time.
+        remember_completed_tool_call(&mut state, "toolu_x10");
+        assert_eq!(
+            state.completed_tool_calls.back().map(String::as_str),
+            Some("toolu_x10")
+        );
+        remember_completed_tool_call(&mut state, "toolu_new");
+        assert!(
+            state
+                .completed_tool_calls
+                .iter()
+                .any(|completed| completed == "toolu_x10")
+        );
+        assert!(
+            !state
+                .completed_tool_calls
+                .iter()
+                .any(|completed| completed == "toolu_x11")
+        );
+        assert_eq!(
+            state.completed_tool_calls.len(),
+            ACP_COMPLETED_TOOL_CALL_MEMORY
+        );
+    }
+
+    /// A fork carries the same session `_meta` as `session/new`, merged with
+    /// the inclusive-cut extension rather than replacing it.
+    #[test]
+    fn session_fork_params_carry_the_session_meta() {
+        let meta = json!({
+            "claudeCode": { "options": { "env": { "ANTHROPIC_BASE_URL": "https://example.invalid" } } }
+        });
+        let plain = with_fork_session_meta(
+            build_session_fork_params("native-1", Path::new("/work"), &[]),
+            Some(&meta),
+        );
+        assert_eq!(plain["sessionId"], "native-1");
+        assert_eq!(plain["_meta"], meta);
+
+        let cut = with_fork_session_meta(
+            build_inclusive_session_fork_params("native-1", Path::new("/work"), &[], "2:1"),
+            Some(&meta),
+        );
+        assert_eq!(
+            cut["_meta"]["jetbrains"]["air"]["fork"],
+            json!({ "version": 1, "messageId": "2:1" })
+        );
+        assert_eq!(cut["_meta"]["claudeCode"], meta["claudeCode"]);
+
+        let without = with_fork_session_meta(
+            build_session_fork_params("native-1", Path::new("/work"), &[]),
+            None,
+        );
+        assert!(without.get("_meta").is_none());
+    }
+
+    /// Plan approval as `claude-agent-acp` sends it (its own option ids)
+    /// after a bypass session entered plan mode: bypass is listed before
+    /// auto. A kind-only answer must never land on bypass.
+    #[test]
+    fn kind_only_answers_never_pick_a_broader_option() {
+        let plan = parse_permission_options(Some(&json!([
+            { "optionId": "exit-plan-bypass", "kind": "allow_always", "name": "Yes, and bypass permissions" },
+            { "optionId": "exit-plan-auto", "kind": "allow_always", "name": "Yes, and use auto mode" },
+            { "optionId": "exit-plan-default", "kind": "allow_once", "name": "Yes, manually approve edits" },
+            { "optionId": "reject", "kind": "reject_once", "name": "No, keep planning" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(&plan, PermissionResponseKind::Approve, None)
+                .as_deref(),
+            Some("exit-plan-default")
+        );
+        assert_eq!(
+            select_resolution_permission_option(
+                &plan,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            ),
+            None,
+            "auto and bypass are both always-allow; the kind cannot choose"
+        );
+        assert_eq!(
+            select_resolution_permission_option(
+                &plan,
+                PermissionResponseKind::AlwaysAllowForSession,
+                Some("exit-plan-auto"),
+            )
+            .as_deref(),
+            Some("exit-plan-auto")
+        );
+        assert_eq!(
+            select_resolution_permission_option(&plan, PermissionResponseKind::Deny, None)
+                .as_deref(),
+            Some("reject")
+        );
+
+        // A one-time approval never becomes an always-allow.
+        let always_only = parse_permission_options(Some(&json!([
+            { "optionId": "always", "kind": "allow_always", "name": "Always" },
+            { "optionId": "no", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(
+                &always_only,
+                PermissionResponseKind::Approve,
+                None
+            ),
+            None
+        );
+        // An always-allow request on a card without one narrows to once.
+        let once_only = parse_permission_options(Some(&json!([
+            { "optionId": "once", "kind": "allow_once", "name": "Yes" },
+            { "optionId": "no", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(
+                &once_only,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            )
+            .as_deref(),
+            Some("once")
+        );
+        // A deny prefers the one-time refusal over a persistent one.
+        let denies = parse_permission_options(Some(&json!([
+            { "optionId": "never", "kind": "reject_always", "name": "Never" },
+            { "optionId": "not-now", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(&denies, PermissionResponseKind::Deny, None)
+                .as_deref(),
+            Some("not-now")
         );
     }
 
