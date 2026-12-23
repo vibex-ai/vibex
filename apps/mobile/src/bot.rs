@@ -91,10 +91,14 @@ impl BotExcludedIds {
             || vibex_core::is_bot_home_root_path(&space.workspace.root_path, None)
     }
 
+    pub(crate) fn is_bot_home_workspace_session(&self, session: &AgentSession) -> bool {
+        self.workspace_ids.contains(session.workspace_id.as_str())
+            || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+    }
+
     pub(crate) fn is_bot_session(&self, session: &AgentSession) -> bool {
         self.session_ids.contains(session.id.as_str())
-            || self.workspace_ids.contains(session.workspace_id.as_str())
-            || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+            || self.is_bot_home_workspace_session(session)
     }
 }
 
@@ -846,6 +850,21 @@ impl BotController {
         });
     }
 
+    /// Whether a live `BotEvent` stream from the paired host is currently active.
+    pub(crate) fn has_live_event_subscription(&self) -> bool {
+        self.bot_events_abort.borrow().is_some()
+    }
+
+    /// Returns true when the freshly listed sessions include a Bot home
+    /// workspace session that is not yet tracked in `excluded_ids`.
+    pub(crate) fn has_unrecognized_bot_home_session(&self, sessions: &[AgentSession]) -> bool {
+        let excluded = self.excluded_ids.get_untracked();
+        sessions.iter().any(|session| {
+            excluded.is_bot_home_workspace_session(session)
+                && !excluded.session_ids.contains(session.id.as_str())
+        })
+    }
+
     /// Subscribes to live `BotEvent`s from the paired host so Bot metadata and
     /// direct-topic updates stay in sync without polling.
     fn ensure_bot_event_subscription(&self) {
@@ -918,6 +937,7 @@ impl BotController {
             BotEvent::BotUpdated { .. }
             | BotEvent::BotCreated { .. }
             | BotEvent::BotDeleted { .. }
+            | BotEvent::ManagedSessionUpdated { .. }
             | BotEvent::NeedsYouUpdated { .. } => {
                 self.schedule_debounced_overview_refresh();
             }

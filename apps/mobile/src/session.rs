@@ -3428,10 +3428,12 @@ impl SessionService {
                     self.workspace_records.set(spaces.clone());
                     spaces
                 } else {
+                    let excluded = self.bots.excluded_ids().get_untracked();
                     let has_unknown_workspace = sessions.iter().any(|session| {
-                        !existing_spaces
-                            .iter()
-                            .any(|space| space.workspace.id == session.workspace_id)
+                        !excluded.is_bot_home_workspace_session(session)
+                            && !existing_spaces
+                                .iter()
+                                .any(|space| space.workspace.id == session.workspace_id)
                     });
                     if has_unknown_workspace {
                         let workspaces = self.workspace_backend.clone();
@@ -3557,7 +3559,9 @@ impl SessionService {
                 // A catalogue restored from disk can sync without a change
                 // that names the Bots, so the first pass of a run asks anyway.
                 let first_overview = !self.bots_overview_requested.replace(true);
-                if refresh_bots || first_overview {
+                let unrecognized_bot_home_session =
+                    self.bots.has_unrecognized_bot_home_session(&sessions);
+                if refresh_bots || first_overview || unrecognized_bot_home_session {
                     self.bots.refresh_overview(self.active.get_untracked());
                 }
                 let was_online = self.connection.get_untracked() == ConnectionState::Online;
@@ -3822,7 +3826,13 @@ impl SessionService {
         let commit = sync
             .commit_token
             .filter(|_| sidebar_read && (!fetch_workspaces || fetched_spaces.is_some()));
-        let refresh_bots = sync.full || sync.sessions_changed || sync.sidebar_changed;
+        // When the live `BotEvent` stream is active, Bot metadata, topics,
+        // rooms, Needs You items, and managed sessions arrive over that stream,
+        // so non-full project session / sidebar deltas do not need a full
+        // multi-RPC Bot overview fan-out.
+        let refresh_bots = sync.full
+            || (!self.bots.has_live_event_subscription()
+                && (sync.sessions_changed || sync.sidebar_changed));
         (Ok(Ok(sync.sessions)), fetched_spaces, refresh_bots, commit)
     }
 
@@ -28873,6 +28883,108 @@ mod background_send_reconciliation_tests {
         >()))
         .unwrap();
         app.wait_for("workspace-policy-ok").unwrap();
+    }
+
+    #[component]
+    fn WorkspaceReloadPolicyIgnoresBotHomeSessionsView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let backend_state = backend.state.clone();
+        let (mut service, session_id, workspace) = build_service_with_session(Arc::new(backend));
+        let bot_home_workspace_id = WorkspaceId::new();
+        let unknown_workspace_id = WorkspaceId::new();
+        let unknown_workspace = WorkspaceSummary {
+            project: workspace.project.clone(),
+            workspace: WorkspaceRecord {
+                id: unknown_workspace_id.clone(),
+                project_id: workspace.project.id.clone(),
+                root_path: "/work-2".to_owned(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+            git_branch: Some("feat".to_owned()),
+        };
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        service.workspace_backend = Arc::new(FakeReconcileWorkspaceBackend {
+            workspaces: Arc::new(Mutex::new(vec![
+                workspace.clone(),
+                unknown_workspace.clone(),
+            ])),
+            list_calls: list_calls.clone(),
+            temp_root: "/tmp/vibex-temp".to_owned(),
+        });
+        service.sidebar_backend = Arc::new(FakeReconcileSidebarBackend {
+            snapshot: Arc::new(Mutex::new(RemoteSidebarOrganizationSnapshot::default())),
+            snapshot_error: None,
+            mutate_error: None,
+        });
+        let known_session = make_session(
+            session_id,
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        let mut bot_home_session = make_session(
+            VibexSessionId::new(),
+            bot_home_workspace_id,
+            workspace.project.id.clone(),
+        );
+        bot_home_session.workspace_root = "/home/user/.vibex/bots/assistant/home".to_owned();
+        let unknown_ws_session = make_session(
+            VibexSessionId::new(),
+            unknown_workspace_id,
+            workspace.project.id.clone(),
+        );
+        {
+            let mut guard = backend_state.lock().unwrap();
+            guard
+                .list_sessions_results
+                .push(Ok(vec![known_session.clone(), bot_home_session.clone()]));
+            guard.list_sessions_results.push(Ok(vec![
+                known_session,
+                bot_home_session,
+                unknown_ws_session,
+            ]));
+        }
+        service.mark_caches_stale_after_reconnect();
+
+        let check_service = service.clone();
+        spawn(async move {
+            // 1. A Bot home session whose workspace is omitted by `ListWorkspaces`
+            //    must NOT trigger a fallback `list_workspaces` fetch.
+            let listed_bot = check_service
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::OnUnknownOnly)
+                .await;
+            let ignored_bot_home = listed_bot && list_calls.load(Ordering::SeqCst) == 0;
+
+            // 2. A genuine non-Bot unknown workspace still triggers `list_workspaces`.
+            let listed_unknown = check_service
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::OnUnknownOnly)
+                .await;
+            let fetched_for_project = listed_unknown && list_calls.load(Ordering::SeqCst) == 1;
+
+            check_service.shutdown();
+            status.set(if ignored_bot_home && fetched_for_project {
+                "bot-home-workspace-policy-ok".to_owned()
+            } else {
+                format!(
+                    "bot-home-workspace-policy-failed ignored={ignored_bot_home} fetched={fetched_for_project} calls={}",
+                    list_calls.load(Ordering::SeqCst)
+                )
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn reload_sessions_on_unknown_only_ignores_bot_home_sessions() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            WorkspaceReloadPolicyIgnoresBotHomeSessionsView,
+        >()))
+        .unwrap();
+        app.wait_for("bot-home-workspace-policy-ok").unwrap();
     }
 
     #[component]

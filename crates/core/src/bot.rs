@@ -2652,6 +2652,43 @@ impl RemoteBotAction {
         )
     }
 
+    /// Whether this Bot action is a pure, non-secret read query that may be
+    /// safely cancelled on timeout/disconnect, aggregated in read audit logs,
+    /// and compressed on the Remote v2 wire (`frame_deflate_v1`).
+    ///
+    /// Excludes LLM-invoking helpers (`AskBtw`, `RunDreamDistillation`),
+    /// archive exports (`ExportBundle`), and peer endpoint listings
+    /// (`ListPeerInstances`) in addition to all mutating actions.
+    pub const fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ListBots { .. }
+                | Self::GetBot { .. }
+                | Self::ListBotSessions { .. }
+                | Self::ListHomeSessions { .. }
+                | Self::ListManagedSessions { .. }
+                | Self::GetBotStatus { .. }
+                | Self::ListBotStatuses
+                | Self::ListNeedsYou { .. }
+                | Self::MemorySnapshot { .. }
+                | Self::ListItems { .. }
+                | Self::ListWaits { .. }
+                | Self::GetTodayDigest { .. }
+                | Self::ListSuggestions { .. }
+                | Self::ListBotRooms
+                | Self::ListBotRoomMessages { .. }
+                | Self::ListBotRoutines { .. }
+                | Self::ListPeerWorkspaces { .. }
+                | Self::ListRemoteGrants { .. }
+                | Self::ListRemoteDelegations { .. }
+                | Self::ReadRemoteDelegationTimeline { .. }
+                | Self::ListDiscoverablePeerBots
+                | Self::GetPeerCollaborationStatus { .. }
+                | Self::LiveCoPilotProbeCapabilities
+                | Self::LiveCoPilotGetSnapshot
+        )
+    }
+
     /// Returns `true` for Phase 2 peer-federation RPC actions routed through
     /// `RemoteActionClass::PeerBotCollaborate`.
     pub const fn is_peer_federation_action(&self) -> bool {

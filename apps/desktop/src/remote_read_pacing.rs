@@ -18,7 +18,7 @@
 //!   a trailing read so the last value of a turn still lands.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     sync::Arc,
     time::{Duration, Instant},
@@ -26,7 +26,8 @@ use std::{
 
 use gpui::Task;
 use vibex_core::{
-    AgentSession, ProjectRecord, TimelineItem, TimelineItemKind, VibexSessionId, WorkspaceRecord,
+    AgentSession, ProjectRecord, TimelineItem, TimelineItemKind, VibexSessionId, WorkspaceId,
+    WorkspaceRecord,
 };
 
 /// Minimum spacing between two invalidation-driven overview passes over a
@@ -36,6 +37,12 @@ pub(super) const REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT: Duration = Duration::from_
 /// runtime is reached through the Relay, where every frame counts against the
 /// room's byte budget.
 pub(super) const REMOTE_OVERVIEW_MIN_INTERVAL_RELAY: Duration = Duration::from_secs(3);
+/// Minimum spacing between background sidebar mirror refreshes over a Direct
+/// (LAN or Tailnet) route.
+pub(super) const SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT: Duration = Duration::from_secs(2);
+/// Minimum spacing between background sidebar mirror refreshes while the
+/// pooled runtime is reached through the Relay.
+pub(super) const SIDEBAR_MIRROR_MIN_INTERVAL_RELAY: Duration = Duration::from_secs(5);
 /// Minimum spacing between two delegated-tree passes against a paired runtime.
 ///
 /// A pass is one `GetSessionTree` for the root page plus one per expanded
@@ -62,6 +69,19 @@ pub(super) const REMOTE_TOKEN_USAGE_MIN_INTERVAL: Duration = Duration::from_secs
 /// Byte budget of one page the session search index reads.
 pub(super) const SESSION_SEARCH_INDEX_PAGE_MAX_BYTES: u32 = 1024 * 1024;
 
+/// Whether a session lives inside a Bot home workspace.
+///
+/// The remote `ListWorkspaces` handler intentionally omits Bot home workspaces,
+/// so delta overview passes must not treat a Bot home session's `workspace_id`
+/// as an unknown workspace that forces a full `list_workspaces` re-read.
+pub(super) fn session_uses_bot_home_workspace(
+    session: &AgentSession,
+    bot_home_workspace_ids: &HashSet<WorkspaceId>,
+) -> bool {
+    bot_home_workspace_ids.contains(&session.workspace_id)
+        || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+}
+
 /// How the shell reaches the runtime it drives, which sets how close together
 /// its background passes may run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +103,13 @@ impl RemoteReadPacing {
         match self {
             Self::Direct => REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT,
             Self::Relay => REMOTE_OVERVIEW_MIN_INTERVAL_RELAY,
+        }
+    }
+
+    pub(super) fn sidebar_mirror_min_interval(self) -> Duration {
+        match self {
+            Self::Direct => SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT,
+            Self::Relay => SIDEBAR_MIRROR_MIN_INTERVAL_RELAY,
         }
     }
 }
@@ -214,6 +241,101 @@ impl OverviewCoalescer {
         self.last_started_at.map_or(Duration::ZERO, |started| {
             min_interval.saturating_sub(now.saturating_duration_since(started))
         })
+    }
+}
+
+/// Which background mirror projections are due to refresh now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SidebarMirrorRefreshDue {
+    pub(super) sidebar: bool,
+    pub(super) bots: bool,
+}
+
+impl SidebarMirrorRefreshDue {
+    pub(super) fn any(self) -> bool {
+        self.sidebar || self.bots
+    }
+}
+
+/// Coalescing pacer for a pooled remote runtime's L1 sidebar and Bot mirror pump.
+///
+/// Bursty events arriving within `min_interval` collapse into a single trailing
+/// refresh instead of running back-to-back mirror passes, while events after a
+/// quiet period fire on the leading edge.
+#[derive(Debug)]
+pub(super) struct SidebarMirrorPacer {
+    last_sidebar_refresh: Instant,
+    last_bot_refresh: Instant,
+    pending_sidebar: bool,
+    pending_bots: bool,
+}
+
+impl SidebarMirrorPacer {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            last_sidebar_refresh: now,
+            last_bot_refresh: now,
+            pending_sidebar: false,
+            pending_bots: false,
+        }
+    }
+
+    pub(super) fn request_sidebar(&mut self) {
+        self.pending_sidebar = true;
+    }
+
+    pub(super) fn request_bots(&mut self) {
+        self.pending_bots = true;
+    }
+
+    pub(super) fn request_both(&mut self) {
+        self.pending_sidebar = true;
+        self.pending_bots = true;
+    }
+
+    pub(super) fn record_sidebar_completed(&mut self, now: Instant) {
+        self.last_sidebar_refresh = now;
+        self.pending_sidebar = false;
+    }
+
+    pub(super) fn record_bots_completed(&mut self, now: Instant) {
+        self.last_bot_refresh = now;
+        self.pending_bots = false;
+    }
+
+    /// Returns the next instant when at least one pending refresh becomes due.
+    pub(super) fn next_deadline(&self, min_interval: Duration) -> Option<Instant> {
+        let sidebar_at = self
+            .pending_sidebar
+            .then(|| self.last_sidebar_refresh + min_interval);
+        let bots_at = self
+            .pending_bots
+            .then(|| self.last_bot_refresh + min_interval);
+        match (sidebar_at, bots_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Claims whichever pending refreshes have satisfied `min_interval` by `now`.
+    pub(super) fn take_due(
+        &mut self,
+        now: Instant,
+        min_interval: Duration,
+    ) -> SidebarMirrorRefreshDue {
+        let sidebar = self.pending_sidebar
+            && now.saturating_duration_since(self.last_sidebar_refresh) >= min_interval;
+        let bots = self.pending_bots
+            && now.saturating_duration_since(self.last_bot_refresh) >= min_interval;
+        if sidebar {
+            self.pending_sidebar = false;
+        }
+        if bots {
+            self.pending_bots = false;
+        }
+        SidebarMirrorRefreshDue { sidebar, bots }
     }
 }
 
@@ -775,5 +897,109 @@ mod tests {
             assert!(AUTO_CONTINUE_PROBE_CONCURRENCY <= 4);
             assert!(AUTO_CONTINUE_PROBE_PAGE_LIMIT < 500);
         }
+    }
+
+    #[test]
+    fn session_uses_bot_home_workspace_matches_known_ids_and_standard_paths() {
+        let (_, ws_project) = record("project", 1);
+        let (_, mut ws_bot_standard) = record("bot_std", 1);
+        ws_bot_standard.root_path = "/home/user/.vibex/bots/assistant/home".to_owned();
+        let (_, mut ws_bot_custom) = record("bot_custom", 1);
+        ws_bot_custom.root_path = "/srv/custom-bot-home".to_owned();
+
+        let mut known_bot_home_ids = HashSet::new();
+        known_bot_home_ids.insert(ws_bot_custom.id.clone());
+
+        assert!(!session_uses_bot_home_workspace(
+            &session_in(&ws_project, 1),
+            &known_bot_home_ids
+        ));
+        assert!(
+            session_uses_bot_home_workspace(&session_in(&ws_bot_standard, 1), &HashSet::new()),
+            "standard Bot home path should match even before Bot statuses populate known ids"
+        );
+        assert!(session_uses_bot_home_workspace(
+            &session_in(&ws_bot_custom, 1),
+            &known_bot_home_ids
+        ));
+    }
+
+    #[test]
+    fn sidebar_mirror_pacer_coalesces_bursts_and_paces_by_route() {
+        assert_eq!(
+            RemoteReadPacing::Direct.sidebar_mirror_min_interval(),
+            SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT
+        );
+        assert_eq!(
+            RemoteReadPacing::Relay.sidebar_mirror_min_interval(),
+            SIDEBAR_MIRROR_MIN_INTERVAL_RELAY
+        );
+        assert!(SIDEBAR_MIRROR_MIN_INTERVAL_RELAY > SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT);
+
+        let base = Instant::now();
+        let mut pacer = SidebarMirrorPacer::new(base);
+        assert_eq!(
+            pacer.next_deadline(SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT),
+            None
+        );
+
+        // Multiple sidebar invalidations within the window collapse into one trailing refresh.
+        pacer.request_sidebar();
+        pacer.request_sidebar();
+        assert_eq!(
+            pacer.take_due(at(base, 500), SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT),
+            SidebarMirrorRefreshDue::default()
+        );
+        assert_eq!(
+            pacer.next_deadline(SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT),
+            Some(base + SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT)
+        );
+        // Switching to Relay widens the deadline without losing the pending flag.
+        assert_eq!(
+            pacer.next_deadline(SIDEBAR_MIRROR_MIN_INTERVAL_RELAY),
+            Some(base + SIDEBAR_MIRROR_MIN_INTERVAL_RELAY)
+        );
+        assert_eq!(
+            pacer.take_due(
+                base + SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT,
+                SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT,
+            ),
+            SidebarMirrorRefreshDue {
+                sidebar: true,
+                bots: false,
+            }
+        );
+        pacer.record_sidebar_completed(base + SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT);
+        assert_eq!(
+            pacer.next_deadline(SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT),
+            None
+        );
+
+        // A Bot event arriving after a quiet period fires immediately on the leading edge.
+        let later = base + Duration::from_secs(10);
+        pacer.request_bots();
+        assert_eq!(
+            pacer.take_due(later, SIDEBAR_MIRROR_MIN_INTERVAL_RELAY),
+            SidebarMirrorRefreshDue {
+                sidebar: false,
+                bots: true,
+            }
+        );
+        pacer.record_bots_completed(later);
+
+        // Requesting both tracks independent timers cleanly.
+        pacer.request_both();
+        assert_eq!(
+            pacer.take_due(later, SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT),
+            SidebarMirrorRefreshDue {
+                sidebar: true,
+                bots: false,
+            }
+        );
+        pacer.record_sidebar_completed(later);
+        assert_eq!(
+            pacer.next_deadline(SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT),
+            Some(later + SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT)
+        );
     }
 }

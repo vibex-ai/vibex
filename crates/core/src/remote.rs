@@ -1914,6 +1914,8 @@ impl RemoteAgentRequest {
             | Self::GetRuntimeEvents(_)
             | Self::GetSidebarOrganization(_)
             | Self::DownloadSessionCloneArtifactChunk(_) => true,
+            Self::BotRpc(request) => request.request.is_read_only(),
+            Self::ForgeRpc(request) => request.request.is_read_only(),
             Self::SendMessageWithMentions(_)
             | Self::SetSessionAccess(_)
             | Self::DelegateSession(_)
@@ -1921,8 +1923,6 @@ impl RemoteAgentRequest {
             | Self::ControlTeamTask(_)
             | Self::PresentTeam(_)
             | Self::AcknowledgeTeamEvents(_)
-            | Self::BotRpc(_)
-            | Self::ForgeRpc(_)
             | Self::CreateSession(_)
             | Self::CreateTerminalSession(_)
             | Self::ForkSession(_)

@@ -1011,10 +1011,11 @@ impl RemoteRpcRequestV2 {
     ///
     /// Credentials travel in requests that change something (a provider
     /// credential or profile secret, an auth environment or callback, a
-    /// pairing claim, a bot or Forge passthrough); none is read-only. So only
-    /// read-only requests ([`Self::is_read_only`]) qualify, and device
-    /// management is excluded outright, as it is for answers. Decide this
-    /// before the `auth` is taken out: a request without it does not decode.
+    /// pairing claim, or a mutating/sensitive Bot or Forge action); none is
+    /// read-only. So only read-only requests ([`Self::is_read_only`]) qualify,
+    /// and device management is excluded outright, as it is for answers. Decide
+    /// this before the `auth` is taken out: a request without it does not
+    /// decode.
     pub fn compressible_without_auth(&self) -> bool {
         self.operation_kind() != Some(RemoteOperationKind::DeviceManagement) && self.is_read_only()
     }
@@ -4540,7 +4541,7 @@ mod tests {
             Some(
                 serde_json::to_value(crate::RemoteAgentRequest::DeleteSession(
                     crate::RemoteAgentSessionActionRequest {
-                        auth: proof,
+                        auth: proof.clone(),
                         session_id: VibexSessionId::new(),
                     },
                 ))
@@ -4548,6 +4549,87 @@ mod tests {
             ),
         );
         assert!(!delete.compressible_without_auth());
+
+        // Read-only Bot and Forge queries qualify for aggregation and deflate;
+        // mutating, LLM-invoking, archive-export, and peer-instance queries do not.
+        let bot_statuses = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(crate::RemoteAgentRequest::BotRpc(
+                    crate::RemoteBotRpcRequest {
+                        auth: proof.clone(),
+                        request: crate::RemoteBotAction::ListBotStatuses,
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(bot_statuses.is_read_only());
+        assert!(bot_statuses.compressible_without_auth());
+
+        let bot_peers = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(crate::RemoteAgentRequest::BotRpc(
+                    crate::RemoteBotRpcRequest {
+                        auth: proof.clone(),
+                        request: crate::RemoteBotAction::ListPeerInstances,
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(!bot_peers.is_read_only());
+        assert!(!bot_peers.compressible_without_auth());
+
+        let bot_delete = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(crate::RemoteAgentRequest::BotRpc(
+                    crate::RemoteBotRpcRequest {
+                        auth: proof.clone(),
+                        request: crate::RemoteBotAction::DeleteBotRoom {
+                            room_id: "room_1".to_string(),
+                        },
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(!bot_delete.is_read_only());
+        assert!(!bot_delete.compressible_without_auth());
+
+        let forge_list = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(crate::RemoteAgentRequest::ForgeRpc(
+                    crate::RemoteForgeRpcRequest {
+                        auth: proof.clone(),
+                        request: crate::RemoteForgeAction::ListPendingCleanupOffers,
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(forge_list.is_read_only());
+        assert!(forge_list.compressible_without_auth());
+
+        let forge_mutate = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(crate::RemoteAgentRequest::ForgeRpc(
+                    crate::RemoteForgeRpcRequest {
+                        auth: proof,
+                        request: crate::RemoteForgeAction::DismissSessionLink {
+                            link_id: "link_1".to_string(),
+                        },
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(!forge_mutate.is_read_only());
+        assert!(!forge_mutate.compressible_without_auth());
     }
 
     #[test]

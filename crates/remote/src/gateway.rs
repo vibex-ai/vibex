@@ -7149,10 +7149,12 @@ async fn run_rpc_isolated(
 ///
 /// Decided on the server from the operation itself: only a request the
 /// authority classifies as read-only (`is_read_only`, an exhaustive match per
-/// request type) is cancellable. A mutation contract on the request can only
+/// request type, delegating Bot and Forge passthroughs to their inner action's
+/// `is_read_only`) is cancellable. A mutation contract on the request can only
 /// make this stricter, so a mutating operation is never cancelled even when an
 /// older client leaves `mutation` out. A payload that does not decode, an
-/// unknown operation, and the Bot and Forge passthroughs are not cancellable.
+/// unknown operation, and mutating or sensitive Bot/Forge actions are not
+/// cancellable.
 /// The classification lives in `vibex-core`
 /// ([`RemoteRpcRequestV2::is_read_only`]), so a client decides with the same
 /// rule what it may compress; it runs after the connection's proof was
@@ -15128,11 +15130,35 @@ mod tests {
             )
         };
 
-        // Catalogue and timeline reads: the bulk of the bytes.
+        // Catalogue, timeline, and read-only Bot/Forge queries: the bulk of the bytes.
         let sidebar = agent(vibex_core::RemoteAgentRequest::GetSidebarOrganization(
             vibex_core::RemoteSidebarOrganizationRequest { auth: auth.clone() },
         ));
         assert!(rpc_response_compressible(&sidebar));
+        let bot_statuses = agent(vibex_core::RemoteAgentRequest::BotRpc(
+            vibex_core::RemoteBotRpcRequest {
+                auth: auth.clone(),
+                request: vibex_core::RemoteBotAction::ListBotStatuses,
+            },
+        ));
+        assert!(rpc_is_cancellable(&bot_statuses));
+        assert!(rpc_response_compressible(&bot_statuses));
+        let bot_peers = agent(vibex_core::RemoteAgentRequest::BotRpc(
+            vibex_core::RemoteBotRpcRequest {
+                auth: auth.clone(),
+                request: vibex_core::RemoteBotAction::ListPeerInstances,
+            },
+        ));
+        assert!(!rpc_is_cancellable(&bot_peers));
+        assert!(!rpc_response_compressible(&bot_peers));
+        let forge_read = agent(vibex_core::RemoteAgentRequest::ForgeRpc(
+            vibex_core::RemoteForgeRpcRequest {
+                auth: auth.clone(),
+                request: vibex_core::RemoteForgeAction::ListPendingCleanupOffers,
+            },
+        ));
+        assert!(rpc_is_cancellable(&forge_read));
+        assert!(rpc_response_compressible(&forge_read));
         let prompts = provider(vibex_core::RemoteProviderRequest::PromptList(
             vibex_core::RemoteProviderPromptListRequest { auth: auth.clone() },
         ));

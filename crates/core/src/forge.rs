@@ -2436,6 +2436,13 @@ impl RemoteForgeAction {
                 | Self::ListStewardWorkflows { .. }
         )
     }
+
+    /// Whether this Forge action is a pure, non-secret read query that may be
+    /// safely cancelled on timeout/disconnect, aggregated in read audit logs,
+    /// and compressed on the Remote v2 wire (`frame_deflate_v1`).
+    pub const fn is_read_only(&self) -> bool {
+        !self.is_mutation() && !matches!(self, Self::DraftChangeRequestDescription { .. })
+    }
 }
 
 /// Authenticated remote RPC envelope for Forge & Repository Hub operations.

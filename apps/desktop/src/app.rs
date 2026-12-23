@@ -35549,125 +35549,15 @@ impl VibexWorkbench {
                 return;
             };
             let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
-            let mut last_refresh = std::time::Instant::now();
-            let mut last_bot_refresh = std::time::Instant::now();
+            let mut pacer = remote_read_pacing::SidebarMirrorPacer::new(std::time::Instant::now());
             loop {
-                enum PumpWake {
-                    Backend(vibex_backend::BackendResult<Option<BackendEvent>>),
-                    Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
-                }
-                let wake = tokio::select! {
-                    event = subscription.next() => PumpWake::Backend(event),
-                    event = async {
-                        match bot_subscription.as_mut() {
-                            Some(sub) => sub.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => PumpWake::Bot(event),
-                };
-                match wake {
-                    PumpWake::Backend(Ok(Some(BackendEvent::Disconnected))) => {
-                        let _ = tx.send(MirrorSignal::Disconnected).await;
-                        return;
-                    }
-                    PumpWake::Backend(Ok(Some(BackendEvent::RuntimeRenamed(renamed)))) => {
-                        current_name = renamed.display_name.clone();
-                        if tx
-                            .send(MirrorSignal::Renamed(renamed.display_name))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                            pump_runtime_id.clone(),
-                            current_name.clone(),
-                            &facade,
-                            unix_timestamp_ms(),
-                        )
-                        .await
-                            && tx
-                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
-                                .await
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    PumpWake::Backend(Ok(Some(event)))
-                        if backend_event_invalidates_sidebar_mirror(&event) =>
-                    {
-                        let refresh_bots = matches!(
-                            event,
-                            BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
-                                | BackendEvent::Lagged { .. }
-                        );
-                        let elapsed = last_refresh.elapsed();
-                        let min_gap = Duration::from_millis(400);
-                        if elapsed < min_gap {
-                            tokio::time::sleep(min_gap - elapsed).await;
-                        }
-                        last_refresh = std::time::Instant::now();
-                        if refresh_bots {
-                            last_bot_refresh = last_refresh;
-                            let (mirror_res, bot_mirror_res) = tokio::join!(
-                                fetch_runtime_sidebar_mirror(
-                                    pump_runtime_id.clone(),
-                                    current_name.clone(),
-                                    &facade,
-                                    unix_timestamp_ms(),
-                                ),
-                                fetch_runtime_bot_mirror(&facade),
-                            );
-                            if let Ok(mirror) = mirror_res
-                                && tx
-                                    .send(MirrorSignal::Snapshot(Box::new(mirror)))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
-                            }
-                            if let Ok(bot_mirror) = bot_mirror_res
-                                && tx
-                                    .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
-                            }
-                        } else if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                            pump_runtime_id.clone(),
-                            current_name.clone(),
-                            &facade,
-                            unix_timestamp_ms(),
-                        )
-                        .await
-                            && tx
-                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
-                                .await
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    PumpWake::Backend(Ok(Some(_))) => {}
-                    PumpWake::Backend(Ok(None) | Err(_)) => {
-                        let _ = tx.send(MirrorSignal::Disconnected).await;
-                        return;
-                    }
-                    PumpWake::Bot(Ok(Some(
-                        vibex_core::BotEvent::ManagedSessionUpdated { .. }
-                        | vibex_core::BotEvent::BotUpdated { .. }
-                        | vibex_core::BotEvent::BotCreated { .. }
-                        | vibex_core::BotEvent::BotDeleted { .. },
-                    ))) => {
-                        let elapsed = last_refresh.elapsed();
-                        let min_gap = Duration::from_millis(400);
-                        if elapsed < min_gap {
-                            tokio::time::sleep(min_gap - elapsed).await;
-                        }
-                        last_refresh = std::time::Instant::now();
-                        last_bot_refresh = last_refresh;
+                let min_interval = remote_read_pacing::RemoteReadPacing::for_route(
+                    pump_backend.transport().is_relay_route(),
+                )
+                .sidebar_mirror_min_interval();
+                let due = pacer.take_due(std::time::Instant::now(), min_interval);
+                if due.any() {
+                    if due.sidebar && due.bots {
                         let (mirror_res, bot_mirror_res) = tokio::join!(
                             fetch_runtime_sidebar_mirror(
                                 pump_runtime_id.clone(),
@@ -35677,6 +35567,9 @@ impl VibexWorkbench {
                             ),
                             fetch_runtime_bot_mirror(&facade),
                         );
+                        let completed_at = std::time::Instant::now();
+                        pacer.record_sidebar_completed(completed_at);
+                        pacer.record_bots_completed(completed_at);
                         if let Ok(mirror) = mirror_res
                             && tx
                                 .send(MirrorSignal::Snapshot(Box::new(mirror)))
@@ -35693,19 +35586,27 @@ impl VibexWorkbench {
                         {
                             return;
                         }
-                    }
-                    PumpWake::Bot(Ok(Some(
-                        vibex_core::BotEvent::BotExpressionChanged { .. }
-                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
-                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
-                    ))) => {
-                        let elapsed = last_bot_refresh.elapsed();
-                        let min_gap = Duration::from_millis(400);
-                        if elapsed < min_gap {
-                            tokio::time::sleep(min_gap - elapsed).await;
+                    } else if due.sidebar {
+                        let mirror_res = fetch_runtime_sidebar_mirror(
+                            pump_runtime_id.clone(),
+                            current_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        )
+                        .await;
+                        pacer.record_sidebar_completed(std::time::Instant::now());
+                        if let Ok(mirror) = mirror_res
+                            && tx
+                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
                         }
-                        last_bot_refresh = std::time::Instant::now();
-                        if let Ok(bot_mirror) = fetch_runtime_bot_mirror(&facade).await
+                    } else if due.bots {
+                        let bot_mirror_res = fetch_runtime_bot_mirror(&facade).await;
+                        pacer.record_bots_completed(std::time::Instant::now());
+                        if let Ok(bot_mirror) = bot_mirror_res
                             && tx
                                 .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
                                 .await
@@ -35713,6 +35614,104 @@ impl VibexWorkbench {
                         {
                             return;
                         }
+                    }
+                    continue;
+                }
+                let next_deadline = pacer.next_deadline(min_interval);
+                enum PumpWake {
+                    Backend(vibex_backend::BackendResult<Option<BackendEvent>>),
+                    Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
+                    Flush,
+                }
+                let wake = tokio::select! {
+                    event = subscription.next() => PumpWake::Backend(event),
+                    event = async {
+                        match bot_subscription.as_mut() {
+                            Some(sub) => sub.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => PumpWake::Bot(event),
+                    () = async {
+                        match next_deadline {
+                            Some(deadline) => {
+                                tokio::time::sleep_until(
+                                    tokio::time::Instant::from_std(deadline),
+                                )
+                                .await;
+                            }
+                            None => std::future::pending().await,
+                        }
+                    } => PumpWake::Flush,
+                };
+                match wake {
+                    PumpWake::Flush => {}
+                    PumpWake::Backend(Ok(Some(BackendEvent::Disconnected))) => {
+                        let _ = tx.send(MirrorSignal::Disconnected).await;
+                        return;
+                    }
+                    PumpWake::Backend(Ok(Some(BackendEvent::RuntimeRenamed(renamed)))) => {
+                        current_name = renamed.display_name.clone();
+                        if tx
+                            .send(MirrorSignal::Renamed(renamed.display_name))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mirror_res = fetch_runtime_sidebar_mirror(
+                            pump_runtime_id.clone(),
+                            current_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        )
+                        .await;
+                        pacer.record_sidebar_completed(std::time::Instant::now());
+                        if let Ok(mirror) = mirror_res
+                            && tx
+                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    PumpWake::Backend(Ok(Some(event)))
+                        if backend_event_invalidates_sidebar_mirror(&event) =>
+                    {
+                        pacer.request_sidebar();
+                        // When a live `BotEvent` stream is active, Bot updates
+                        // arrive directly on that stream; only fall back to a
+                        // Bot mirror re-read on stream lag or when the Bot
+                        // event subscription is absent.
+                        if matches!(event, BackendEvent::Lagged { .. })
+                            || (bot_subscription.is_none()
+                                && matches!(
+                                    event,
+                                    BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
+                                ))
+                        {
+                            pacer.request_bots();
+                        }
+                    }
+                    PumpWake::Backend(Ok(Some(_))) => {}
+                    PumpWake::Backend(Ok(None) | Err(_)) => {
+                        let _ = tx.send(MirrorSignal::Disconnected).await;
+                        return;
+                    }
+                    PumpWake::Bot(Ok(Some(
+                        vibex_core::BotEvent::ManagedSessionUpdated { .. }
+                        | vibex_core::BotEvent::BotUpdated { .. }
+                        | vibex_core::BotEvent::BotCreated { .. }
+                        | vibex_core::BotEvent::BotDeleted { .. },
+                    ))) => {
+                        pacer.request_both();
+                    }
+                    PumpWake::Bot(Ok(Some(
+                        vibex_core::BotEvent::BotExpressionChanged { .. }
+                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
+                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
+                    ))) => {
+                        pacer.request_bots();
                     }
                     PumpWake::Bot(Ok(Some(_))) => {}
                     PumpWake::Bot(Ok(None) | Err(_)) => {
@@ -39690,6 +39689,7 @@ impl VibexWorkbench {
             && self.optimistically_removed_project_ids.is_empty()
             && !self.workspaces.is_empty())
         .then(|| self.workspaces.clone());
+        let bot_home_workspace_ids = self.bot_shell.bot_home_workspace_ids.clone();
         self.agent_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let catalog = if let Some(shared_agent) = shared_agent.as_ref() {
@@ -39716,7 +39716,11 @@ impl VibexWorkbench {
             let held_workspaces = held_workspaces.filter(|held| {
                 !catalog.workspaces_changed
                     && sessions.iter().all(|session| {
-                        held.iter()
+                        remote_read_pacing::session_uses_bot_home_workspace(
+                            session,
+                            &bot_home_workspace_ids,
+                        ) || held
+                            .iter()
                             .any(|(_, workspace)| workspace.id == session.workspace_id)
                     })
             });
@@ -53204,10 +53208,16 @@ impl VibexWorkbench {
         // The pending-request index feeds the sidebar rows directly, so it only
         // needs a repaint and an invalidation broadcast, not a projection
         // rebuild.
-        if update_pending_user_requests(&mut self.pending_user_request_ids, &events) {
+        let pending_requests_changed =
+            update_pending_user_requests(&mut self.pending_user_request_ids, &events);
+        if pending_requests_changed {
             sidebar_changed = true;
         }
-        if sidebar_changed || unread_changed {
+        // Only broadcast remote sidebar invalidation when unread state or
+        // pending user requests change; periodic 1s streaming timestamp
+        // repaints are local UI cosmetics and must not fan out remote
+        // `CatalogChangeKind::Sidebar` invalidations while turns stream.
+        if unread_changed || pending_requests_changed {
             self.publish_sidebar_invalidation();
         }
         // Group the batch by session. Every session on screen owns its own view,
