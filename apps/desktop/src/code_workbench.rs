@@ -62,8 +62,8 @@ use gpui_component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
     diff::{
         Diff as UpstreamDiff, DiffChangeIndicator, DiffConflictResolution, DiffEvent, DiffFile,
-        DiffHoverHighlight, DiffHunkSeparator, DiffInlineUnit, DiffLineRange, DiffMode, DiffSide,
-        DiffState,
+        DiffFileStatus, DiffHoverHighlight, DiffHunkSeparator, DiffInlineUnit, DiffLineRange,
+        DiffMode, DiffSide, DiffState,
     },
     empty::{
         Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
@@ -24859,6 +24859,7 @@ impl CodeWorkbench {
         let list = if let Some(ref diff_state) = upstream_diff_state {
             let header_entity = cx.weak_entity();
             let header_hash = hash.clone();
+            let header_diff_state = diff_state.clone();
             let diff = UpstreamDiff::new(diff_state)
                 .size_full()
                 .header_visible(true)
@@ -24867,59 +24868,15 @@ impl CodeWorkbench {
                 .change_indicator(DiffChangeIndicator::Bars)
                 .hover_highlight(DiffHoverHighlight::Line)
                 .hunk_separator(DiffHunkSeparator::Metadata)
-                .render_header_suffix(move |file, _, _| {
-                    let reveal_path = file.path().to_string();
-                    let open_path = reveal_path.clone();
-                    let reveal_entity = header_entity.clone();
-                    let open_entity = header_entity.clone();
-                    let key_id = format!("{header_hash}:{reveal_path}");
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new(format!("commit-file-open:{key_id}"))
-                                .small()
-                                .ghost()
-                                .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .p_0()
-                                .tooltip(locale::text("Open file", "打开文件", "開啟檔案"))
-                                .child(
-                                    Icon::default()
-                                        .path("icons/vibex/pencil.svg")
-                                        .size(px(13.0)),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let _ = open_entity.update(cx, |this, cx| {
-                                        this.open_editor_tab(open_path.clone(), false, window, cx)
-                                    });
-                                    cx.stop_propagation();
-                                }),
-                        )
-                        .child(
-                            Button::new(format!("commit-file-reveal:{key_id}"))
-                                .small()
-                                .ghost()
-                                .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .p_0()
-                                .tooltip(locale::text("Reveal in Files", "定位文件", "定位檔案"))
-                                .child(
-                                    Icon::default()
-                                        .path("icons/vibex/crosshair.svg")
-                                        .size(px(13.0)),
-                                )
-                                .on_click(move |_, _, cx| {
-                                    let _ = reveal_entity.update(cx, |this, cx| {
-                                        this.reveal_file_in_right_rail(reveal_path.clone(), cx);
-                                    });
-                                    cx.stop_propagation();
-                                }),
-                        )
+                .render_header(move |file, _, cx| {
+                    render_multi_file_diff_header(
+                        file,
+                        &header_diff_state,
+                        &header_entity,
+                        "commit-file",
+                        &header_hash,
+                        cx,
+                    )
                 });
             self.attach_diff_review_annotations(
                 diff,
@@ -25368,6 +25325,7 @@ impl CodeWorkbench {
         let list = if let Some(ref diff_state) = upstream_diff_state {
             let header_entity = cx.weak_entity();
             let header_oid = oid.clone();
+            let header_diff_state = diff_state.clone();
             let diff = UpstreamDiff::new(diff_state)
                 .size_full()
                 .header_visible(true)
@@ -25376,59 +25334,15 @@ impl CodeWorkbench {
                 .change_indicator(DiffChangeIndicator::Bars)
                 .hover_highlight(DiffHoverHighlight::Line)
                 .hunk_separator(DiffHunkSeparator::Metadata)
-                .render_header_suffix(move |file, _, _| {
-                    let reveal_path = file.path().to_string();
-                    let open_path = reveal_path.clone();
-                    let reveal_entity = header_entity.clone();
-                    let open_entity = header_entity.clone();
-                    let key_id = format!("{header_oid}:{reveal_path}");
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new(format!("stash-file-open:{key_id}"))
-                                .small()
-                                .ghost()
-                                .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .p_0()
-                                .tooltip(locale::text("Open file", "打开文件", "開啟檔案"))
-                                .child(
-                                    Icon::default()
-                                        .path("icons/vibex/pencil.svg")
-                                        .size(px(13.0)),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let _ = open_entity.update(cx, |this, cx| {
-                                        this.open_editor_tab(open_path.clone(), false, window, cx)
-                                    });
-                                    cx.stop_propagation();
-                                }),
-                        )
-                        .child(
-                            Button::new(format!("stash-file-reveal:{key_id}"))
-                                .small()
-                                .ghost()
-                                .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .p_0()
-                                .tooltip(locale::text("Reveal in Files", "定位文件", "定位檔案"))
-                                .child(
-                                    Icon::default()
-                                        .path("icons/vibex/crosshair.svg")
-                                        .size(px(13.0)),
-                                )
-                                .on_click(move |_, _, cx| {
-                                    let _ = reveal_entity.update(cx, |this, cx| {
-                                        this.reveal_file_in_right_rail(reveal_path.clone(), cx);
-                                    });
-                                    cx.stop_propagation();
-                                }),
-                        )
+                .render_header(move |file, _, cx| {
+                    render_multi_file_diff_header(
+                        file,
+                        &header_diff_state,
+                        &header_entity,
+                        "stash-file",
+                        &header_oid,
+                        cx,
+                    )
                 });
             self.attach_diff_review_annotations(
                 diff,
@@ -37615,6 +37529,159 @@ fn build_editor_native_context_menu(
         external_file,
         Box::new(RevealActiveFileInFiles),
     )
+}
+
+/// Custom header content for multi-file `UpstreamDiff` surfaces (Commit Diff
+/// and Stash Diff) so clicking anywhere across the file row toggles collapse /
+/// expand rather than requiring the user to hit the left chevron button, while
+/// keeping the trailing open/reveal actions outside the toggle hit target.
+fn render_multi_file_diff_header(
+    file: &DiffFile,
+    diff_state: &Entity<DiffState>,
+    workbench: &WeakEntity<CodeWorkbench>,
+    id_prefix: &'static str,
+    scope_key: &str,
+    cx: &App,
+) -> AnyElement {
+    let path = file.path().to_string();
+    let name: SharedString = match (file.original_path(), file.modified_path()) {
+        (Some(old), Some(new)) if old != new => format!("{old} → {new}").into(),
+        _ => file.path().clone(),
+    };
+    let status_label = match file.status() {
+        DiffFileStatus::Added => Some(locale::text("Added", "新增", "新增")),
+        DiffFileStatus::Deleted => Some(locale::text("Deleted", "已删除", "已刪除")),
+        DiffFileStatus::Renamed => Some(locale::text("Renamed", "重命名", "重新命名")),
+        DiffFileStatus::Copied => Some(locale::text("Copied", "已复制", "已複製")),
+        DiffFileStatus::Conflicted => Some(locale::text("Conflicted", "冲突", "衝突")),
+        _ => None,
+    };
+    let additions = file.additions();
+    let deletions = file.deletions();
+    let show_stats = !file.is_binary() && (additions > 0 || deletions > 0);
+    let key_id = format!("{scope_key}:{path}");
+    let toggle_path = path.clone();
+    let toggle_state = diff_state.clone();
+    let open_path = path.clone();
+    let reveal_path = path;
+    let open_entity = workbench.clone();
+    let reveal_entity = workbench.clone();
+    let hover_bg = cx.theme().muted.opacity(0.45);
+    let muted_fg = cx.theme().muted_foreground;
+    let success_fg = cx.theme().success;
+    let danger_fg = cx.theme().danger;
+
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .child(
+            h_flex()
+                .id(SharedString::from(format!("{id_prefix}-toggle:{key_id}")))
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .on_click(move |_, _, cx| {
+                    toggle_state.update(cx, |state, cx| {
+                        let next = !state.is_file_collapsed(&toggle_path);
+                        state.set_file_collapsed(&toggle_path, next, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_medium()
+                        .child(name),
+                )
+                .when_some(status_label, |this, status| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(status),
+                    )
+                })
+                .when(show_stats, |this| {
+                    this.child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_medium()
+                            .when(additions > 0, |this| {
+                                this.child(
+                                    div().text_color(success_fg).child(format!("+{additions}")),
+                                )
+                            })
+                            .when(deletions > 0, |this| {
+                                this.child(
+                                    div().text_color(danger_fg).child(format!("-{deletions}")),
+                                )
+                            }),
+                    )
+                }),
+        )
+        .child(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new(format!("{id_prefix}-open:{key_id}"))
+                        .small()
+                        .ghost()
+                        .compact()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .p_0()
+                        .tooltip(locale::text("Open file", "打开文件", "開啟檔案"))
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/pencil.svg")
+                                .size(px(13.0)),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let _ = open_entity.update(cx, |this, cx| {
+                                this.open_editor_tab(open_path.clone(), false, window, cx)
+                            });
+                            cx.stop_propagation();
+                        }),
+                )
+                .child(
+                    Button::new(format!("{id_prefix}-reveal:{key_id}"))
+                        .small()
+                        .ghost()
+                        .compact()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .p_0()
+                        .tooltip(locale::text("Reveal in Files", "定位文件", "定位檔案"))
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/crosshair.svg")
+                                .size(px(13.0)),
+                        )
+                        .on_click(move |_, _, cx| {
+                            let _ = reveal_entity.update(cx, |this, cx| {
+                                this.reveal_file_in_right_rail(reveal_path.clone(), cx);
+                            });
+                            cx.stop_propagation();
+                        }),
+                ),
+        )
+        .into_any_element()
 }
 
 fn reveal_in_files_button(id: String, path: String, cx: &Context<CodeWorkbench>) -> AnyElement {
