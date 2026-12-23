@@ -282,11 +282,15 @@ async fn resolve_headless_queued_runtime(
     if let Some(runtime) = desired_runtime {
         return Some(runtime.clone());
     }
+    let local_default_runtime = state
+        .composer
+        .runtime_preferences_for(vibex_desktop_model::SidebarUiState::LOCAL_AUTHORITY)
+        .default_runtime_selection;
     if let Ok(parsed) = VibexSessionId::parse(session_id) {
         if let Ok(selection) = agent.runtime_selection().get_selection_state(&parsed) {
             return Some(selection.desired);
         }
-        if let Some(default_runtime) = state.composer.default_runtime_selection.clone() {
+        if let Some(default_runtime) = local_default_runtime.clone() {
             return Some(default_runtime);
         }
         if let Ok(session) = agent.manager().get_session(&parsed).await {
@@ -296,7 +300,7 @@ async fn resolve_headless_queued_runtime(
             ));
         }
     }
-    state.composer.default_runtime_selection.clone()
+    local_default_runtime
 }
 
 fn insert_headless_queue_entry(queue: &mut Vec<ComposerQueueEntry>, entry: ComposerQueueEntry) {

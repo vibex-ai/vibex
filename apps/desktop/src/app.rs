@@ -16779,6 +16779,9 @@ pub struct VibexWorkbench {
     /// this records rather than from what `new_session_agent_id` already says.
     new_session_logo_swap: Option<NewSessionLogoSwap>,
     new_session_runtime_selection: Option<SessionRuntimeSelection>,
+    /// Whether `new_session_runtime_selection` was resolved against a
+    /// provisional profile-only catalog before `list_runtime_options` arrived.
+    new_session_runtime_selection_provisional: bool,
     /// A chip tuning a new-session draft asked for, waiting for a frame that has
     /// a window to write it with.
     ///
@@ -16981,6 +16984,10 @@ pub struct VibexWorkbench {
     /// out a shared handle keeps a split from deep-copying that list N times a
     /// frame.
     runtime_catalog: Option<Rc<SessionRuntimeOptionCatalog>>,
+    /// Whether `runtime_catalog` is currently a provisional configured-model
+    /// catalog built from profiles alone (before `AgentAccount` and route
+    /// options arrive from `list_runtime_options`).
+    runtime_catalog_is_provisional: bool,
     /// The cascade projections the composer renders, memoized against the
     /// catalog and selection each was derived from.
     ///
@@ -19270,6 +19277,7 @@ impl VibexWorkbench {
             new_session_agent_id: None,
             new_session_logo_swap: None,
             new_session_runtime_selection: None,
+            new_session_runtime_selection_provisional: false,
             pending_new_session_chip_selection: None,
             new_session_tools: SessionToolSettings::default(),
             new_session_runtime_menu_open: false,
@@ -19335,6 +19343,7 @@ impl VibexWorkbench {
             child_agent_render_session: None,
             agent_streaming_surface_visible,
             runtime_catalog: None,
+            runtime_catalog_is_provisional: false,
             runtime_cascade_projection: Vec::new(),
             runtime_provider_profiles: Vec::new(),
             optimistic_runtime_selections: BTreeMap::new(),
@@ -26097,6 +26106,7 @@ impl VibexWorkbench {
         self.ui_state
             .bot_sidebar
             .switch_authority(&active_authority);
+        self.ui_state.composer.switch_authority(&active_authority);
         if !self.ui_state.bot_sidebar.enabled {
             self.bot_shell.bot_mode = false;
         } else if !self.bot_shell.mode_manually_chosen {
@@ -32903,8 +32913,15 @@ impl VibexWorkbench {
         self.pending_new_session_workspace_setup = None;
         self.pending_new_session_open_project_menu = false;
         self.new_session_workspace_needs_inferred_target = false;
+        if !self.new_session_open
+            && self.new_session_attachments.is_empty()
+            && self.new_session_input.read(cx).value().trim().is_empty()
+        {
+            self.new_session_draft_initialized = false;
+        }
         self.new_session_agent_id = None;
         self.new_session_runtime_selection = None;
+        self.new_session_runtime_selection_provisional = false;
         self.new_session_folder_id = None;
         self.new_session_group_id = None;
         self.new_session_eligibility_error = None;
@@ -32921,6 +32938,7 @@ impl VibexWorkbench {
         );
         self.workspace_contexts.clear();
         self.runtime_catalog = None;
+        self.runtime_catalog_is_provisional = false;
         self.runtime_cascade_projection.clear();
         self.runtime_provider_profiles.clear();
         self.optimistic_runtime_selections.clear();
@@ -32991,11 +33009,15 @@ impl VibexWorkbench {
             CachedAuthorityNewSessionState {
                 agent_snapshots: self.agent_snapshots.clone(),
                 runtime_provider_profiles: self.runtime_provider_profiles.clone(),
-                runtime_catalog: self.runtime_catalog.clone(),
+                runtime_catalog: (!self.runtime_catalog_is_provisional)
+                    .then(|| self.runtime_catalog.clone())
+                    .flatten(),
                 agent_auth_contexts: self.agent_auth_contexts.clone(),
                 agent_subscription_quotas: self.agent_subscription_quotas.clone(),
                 new_session_agent_id: self.new_session_agent_id.clone(),
-                new_session_runtime_selection: self.new_session_runtime_selection.clone(),
+                new_session_runtime_selection: (!self.new_session_runtime_selection_provisional)
+                    .then(|| self.new_session_runtime_selection.clone())
+                    .flatten(),
                 new_session_workspace,
                 new_session_folder_id: self.new_session_folder_id.clone(),
                 new_session_group_id: self.new_session_group_id.clone(),
@@ -33028,10 +33050,12 @@ impl VibexWorkbench {
         self.agent_snapshots = cached.agent_snapshots;
         self.runtime_provider_profiles = cached.runtime_provider_profiles;
         self.runtime_catalog = cached.runtime_catalog;
+        self.runtime_catalog_is_provisional = false;
         self.agent_auth_contexts = cached.agent_auth_contexts;
         self.agent_subscription_quotas = cached.agent_subscription_quotas;
         self.new_session_agent_id = cached.new_session_agent_id;
         self.new_session_runtime_selection = cached.new_session_runtime_selection;
+        self.new_session_runtime_selection_provisional = false;
         self.new_session_workspace = cached.new_session_workspace;
         self.new_session_folder_id = cached.new_session_folder_id;
         self.new_session_group_id = cached.new_session_group_id;
@@ -33277,6 +33301,15 @@ impl VibexWorkbench {
         }
         if let Some(authority) = removed_authority {
             self.authority_new_session_caches.remove(&authority);
+            if self
+                .ui_state
+                .composer
+                .authority_runtime_preferences
+                .remove(&authority)
+                .is_some()
+            {
+                self.queue_ui_state();
+            }
             self.parked_composer_queues.remove(&authority);
             self.parked_unread_states.remove(&authority);
             if let Some(parked) = self.parked_optimistic_submissions.remove(&authority) {
@@ -39783,11 +39816,19 @@ impl VibexWorkbench {
                     }
                     match outcome {
                         Ok(Ok((agents, profiles))) => {
-                            let preferred_new_session_agent =
-                                this.new_session_agent_id.clone().or_else(|| {
+                            let preferred_new_session_agent = this
+                                .new_session_agent_id
+                                .clone()
+                                .or_else(|| {
                                     this.runtime_selection
                                         .as_ref()
                                         .map(|state| state.desired.agent_id.clone())
+                                })
+                                .or_else(|| {
+                                    this.ui_state
+                                        .composer
+                                        .fallback_default_runtime_selection()
+                                        .map(|selection| selection.agent_id.clone())
                                 });
                             this.new_session_agent_id = default_new_session_agent_id(
                                 &agents,
@@ -39807,6 +39848,7 @@ impl VibexWorkbench {
                                         &BTreeMap::new(),
                                         &BTreeMap::new(),
                                     )));
+                                this.runtime_catalog_is_provisional = true;
                             }
                             this.runtime_provider_profiles = profiles;
                             this.agent_snapshots = agents;
@@ -40260,11 +40302,19 @@ impl VibexWorkbench {
                             // Agents and Profiles the last full pass installed.
                             if let Some((agents, profiles)) = agent_catalog {
                                 this.remote_reads.overview_catalog_loaded = true;
-                                let preferred_new_session_agent =
-                                    this.new_session_agent_id.clone().or_else(|| {
+                                let preferred_new_session_agent = this
+                                    .new_session_agent_id
+                                    .clone()
+                                    .or_else(|| {
                                         this.runtime_selection
                                             .as_ref()
                                             .map(|state| state.desired.agent_id.clone())
+                                    })
+                                    .or_else(|| {
+                                        this.ui_state
+                                            .composer
+                                            .fallback_default_runtime_selection()
+                                            .map(|selection| selection.agent_id.clone())
                                     });
                                 this.new_session_agent_id = default_new_session_agent_id(
                                     &agents,
@@ -40281,6 +40331,7 @@ impl VibexWorkbench {
                                             &BTreeMap::new(),
                                             &BTreeMap::new(),
                                         )));
+                                    this.runtime_catalog_is_provisional = true;
                                 }
                                 this.runtime_provider_profiles = profiles;
                                 this.agent_snapshots = agents;
@@ -40933,6 +40984,11 @@ impl VibexWorkbench {
                             this.agent_catalog_retry_pending = false;
                             this.agent_catalog_retry_task = None;
                             this.runtime_catalog = Some(Rc::new(catalog));
+                            this.runtime_catalog_is_provisional = false;
+                            if this.new_session_runtime_selection_provisional {
+                                this.new_session_runtime_selection = None;
+                                this.new_session_runtime_selection_provisional = false;
+                            }
                             if this.reconcile_new_session_runtime_selection()
                                 && this.new_session_open
                             {
@@ -41043,12 +41099,27 @@ impl VibexWorkbench {
             .new_session_agent_id
             .as_ref()
             .and_then(|agent_id| self.preferred_new_session_runtime_for_agent(agent_id));
-        let selection = new_session_runtime_selection_for_agent(
-            catalog,
-            self.new_session_agent_id.as_ref(),
-            preferred.as_ref(),
-        );
-        if self.new_session_open
+        let provisional_pending_auth_source = self.runtime_catalog_is_provisional
+            && preferred.as_ref().is_some_and(|selection| {
+                self.new_session_agent_id.as_ref() == Some(&selection.agent_id)
+                    && matches!(
+                        selection.auth_source,
+                        RuntimeAuthSource::AgentAccount { .. }
+                            | RuntimeAuthSource::ModelRoute { .. }
+                    )
+                    && !catalog_has_runtime_selection(catalog, selection)
+            });
+        let selection = if provisional_pending_auth_source {
+            preferred.clone()
+        } else {
+            new_session_runtime_selection_for_agent(
+                catalog,
+                self.new_session_agent_id.as_ref(),
+                preferred.as_ref(),
+            )
+        };
+        if !self.runtime_catalog_is_provisional
+            && self.new_session_open
             && let (Some(preferred), Some(effective)) = (preferred.as_ref(), selection.as_ref())
         {
             self.queue_runtime_config_degradation_notices_once(
@@ -41058,6 +41129,10 @@ impl VibexWorkbench {
             );
         }
         let changed = self.set_new_session_runtime_selection(selection);
+        if self.runtime_catalog_is_provisional {
+            self.new_session_runtime_selection_provisional =
+                self.new_session_runtime_selection.is_some();
+        }
         // The Agent id is assigned before the catalog resolves its selection.
         // Now that both are known, the remembered transport can be checked
         // against the Agent and profile actually on the page. The id is cloned
@@ -41081,12 +41156,21 @@ impl VibexWorkbench {
             return Some(default.clone());
         }
         let selected_runtime = self.selected_runtime_selection();
+        let draft = (!self.new_session_runtime_selection_provisional)
+            .then_some(self.new_session_runtime_selection.as_ref())
+            .flatten();
         new_session_runtime_preference_for_agent(
             agent_id,
-            self.new_session_runtime_selection.as_ref(),
+            draft,
             &self.ui_state.composer.runtime_selections_by_agent,
             selected_runtime.as_ref(),
         )
+        .or_else(|| {
+            self.ui_state
+                .composer
+                .fallback_runtime_selection_for_agent(agent_id)
+                .cloned()
+        })
     }
 
     fn set_new_session_runtime_selection(
@@ -41095,14 +41179,23 @@ impl VibexWorkbench {
     ) -> bool {
         let changed = self.new_session_runtime_selection != selection;
         self.new_session_runtime_selection = selection;
+        self.new_session_runtime_selection_provisional = false;
         changed
     }
 
     fn remember_runtime_selection(&mut self, selection: &SessionRuntimeSelection) {
         self.runtime_preference_write_fence
             .begin(&selection.agent_id);
+        let selection = persisted_runtime_selection(self.runtime_catalog.as_deref(), selection);
+        let default_changed = self.ui_state.composer.default_runtime_selection.as_ref()
+            != Some(&selection)
+            || self.ui_state.composer.last_used_runtime_selection.as_ref() != Some(&selection);
         self.ui_state.composer.default_runtime_selection = Some(selection.clone());
-        self.persist_runtime_selection(selection);
+        self.ui_state.composer.last_used_runtime_selection = Some(selection.clone());
+        self.persist_runtime_selection(&selection);
+        if default_changed {
+            self.queue_ui_state();
+        }
     }
 
     fn remember_runtime_selection_if_current(
@@ -41114,7 +41207,16 @@ impl VibexWorkbench {
             .runtime_preference_write_fence
             .is_current(&selection.agent_id, epoch)
         {
-            self.persist_runtime_selection(selection);
+            let selection = persisted_runtime_selection(self.runtime_catalog.as_deref(), selection);
+            let default_changed = self.ui_state.composer.default_runtime_selection.as_ref()
+                != Some(&selection)
+                || self.ui_state.composer.last_used_runtime_selection.as_ref() != Some(&selection);
+            self.ui_state.composer.default_runtime_selection = Some(selection.clone());
+            self.ui_state.composer.last_used_runtime_selection = Some(selection.clone());
+            self.persist_runtime_selection(&selection);
+            if default_changed {
+                self.queue_ui_state();
+            }
         }
     }
 
@@ -43151,6 +43253,7 @@ impl VibexWorkbench {
     fn activate_sidebar_authority(&mut self, authority: &str, cx: &mut Context<Self>) {
         if self.ui_state.sidebar.active_authority() == authority {
             self.ui_state.bot_sidebar.switch_authority(authority);
+            self.ui_state.composer.switch_authority(authority);
             self.restore_parked_optimistic_submissions(authority);
             self.restore_parked_unread_state(authority);
             return;
@@ -43163,6 +43266,11 @@ impl VibexWorkbench {
         self.park_active_unread_state(&previous_authority);
         self.ui_state.sidebar.switch_authority(authority);
         self.ui_state.bot_sidebar.switch_authority(authority);
+        self.ui_state.composer.switch_authority(authority);
+        let route_group_order = self.ui_state.composer.route_group_order.clone();
+        self.management_view.update(cx, |management, cx| {
+            management.set_route_group_order(route_group_order, cx);
+        });
         self.restore_parked_composer_queue(authority);
         self.restore_parked_optimistic_submissions(authority);
         self.restore_parked_unread_state(authority);
@@ -50771,27 +50879,23 @@ impl VibexWorkbench {
         let session = self.registered_session(session_id.as_str())?;
         let agent_id = session.agent_id.clone();
         let catalog = self.runtime_catalog.as_ref()?;
-        if let Some(selection) = self
+        let preferred = self
             .ui_state
             .composer
             .runtime_selections_by_agent
             .get(&agent_id)
-            .cloned()
-            .filter(|selection| {
-                catalog.options.iter().any(|option| {
-                    option.selection.agent_id == selection.agent_id
-                        && option.selection.auth_source == selection.auth_source
-                        && option.selection.model == selection.model
-                })
-            })
-        {
-            return Some(selection);
-        }
-        catalog
-            .options
-            .iter()
-            .find(|option| option.selection.agent_id == agent_id)
-            .map(|option| option.selection.clone())
+            .or_else(|| {
+                self.ui_state
+                    .composer
+                    .fallback_runtime_selection_for_agent(&agent_id)
+            });
+        new_session_runtime_selection_for_agent(catalog, Some(&agent_id), preferred).or_else(|| {
+            catalog
+                .options
+                .iter()
+                .find(|option| option.selection.agent_id == agent_id)
+                .map(|option| option.selection.clone())
+        })
     }
 
     fn active_runtime_controls_pending(&self) -> bool {
@@ -66357,8 +66461,14 @@ impl VibexWorkbench {
             self.new_session_schedule = None;
             self.reset_new_session_rephrase();
             let preferred_agent = self
-                .selected_runtime_selection()
-                .map(|selection| selection.agent_id)
+                .ui_state
+                .composer
+                .fallback_default_runtime_selection()
+                .map(|selection| selection.agent_id.clone())
+                .or_else(|| {
+                    self.selected_runtime_selection()
+                        .map(|selection| selection.agent_id)
+                })
                 .or_else(|| {
                     self.selected_session_id
                         .as_ref()
@@ -66374,13 +66484,31 @@ impl VibexWorkbench {
                 .as_ref()
                 .and_then(|agent_id| self.preferred_new_session_runtime_for_agent(agent_id));
             let selection = self.runtime_catalog.as_ref().and_then(|catalog| {
-                new_session_runtime_selection_for_agent(
-                    catalog,
-                    self.new_session_agent_id.as_ref(),
-                    preferred_runtime.as_ref(),
-                )
+                let provisional_pending_auth_source = self.runtime_catalog_is_provisional
+                    && preferred_runtime.as_ref().is_some_and(|selection| {
+                        self.new_session_agent_id.as_ref() == Some(&selection.agent_id)
+                            && matches!(
+                                selection.auth_source,
+                                RuntimeAuthSource::AgentAccount { .. }
+                                    | RuntimeAuthSource::ModelRoute { .. }
+                            )
+                            && !catalog_has_runtime_selection(catalog, selection)
+                    });
+                if provisional_pending_auth_source {
+                    preferred_runtime.clone()
+                } else {
+                    new_session_runtime_selection_for_agent(
+                        catalog,
+                        self.new_session_agent_id.as_ref(),
+                        preferred_runtime.as_ref(),
+                    )
+                }
             });
             self.set_new_session_runtime_selection(selection);
+            if self.runtime_catalog_is_provisional {
+                self.new_session_runtime_selection_provisional =
+                    self.new_session_runtime_selection.is_some();
+            }
             // The remembered transport is global; the Agent this draft
             // defaults to may not offer it. Reconcile once the draft's
             // selection is known, so the page cannot open on a terminal mode
@@ -68211,6 +68339,7 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
+        self.remember_runtime_selection(&selection);
         // A terminal-mode session has no runtime binding to select, but it does
         // need the workspace it will run in, so the branch happens before any
         // ACP mutation is composed.
@@ -80434,6 +80563,7 @@ impl VibexWorkbench {
             self.runtime_preference_write_fence.begin(&agent_id);
         }
         self.ui_state.composer.default_runtime_selection = None;
+        self.ui_state.composer.last_used_runtime_selection = None;
         self.ui_state.composer.runtime_selections_by_agent.clear();
         self.ui_state.composer.runtime_selections_by_model.clear();
         if self.reconcile_new_session_runtime_selection() && self.new_session_open {
@@ -126655,21 +126785,103 @@ fn new_session_runtime_selection_for_agent(
     agent_id: Option<&AgentId>,
     preferred: Option<&SessionRuntimeSelection>,
 ) -> Option<SessionRuntimeSelection> {
-    if let Some(agent_id) = agent_id {
-        if let Some(preferred) = preferred.filter(|selection| {
-            &selection.agent_id == agent_id && catalog_has_runtime_selection(catalog, selection)
+    let agent_id = agent_id?;
+    if let Some(preferred) = preferred.filter(|selection| {
+        &selection.agent_id == agent_id && catalog_has_runtime_selection(catalog, selection)
+    }) {
+        return Some(preferred.clone());
+    }
+    // Each runtime instance generates its own random `AgentAuthContextId`, so
+    // an `AgentAccount` preference remembered on another authority fails exact
+    // `auth_source` equality. Match the target authority's `AgentAccount` by
+    // Agent + model (then any available `AgentAccount` option for that Agent)
+    // before falling back to third-party Provider profiles.
+    if let Some(preferred) = preferred.filter(|selection| {
+        &selection.agent_id == agent_id
+            && matches!(
+                selection.auth_source,
+                RuntimeAuthSource::AgentAccount { .. }
+            )
+    }) {
+        if let Some(option) = catalog.options.iter().find(|option| {
+            option.availability == vibex_core::RuntimeOptionAvailability::Available
+                && &option.selection.agent_id == agent_id
+                && matches!(
+                    option.selection.auth_source,
+                    RuntimeAuthSource::AgentAccount { .. }
+                )
+                && option.selection.model == preferred.model
         }) {
-            return Some(preferred.clone());
+            return Some(adapt_selection_to_option(option, preferred));
         }
         if let Some(option) = catalog.options.iter().find(|option| {
             option.availability == vibex_core::RuntimeOptionAvailability::Available
                 && &option.selection.agent_id == agent_id
+                && matches!(
+                    option.selection.auth_source,
+                    RuntimeAuthSource::AgentAccount { .. }
+                )
         }) {
             return Some(option.selection.clone());
         }
-        return None;
     }
-    None
+    // Align the default fallback with the model picker UI, which orders
+    // authenticated Agent accounts ahead of third-party Provider profiles.
+    if let Some(option) = catalog.options.iter().find(|option| {
+        option.availability == vibex_core::RuntimeOptionAvailability::Available
+            && &option.selection.agent_id == agent_id
+            && matches!(
+                option.selection.auth_source,
+                RuntimeAuthSource::AgentAccount { .. }
+            )
+    }) {
+        return Some(option.selection.clone());
+    }
+    catalog
+        .options
+        .iter()
+        .find(|option| {
+            option.availability == vibex_core::RuntimeOptionAvailability::Available
+                && &option.selection.agent_id == agent_id
+        })
+        .map(|option| option.selection.clone())
+}
+
+fn adapt_selection_to_option(
+    option: &SessionRuntimeOption,
+    preferred: &SessionRuntimeSelection,
+) -> SessionRuntimeSelection {
+    let mut adapted = option.selection.clone();
+    if let Some(effort) = preferred.reasoning_effort.as_ref().filter(|value| {
+        option.reasoning_efforts.is_empty()
+            || option
+                .reasoning_efforts
+                .iter()
+                .any(|candidate| &candidate.value == *value)
+    }) {
+        adapted.reasoning_effort = Some(effort.clone());
+    }
+    if let Some(mode_id) = preferred.mode_id.as_ref().filter(|value| {
+        option.modes.is_empty()
+            || option
+                .modes
+                .iter()
+                .any(|candidate| &candidate.value == *value)
+    }) {
+        adapted.mode_id = Some(mode_id.clone());
+    }
+    for (key, value) in &preferred.config_values {
+        let accepted = option.features.is_empty()
+            || option
+                .features
+                .iter()
+                .find(|feature| &feature.id == key)
+                .is_some_and(|feature| feature.accepts_value(value));
+        if accepted {
+            adapted.config_values.insert(key.clone(), value.clone());
+        }
+    }
+    adapted
 }
 
 fn new_session_runtime_preference_for_agent(
@@ -155406,6 +155618,136 @@ mod tests {
 
         assert_eq!(restored, remembered_selection);
         assert_eq!(remembered.get(&agent_id), Some(&remembered_selection));
+    }
+
+    #[test]
+    fn new_session_runtime_selection_prefers_agent_account_across_instances_ahead_of_providers() {
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let local_ctx = vibex_core::AgentAuthContextId::new();
+        let dev_ctx = vibex_core::AgentAuthContextId::new();
+        let magpie_profile = ProviderProfileId::parse("provider_magpie").unwrap();
+
+        let magpie_option = SessionRuntimeOption {
+            selection: SessionRuntimeSelection::provider(
+                antigravity.clone(),
+                magpie_profile,
+                "models/anyrouter/gemini-4-neon",
+            ),
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Magpie".into(),
+            model_label: "models/anyrouter/gemini-4-neon".into(),
+            reasoning_efforts: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            availability: RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        let dev_account_opus = SessionRuntimeOption {
+            selection: SessionRuntimeSelection {
+                model: RuntimeModelSelection::explicit("claude-opus-5.5"),
+                ..SessionRuntimeSelection::agent_default(antigravity.clone(), dev_ctx.clone())
+            },
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Agent Account".into(),
+            model_label: "Claude Opus 5.5".into(),
+            reasoning_efforts: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            availability: RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        let dev_account_neon = SessionRuntimeOption {
+            selection: SessionRuntimeSelection {
+                model: RuntimeModelSelection::explicit("gemini-4-neon"),
+                ..SessionRuntimeSelection::agent_default(antigravity.clone(), dev_ctx.clone())
+            },
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Agent Account".into(),
+            model_label: "Gemini Neon".into(),
+            reasoning_efforts: vec![SessionConfigValue {
+                value: "xhigh".into(),
+                label: Some("XHigh".into()),
+            }],
+            modes: vec![SessionConfigValue {
+                value: "default".into(),
+                label: Some("Default".into()),
+            }],
+            features: Vec::new(),
+            availability: RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        // ProviderProfile sorts before AgentAccount in RuntimeOptionCatalogService,
+        // so Magpie sits at index 0.
+        let dev_catalog = SessionRuntimeOptionCatalog {
+            revision: 1,
+            agents: Vec::new(),
+            auth_sources: Vec::new(),
+            options: vec![
+                magpie_option.clone(),
+                dev_account_opus.clone(),
+                dev_account_neon.clone(),
+            ],
+        };
+
+        // 1. Cross-instance AgentAccount preference with a foreign auth_context_id
+        //    must match dev's AgentAccount + same model and preserve valid tuning.
+        let local_preferred = SessionRuntimeSelection {
+            model: RuntimeModelSelection::explicit("gemini-4-neon"),
+            reasoning_effort: Some("xhigh".into()),
+            mode_id: Some("default".into()),
+            ..SessionRuntimeSelection::agent_default(antigravity.clone(), local_ctx.clone())
+        };
+        let resolved = new_session_runtime_selection_for_agent(
+            &dev_catalog,
+            Some(&antigravity),
+            Some(&local_preferred),
+        )
+        .expect("should resolve against dev catalog");
+        assert_eq!(
+            resolved.auth_source,
+            RuntimeAuthSource::agent_account(dev_ctx.clone())
+        );
+        assert_eq!(resolved.model_id(), Some("gemini-4-neon"));
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(resolved.mode_id.as_deref(), Some("default"));
+
+        // 2. Foreign AgentAccount preference whose model no longer exists still
+        //    stays on dev's AgentAccount rather than jumping to Magpie.
+        let removed_model_preferred = SessionRuntimeSelection {
+            model: RuntimeModelSelection::explicit("deprecated-neon"),
+            ..SessionRuntimeSelection::agent_default(antigravity.clone(), local_ctx)
+        };
+        let resolved_account = new_session_runtime_selection_for_agent(
+            &dev_catalog,
+            Some(&antigravity),
+            Some(&removed_model_preferred),
+        )
+        .expect("should fall back to dev AgentAccount");
+        assert_eq!(
+            resolved_account.auth_source,
+            RuntimeAuthSource::agent_account(dev_ctx.clone())
+        );
+
+        // 3. With no preference, authenticated AgentAccount outranks ProviderProfile.
+        let default_resolved =
+            new_session_runtime_selection_for_agent(&dev_catalog, Some(&antigravity), None)
+                .expect("should pick default option");
+        assert_eq!(
+            default_resolved.auth_source,
+            RuntimeAuthSource::agent_account(dev_ctx)
+        );
+
+        // 4. An explicit ProviderProfile preference on dev is still respected.
+        let explicit_magpie = new_session_runtime_selection_for_agent(
+            &dev_catalog,
+            Some(&antigravity),
+            Some(&magpie_option.selection),
+        )
+        .expect("should honor explicit provider selection");
+        assert_eq!(explicit_magpie, magpie_option.selection);
     }
 
     #[test]
@@ -189907,6 +190249,207 @@ mod route_picker_tests {
                 this.new_session_workspace.origin_workspace_id.is_none(),
                 "explicit scoped project override must clear stale origin_workspace_id"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn switching_authorities_keeps_preferred_agent_and_agent_account_over_codex_and_provider(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+        let local_ctx = vibex_core::AgentAuthContextId::new();
+        let dev_ctx = vibex_core::AgentAuthContextId::new();
+        let magpie_profile = vibex_core::ProviderProfileId::parse("provider_magpie").unwrap();
+        let local_neon = SessionRuntimeSelection {
+            model: RuntimeModelSelection::explicit("gemini-4-neon"),
+            reasoning_effort: Some("xhigh".into()),
+            ..SessionRuntimeSelection::agent_default(antigravity.clone(), local_ctx.clone())
+        };
+        let make_agent = |id: &str, label: &str, order: u32| -> AgentSnapshotEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "label": label,
+                "runtimeKind": "acp",
+                "sourceKind": "builtin",
+                "added": true,
+                "enabled": true,
+                "orderIndex": order,
+                "installed": true,
+                "configured": true,
+                "installStatus": "installed",
+                "managedInstall": {"managed": true, "status": "installed"},
+                "configStatus": "configured",
+                "runtimeStatus": "ready",
+                "models": [],
+                "modes": [],
+                "capabilityHints": [],
+                "env": {},
+                "params": {},
+                "diagnostics": [],
+                "nativeConfigPaths": []
+            }))
+            .expect("agent fixture")
+        };
+        let agents = vec![
+            make_agent("codex", "Codex", 0),
+            make_agent("antigravity", "Google Antigravity", 1),
+        ];
+        let magpie_option = SessionRuntimeOption {
+            selection: SessionRuntimeSelection::provider(
+                antigravity.clone(),
+                magpie_profile,
+                "models/anyrouter/gemini-4-neon",
+            ),
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Magpie".into(),
+            model_label: "models/anyrouter/gemini-4-neon".into(),
+            reasoning_efforts: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            availability: vibex_core::RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        let dev_neon_option = SessionRuntimeOption {
+            selection: SessionRuntimeSelection {
+                model: RuntimeModelSelection::explicit("gemini-4-neon"),
+                ..SessionRuntimeSelection::agent_default(antigravity.clone(), dev_ctx.clone())
+            },
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Agent Account".into(),
+            model_label: "Gemini Neon".into(),
+            reasoning_efforts: vec![vibex_core::SessionConfigValue {
+                value: "xhigh".into(),
+                label: Some("XHigh".into()),
+            }],
+            modes: Vec::new(),
+            features: Vec::new(),
+            availability: vibex_core::RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        let provisional_dev_catalog = SessionRuntimeOptionCatalog {
+            revision: 1,
+            agents: Vec::new(),
+            auth_sources: Vec::new(),
+            options: vec![magpie_option.clone()],
+        };
+        let enriched_dev_catalog = SessionRuntimeOptionCatalog {
+            revision: 2,
+            agents: Vec::new(),
+            auth_sources: Vec::new(),
+            options: vec![magpie_option, dev_neon_option],
+        };
+
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                // On local, the user works with Antigravity AgentAccount + Gemini Neon.
+                this.remember_runtime_selection(&local_neon);
+                this.new_session_draft_initialized = true;
+                this.new_session_open = false;
+
+                // Switch to unvisited remote authority `server:dev`.
+                this.reset_authority_state(cx);
+                this.activate_sidebar_authority("server:dev", cx);
+                assert!(
+                    !this.new_session_draft_initialized,
+                    "switching authority while new-session is closed with an empty draft should allow re-initialization"
+                );
+
+                // Even if dev auto-selected an old Codex session, opening a new session
+                // must follow the remembered Antigravity preference instead of Codex.
+                let old_codex_session_id = VibexSessionId::parse("session_dev_old_codex").unwrap();
+                this.sessions = vec![AgentSession {
+                    id: old_codex_session_id.clone(),
+                    title: "Old Codex".into(),
+                    project_id: ProjectId::parse("project_dev").unwrap(),
+                    workspace_id: vibex_core::WorkspaceId::parse("workspace_dev").unwrap(),
+                    workspace_root: "/srv/dev".into(),
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: codex.clone(),
+                    state: AgentSessionState::Idle,
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    last_message_at_ms: 1,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    tools: SessionToolSettings::default(),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                }];
+                this.selected_session_id = Some(old_codex_session_id);
+                this.agent_snapshots = agents.clone();
+
+                // Frame 1: provisional profile-only catalog arrives (only Magpie, no AgentAccount).
+                this.runtime_catalog = Some(Rc::new(provisional_dev_catalog));
+                this.runtime_catalog_is_provisional = true;
+                this.open_new_session(None, window, cx);
+                assert_eq!(this.new_session_agent_id.as_ref(), Some(&antigravity));
+                assert!(
+                    matches!(
+                        this.new_session_runtime_selection
+                            .as_ref()
+                            .map(|selection| &selection.auth_source),
+                        Some(RuntimeAuthSource::AgentAccount { .. })
+                    ),
+                    "provisional profile-only catalog must not flash Magpie ahead of AgentAccount"
+                );
+                assert!(this.new_session_runtime_selection_provisional);
+
+                // Frame 2: authoritative catalog arrives with dev's AgentAccount + Gemini Neon.
+                this.runtime_catalog = Some(Rc::new(enriched_dev_catalog));
+                this.runtime_catalog_is_provisional = false;
+                if this.new_session_runtime_selection_provisional {
+                    this.new_session_runtime_selection = None;
+                    this.new_session_runtime_selection_provisional = false;
+                }
+                this.reconcile_new_session_runtime_selection();
+                let resolved = this
+                    .new_session_runtime_selection
+                    .as_ref()
+                    .expect("enriched dev catalog must resolve a selection");
+                assert_eq!(resolved.agent_id, antigravity);
+                assert_eq!(
+                    resolved.auth_source,
+                    RuntimeAuthSource::agent_account(dev_ctx.clone())
+                );
+                assert_eq!(resolved.model_id(), Some("gemini-4-neon"));
+                assert_eq!(resolved.reasoning_effort.as_deref(), Some("xhigh"));
+
+                // Persisting dev's selection and switching back to local keeps local's auth_context_id.
+                this.remember_runtime_selection(&resolved.clone());
+                this.reset_authority_state(cx);
+                this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+                assert_eq!(
+                    this.ui_state.composer.default_runtime_selection,
+                    Some(local_neon)
+                );
+            });
         });
     }
 

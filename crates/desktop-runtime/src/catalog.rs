@@ -163,7 +163,10 @@ impl RuntimeOptionCatalogService {
         let Ok(load) = UiStateStore::new(path).load_read_only() else {
             return RuntimeComposerPreferences::default();
         };
-        let composer = load.state.composer;
+        let composer = load
+            .state
+            .composer
+            .runtime_preferences_for(vibex_desktop_model::SidebarUiState::LOCAL_AUTHORITY);
         RuntimeComposerPreferences {
             default_selection: composer.default_runtime_selection,
             by_agent: composer.runtime_selections_by_agent,
