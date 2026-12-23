@@ -33,6 +33,7 @@ pub use gpui_base::text::{RangeHighlight, RenderedText, TaskToggleEvent, TextVie
 /// extension handles across frames never triggers unnecessary document reparses.
 pub(crate) const RICH_MARKDOWN_BASE_PARSER_REVISION: u64 = 0x5649_4258_4d44_0001;
 const DOCUMENT_MARKDOWN_PARSER_REVISION: u64 = 0x5649_4258_4d44_0002;
+const DOCUMENT_MDX_MARKDOWN_PARSER_REVISION: u64 = 0x5649_4258_4d44_0003;
 
 /// Preserve the measured prefix and selection while an answer grows. A full
 /// replacement is reserved for corrections, edits, or a different document.
@@ -66,8 +67,9 @@ pub(crate) fn timeline_text_motion(_streaming: bool) -> gpui_base::text::TextVie
 pub use vibex_ui::markdown::{
     MarkdownLinkKind, MarkdownResource, MarkdownSourceEdit, PreparedMarkdown, base_path_for_file,
     escape_markdown_literal, is_file_url, is_windows_drive_path, link_spans, local_file_path,
-    map_prepared_source_range, markdown_link_kind, normalize_local_file_path, plain_text,
-    prepare_cjk_emphasis, resolve_workspace_path, resources, utf8_prefix,
+    map_prepared_source_range, map_raw_source_range_to_prepared, markdown_link_kind,
+    normalize_local_file_path, plain_text, prepare_cjk_emphasis, resolve_workspace_path, resources,
+    utf8_prefix,
 };
 
 /// Prepare a Markdown document for `gpui-base`'s `TextView`, keeping the
@@ -252,6 +254,27 @@ pub(crate) fn document_markdown_extensions() -> MarkdownExtensions {
             .plugin(FrontmatterPlugin::new()),
     )
     .parser_revision(DOCUMENT_MARKDOWN_PARSER_REVISION)
+}
+
+/// Path-aware document Markdown extensions: enables `gpui-base`'s MDX JSX and
+/// expression constructs for `.mdx` files while preserving raw HTML for
+/// standard `.md` / `.markdown` documents.
+pub(crate) fn document_markdown_extensions_for_path(path: &str) -> MarkdownExtensions {
+    let is_mdx = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mdx"));
+    if is_mdx {
+        apply_rich_markdown_extensions(
+            MarkdownExtensions::default()
+                .frontmatter()
+                .mdx()
+                .plugin(FrontmatterPlugin::new()),
+        )
+        .parser_revision(DOCUMENT_MDX_MARKDOWN_PARSER_REVISION)
+    } else {
+        document_markdown_extensions()
+    }
 }
 
 /// Quiet top-right action strip for fenced code blocks: displays the optional

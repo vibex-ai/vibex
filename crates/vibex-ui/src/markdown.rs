@@ -163,6 +163,20 @@ pub fn map_prepared_source_range(
     start..end
 }
 
+/// Map a byte range in the original Markdown source forward to the
+/// corresponding byte range in text returned by [`prepare_cjk_emphasis`].
+pub fn map_raw_source_range_to_prepared(
+    edits: &[MarkdownSourceEdit],
+    range: Range<usize>,
+) -> Range<usize> {
+    if edits.is_empty() {
+        return range;
+    }
+    let start = map_raw_offset(edits, range.start, false);
+    let end = map_raw_offset(edits, range.end, true).max(start);
+    start..end
+}
+
 /// The longest prefix of `value` that fits in `max_bytes` without splitting a
 /// character.
 pub fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
@@ -2011,6 +2025,29 @@ fn map_prepared_offset(edits: &[MarkdownSourceEdit], offset: usize, is_end: bool
     (offset as isize - delta).max(0) as usize
 }
 
+fn map_raw_offset(edits: &[MarkdownSourceEdit], offset: usize, is_end: bool) -> usize {
+    let mut delta: isize = 0;
+    for edit in edits {
+        if is_end {
+            if offset <= edit.original.start {
+                break;
+            }
+            if offset <= edit.original.end {
+                return edit.rewritten.end;
+            }
+        } else {
+            if offset < edit.original.start {
+                break;
+            }
+            if offset < edit.original.end {
+                return edit.rewritten.start;
+            }
+        }
+        delta += edit.rewritten.len() as isize - edit.original.len() as isize;
+    }
+    (offset as isize + delta).max(0) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2535,5 +2572,35 @@ mod tests {
         );
         assert_eq!(resources(&mixed_prep.text).len(), 1);
         assert_eq!(resources(&mixed_prep.text)[0].url, "https://example.com/a");
+    }
+
+    #[test]
+    fn map_raw_source_range_to_prepared_round_trips_cjk_emphasis_edits() {
+        let raw = "前言**中文（测试）**后缀，第二段**示例（值）**结束";
+        let prepared = prepare_cjk_emphasis(raw);
+        assert!(!prepared.edits.is_empty());
+
+        // Plain segment after rewritten emphasis maps forward and back cleanly.
+        let suffix_start = raw.find("后缀").expect("suffix present");
+        let suffix_end = suffix_start + "后缀".len();
+        let mapped = map_raw_source_range_to_prepared(&prepared.edits, suffix_start..suffix_end);
+        assert_eq!(&prepared.text[mapped.clone()], "后缀");
+        assert_eq!(
+            map_prepared_source_range(&prepared.edits, mapped),
+            suffix_start..suffix_end
+        );
+
+        // Segment spanning a rewritten bold span covers the rewritten HTML span.
+        let bold_start = raw.find("**中文").expect("bold start");
+        let bold_end = bold_start + "**中文（测试）**".len();
+        let mapped_bold = map_raw_source_range_to_prepared(&prepared.edits, bold_start..bold_end);
+        assert_eq!(
+            &prepared.text[mapped_bold.clone()],
+            "<strong>中文（测试）</strong>"
+        );
+        assert_eq!(
+            map_prepared_source_range(&prepared.edits, mapped_bold),
+            bold_start..bold_end
+        );
     }
 }

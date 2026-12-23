@@ -17,8 +17,9 @@ use std::time::Duration;
 use crate::markdown::{
     MarkdownLinkKind, MarkdownPresentation, MarkdownSourceEdit, RangeHighlight, RenderedText,
     TaskToggleEvent, TextView, TextViewState, base_path_for_file, data_url_image, is_file_url,
-    is_windows_drive_path, local_file_path, map_prepared_source_range, markdown_link_kind,
-    resolve_workspace_path, resources as markdown_resources, text_view_style,
+    is_windows_drive_path, local_file_path, map_prepared_source_range,
+    map_raw_source_range_to_prepared, markdown_link_kind, resolve_workspace_path,
+    resources as markdown_resources, text_view_style,
 };
 use crate::terminal_transport::{
     LocalTerminalTransport, RemoteTerminalTransport, TerminalTransport,
@@ -838,6 +839,9 @@ struct MarkdownPreviewState {
     blocks_last_pushed: Option<usize>,
     /// Frames the pending chunk has waited for the previous one to land.
     frames_waited: u32,
+    /// Last 0-based source editor line synced into the preview in Split mode,
+    /// preventing redundant scroll reveals and echo loops.
+    last_synced_editor_line: Option<u32>,
 }
 
 /// The find bar of one rendered Markdown preview.
@@ -10189,7 +10193,7 @@ impl CodeWorkbench {
             )
         };
         self.editor_subscriptions
-            .push(cx.observe(&input, move |_, input, cx| {
+            .push(cx.observe(&input, move |this, input, cx| {
                 let state = input.read(cx);
                 let cursor = state.cursor_position();
                 let next = (
@@ -10199,7 +10203,11 @@ impl CodeWorkbench {
                     state.selected_range(),
                 );
                 if next != last_editor_metrics {
+                    let line_changed = next.0 != last_editor_metrics.0;
                     last_editor_metrics = next;
+                    if line_changed {
+                        this.sync_markdown_preview_from_editor_line(binding_id, cursor.line, cx);
+                    }
                     cx.notify();
                 }
             }));
@@ -10414,6 +10422,253 @@ impl CodeWorkbench {
         binding.input.update(cx, |input, cx| {
             input.set_value(updated, window, cx);
         });
+    }
+
+    /// Scroll a Markdown preview to the rendered block corresponding to a
+    /// 1-based line in its raw source.
+    fn reveal_markdown_source_line(
+        &mut self,
+        path: &str,
+        one_based_line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.markdown_previews.get_mut(path) else {
+            return;
+        };
+        let Some(raw_range) = markdown_line_byte_range(&entry.source, one_based_line) else {
+            return;
+        };
+        let prepared_range = map_raw_source_range_to_prepared(&entry.source_edits, raw_range);
+        if prepared_range.end > entry.fed_bytes && entry.fed_bytes < entry.rendered_source.len() {
+            let start = entry.fed_bytes;
+            let target = prepared_range.end.saturating_sub(start);
+            let end = markdown_preview_chunk_end(&entry.rendered_source, start, target);
+            let chunk = entry.rendered_source[start..end].to_string();
+            entry.fed_bytes = end;
+            entry.blocks_last_pushed = Some(entry.state.read(cx).list_state().item_count());
+            entry.frames_waited = 0;
+            entry
+                .state
+                .update(cx, |state, cx| state.push_str(&chunk, cx));
+        }
+        let state = entry.state.clone();
+        state.update(cx, |state, cx| {
+            let rendered = state.rendered_text();
+            if let Some(rendered_range) = rendered.range_for_source(prepared_range) {
+                let _ = state.reveal_range(rendered_range, cx);
+            }
+        });
+    }
+
+    /// Keep the Split-mode Markdown preview scrolled in step with the source
+    /// editor's active cursor line.
+    fn sync_markdown_preview_from_editor_line(
+        &mut self,
+        binding_id: u64,
+        zero_based_line: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self
+            .editor_bindings
+            .iter()
+            .find(|(_, binding)| binding.id == binding_id)
+            .map(|(path, _)| path.clone())
+        else {
+            return;
+        };
+        if content_preview_kind_for_path(&path) != ContentPreviewKind::Markdown
+            || self.markdown_view_mode(&path) != MarkdownViewMode::Split
+        {
+            return;
+        }
+        let Some(entry) = self.markdown_previews.get_mut(&path) else {
+            return;
+        };
+        if entry.last_synced_editor_line == Some(zero_based_line) {
+            return;
+        }
+        entry.last_synced_editor_line = Some(zero_based_line);
+        self.reveal_markdown_source_line(&path, zero_based_line as usize + 1, cx);
+    }
+
+    /// Jump the Split-mode source editor cursor to the Markdown source offset
+    /// painted under `position` in the rendered preview.
+    fn sync_editor_from_markdown_point(
+        &mut self,
+        path: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self.markdown_previews.get(path) else {
+            return;
+        };
+        let Some(hit) = preview.state.read(cx).source_offset_for_point(position) else {
+            return;
+        };
+        let prepared_offset = hit.atom().map_or(hit.offset(), |atom| atom.start);
+        let raw_offset =
+            map_prepared_source_range(&preview.source_edits, prepared_offset..prepared_offset)
+                .start;
+        let Some(binding) = self.editor_bindings.get(path).cloned() else {
+            return;
+        };
+        let buffer_text = binding.input.read(cx).value().to_string();
+        let target = utf8_byte_offset_to_position(&buffer_text, raw_offset);
+        if let Some(preview) = self.markdown_previews.get_mut(path) {
+            preview.last_synced_editor_line = Some(target.line);
+        }
+        binding.input.update(cx, |state, cx| {
+            state.set_cursor_position(target, window, cx);
+            state.focus(window, cx);
+        });
+    }
+
+    /// Handle image / image-file paste inside an editable local-workspace
+    /// Markdown editor: saves pasted image bytes into `<doc_dir>/assets/`,
+    /// primes the preview image cache, and inserts a Markdown image link at the
+    /// cursor. Returns `true` when consumed, `false` to fall back to text paste.
+    fn handle_markdown_editor_paste(
+        &mut self,
+        path: &str,
+        clipboard: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if content_preview_kind_for_path(path) != ContentPreviewKind::Markdown
+            || is_local_external_path(path)
+            || !self
+                .editors
+                .buffers
+                .get(path)
+                .is_some_and(|buffer| buffer.editable())
+        {
+            return false;
+        }
+        let Some(workspace_root) = self.local_workspace_root.clone() else {
+            return false;
+        };
+        let Some(binding) = self.editor_bindings.get(path).cloned() else {
+            return false;
+        };
+
+        let base_dir_rel = base_path_for_file(path);
+        let assets_dir_rel = if base_dir_rel.is_empty() {
+            "assets".to_string()
+        } else {
+            format!("{base_dir_rel}/assets")
+        };
+        let assets_dir_abs = workspace_root.join(&assets_dir_rel);
+
+        let mut insertions = Vec::<String>::new();
+        let mut cached_images = Vec::<(String, String, Arc<Image>)>::new();
+
+        for entry in &clipboard.entries {
+            match entry {
+                gpui::ClipboardEntry::Image(image) => {
+                    let bytes = image.bytes();
+                    if bytes.is_empty() || bytes.len() > IMAGE_SOURCE_MAX_BYTES {
+                        continue;
+                    }
+                    let ext = image.format().extension();
+                    let filename = pasted_markdown_image_filename(bytes, ext);
+                    let disk_path = assets_dir_abs.join(&filename);
+                    if std::fs::create_dir_all(&assets_dir_abs).is_err()
+                        || std::fs::write(&disk_path, bytes).is_err()
+                    {
+                        continue;
+                    }
+                    let markdown_rel = format!("assets/{filename}");
+                    let workspace_rel = format!("{assets_dir_rel}/{filename}");
+                    cached_images.push((
+                        markdown_rel.clone(),
+                        workspace_rel,
+                        Arc::new(image.clone()),
+                    ));
+                    insertions.push(format_markdown_image_link("image", &markdown_rel));
+                }
+                gpui::ClipboardEntry::ExternalPaths(paths) => {
+                    for src_path in paths.paths() {
+                        let Some(format) = image_format_for_path(&src_path.to_string_lossy())
+                        else {
+                            continue;
+                        };
+                        let Ok(meta) = std::fs::metadata(src_path) else {
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() as usize > IMAGE_SOURCE_MAX_BYTES {
+                            continue;
+                        }
+                        let Ok(bytes) = std::fs::read(src_path) else {
+                            continue;
+                        };
+                        if bytes.is_empty() || bytes.len() > IMAGE_SOURCE_MAX_BYTES {
+                            continue;
+                        }
+                        let alt = src_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("image")
+                            .replace(['[', ']'], "");
+
+                        // If already inside the workspace, reference it directly relative
+                        // to the document; otherwise copy it into `<doc_dir>/assets/`.
+                        if let Ok(rel_in_ws) = src_path.strip_prefix(&workspace_root) {
+                            let ws_rel = rel_in_ws.to_string_lossy().replace('\\', "/");
+                            let markdown_rel = relative_markdown_asset_path(&base_dir_rel, &ws_rel);
+                            cached_images.push((
+                                markdown_rel.clone(),
+                                ws_rel,
+                                Arc::new(Image::from_bytes(format, bytes)),
+                            ));
+                            insertions.push(format_markdown_image_link(&alt, &markdown_rel));
+                        } else {
+                            let ext = format.extension();
+                            let filename = pasted_markdown_image_filename(&bytes, ext);
+                            let disk_path = assets_dir_abs.join(&filename);
+                            if std::fs::create_dir_all(&assets_dir_abs).is_err()
+                                || std::fs::write(&disk_path, &bytes).is_err()
+                            {
+                                continue;
+                            }
+                            let markdown_rel = format!("assets/{filename}");
+                            let workspace_rel = format!("{assets_dir_rel}/{filename}");
+                            cached_images.push((
+                                markdown_rel.clone(),
+                                workspace_rel,
+                                Arc::new(Image::from_bytes(format, bytes)),
+                            ));
+                            insertions.push(format_markdown_image_link(&alt, &markdown_rel));
+                        }
+                    }
+                }
+                gpui::ClipboardEntry::String(_) => {}
+            }
+        }
+
+        if insertions.is_empty() {
+            return false;
+        }
+
+        if let Some(FilePresentation::Markdown { images, .. }) = self.presentations.get_mut(path) {
+            let images = Arc::make_mut(images);
+            for (markdown_rel, workspace_rel, image) in cached_images {
+                images.insert(markdown_rel, image.clone());
+                images.entry(workspace_rel).or_insert(image);
+            }
+        }
+        let snippet = insertions.join("\n");
+        binding.input.update(cx, |state, cx| {
+            state.replace(snippet, window, cx);
+        });
+        if let Some(preview) = self.markdown_previews.get(path) {
+            preview
+                .state
+                .update(cx, |state, cx| state.invalidate_inline_layout(cx));
+        }
+        cx.notify();
+        true
     }
 
     /// Show a Markdown file's source before its resource scan lands.
@@ -18658,7 +18913,9 @@ impl CodeWorkbench {
         let (rendered_source, source_edits) = crate::markdown::prepare_markdown_source(source);
         let first_chunk =
             markdown_preview_chunk_end(&rendered_source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
-        let state = cx.new(|cx| TextViewState::markdown(&rendered_source[..first_chunk], cx));
+        let state = cx.new(|cx| {
+            TextViewState::markdown(&rendered_source[..first_chunk], cx).hit_testable(true)
+        });
         if self.markdown_previews.len() >= MARKDOWN_PREVIEW_STATE_LIMIT
             && let Some(evicted) = self
                 .markdown_previews
@@ -18680,6 +18937,7 @@ impl CodeWorkbench {
                 fed_bytes: first_chunk,
                 blocks_last_pushed: None,
                 frames_waited: 0,
+                last_synced_editor_line: None,
             },
         );
         state
@@ -19369,7 +19627,9 @@ impl CodeWorkbench {
                     .link_tooltip(crate::markdown::link_tooltip)
                     .code_block_actions(crate::markdown::code_block_actions)
                     .table_actions(crate::markdown::table_actions)
-                    .markdown_extensions(crate::markdown::document_markdown_extensions())
+                    .markdown_extensions(crate::markdown::document_markdown_extensions_for_path(
+                        &path,
+                    ))
                     .image_source(move |uri| {
                         let uri = uri.as_ref();
                         if let Some(image) = images.get(uri) {
@@ -19463,21 +19723,21 @@ impl CodeWorkbench {
                                     .text_color(cx.theme().foreground)
                                     .hover(|s| s.bg(cx.theme().list_hover))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.reveal_markdown_source_line(&jump_path, line, cx);
                                         if this.markdown_view_mode(&jump_path)
-                                            == MarkdownViewMode::Preview
+                                            == MarkdownViewMode::Split
+                                            && let Some(binding) =
+                                                this.editor_bindings.get(&jump_path).cloned()
                                         {
-                                            this.set_markdown_view_mode(
-                                                jump_path.clone(),
-                                                MarkdownViewMode::Split,
-                                                cx,
-                                            );
-                                        }
-                                        if let Some(binding) =
-                                            this.editor_bindings.get(&jump_path).cloned()
-                                        {
+                                            let zero_based = line.saturating_sub(1) as u32;
+                                            if let Some(preview) =
+                                                this.markdown_previews.get_mut(&jump_path)
+                                            {
+                                                preview.last_synced_editor_line = Some(zero_based);
+                                            }
                                             binding.input.update(cx, |state, cx| {
                                                 state.set_cursor_position(
-                                                    Position::new(line.saturating_sub(1) as u32, 0),
+                                                    Position::new(zero_based, 0),
                                                     window,
                                                     cx,
                                                 );
@@ -19489,7 +19749,8 @@ impl CodeWorkbench {
                             })),
                     )
                 })
-                .child(
+                .child({
+                    let sync_path = path.clone();
                     div()
                         .flex()
                         .flex_col()
@@ -19498,8 +19759,24 @@ impl CodeWorkbench {
                         .min_h_0()
                         .min_w_0()
                         .overflow_hidden()
-                        .child(markdown_view),
-                );
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                if event.click_count >= 2
+                                    && this.markdown_view_mode(&sync_path)
+                                        == MarkdownViewMode::Split
+                                {
+                                    this.sync_editor_from_markdown_point(
+                                        &sync_path,
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .child(markdown_view)
+                });
 
             let body = if md_mode == MarkdownViewMode::Split
                 && let Some(binding) = self.editor_bindings.get(&path).cloned()
@@ -19510,6 +19787,8 @@ impl CodeWorkbench {
                         .buffers
                         .get(&path)
                         .is_some_and(|buffer| buffer.editable());
+                let paste_entity = cx.weak_entity();
+                let paste_path = path.clone();
                 div()
                     .flex_1()
                     .min_h_0()
@@ -19530,7 +19809,19 @@ impl CodeWorkbench {
                                                 Editor::new(&binding.input)
                                                     .appearance(false)
                                                     .h_full()
-                                                    .disabled(!editable),
+                                                    .readonly(!editable)
+                                                    .on_paste(move |clipboard, window, cx| {
+                                                        paste_entity
+                                                            .update(cx, |this, cx| {
+                                                                this.handle_markdown_editor_paste(
+                                                                    &paste_path,
+                                                                    clipboard,
+                                                                    window,
+                                                                    cx,
+                                                                )
+                                                            })
+                                                            .unwrap_or(false)
+                                                    }),
                                             ),
                                     ),
                             )
@@ -20560,7 +20851,7 @@ impl CodeWorkbench {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener({
-                    let reveal_path = path;
+                    let reveal_path = path.clone();
                     move |this, event: &gpui::MouseUpEvent, window, cx| {
                         if !event.modifiers.alt {
                             return;
@@ -20635,12 +20926,32 @@ impl CodeWorkbench {
                     }),
                 )
             })
-            .child(
-                Editor::new(&input)
+            .child({
+                let paste_entity = cx.weak_entity();
+                let paste_path = path;
+                let is_markdown_source =
+                    content_preview_kind_for_path(&paste_path) == ContentPreviewKind::Markdown;
+                let editor = Editor::new(&input)
                     .appearance(false)
                     .h_full()
-                    .disabled(!editable),
-            )
+                    .readonly(!editable);
+                if is_markdown_source && editable {
+                    editor.on_paste(move |clipboard, window, cx| {
+                        paste_entity
+                            .update(cx, |this, cx| {
+                                this.handle_markdown_editor_paste(
+                                    &paste_path,
+                                    clipboard,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .unwrap_or(false)
+                    })
+                } else {
+                    editor
+                }
+            })
             .into_any_element()
     }
 
@@ -34077,9 +34388,8 @@ const EDITOR_LANGUAGE_CHOICES: &[(&str, &str)] = &[
     ("text", "Plain Text"),
     ("rust", "Rust"),
     ("typescript", "TypeScript"),
-    ("tsx", "TSX"),
+    ("tsx", "TSX / JSX"),
     ("javascript", "JavaScript"),
-    ("jsx", "JSX"),
     ("python", "Python"),
     ("go", "Go"),
     ("java", "Java"),
@@ -34088,12 +34398,11 @@ const EDITOR_LANGUAGE_CHOICES: &[(&str, &str)] = &[
     ("c", "C"),
     ("cpp", "C++"),
     ("csharp", "C#"),
+    ("lua", "Lua"),
     ("ruby", "Ruby"),
     ("php", "PHP"),
     ("zig", "Zig"),
     ("sql", "SQL"),
-    ("graphql", "GraphQL"),
-    ("proto", "Protobuf"),
     ("json", "JSON"),
     ("yaml", "YAML"),
     ("toml", "TOML"),
@@ -34101,7 +34410,6 @@ const EDITOR_LANGUAGE_CHOICES: &[(&str, &str)] = &[
     ("html", "HTML"),
     ("css", "CSS"),
     ("bash", "Shell"),
-    ("dockerfile", "Dockerfile"),
     ("diff", "Diff"),
 ];
 
@@ -34111,10 +34419,21 @@ fn language_for_path(path: &str) -> &'static str {
         .and_then(|name| name.to_str())
         .map(str::to_ascii_lowercase);
     if let Some(name) = file_name.as_deref() {
-        if name == "dockerfile" || name.starts_with("dockerfile.") {
-            return "dockerfile";
+        if name == "cargo.lock" {
+            return "toml";
         }
-        if name == "makefile" || name == "gnumakefile" {
+        if name == "gemfile" || name == "rakefile" {
+            return "ruby";
+        }
+        if name == "makefile"
+            || name == "gnumakefile"
+            || name == ".bashrc"
+            || name == ".zshrc"
+            || name == ".profile"
+            || name == ".bash_profile"
+            || name == ".env"
+            || name.starts_with(".env.")
+        {
             return "bash";
         }
     }
@@ -34126,32 +34445,106 @@ fn language_for_path(path: &str) -> &'static str {
     {
         Some("rs") => "rust",
         Some("ts" | "mts" | "cts") => "typescript",
-        Some("tsx") => "tsx",
+        // `gpui-component`'s Tree-sitter registry maps `"tsx"` to chained
+        // TypeScript + JavaScript + JSX highlight queries (whereas `"jsx"` has
+        // no registered grammar and would fall back to plain text).
+        Some("tsx" | "jsx") => "tsx",
         Some("js" | "mjs" | "cjs") => "javascript",
-        Some("jsx") => "jsx",
-        Some("json" | "jsonl" | "jsonc") => "json",
+        Some("json" | "jsonl" | "jsonc" | "json5" | "webmanifest") => "json",
         Some("md" | "mdx" | "markdown") => "markdown",
         Some("toml") => "toml",
         Some("yaml" | "yml") => "yaml",
-        Some("py" | "pyi") => "python",
+        Some("py" | "pyi" | "pyw") => "python",
         Some("go") => "go",
         Some("java") => "java",
-        Some("kt" | "kts") => "kotlin",
+        Some("kt" | "kts" | "ktm") => "kotlin",
         Some("swift") => "swift",
         Some("c" | "h") => "c",
         Some("cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh") => "cpp",
         Some("cs") => "csharp",
-        Some("rb") => "ruby",
-        Some("php") => "php",
-        Some("zig") => "zig",
+        Some("lua" | "luau") => "lua",
+        Some("rb" | "rake" | "gemspec") => "ruby",
+        Some("php" | "phtml") => "php",
+        Some("zig" | "zon") => "zig",
         Some("sql") => "sql",
-        Some("graphql" | "gql") => "graphql",
-        Some("proto") => "proto",
         Some("css" | "scss" | "less") => "css",
         Some("html" | "htm" | "xml" | "svg") => "html",
         Some("sh" | "bash" | "zsh" | "fish") => "bash",
         Some("diff" | "patch") => "diff",
         _ => "text",
+    }
+}
+
+/// UTF-8 byte range of the first non-empty line at or after 1-based
+/// `one_based_line` in `source` (falling back to the last non-empty line).
+fn markdown_line_byte_range(source: &str, one_based_line: usize) -> Option<Range<usize>> {
+    if source.is_empty() {
+        return None;
+    }
+    let target_idx = one_based_line.saturating_sub(1);
+    let mut offset = 0usize;
+    let mut last_non_empty = None;
+    for (idx, line) in source.split('\n').enumerate() {
+        let content_len = line.strip_suffix('\r').unwrap_or(line).len();
+        let line_range = offset..(offset + content_len);
+        if content_len > 0 {
+            last_non_empty = Some(line_range.clone());
+            if idx >= target_idx {
+                return Some(line_range);
+            }
+        }
+        offset += line.len() + 1;
+    }
+    last_non_empty
+}
+
+/// Convert a UTF-8 byte offset in `source` into a 0-based `(line, utf16_col)`
+/// LSP [`Position`] for `EditorState::set_cursor_position`.
+fn utf8_byte_offset_to_position(source: &str, byte_offset: usize) -> Position {
+    let mut clamped = byte_offset.min(source.len());
+    while clamped > 0 && !source.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+    let line_start = prefix.rfind('\n').map_or(0, |pos| pos + 1);
+    let character = prefix[line_start..].encode_utf16().count() as u32;
+    Position::new(line, character)
+}
+
+fn pasted_markdown_image_filename(bytes: &[u8], ext: &str) -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let digest = Sha256::digest(bytes);
+    let short_hash = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+    let ext = if ext.is_empty() { "png" } else { ext };
+    format!("pasted-{millis}-{short_hash}.{ext}")
+}
+
+fn relative_markdown_asset_path(base_dir: &str, target_rel: &str) -> String {
+    let from: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to: Vec<&str> = target_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let common = from
+        .iter()
+        .zip(to.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts = Vec::with_capacity(from.len().saturating_sub(common) + to.len());
+    parts.extend(std::iter::repeat_n("..", from.len().saturating_sub(common)));
+    parts.extend_from_slice(&to[common..]);
+    parts.join("/")
+}
+
+fn format_markdown_image_link(alt: &str, dest: &str) -> String {
+    if dest
+        .chars()
+        .any(|c| c.is_whitespace() || c == '(' || c == ')')
+    {
+        format!("![{alt}](<{dest}>)")
+    } else {
+        format!("![{alt}]({dest})")
     }
 }
 
@@ -36272,6 +36665,11 @@ mod tests {
     fn content_routes_and_language_names_are_stable() {
         assert_eq!(language_for_path("src/lib.rs"), "rust");
         assert_eq!(language_for_path("src/App.tsx"), "tsx");
+        assert_eq!(language_for_path("src/App.jsx"), "tsx");
+        assert_eq!(language_for_path("scripts/init.lua"), "lua");
+        assert_eq!(language_for_path("Cargo.lock"), "toml");
+        assert_eq!(language_for_path("Gemfile"), "ruby");
+        assert_eq!(language_for_path(".env.local"), "bash");
         assert_eq!(image_format_for_path("asset.webp"), Some(ImageFormat::Webp));
         assert_eq!(image_format_for_path("asset.svg"), Some(ImageFormat::Svg));
         assert_eq!(
@@ -36280,6 +36678,34 @@ mod tests {
                 staged: false,
             }),
             ContentSurfaceKind::GitDiff
+        );
+    }
+
+    #[test]
+    fn markdown_sync_and_paste_helpers_handle_utf8_and_relative_paths() {
+        let source = "# 标题\n\n正文行 🚀\n结尾";
+        let range = markdown_line_byte_range(source, 3).expect("line 3 range");
+        assert_eq!(&source[range.clone()], "正文行 🚀");
+        // Empty line 2 advances to next non-empty line 3.
+        assert_eq!(markdown_line_byte_range(source, 2), Some(range.clone()));
+
+        let rocket_end = range.end;
+        // "正文行 " is 4 UTF-16 code units, "🚀" is 2 UTF-16 code units (surrogate pair).
+        assert_eq!(
+            utf8_byte_offset_to_position(source, rocket_end),
+            Position::new(2, 6)
+        );
+        assert_eq!(
+            relative_markdown_asset_path("docs/guide", "docs/assets/shot.png"),
+            "../assets/shot.png"
+        );
+        assert_eq!(
+            relative_markdown_asset_path("", "assets/shot.png"),
+            "assets/shot.png"
+        );
+        assert_eq!(
+            format_markdown_image_link("shot", "assets/my shot (1).png"),
+            "![shot](<assets/my shot (1).png>)"
         );
     }
 
