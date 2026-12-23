@@ -2446,17 +2446,17 @@ fn standard_header(
     let new_creation_mode = host.new_creation_mode;
     let new_bot_enabled = host.new_bot.as_ref().map(|b| b.enabled);
     let new_room_enabled = host.new_bot_room.as_ref().map(|r| r.enabled);
+    let new_room_bots = host.new_bot_room.as_ref().map(|r| r.available_bots);
+    let bot_creation_available = move || new_bot_enabled.is_some_and(|enabled| enabled.get());
+    let room_creation_available = move || {
+        new_room_enabled.is_some_and(|enabled| enabled.get())
+            && new_room_bots.is_some_and(|bots| bots.with(|list| !list.is_empty()))
+    };
+    let show_creation_switcher =
+        move || creating.get() && (bot_creation_available() || room_creation_available());
     let title = computed(move || {
         if creating.get() {
-            match new_creation_mode.get() {
-                NewSessionMode::Bot if new_bot_enabled.is_some_and(|enabled| enabled.get()) => {
-                    copy::text("New Bot", "新建 Bot", "新增 Bot").to_owned()
-                }
-                NewSessionMode::Group if new_room_enabled.is_some_and(|enabled| enabled.get()) => {
-                    copy::text("New group", "新建群聊", "新增群聊").to_owned()
-                }
-                _ => copy::text("New session", "新建会话", "新增工作階段").to_owned(),
-            }
+            copy::text("New session", "新建会话", "新增工作階段").to_owned()
         } else {
             session.with(|session| {
                 session
@@ -2601,91 +2601,107 @@ fn standard_header(
                 )
                 .child(
                     view().flex_1().min_w(px(0.0)).items_center().child(
-                        button()
-                            .max_w(relative(1.0))
-                            .h(px(theme::COMPACT_CONTROL + 2.0))
-                            .pl(px(theme::SPACING_MD))
-                            .pr(px(theme::SPACING_MD))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .rounded_full()
-                            .bg(theme::header_pane)
-                            .shadow(theme::floating_pane_shadow())
-                            .active(|style| style.opacity(0.6))
-                            .accessibility_label(move || {
-                                SharedString::from(if has_menu() {
-                                    format!(
-                                        "{}: {}",
-                                        copy::text("Conversation menu", "会话菜单", "工作階段選單"),
-                                        title.get()
-                                    )
-                                } else {
-                                    title.get()
-                                })
-                            })
-                            .disabled(move || !has_menu())
-                            .on_press(open_menu)
-                            .child(dynamic(move || {
-                                let state = if creating.get() {
-                                    None
-                                } else {
-                                    session.with(|session| {
-                                        session.as_ref().map(|session| session.state)
-                                    })
-                                };
-                                match state {
-                                    Some(SessionState::Running) => {
-                                        let continues = session.with(|session| {
-                                            session.as_ref().is_some_and(|session| {
-                                                auto_continue.with(|continuing| {
-                                                    continuing.iter().any(|id| id == &session.id)
-                                                })
-                                            })
-                                        });
-                                        crate::ui::activity::activity_ring(
-                                            activity,
-                                            if continues {
-                                                theme::accent_green
-                                            } else {
-                                                theme::primary
-                                            },
-                                        )
-                                        .into_element()
-                                    }
-                                    // The desktop answers this state with its
-                                    // question-mark icon everywhere it reports it,
-                                    // so the header draws the same mark as the row
-                                    // instead of a dot that reads as one more
-                                    // status.
-                                    Some(SessionState::Waiting) => {
-                                        svg(icon!("circle-question-mark"))
-                                            .size(px(theme::SIDEBAR_META_ICON))
-                                            .text_color(theme::accent_yellow)
-                                            .into_element()
-                                    }
-                                    Some(SessionState::Failed) => {
-                                        surface::status_dot(theme::accent_red).into_element()
-                                    }
-                                    _ => view().into_element(),
-                                }
-                            }))
-                            .child(
-                                text(move || title.get())
-                                    .truncate()
-                                    .min_w(px(0.0))
-                                    .flex_shrink(1.0)
-                                    .text_size(px(theme::font_detail()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::foreground),
+                        when(show_creation_switcher, move || {
+                            crate::screens::new_session::creation_mode_switcher(
+                                new_creation_mode,
+                                bot_creation_available,
+                                room_creation_available,
                             )
-                            .child(
-                                svg(icon!("chevron-down"))
-                                    .size(px(12.0))
-                                    .flex_shrink_0()
-                                    .text_color(theme::text_muted)
-                                    .style_when(move || !has_menu(), |style| style.hidden()),
-                            ),
+                        })
+                        .otherwise(move || {
+                            let open_menu = open_menu.clone();
+                            button()
+                                .max_w(relative(1.0))
+                                .h(px(theme::COMPACT_CONTROL + 2.0))
+                                .pl(px(theme::SPACING_MD))
+                                .pr(px(theme::SPACING_MD))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .rounded_full()
+                                .bg(theme::header_pane)
+                                .shadow(theme::floating_pane_shadow())
+                                .active(|style| style.opacity(0.6))
+                                .accessibility_label(move || {
+                                    SharedString::from(if has_menu() {
+                                        format!(
+                                            "{}: {}",
+                                            copy::text(
+                                                "Conversation menu",
+                                                "会话菜单",
+                                                "工作階段選單",
+                                            ),
+                                            title.get()
+                                        )
+                                    } else {
+                                        title.get()
+                                    })
+                                })
+                                .disabled(move || !has_menu())
+                                .on_press(open_menu)
+                                .child(dynamic(move || {
+                                    let state = if creating.get() {
+                                        None
+                                    } else {
+                                        session.with(|session| {
+                                            session.as_ref().map(|session| session.state)
+                                        })
+                                    };
+                                    match state {
+                                        Some(SessionState::Running) => {
+                                            let continues = session.with(|session| {
+                                                session.as_ref().is_some_and(|session| {
+                                                    auto_continue.with(|continuing| {
+                                                        continuing
+                                                            .iter()
+                                                            .any(|id| id == &session.id)
+                                                    })
+                                                })
+                                            });
+                                            crate::ui::activity::activity_ring(
+                                                activity,
+                                                if continues {
+                                                    theme::accent_green
+                                                } else {
+                                                    theme::primary
+                                                },
+                                            )
+                                            .into_element()
+                                        }
+                                        // The desktop answers this state with its
+                                        // question-mark icon everywhere it reports it,
+                                        // so the header draws the same mark as the row
+                                        // instead of a dot that reads as one more
+                                        // status.
+                                        Some(SessionState::Waiting) => {
+                                            svg(icon!("circle-question-mark"))
+                                                .size(px(theme::SIDEBAR_META_ICON))
+                                                .text_color(theme::accent_yellow)
+                                                .into_element()
+                                        }
+                                        Some(SessionState::Failed) => {
+                                            surface::status_dot(theme::accent_red).into_element()
+                                        }
+                                        _ => view().into_element(),
+                                    }
+                                }))
+                                .child(
+                                    text(move || title.get())
+                                        .truncate()
+                                        .min_w(px(0.0))
+                                        .flex_shrink(1.0)
+                                        .text_size(px(theme::font_detail()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground),
+                                )
+                                .child(
+                                    svg(icon!("chevron-down"))
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme::text_muted)
+                                        .style_when(move || !has_menu(), |style| style.hidden()),
+                                )
+                        }),
                     ),
                 )
                 .child(

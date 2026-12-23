@@ -414,64 +414,6 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         .min_h(px(0.0))
         .flex_col()
         .pb_keyboard()
-        // Centered segmented switcher [New session | New Bot | New group] below floating header
-        .child(when(move || bot_available() || room_available(), move || {
-            view()
-                .w_full()
-                .flex_shrink_0()
-                .pt(move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM))
-                .pb(px(theme::SPACING_XS))
-                .px(px(theme::SPACING_SM))
-                .items_center()
-                .child(
-                    view()
-                        .test_id("new-creation-mode-switcher")
-                        .h(px(36.0))
-                        .p(px(3.0))
-                        .rounded_full()
-                        .bg(theme::fill)
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(mode_segment(
-                            "new-creation-mode-session",
-                            icon!("message-square"),
-                            copy::text("New session", "新建会话", "新增工作階段"),
-                            move || effective_mode() == NewSessionMode::Session,
-                            move || {
-                                dismiss_keyboard();
-                                crate::motion::tick();
-                                mode.set(NewSessionMode::Session);
-                            },
-                        ))
-                        .child(when(bot_available, move || {
-                            mode_segment(
-                                "new-creation-mode-bot",
-                                icon!("bot"),
-                                copy::text("New Bot", "新建 Bot", "新增 Bot"),
-                                move || effective_mode() == NewSessionMode::Bot,
-                                move || {
-                                    dismiss_keyboard();
-                                    crate::motion::tick();
-                                    mode.set(NewSessionMode::Bot);
-                                },
-                            )
-                        }))
-                        .child(when(room_available, move || {
-                            mode_segment(
-                                "new-creation-mode-group",
-                                icon!("boxes"),
-                                copy::text("New group", "新建群聊", "新增群聊"),
-                                move || effective_mode() == NewSessionMode::Group,
-                                move || {
-                                    dismiss_keyboard();
-                                    crate::motion::tick();
-                                    mode.set(NewSessionMode::Group);
-                                },
-                            )
-                        })),
-                )
-        }))
         .child(when(
             move || effective_mode() == NewSessionMode::Session,
             {
@@ -1130,43 +1072,129 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         ))
 }
 
-/// One segment pill in the `[New session | New Bot]` switcher.
+/// Floating segmented creation mode switcher mounted directly in the
+/// conversation header's center pill slot (replacing the single static
+/// "New session" title pill whenever Bot or Group creation is enabled).
+pub fn creation_mode_switcher(
+    mode: Signal<NewSessionMode>,
+    bot_available: impl Fn() -> bool + Copy + 'static,
+    room_available: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let effective_mode = move || match mode.get() {
+        NewSessionMode::Bot if bot_available() => NewSessionMode::Bot,
+        NewSessionMode::Group if room_available() => NewSessionMode::Group,
+        _ => NewSessionMode::Session,
+    };
+
+    view()
+        .test_id("new-creation-mode-switcher")
+        .max_w(relative(1.0))
+        .h(px(theme::COMPACT_CONTROL + 2.0))
+        .p(px(3.0))
+        .rounded_full()
+        .bg(theme::header_pane)
+        .shadow(theme::floating_pane_shadow())
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .child(mode_segment(
+            "new-creation-mode-session",
+            icon!("message-square"),
+            move || {
+                SharedString::from(if room_available() {
+                    copy::text("Session", "会话", "會話")
+                } else {
+                    copy::text("New session", "新建会话", "新增工作階段")
+                })
+            },
+            room_available,
+            move || effective_mode() == NewSessionMode::Session,
+            move || {
+                dismiss_keyboard();
+                crate::motion::tick();
+                mode.set(NewSessionMode::Session);
+            },
+        ))
+        .child(when(bot_available, move || {
+            mode_segment(
+                "new-creation-mode-bot",
+                icon!("bot"),
+                move || {
+                    SharedString::from(if room_available() {
+                        copy::text("Bot", "Bot", "Bot")
+                    } else {
+                        copy::text("New Bot", "新建 Bot", "新增 Bot")
+                    })
+                },
+                room_available,
+                move || effective_mode() == NewSessionMode::Bot,
+                move || {
+                    dismiss_keyboard();
+                    crate::motion::tick();
+                    mode.set(NewSessionMode::Bot);
+                },
+            )
+        }))
+        .child(when(room_available, move || {
+            mode_segment(
+                "new-creation-mode-group",
+                icon!("boxes"),
+                move || SharedString::from(copy::text("Group", "群聊", "群聊")),
+                room_available,
+                move || effective_mode() == NewSessionMode::Group,
+                move || {
+                    dismiss_keyboard();
+                    crate::motion::tick();
+                    mode.set(NewSessionMode::Group);
+                },
+            )
+        }))
+}
+
+/// One segment pill inside the floating top-header creation switcher.
 fn mode_segment(
     test_id_str: &'static str,
     row_icon: ImageSrc,
-    label: &'static str,
+    label: impl Fn() -> SharedString + Copy + 'static,
+    compact: impl Fn() -> bool + Copy + 'static,
     active: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
         .test_id(test_id_str)
         .accessibility_label(label)
-        .h(px(30.0))
-        .px(px(11.0))
+        .h_full()
+        .px(move || px(if compact() { 9.0 } else { 11.0 }))
         .rounded_full()
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(4.0))
+        .gap(move || px(if compact() { 4.0 } else { 5.0 }))
         .bg(move || {
             if active() {
-                theme::background_card()
+                theme::fill_strong()
             } else {
                 transparent_black()
             }
         })
         .active(|style| style.opacity(0.72))
         .on_press(on_press)
-        .child(svg(row_icon).size(px(13.0)).text_color(move || {
-            if active() {
-                theme::foreground()
-            } else {
-                theme::text_secondary()
-            }
-        }))
+        .child(
+            svg(row_icon)
+                .size(move || px(if compact() { 12.5 } else { 13.0 }))
+                .flex_shrink_0()
+                .text_color(move || {
+                    if active() {
+                        theme::foreground()
+                    } else {
+                        theme::text_secondary()
+                    }
+                }),
+        )
         .child(
             text(label)
-                .text_size(px(theme::font_caption()))
+                .truncate()
+                .text_size(move || px(if compact() { 12.5 } else { 13.0 }))
                 .style_when(active, |style| style.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if active() {
@@ -1287,7 +1315,7 @@ fn new_bot_form(
                     .w_full()
                     .flex_col()
                     .px(px(theme::SPACING_MD))
-                    .pt(px(theme::SPACING_SM))
+                    .pt(move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM))
                     .pb(px(theme::SPACING_XL))
                     .gap(px(theme::SPACING_MD))
                     // 1. Live Bot Avatar Preview + Silhouette Strip + Color Swatches
@@ -1879,7 +1907,7 @@ fn new_bot_room_form(room: NewBotRoomHost) -> impl IntoElement {
                     .w_full()
                     .flex_col()
                     .px(px(theme::SPACING_MD))
-                    .pt(px(theme::SPACING_SM))
+                    .pt(move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM))
                     .pb(px(theme::SPACING_XL))
                     .gap(px(theme::SPACING_MD))
                     // 1. Live Stacked Group Avatar Preview + Group Name input
