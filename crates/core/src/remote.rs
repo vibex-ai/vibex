@@ -6321,6 +6321,10 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// Mirrors Desktop's `ui_state.bot_sidebar.bot_group_assignments`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bot_group_assignments: std::collections::BTreeMap<String, String>,
+    /// Short per-Bot display tags (max 24 chars), keyed by Bot id.
+    /// Mirrors Desktop's `ui_state.bot_sidebar.bot_tags`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bot_tags: std::collections::BTreeMap<String, String>,
 }
 
 /// One user-defined collapsible group in the Bots sidebar.
@@ -6519,6 +6523,12 @@ pub enum RemoteSidebarOrganizationMutation {
         bot_id: String,
         #[serde(default)]
         group_id: Option<String>,
+    },
+    /// Sets (`Some(tag)`) or clears (`None`) a short custom display tag on a Bot.
+    SetBotTag {
+        bot_id: String,
+        #[serde(default)]
+        tag: Option<String>,
     },
     SetSessionAutoContinue {
         session_id: String,

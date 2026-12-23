@@ -83,6 +83,10 @@ const BOT_PINNED_KEYS_KEY: &str = "vibex.mobile.bot_pinned_keys.v1";
 const BOT_CUSTOM_GROUPS_KEY: &str = "vibex.mobile.bot_custom_groups.v1";
 /// Persistent storage key for per-Bot custom group assignments.
 const BOT_GROUP_ASSIGNMENTS_KEY: &str = "vibex.mobile.bot_group_assignments.v1";
+/// Persistent storage key for per-Bot short display tags.
+const BOT_TAGS_KEY: &str = "vibex.mobile.bot_tags.v1";
+/// Per-host storage prefix remembering whether Vibex Bot was enabled on last run.
+const BOT_FEATURE_ENABLED_PREFIX: &str = "vibex.mobile.bot_feature_enabled.v1:";
 
 /// Set of Bot-owned workspace and session ids excluded from the regular
 /// Projects/Sessions sidebar tree so Bot internals never leak into Projects.
@@ -125,6 +129,10 @@ pub(crate) struct BotNavigationCallbacks {
     pub on_set_bot_pinned: Rc<dyn Fn(String, bool)>,
     /// Syncs a custom Bot sidebar group mutation to the host.
     pub on_submit_bot_group_mutation: Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    /// Syncs a Bot short-tag mutation (`SetBotTag`) to the host.
+    pub on_submit_bot_tag_mutation: Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    /// Remembers a newly opened Bot group room for cold-start session restoration.
+    pub on_remember_room: Rc<dyn Fn(&str)>,
 }
 
 struct BotCache {
@@ -189,6 +197,8 @@ impl Default for BotCache {
 /// Reactive state + `BotBackend` RPC controller owned by `SessionService`.
 #[derive(Clone)]
 pub(crate) struct BotController {
+    host_id: Rc<String>,
+    remote_cache: Option<Arc<crate::remote_cache::RemoteCache>>,
     bot_backend: Arc<dyn BotBackend>,
     agent_backend: Arc<dyn AgentBackend>,
     alive: Rc<Cell<bool>>,
@@ -198,6 +208,7 @@ pub(crate) struct BotController {
     /// was asked for meanwhile, and how to cancel the running one.
     overview_in_flight: Rc<Cell<bool>>,
     overview_dirty: Rc<Cell<bool>>,
+    overview_loading: Signal<bool>,
     overview_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     event_refresh_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     bot_events_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
@@ -229,6 +240,9 @@ pub(crate) struct BotController {
     pending_group_ops: Rc<Cell<u32>>,
     host_bot_groups_unsupported: Rc<Cell<bool>>,
     local_group_seq: Rc<Cell<u64>>,
+    bot_tags: Signal<BTreeMap<String, String>>,
+    pending_tag_ops: Rc<Cell<u32>>,
+    host_bot_tags_unsupported: Rc<Cell<bool>>,
     sidebar_collapsed: Signal<bool>,
     projects_collapsed: Signal<bool>,
     expanded_bot_ids: Signal<BTreeSet<String>>,
@@ -301,7 +315,10 @@ pub(crate) struct BotController {
 }
 
 impl BotController {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        host_id: String,
+        remote_cache: Option<Arc<crate::remote_cache::RemoteCache>>,
         bot_backend: Arc<dyn BotBackend>,
         agent_backend: Arc<dyn AgentBackend>,
         alive: Rc<Cell<bool>>,
@@ -310,6 +327,7 @@ impl BotController {
         unread_sessions: Signal<Vec<String>>,
     ) -> Self {
         let avatar_clock = MobileAvatarClock::new(alive.clone());
+        let initial_feature_enabled = load_bot_feature_enabled(&host_id);
         let presets = vibex_ui::bot_avatar::gallery_presets();
         let (default_preset_id, default_color_id) = presets
             .first()
@@ -321,6 +339,8 @@ impl BotController {
             })
             .unwrap_or_else(|| ("preset-orb".to_owned(), "coral".to_owned()));
         Self {
+            host_id: Rc::new(host_id),
+            remote_cache,
             bot_backend,
             agent_backend,
             alive,
@@ -328,6 +348,7 @@ impl BotController {
             event_sub_generation: Rc::new(Cell::new(0)),
             overview_in_flight: Rc::new(Cell::new(false)),
             overview_dirty: Rc::new(Cell::new(false)),
+            overview_loading: signal(false),
             overview_abort: Rc::new(RefCell::new(None)),
             event_refresh_abort: Rc::new(RefCell::new(None)),
             bot_events_abort: Rc::new(RefCell::new(None)),
@@ -335,7 +356,7 @@ impl BotController {
             room_messages_seq: Rc::new(RefCell::new(BTreeMap::new())),
             room_send_aborts: Rc::new(RefCell::new(BTreeMap::new())),
             room_optimistic_seq: Rc::new(Cell::new(0)),
-            feature_enabled: signal(false),
+            feature_enabled: signal(initial_feature_enabled),
             excluded_ids: signal(BotExcludedIds::default()),
             workspaces,
             session_records,
@@ -364,6 +385,9 @@ impl BotController {
             pending_group_ops: Rc::new(Cell::new(0)),
             host_bot_groups_unsupported: Rc::new(Cell::new(false)),
             local_group_seq: Rc::new(Cell::new(1)),
+            bot_tags: signal(load_bot_tags()),
+            pending_tag_ops: Rc::new(Cell::new(0)),
+            host_bot_tags_unsupported: Rc::new(Cell::new(false)),
             sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
             projects_collapsed: signal(load_projects_sidebar_collapsed()),
             expanded_bot_ids: signal(load_expanded_bot_ids()),
@@ -488,6 +512,117 @@ impl BotController {
     /// Returns whether the host currently has Vibex Bot enabled.
     pub(crate) fn is_feature_enabled(&self) -> bool {
         self.feature_enabled.get_untracked()
+    }
+
+    /// Returns whether the user last left the sidebar in Full Bot Mode
+    /// (Projects collapsed to the bottom dock).
+    pub(crate) fn is_projects_collapsed(&self) -> bool {
+        self.projects_collapsed.get_untracked()
+    }
+
+    /// Returns true while a multi-Bot group room is currently open on the center surface.
+    pub(crate) fn has_active_room(&self) -> bool {
+        self.room_active.with_untracked(Option::is_some)
+    }
+
+    /// Returns the preferred direct session id of the top-ordered cached Bot, if any.
+    pub(crate) fn first_preferred_bot_session(&self) -> Option<String> {
+        let order = self.bot_order.borrow().clone();
+        let cache = self.cache.borrow();
+        let ordered = apply_bot_order(&cache.statuses, &order);
+        for status in ordered {
+            let topics = cache
+                .topics_by_bot
+                .get(&status.bot.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let current = cache
+                .selected_session_by_bot
+                .get(&status.bot.id)
+                .map(String::as_str);
+            if let Some(sid) = resolve_preferred_session_for_bot(&status, topics, current) {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
+    /// Hydrates the cached Bot sidebar overview (statuses, group rooms, direct
+    /// topics, excluded ids) synchronously on cold start before Frame 0 renders.
+    pub(crate) fn restore_persisted_overview(&self) -> bool {
+        let Some(persisted) = self
+            .remote_cache
+            .as_ref()
+            .and_then(|cache| cache.load_bot_overview())
+        else {
+            return false;
+        };
+        let has_entries = !persisted.statuses.is_empty() || !persisted.rooms.is_empty();
+        if has_entries && !self.feature_enabled.get_untracked() {
+            self.feature_enabled.set(true);
+            save_bot_feature_enabled(self.host_id.as_str(), true);
+        }
+        let excluded = {
+            let mut cache = self.cache.borrow_mut();
+            apply_overview_to_cache(
+                &mut cache,
+                persisted.statuses,
+                Vec::new(),
+                persisted.rooms,
+                persisted.topics_by_bot,
+                persisted.topics_supported,
+                persisted.session_to_bot,
+            )
+        };
+        if self.excluded_ids.get_untracked() != excluded {
+            self.excluded_ids.set(excluded);
+        }
+        self.reproject_overview();
+        has_entries
+    }
+
+    fn persist_overview(&self) {
+        let Some(remote_cache) = self.remote_cache.as_ref() else {
+            return;
+        };
+        let overview = {
+            let cache = self.cache.borrow();
+            crate::remote_cache::PersistedBotOverview::new(
+                cache.statuses.clone(),
+                cache.rooms.clone(),
+                cache.topics_by_bot.clone(),
+                cache.topics_supported,
+                cache.session_to_bot.clone(),
+            )
+        };
+        if let Err(error) = remote_cache.save_bot_overview(&overview) {
+            log::warn!("the Bot overview cache could not be kept: {error}");
+        }
+    }
+
+    /// Reopens a cached Bot group room synchronously on cold start without
+    /// firing a premature network RPC before transport connects.
+    pub(crate) fn open_room_from_cache(&self, room_id: &str) -> bool {
+        if !self.feature_enabled.get_untracked() {
+            return false;
+        }
+        let exists = self
+            .cache
+            .borrow()
+            .rooms
+            .iter()
+            .any(|room| room.id == room_id);
+        if !exists {
+            return false;
+        }
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.active_room_id = Some(room_id.to_owned());
+        }
+        self.room_error.set(None);
+        self.room_loading.set(true);
+        self.reproject_rooms();
+        true
     }
 
     /// Reconciles Desktop's authoritative `bot_pinned_keys` from the latest
@@ -779,15 +914,93 @@ impl BotController {
         );
     }
 
+    /// Reconciles Desktop's authoritative per-Bot short display tags while
+    /// preserving in-flight mobile edits or local-only tags on older hosts.
+    pub(crate) fn sync_bot_tags_from_host(&self, host_tags: &BTreeMap<String, String>) {
+        if self.host_bot_tags_unsupported.get() || self.pending_tag_ops.get() > 0 {
+            return;
+        }
+        let clean = normalize_bot_tags(host_tags);
+        if self.bot_tags.get_untracked() != clean {
+            save_bot_tags(&clean);
+            self.bot_tags.set(clean);
+            self.reproject_overview();
+        }
+    }
+
+    pub(crate) fn set_bot_tag(
+        &self,
+        bot_id: &str,
+        tag: Option<&str>,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let bid = bot_id.trim();
+        if bid.is_empty() {
+            return;
+        }
+        let clean: Option<String> = tag
+            .map(|t| t.trim().chars().take(24).collect::<String>())
+            .filter(|t| !t.is_empty());
+        let mut tags = self.bot_tags.get_untracked();
+        let changed = match &clean {
+            Some(value) => {
+                if tags.get(bid).map(String::as_str) == Some(value.as_str()) {
+                    false
+                } else {
+                    tags.insert(bid.to_owned(), value.clone());
+                    tags = normalize_bot_tags(&tags);
+                    true
+                }
+            }
+            None => tags.remove(bid).is_some(),
+        };
+        if !changed {
+            return;
+        }
+        save_bot_tags(&tags);
+        self.bot_tags.set(tags);
+        self.reproject_overview();
+        if !self.host_bot_tags_unsupported.get() {
+            self.pending_tag_ops
+                .set(self.pending_tag_ops.get().saturating_add(1));
+            on_sync(RemoteSidebarOrganizationMutation::SetBotTag {
+                bot_id: bid.to_owned(),
+                tag: clean,
+            });
+        }
+    }
+
+    pub(crate) fn finish_bot_tag_sync(&self, supported: bool) {
+        self.pending_tag_ops
+            .set(self.pending_tag_ops.get().saturating_sub(1));
+        if !supported {
+            self.host_bot_tags_unsupported.set(true);
+        }
+    }
+
+    /// Mirrors the host's Vibex Bot availability (`bot_sidebar.enabled`)
+    /// during cold-start cache restore without firing premature RPCs.
+    pub(crate) fn set_feature_enabled_from_cache(&self, enabled: bool) {
+        save_bot_feature_enabled(self.host_id.as_str(), enabled);
+        if self.feature_enabled.get_untracked() != enabled {
+            self.feature_enabled.set(enabled);
+            if !enabled {
+                self.reproject_overview();
+            }
+        }
+    }
+
     /// Mirrors the host's Vibex Bot availability (`bot_sidebar.enabled`).
     /// When disabled, all mobile Bot surfaces and actions stay hidden/inactive.
     pub(crate) fn set_feature_enabled(&self, enabled: bool) {
+        save_bot_feature_enabled(self.host_id.as_str(), enabled);
         let was_enabled = self.feature_enabled.get_untracked();
         if was_enabled == enabled {
             return;
         }
         self.feature_enabled.set(enabled);
         if !enabled {
+            self.overview_loading.set(false);
             self.generation.set(self.generation.get().wrapping_add(1));
             self.cancel_overview();
             self.cancel_bot_event_subscription();
@@ -860,6 +1073,9 @@ impl BotController {
     pub(crate) fn on_connected(&self) {
         if self.feature_enabled.get_untracked() && self.alive.get() {
             self.ensure_bot_event_subscription();
+            if let Some(active_room_id) = self.cache.borrow().active_room_id.clone() {
+                self.refresh_room_messages(active_room_id);
+            }
         }
     }
 
@@ -1069,6 +1285,11 @@ impl BotController {
         }
         self.overview_in_flight.set(true);
         self.overview_dirty.set(false);
+        if self.sidebar_bots.with_untracked(Vec::is_empty)
+            && self.sidebar_rooms.with_untracked(Vec::is_empty)
+        {
+            self.overview_loading.set(true);
+        }
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         let controller = self.clone();
@@ -1083,6 +1304,7 @@ impl BotController {
                 return;
             }
             controller.overview_in_flight.set(false);
+            controller.overview_loading.set(false);
             controller.overview_abort.borrow_mut().take();
             if !controller.alive.get() {
                 return;
@@ -1116,6 +1338,7 @@ impl BotController {
                     if controller.excluded_ids.get_untracked() != excluded {
                         controller.excluded_ids.set(excluded);
                     }
+                    controller.persist_overview();
                     controller.sync_sessions_and_unread();
                     if controller.inbox_open.get_untracked() {
                         controller.reproject_inbox();
@@ -1710,6 +1933,7 @@ impl BotController {
         let local_unread = self.local_unread_bots.borrow().clone();
         let local_unread_sessions = self.local_unread_sessions.borrow().clone();
         let order = self.bot_order.borrow().clone();
+        let bot_tags = self.bot_tags.get_untracked();
         let cache = self.cache.borrow();
         let active_bot_id = active_session
             .as_deref()
@@ -1728,6 +1952,7 @@ impl BotController {
             &unread_sessions,
             &local_unread,
             &local_unread_sessions,
+            &bot_tags,
             locale,
         );
         let banner = active_bot_id.as_ref().and_then(|bot_id| {
@@ -3668,6 +3893,7 @@ impl BotController {
         let avatar_renderer = self.avatar_renderer();
         BotSessionHost {
             feature_enabled: self.feature_enabled,
+            overview_loading: self.overview_loading,
             sidebar_bots: self.sidebar_bots,
             sidebar_rooms: self.sidebar_rooms,
             pinned_keys: self.pinned_keys,
@@ -3675,6 +3901,13 @@ impl BotController {
                 let controller = self.clone();
                 let on_sync = nav.on_set_bot_pinned.clone();
                 Rc::new(move |key: &str| controller.toggle_pin_key(key, &on_sync))
+            },
+            on_set_bot_tag: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_tag_mutation.clone();
+                Rc::new(move |bot_id: &str, tag: Option<&str>| {
+                    controller.set_bot_tag(bot_id, tag, &on_sync)
+                })
             },
             custom_groups: self.custom_groups,
             bot_group_assignments: self.bot_group_assignments,
@@ -3771,7 +4004,9 @@ impl BotController {
             },
             on_select_room: {
                 let controller = self.clone();
+                let on_remember_room = nav.on_remember_room.clone();
                 Rc::new(move |room_id: &str| {
+                    on_remember_room(room_id);
                     controller.open_room(room_id);
                 })
             },
@@ -4759,6 +4994,51 @@ fn save_bot_custom_groups(groups: &[BotCustomGroupView], assignments: &BTreeMap<
     }
 }
 
+fn normalize_bot_tags(tags: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    tags.iter()
+        .filter_map(|(bot_id, tag)| {
+            let bid = bot_id.trim();
+            let clean: String = tag.trim().chars().take(24).collect();
+            if bid.is_empty() || clean.is_empty() {
+                None
+            } else {
+                Some((bid.to_owned(), clean))
+            }
+        })
+        .take(512)
+        .collect()
+}
+
+fn load_bot_tags() -> BTreeMap<String, String> {
+    Storage::get_item(BOT_TAGS_KEY)
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .map(|tags| normalize_bot_tags(&tags))
+        .unwrap_or_default()
+}
+
+fn save_bot_tags(tags: &BTreeMap<String, String>) {
+    if let Ok(serialized) = serde_json::to_string(tags) {
+        let _ = Storage::set_item(BOT_TAGS_KEY, serialized);
+    }
+}
+
+fn bot_feature_enabled_key(host_id: &str) -> String {
+    format!("{BOT_FEATURE_ENABLED_PREFIX}{host_id}")
+}
+
+fn load_bot_feature_enabled(host_id: &str) -> bool {
+    Storage::get_item(&bot_feature_enabled_key(host_id))
+        .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn save_bot_feature_enabled(host_id: &str, enabled: bool) {
+    let _ = Storage::set_item(
+        bot_feature_enabled_key(host_id),
+        if enabled { "1" } else { "0" },
+    );
+}
+
 fn bot_avatar_accent_hex(color: BotAvatarColor) -> Option<u32> {
     match color {
         BotAvatarColor::Sky => Some(0x0EA5E9),
@@ -5497,6 +5777,7 @@ fn project_sidebar_rows(
     unread_sessions: &[String],
     local_unread: &BTreeMap<String, usize>,
     local_unread_sessions: &BTreeMap<String, usize>,
+    bot_tags: &BTreeMap<String, String>,
     locale: vibex_ui::locale::Locale,
 ) -> Vec<BotSidebarRowView> {
     let unread_set: HashSet<&str> = unread_sessions.iter().map(String::as_str).collect();
@@ -5583,6 +5864,7 @@ fn project_sidebar_rows(
                 name: status.bot.name.clone(),
                 avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
                 accent_hex: bot_avatar_accent_hex(status.bot.avatar.tile_color),
+                tag: bot_tags.get(bot_id_str).cloned(),
                 expression_label: bot_expression_label_for_locale(status.expression, locale)
                     .to_owned(),
                 second_line,
@@ -6321,6 +6603,8 @@ mod tests {
         local_unread.insert(status.bot.id.as_str().to_owned(), 2);
         let topics_by_bot = BTreeMap::new();
         let local_unread_sessions = BTreeMap::new();
+        let mut bot_tags = BTreeMap::new();
+        bot_tags.insert(status.bot.id.as_str().to_owned(), "Core".to_owned());
 
         let inactive_rows = project_sidebar_rows(
             std::slice::from_ref(&status),
@@ -6333,10 +6617,12 @@ mod tests {
             std::slice::from_ref(&home_sid),
             &local_unread,
             &local_unread_sessions,
+            &bot_tags,
             vibex_ui::locale::Locale::En,
         );
         assert_eq!(inactive_rows.len(), 1);
         assert_eq!(inactive_rows[0].unread_count, 2);
+        assert_eq!(inactive_rows[0].tag.as_deref(), Some("Core"));
         assert!(inactive_rows[0].is_running);
         assert!(inactive_rows[0].topics_supported);
         assert_eq!(inactive_rows[0].topics.len(), 1);
@@ -6352,6 +6638,7 @@ mod tests {
             std::slice::from_ref(&home_sid),
             &local_unread,
             &local_unread_sessions,
+            &bot_tags,
             vibex_ui::locale::Locale::En,
         );
         assert_eq!(active_rows[0].unread_count, 0);

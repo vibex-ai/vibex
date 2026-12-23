@@ -89,6 +89,8 @@ pub type BotGroupMoveCallback = Rc<dyn Fn(&str, i32)>;
 pub type BotGroupAssignCallback = Rc<dyn Fn(&str, Option<&str>)>;
 /// Callback invoked when opening a Bot sidebar group's context menu (`group, anchor_y`).
 pub type BotGroupMenuCallback = Rc<dyn Fn(&BotCustomGroupView, f32)>;
+/// Callback invoked when setting or clearing a Bot's short custom display tag (`bot_id, tag`).
+pub type BotTagSetCallback = Rc<dyn Fn(&str, Option<&str>)>;
 
 /// One user-defined collapsible Bot sidebar group, mirrored from Desktop's
 /// `ui_state.bot_sidebar.groups`.
@@ -144,6 +146,7 @@ pub struct BotSidebarRowView {
     pub name: String,
     pub avatar_svg: Option<String>,
     pub accent_hex: Option<u32>,
+    pub tag: Option<String>,
     pub expression_label: String,
     pub second_line: String,
     pub second_line_tone: BotSecondLineTone,
@@ -531,6 +534,7 @@ pub(crate) struct BotFavoriteBotTile {
     pub name: String,
     pub avatar_svg: Option<String>,
     pub accent_hex: Option<u32>,
+    pub tag: Option<String>,
     pub active: bool,
     pub unread_count: usize,
     pub needs_you_count: usize,
@@ -593,6 +597,7 @@ pub(crate) fn collect_pinned_favorites(
                     name: bot.name.clone(),
                     avatar_svg: bot.avatar_svg.clone(),
                     accent_hex: bot.accent_hex,
+                    tag: bot.tag.clone(),
                     active: bot.active,
                     unread_count: bot.unread_count,
                     needs_you_count: bot.needs_you_count,
@@ -761,6 +766,10 @@ pub(crate) fn bot_row_matches_needle(row: &BotSidebarRowView, needle: &str) -> b
     }
     row.name.to_lowercase().contains(needle)
         || row.second_line.to_lowercase().contains(needle)
+        || row
+            .tag
+            .as_deref()
+            .is_some_and(|tag| tag.to_lowercase().contains(needle))
         || row
             .topics
             .iter()
@@ -4049,6 +4058,7 @@ pub fn bot_sidebar_section(
 pub fn bot_sidebar_full_section(
     bots: Signal<Vec<BotSidebarRowView>>,
     rooms: Signal<Vec<BotRoomSidebarRowView>>,
+    overview_loading: Signal<bool>,
     pinned_keys: Signal<Vec<String>>,
     custom_groups: BotSidebarCustomGroupsHost,
     needs_you_count: Signal<usize>,
@@ -4553,12 +4563,21 @@ pub fn bot_sidebar_full_section(
                                                 "没有匹配的会话或 Bot",
                                                 "沒有符合的工作階段或 Bot",
                                             )
-                                        } else {
+                                        } else if filters.with(BotSidebarFilters::has_active_filters)
+                                        {
                                             copy::text(
                                                 "No matching Bots",
                                                 "没有匹配的 Bot",
                                                 "沒有符合的 Bot",
                                             )
+                                        } else if overview_loading.get() {
+                                            copy::text(
+                                                "Loading Bots…",
+                                                "正在加载 Bot…",
+                                                "正在載入 Bot…",
+                                            )
+                                        } else {
+                                            copy::text("No Bots yet", "还没有 Bot", "還沒有 Bot")
                                         }
                                     })
                                     .text_size(px(theme::font_caption()))
@@ -5516,6 +5535,27 @@ pub fn bot_assign_group_sheet(
     )
 }
 
+fn render_inline_tag_pill(tag: &str, compact: bool, test_id_opt: Option<&str>) -> AnyElement {
+    let mut pill = view()
+        .flex_shrink_0()
+        .max_w(px(if compact { 76.0 } else { 96.0 }))
+        .px(px(if compact { 5.0 } else { 6.0 }))
+        .py(px(if compact { 1.5 } else { 2.0 }))
+        .rounded(px(5.0))
+        .bg(theme::fill)
+        .child(
+            text(tag.to_owned())
+                .text_size(px(if compact { 10.0 } else { 10.5 }))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_muted)
+                .truncate(),
+        );
+    if let Some(tid) = test_id_opt {
+        pill = pill.test_id(tid);
+    }
+    pill.into_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bot_favorites_showcase(
     favorites: Memo<Vec<BotFavoriteTile>>,
@@ -5825,38 +5865,44 @@ fn render_favorite_showcase_tile(
     }
 
     let _ = entry_key;
-    tile.child(avatar_frame)
-        .child(
-            text(entry.name().to_owned())
-                .max_w(px(if single_hero {
-                    180.0
-                } else if compact_strip {
-                    58.0
+    let mut tile = tile.child(avatar_frame).child(
+        text(entry.name().to_owned())
+            .max_w(px(if single_hero {
+                180.0
+            } else if compact_strip {
+                58.0
+            } else {
+                72.0
+            }))
+            .truncate()
+            .text_size(px(if single_hero {
+                13.0
+            } else if compact_strip {
+                11.0
+            } else {
+                12.0
+            }))
+            .font_weight(if is_selected || single_hero {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(move || {
+                if is_selected || single_hero {
+                    theme::foreground()
                 } else {
-                    72.0
-                }))
-                .truncate()
-                .text_size(px(if single_hero {
-                    13.0
-                } else if compact_strip {
-                    11.0
-                } else {
-                    12.0
-                }))
-                .font_weight(if is_selected || single_hero {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(move || {
-                    if is_selected || single_hero {
-                        theme::foreground()
-                    } else {
-                        theme::sidebar_text_muted()
-                    }
-                }),
-        )
-        .into_element()
+                    theme::sidebar_text_muted()
+                }
+            }),
+    );
+    if !compact_strip
+        && let BotFavoriteTile::Bot(b) = entry
+        && let Some(tag) = b.tag.as_deref().filter(|t| !t.trim().is_empty())
+    {
+        let fav_tag_id = format!("mobile-sidebar-favorite-bot-tag-{}", b.bot_id);
+        tile = tile.child(render_inline_tag_pill(tag, !single_hero, Some(&fav_tag_id)));
+    }
+    tile.into_element()
 }
 
 fn full_sidebar_room_entry(
@@ -6088,6 +6134,7 @@ fn full_sidebar_bot_entry(
     let older_toggle_id = bot_id.clone();
     let archived_toggle_id = bot_id.clone();
     let row_test_id = format!("mobile-sidebar-full-bot-{bot_id}");
+    let tag_test_id = format!("mobile-sidebar-bot-tag-{bot_id}");
     let new_topic_test_id = format!("mobile-sidebar-bot-new-topic-{bot_id}");
     let topics_toggle_test_id = format!("mobile-sidebar-bot-topics-toggle-{bot_id}");
     let unread_test_id = format!("mobile-sidebar-bot-unread-{bot_id}");
@@ -6230,13 +6277,34 @@ fn full_sidebar_bot_entry(
                                         .justify_between()
                                         .gap(px(6.0))
                                         .child(
-                                            text(move || row.with(|r| r.name.clone()))
+                                            view()
                                                 .flex_1()
                                                 .min_w(px(0.0))
-                                                .truncate()
-                                                .text_size(px(theme::font_detail()))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::foreground),
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    text(move || row.with(|r| r.name.clone()))
+                                                        .flex_shrink(1.0)
+                                                        .min_w(px(0.0))
+                                                        .truncate()
+                                                        .text_size(px(theme::font_detail()))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::foreground),
+                                                )
+                                                .child(dynamic({
+                                                    let tag_test_id = tag_test_id.clone();
+                                                    move || match row.with(|r| r.tag.clone()) {
+                                                        Some(tag) if !tag.trim().is_empty() => {
+                                                            render_inline_tag_pill(
+                                                                &tag,
+                                                                true,
+                                                                Some(&tag_test_id),
+                                                            )
+                                                        }
+                                                        _ => view().into_element(),
+                                                    }
+                                                })),
                                         )
                                         .child(when(
                                             move || row.with(|r| r.activity_ts_ms > 0),
@@ -7461,6 +7529,7 @@ mod tests {
             name: "Nova".to_string(),
             avatar_svg: None,
             accent_hex: None,
+            tag: None,
             expression_label: "Idle".to_string(),
             second_line: "Ready".to_string(),
             second_line_tone: BotSecondLineTone::Muted,
@@ -7654,6 +7723,7 @@ mod tests {
             name: "FangFang".to_string(),
             avatar_svg: None,
             accent_hex: Some(0x0EA5E9),
+            tag: Some("Release".to_string()),
             expression_label: "Working".to_string(),
             second_line: "Running 1 background task".to_string(),
             second_line_tone: BotSecondLineTone::Accent,
@@ -7674,6 +7744,7 @@ mod tests {
             name: "Tuanzi".to_string(),
             avatar_svg: None,
             accent_hex: None,
+            tag: None,
             expression_label: "Idle".to_string(),
             second_line: "Persistent engineering Bot".to_string(),
             second_line_tone: BotSecondLineTone::Muted,
@@ -7707,6 +7778,10 @@ mod tests {
             filter_and_sort_full_sidebar_bots(&all, "fang", &BotSidebarFilters::default()).len(),
             1
         );
+        assert_eq!(
+            filter_and_sort_full_sidebar_bots(&all, "release", &BotSidebarFilters::default()).len(),
+            1
+        );
         let sort_by_name = BotSidebarFilters {
             sort: BotSidebarSort::Name,
             ..Default::default()
@@ -7731,6 +7806,7 @@ mod tests {
             name: "胶囊".to_string(),
             avatar_svg: None,
             accent_hex: Some(0xF59E0B),
+            tag: Some("工程".to_string()),
             expression_label: "Idle".to_string(),
             second_line: "Ready".to_string(),
             second_line_tone: BotSecondLineTone::Muted,
@@ -7789,6 +7865,7 @@ mod tests {
             name: name.to_string(),
             avatar_svg: None,
             accent_hex: None,
+            tag: None,
             expression_label: "Idle".to_string(),
             second_line: "Ready".to_string(),
             second_line_tone: BotSecondLineTone::Muted,

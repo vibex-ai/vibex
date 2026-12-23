@@ -163,6 +163,40 @@ const DRAFTS_KEY: &str = "vibex.mobile.drafts.v1";
 const LEGACY_TIMELINE_CACHE_KEY: &str = "vibex.mobile.timeline.v1";
 /// Where the sessions the reader pinned are kept.
 const PINS_KEY: &str = "vibex.mobile.pins.v1";
+/// Per-host storage prefix remembering the last opened conversation (Project
+/// session, Bot direct chat, or Bot group room) across mobile cold starts.
+const LAST_ACTIVE_TARGET_PREFIX: &str = "vibex.mobile.last_active_target.v1:";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LastActiveTarget {
+    Session(String),
+    Room(String),
+}
+
+fn last_active_target_key(host_id: &str) -> String {
+    format!("{LAST_ACTIVE_TARGET_PREFIX}{host_id}")
+}
+
+fn load_last_active_target(host_id: &str) -> Option<LastActiveTarget> {
+    let raw = Storage::get_item(&last_active_target_key(host_id))?;
+    let trimmed = raw.trim();
+    if let Some(id) = trimmed.strip_prefix("session:").filter(|s| !s.is_empty()) {
+        Some(LastActiveTarget::Session(id.to_owned()))
+    } else {
+        trimmed
+            .strip_prefix("room:")
+            .filter(|s| !s.is_empty())
+            .map(|id| LastActiveTarget::Room(id.to_owned()))
+    }
+}
+
+fn save_last_active_target(host_id: &str, target: &LastActiveTarget) {
+    let encoded = match target {
+        LastActiveTarget::Session(id) => format!("session:{id}"),
+        LastActiveTarget::Room(id) => format!("room:{id}"),
+    };
+    let _ = Storage::set_item(last_active_target_key(host_id), encoded);
+}
 /// How long the open transcript's live growth waits before it is kept on disk.
 const LIVE_TIMELINE_SAVE_DELAY: Duration = Duration::from_secs(5);
 /// Coalescing window for pure streaming timeline deltas (`AgentMessageDelta`
@@ -1219,6 +1253,8 @@ impl SessionService {
         let unread = signal(Vec::new());
         let alive = Rc::new(Cell::new(true));
         let bots = crate::bot::BotController::new(
+            host_id.clone(),
+            remote_cache.clone(),
             bot_backend.clone(),
             backend.clone(),
             alive.clone(),
@@ -2695,6 +2731,21 @@ impl SessionService {
                         service.submit_bot_group_mutation(mutation);
                     })
                 },
+                on_submit_bot_tag_mutation: {
+                    let service = self.clone();
+                    Rc::new(move |mutation: RemoteSidebarOrganizationMutation| {
+                        service.submit_bot_tag_mutation(mutation);
+                    })
+                },
+                on_remember_room: {
+                    let service = self.clone();
+                    Rc::new(move |room_id: &str| {
+                        save_last_active_target(
+                            service.bundle_host_id.as_str(),
+                            &LastActiveTarget::Room(room_id.to_owned()),
+                        );
+                    })
+                },
             }),
             forge: self.forge.host(crate::forge::ForgeNavigationCallbacks {
                 resolve_workspace: {
@@ -3530,20 +3581,43 @@ impl SessionService {
                 // the first listing arrived: project it again so a turn's
                 // header draws its Agent's logo rather than the default one.
                 self.publish();
-                if !active_exists {
+                if !active_exists && !self.bots.has_active_room() {
                     let excluded = self.bots.excluded_ids().get_untracked();
-                    let first_non_bot = sessions
-                        .iter()
-                        .find(|session| !excluded.is_bot_session(session));
-                    let initial = if self.bots.is_feature_enabled() {
-                        first_non_bot.or_else(|| sessions.first())
+                    let restored_target = load_last_active_target(self.bundle_host_id.as_str());
+                    if let Some(LastActiveTarget::Room(room_id)) = restored_target.as_ref()
+                        && self.bots.open_room_from_cache(room_id)
+                    {
+                        self.bots.refresh_room_messages(room_id.clone());
                     } else {
-                        first_non_bot
-                    };
-                    if let Some(first) = initial {
-                        self.open(first.id.as_str());
-                    } else {
-                        self.clear_active_session();
+                        let preferred_from_last = match restored_target {
+                            Some(LastActiveTarget::Session(ref sid)) => {
+                                sessions.iter().find(|session| session.id.as_str() == sid)
+                            }
+                            _ => None,
+                        };
+                        let preferred_from_bot_mode = if self.bots.is_projects_collapsed() {
+                            self.bots.first_preferred_bot_session().and_then(|sid| {
+                                sessions.iter().find(|session| session.id.as_str() == sid)
+                            })
+                        } else {
+                            None
+                        };
+                        let first_non_bot = sessions
+                            .iter()
+                            .find(|session| !excluded.is_bot_session(session));
+                        let initial =
+                            preferred_from_last.or(preferred_from_bot_mode).or_else(|| {
+                                if self.bots.is_feature_enabled() {
+                                    first_non_bot.or_else(|| sessions.first())
+                                } else {
+                                    first_non_bot
+                                }
+                            });
+                        if let Some(first) = initial {
+                            self.open(first.id.as_str());
+                        } else {
+                            self.clear_active_session();
+                        }
                     }
                 } else if let Some(active) = self.active.get_untracked()
                     && let Ok(session_id) = VibexSessionId::parse(&active)
@@ -3702,18 +3776,21 @@ impl SessionService {
     /// a delta. The first session opens from its kept transcript window; the
     /// connection loop catches it up like a reconnect would.
     fn restore_persisted_catalog(&self) -> bool {
+        // Hydrate cached Bot overview synchronously before Frame 0 so Full Bot
+        // Mode renders immediately on cold start without flashing Projects.
+        let restored_bots = self.bots.restore_persisted_overview();
         let Some(persisted) = self
             .remote_cache
             .as_ref()
             .and_then(|cache| cache.load_catalog())
         else {
-            return false;
+            return restored_bots;
         };
         let sessions = persisted.catalog.sessions.clone();
         self.backend.seed_session_catalog(persisted.catalog);
         self.workspaces_stale.set(false);
         self.workspace_records.set(persisted.workspaces.clone());
-        self.apply_sidebar(persisted.sidebar);
+        self.apply_sidebar_from_cache(persisted.sidebar);
         let sessions: Vec<AgentSession> = sessions
             .into_iter()
             .filter(|session| !self.is_side_chat_session(session.id.as_str()))
@@ -3730,13 +3807,38 @@ impl SessionService {
             .collect();
         self.session_records.set(sessions.clone());
         self.bots.sync_sessions_and_unread();
-        let excluded = self.bots.excluded_ids().get_untracked();
-        if self.active.get_untracked().is_none()
-            && let Some(first) = sessions
-                .iter()
-                .find(|session| !excluded.is_bot_session(session))
-        {
-            self.open_from_cache(first.id.as_str());
+        if self.active.get_untracked().is_none() && !self.bots.has_active_room() {
+            let excluded = self.bots.excluded_ids().get_untracked();
+            let last_target = load_last_active_target(self.bundle_host_id.as_str());
+            let opened_room = matches!(
+                last_target,
+                Some(LastActiveTarget::Room(ref room_id)) if self.bots.open_room_from_cache(room_id)
+            );
+            if !opened_room {
+                let target_session = match last_target {
+                    Some(LastActiveTarget::Session(ref sid)) => {
+                        sessions.iter().find(|session| session.id.as_str() == sid)
+                    }
+                    _ => None,
+                }
+                .or_else(|| {
+                    if self.bots.is_projects_collapsed() {
+                        self.bots.first_preferred_bot_session().and_then(|sid| {
+                            sessions.iter().find(|session| session.id.as_str() == sid)
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    sessions
+                        .iter()
+                        .find(|session| !excluded.is_bot_session(session))
+                });
+                if let Some(first) = target_session {
+                    self.open_from_cache(first.id.as_str());
+                }
+            }
         }
         true
     }
@@ -4773,6 +4875,12 @@ impl SessionService {
 
         self.reset_session_terminal();
         self.active.set(Some(session_id.as_str().to_owned()));
+        if mark_read || fetch_from_backend {
+            save_last_active_target(
+                self.bundle_host_id.as_str(),
+                &LastActiveTarget::Session(session_id.as_str().to_owned()),
+            );
+        }
         self.sync_live_subscription();
         self.bots.sync_active_session(Some(session_id.as_str()));
         self.clear_active_session_chrome();
@@ -11465,6 +11573,32 @@ impl SessionService {
         });
     }
 
+    pub fn submit_bot_tag_mutation(&self, mutation: RemoteSidebarOrganizationMutation) {
+        let service = self.clone();
+        Owner::detached().run(move || {
+            spawn(async move {
+                match service.submit_sidebar(mutation, None).await {
+                    Ok(()) => {
+                        service.bots.finish_bot_tag_sync(true);
+                        let snapshot = service.sidebar_snapshot.borrow().clone();
+                        service.bots.sync_bot_tags_from_host(&snapshot.bot_tags);
+                    }
+                    Err(error) => {
+                        let unsupported = error.kind == BackendErrorKind::Unsupported
+                            || error.code == "remote_agent_payload_invalid"
+                            || error.message.contains("unknown variant")
+                            || error.message.contains("bot_tag")
+                            || error.message.contains("SetBotTag");
+                        service.bots.finish_bot_tag_sync(!unsupported);
+                        if !unsupported {
+                            let _ = service.reload_sidebar().await;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     fn create_folder(&self) {
         let name = self.folder_name.get_untracked().trim().to_owned();
         if name.is_empty() {
@@ -11552,15 +11686,24 @@ impl SessionService {
         if !self.alive.get() {
             return;
         }
-        self.project_sidebar_snapshot(&snapshot, true);
+        self.project_sidebar_snapshot(&snapshot, true, false);
         *self.sidebar_snapshot.borrow_mut() = snapshot;
         self.sync_queue();
         self.persist_pins();
     }
 
+    fn apply_sidebar_from_cache(&self, snapshot: RemoteSidebarOrganizationSnapshot) {
+        if !self.alive.get() {
+            return;
+        }
+        self.project_sidebar_snapshot(&snapshot, true, true);
+        *self.sidebar_snapshot.borrow_mut() = snapshot;
+        self.sync_queue();
+    }
+
     fn reproject_sidebar_snapshot(&self) {
         let snapshot = self.sidebar_snapshot.borrow().clone();
-        self.project_sidebar_snapshot(&snapshot, false);
+        self.project_sidebar_snapshot(&snapshot, false, false);
         self.sync_queue();
     }
 
@@ -11568,6 +11711,7 @@ impl SessionService {
         &self,
         snapshot: &RemoteSidebarOrganizationSnapshot,
         authoritative: bool,
+        from_cache: bool,
     ) {
         let mut view = SidebarOrganizationView::from_remote(snapshot);
         self.sidebar_collapsed.borrow().apply_to_view(&mut view);
@@ -11643,13 +11787,19 @@ impl SessionService {
         self.pinned.set(snapshot.pinned_session_ids.clone());
         self.unread.set(snapshot.unread_session_ids.clone());
         if authoritative {
-            self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
+            if from_cache {
+                self.bots
+                    .set_feature_enabled_from_cache(snapshot.vibex_bot_enabled);
+            } else {
+                self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
+            }
             self.bots
                 .sync_pinned_keys_from_host(&snapshot.bot_pinned_keys);
             self.bots.sync_custom_groups_from_host(
                 &snapshot.bot_custom_groups,
                 &snapshot.bot_group_assignments,
             );
+            self.bots.sync_bot_tags_from_host(&snapshot.bot_tags);
             self.bots.sync_sessions_and_unread();
             self.forge.set_feature_enabled(snapshot.repo_hub_enabled);
         }
@@ -12471,7 +12621,7 @@ impl SessionService {
         crate::settings::haptic(nsh_core::Haptic::Selection);
         let mut optimistic = self.sidebar_snapshot.borrow().clone();
         patch(&mut optimistic);
-        self.project_sidebar_snapshot(&optimistic, false);
+        self.project_sidebar_snapshot(&optimistic, false, false);
         self.sidebar_mutation_with_op(mutation, None, true);
     }
 

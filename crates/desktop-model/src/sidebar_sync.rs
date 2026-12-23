@@ -87,6 +87,23 @@ pub struct SidebarOrganizationView {
     pub bot_custom_groups: Vec<crate::BotCustomGroupState>,
     /// Assignment from Bot id -> custom Bot group id.
     pub bot_group_assignments: BTreeMap<String, String>,
+    /// Short per-Bot display tags (max 24 chars), keyed by Bot id.
+    pub bot_tags: BTreeMap<String, String>,
+}
+
+fn normalize_bot_tags(tags: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    tags.iter()
+        .filter_map(|(bot_id, tag)| {
+            let bid = bot_id.trim();
+            let clean: String = tag.trim().chars().take(24).collect();
+            if bid.is_empty() || clean.is_empty() {
+                None
+            } else {
+                Some((bid.to_string(), clean))
+            }
+        })
+        .take(512)
+        .collect()
 }
 
 fn normalize_bot_custom_groups(
@@ -584,6 +601,7 @@ impl SidebarOrganizationView {
                 &self.bot_group_assignments,
             )
             .1,
+            bot_tags: normalize_bot_tags(&self.bot_tags),
         }
     }
 
@@ -768,6 +786,7 @@ impl SidebarOrganizationView {
                     .collect();
                 normalize_bot_custom_groups(&raw, &snapshot.bot_group_assignments).1
             },
+            bot_tags: normalize_bot_tags(&snapshot.bot_tags),
         }
     }
 
@@ -894,6 +913,7 @@ impl SidebarOrganizationView {
                 &state.bot_sidebar.bot_group_assignments,
             )
             .1,
+            bot_tags: normalize_bot_tags(&state.bot_sidebar.bot_tags),
         };
         view.refresh_revision();
         view
@@ -974,6 +994,7 @@ impl SidebarOrganizationView {
             normalize_bot_custom_groups(&self.bot_custom_groups, &self.bot_group_assignments);
         state.bot_sidebar.groups = clean_groups;
         state.bot_sidebar.bot_group_assignments = clean_assignments;
+        state.bot_sidebar.bot_tags = normalize_bot_tags(&self.bot_tags);
         state.bot_sidebar.normalize();
     }
 
@@ -1882,6 +1903,33 @@ impl SidebarOrganizationView {
                         }
                     }
                     None => self.bot_group_assignments.remove(bid).is_some(),
+                };
+                if changed {
+                    SidebarMutationEffect::NAVIGATION.into()
+                } else {
+                    SidebarMutationOutcome::AlreadyApplied
+                }
+            }
+            RemoteSidebarOrganizationMutation::SetBotTag { bot_id, tag } => {
+                let bid = bot_id.trim();
+                if bid.is_empty() {
+                    return Err(SidebarMutationRejection::Rejected);
+                }
+                let clean = tag
+                    .as_deref()
+                    .map(|t| t.trim().chars().take(24).collect::<String>())
+                    .filter(|t| !t.is_empty());
+                let changed = match clean {
+                    Some(value) => {
+                        if self.bot_tags.get(bid).map(String::as_str) == Some(value.as_str()) {
+                            false
+                        } else {
+                            self.bot_tags.insert(bid.to_string(), value);
+                            self.bot_tags = normalize_bot_tags(&self.bot_tags);
+                            true
+                        }
+                    }
+                    None => self.bot_tags.remove(bid).is_some(),
                 };
                 if changed {
                     SidebarMutationEffect::NAVIGATION.into()
@@ -4828,5 +4876,94 @@ mod tests {
         view.apply_to_desktop_ui_state(&mut persisted);
         assert_eq!(persisted.bot_sidebar.groups.len(), 1);
         assert_eq!(persisted.bot_sidebar.groups[0].id, "grp-work");
+    }
+
+    #[test]
+    fn bot_tags_round_trip_and_mutate() {
+        let mut ui_state = crate::DesktopUiStateV1::default();
+        ui_state
+            .bot_sidebar
+            .bot_tags
+            .insert("bot-capsule".to_string(), "研发助手".to_string());
+
+        let mut view = SidebarOrganizationView::from_desktop_ui_state(&ui_state);
+        assert_eq!(
+            view.bot_tags.get("bot-capsule").map(String::as_str),
+            Some("研发助手")
+        );
+
+        let remote = view.to_remote();
+        let decoded = SidebarOrganizationView::from_remote(&remote);
+        assert_eq!(decoded.bot_tags, view.bot_tags);
+
+        let empty_projects = BTreeMap::new();
+        let empty_workspaces = BTreeMap::new();
+
+        // Setting the same tag is idempotent.
+        let dup = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotTag {
+                    bot_id: "bot-capsule".to_string(),
+                    tag: Some("  研发助手 ".to_string()),
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("duplicate tag is a no-op");
+        assert_eq!(dup, SidebarMutationOutcome::AlreadyApplied);
+
+        // Updating and truncating to 24 chars.
+        let updated = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotTag {
+                    bot_id: "bot-cloud".to_string(),
+                    tag: Some("  DevOps ".to_string()),
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("setting new tag succeeds");
+        assert!(matches!(
+            updated,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert_eq!(
+            view.bot_tags.get("bot-cloud").map(String::as_str),
+            Some("DevOps")
+        );
+
+        // Clearing removes the tag.
+        let cleared = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotTag {
+                    bot_id: "bot-capsule".to_string(),
+                    tag: None,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("clearing tag succeeds");
+        assert!(matches!(
+            cleared,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert!(!view.bot_tags.contains_key("bot-capsule"));
+
+        let mut persisted = crate::DesktopUiStateV1::default();
+        view.apply_to_desktop_ui_state(&mut persisted);
+        assert_eq!(
+            persisted
+                .bot_sidebar
+                .bot_tags
+                .get("bot-cloud")
+                .map(String::as_str),
+            Some("DevOps")
+        );
     }
 }

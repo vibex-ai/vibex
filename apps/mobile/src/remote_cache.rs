@@ -33,12 +33,14 @@ pub(crate) const TIMELINE_CACHE_SESSIONS: usize = 30;
 pub(crate) const TIMELINE_CACHE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 const CATALOG_FILE: &str = "catalog.json";
+const BOT_OVERVIEW_FILE: &str = "bot-overview.json";
 const TIMELINE_DIR: &str = "timeline";
 /// Beside the `timeline/` directory rather than in it, so no session's file
 /// name can ever collide with it.
 const TIMELINE_INDEX_FILE: &str = "timeline-index.json";
 /// Bumped when the persisted shape changes; an older file is ignored.
 const CATALOG_VERSION: u32 = 1;
+const BOT_OVERVIEW_VERSION: u32 = 1;
 
 /// Where every runtime's cache directory lives: under the running engine's
 /// own data directory, so two engines (two windows, parallel tests) never
@@ -67,6 +69,43 @@ impl PersistedCatalog {
             catalog,
             workspaces,
             sidebar,
+        }
+    }
+}
+
+/// Persisted Bot sidebar overview kept per paired runtime so cold starts render
+/// Full Bot Mode (Bots, group rooms, topics, tags, favorites) on frame 0 without
+/// flashing Project sessions while waiting for live RPCs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedBotOverview {
+    pub(crate) version: u32,
+    pub(crate) statuses: Vec<vibex_core::BotStatusSnapshot>,
+    #[serde(default)]
+    pub(crate) rooms: Vec<vibex_core::BotRoomRecord>,
+    #[serde(default)]
+    pub(crate) topics_by_bot: BTreeMap<vibex_core::BotId, Vec<vibex_core::BotHomeSessionSummary>>,
+    #[serde(default)]
+    pub(crate) topics_supported: bool,
+    #[serde(default)]
+    pub(crate) session_to_bot: BTreeMap<String, vibex_core::BotId>,
+}
+
+impl PersistedBotOverview {
+    pub(crate) fn new(
+        statuses: Vec<vibex_core::BotStatusSnapshot>,
+        rooms: Vec<vibex_core::BotRoomRecord>,
+        topics_by_bot: BTreeMap<vibex_core::BotId, Vec<vibex_core::BotHomeSessionSummary>>,
+        topics_supported: bool,
+        session_to_bot: BTreeMap<String, vibex_core::BotId>,
+    ) -> Self {
+        Self {
+            version: BOT_OVERVIEW_VERSION,
+            statuses,
+            rooms,
+            topics_by_bot,
+            topics_supported,
+            session_to_bot,
         }
     }
 }
@@ -114,6 +153,15 @@ impl RemoteCache {
 
     pub(crate) fn save_catalog(&self, catalog: &PersistedCatalog) -> io::Result<()> {
         write_json(&self.root.join(CATALOG_FILE), catalog)
+    }
+
+    pub(crate) fn load_bot_overview(&self) -> Option<PersistedBotOverview> {
+        read_json::<PersistedBotOverview>(&self.root.join(BOT_OVERVIEW_FILE))
+            .filter(|overview| overview.version == BOT_OVERVIEW_VERSION)
+    }
+
+    pub(crate) fn save_bot_overview(&self, overview: &PersistedBotOverview) -> io::Result<()> {
+        write_json(&self.root.join(BOT_OVERVIEW_FILE), overview)
     }
 
     /// One session's window, marking it recently used.
@@ -402,5 +450,24 @@ mod tests {
         catalog.version += 1;
         cache.save_catalog(&catalog).unwrap();
         assert_eq!(cache.load_catalog(), None);
+    }
+
+    #[test]
+    fn bot_overview_round_trips_and_ignores_stale_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache(&directory, 2, u64::MAX);
+        assert_eq!(cache.load_bot_overview(), None);
+        let mut overview = PersistedBotOverview::new(
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            true,
+            BTreeMap::new(),
+        );
+        cache.save_bot_overview(&overview).unwrap();
+        assert_eq!(cache.load_bot_overview(), Some(overview.clone()));
+        overview.version += 1;
+        cache.save_bot_overview(&overview).unwrap();
+        assert_eq!(cache.load_bot_overview(), None);
     }
 }

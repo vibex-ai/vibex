@@ -1084,10 +1084,12 @@ pub struct VoiceComposerHost {
 #[derive(Clone)]
 pub struct BotSessionHost {
     pub feature_enabled: Signal<bool>,
+    pub overview_loading: Signal<bool>,
     pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
     pub sidebar_rooms: Signal<Vec<crate::screens::bot_room::BotRoomSidebarRowView>>,
     pub pinned_keys: Signal<Vec<String>>,
     pub on_toggle_pin: Rc<dyn Fn(&str)>,
+    pub on_set_bot_tag: crate::screens::bot_chat::BotTagSetCallback,
     pub custom_groups: Signal<Vec<crate::screens::bot_chat::BotCustomGroupView>>,
     pub bot_group_assignments: Signal<std::collections::BTreeMap<String, String>>,
     pub on_create_bot_group: Rc<dyn Fn(&str)>,
@@ -1137,10 +1139,13 @@ impl BotSessionHost {
             signal(Vec::new());
         let bot_group_assignments: Signal<std::collections::BTreeMap<String, String>> =
             signal(std::collections::BTreeMap::new());
+        let sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>> =
+            signal(Vec::new());
         let next_group_seq = Rc::new(std::cell::Cell::new(1usize));
         Self {
             feature_enabled: signal(false),
-            sidebar_bots: signal(Vec::new()),
+            overview_loading: signal(false),
+            sidebar_bots,
             sidebar_rooms: signal(Vec::new()),
             pinned_keys,
             on_toggle_pin: Rc::new(move |key: &str| {
@@ -1149,6 +1154,16 @@ impl BotSessionHost {
                         keys.remove(pos);
                     } else {
                         keys.push(key.to_owned());
+                    }
+                });
+            }),
+            on_set_bot_tag: Rc::new(move |bot_id: &str, tag: Option<&str>| {
+                let clean = tag
+                    .map(|t| t.trim().chars().take(24).collect::<String>())
+                    .filter(|t| !t.is_empty());
+                sidebar_bots.update(|list| {
+                    if let Some(bot) = list.iter_mut().find(|item| item.bot_id == bot_id) {
+                        bot.tag = clean.clone();
                     }
                 });
             }),
@@ -1421,6 +1436,8 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         bot_group_rename_draft: signal(String::new()),
         bot_group_members: signal(None),
         bot_assign_group: signal(None),
+        bot_tag_edit: signal(None),
+        bot_tag_draft: signal(String::new()),
     };
     let initial_tab = if host.git_open.get_untracked() {
         Some(WorkbenchTab::Changes)
@@ -1470,6 +1487,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         }
         if overlays.bot_assign_group.with_untracked(Option::is_some) {
             overlays.bot_assign_group.set(None);
+            return true;
+        }
+        if overlays.bot_tag_edit.with_untracked(Option::is_some) {
+            overlays.bot_tag_edit.set(None);
+            dismiss_keyboard();
             return true;
         }
         if overlays.bot_topic_rename.with_untracked(Option::is_some) {
@@ -1710,6 +1732,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         .child(rename_bot_room_sheet(&host, overlays))
         .child(create_bot_group_sheet(&host, overlays))
         .child(rename_bot_group_sheet(&host, overlays))
+        .child(edit_bot_tag_sheet(&host, overlays))
         .child(crate::screens::bot_chat::bot_group_members_sheet(
             overlays.bot_group_members,
             host.bot.custom_groups,
@@ -11155,6 +11178,10 @@ struct Overlays {
     bot_group_members: Signal<Option<String>>,
     /// Bot `bot_id` whose "Move to group" picker sheet is open.
     bot_assign_group: Signal<Option<String>>,
+    /// Bot `bot_id` whose custom short tag is being edited.
+    bot_tag_edit: Signal<Option<String>>,
+    /// Draft text for editing a Bot's short custom tag.
+    bot_tag_draft: Signal<String>,
 }
 
 /// The sheets a folder's or a group's menu leads to.
@@ -11957,6 +11984,97 @@ fn rename_bot_group_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoEl
         move || {
             overlays.bot_group_rename.set(None);
         },
+    )
+}
+
+/// Sets or clears a Bot's short custom display tag (max 24 chars), aligned with
+/// Desktop `ui_state.bot_sidebar.bot_tags`.
+fn edit_bot_tag_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_header};
+    let bots_sig = host.bot.sidebar_bots;
+    let on_set_tag = host.bot.on_set_bot_tag.clone();
+    let on_clear_tag = host.bot.on_set_bot_tag.clone();
+    let close = move || {
+        dismiss_keyboard();
+        overlays.bot_tag_edit.set(None);
+    };
+    let has_existing_tag = computed(move || {
+        overlays.bot_tag_edit.with(|editing| {
+            let Some(bot_id) = editing.as_deref() else {
+                return false;
+            };
+            bots_sig.with(|list| {
+                list.iter()
+                    .find(|b| b.bot_id == bot_id)
+                    .and_then(|b| b.tag.as_deref())
+                    .is_some_and(|t| !t.trim().is_empty())
+            })
+        })
+    });
+
+    bottom_sheet(
+        move || overlays.bot_tag_edit.with(Option::is_some),
+        close,
+        view()
+            .test_id("mobile-bot-tag-sheet")
+            .w_full()
+            .child(sheet_header(
+                copy::text("Bot tag", "Bot 短标签", "Bot 短標籤"),
+                close,
+            ))
+            .child(
+                sheet_body()
+                    .child(
+                        field::text_field_well(
+                            overlays.bot_tag_draft,
+                            copy::text(
+                                "Short label (e.g. Ops, Frontend)",
+                                "短标签（如 研发、运维、产品）",
+                                "短標籤（如 研發、維運、產品）",
+                            ),
+                        )
+                        .test_id("mobile-bot-tag-input"),
+                    )
+                    .child(
+                        action::solid(copy::text("Save", "保存", "儲存"), move || {
+                            dismiss_keyboard();
+                            let Some(bot_id) = overlays.bot_tag_edit.get_untracked() else {
+                                return;
+                            };
+                            let clean: String = overlays
+                                .bot_tag_draft
+                                .with_untracked(|d| d.trim().chars().take(24).collect());
+                            overlays.bot_tag_edit.set(None);
+                            if clean.is_empty() {
+                                on_set_tag(&bot_id, None);
+                            } else {
+                                on_set_tag(&bot_id, Some(&clean));
+                            }
+                        })
+                        .test_id("mobile-bot-tag-submit")
+                        .w_full(),
+                    )
+                    .child(when(
+                        move || has_existing_tag.get(),
+                        move || {
+                            let on_clear = on_clear_tag.clone();
+                            action::tonal(
+                                copy::text("Clear tag", "清除标签", "清除標籤"),
+                                move || {
+                                    dismiss_keyboard();
+                                    let Some(bot_id) = overlays.bot_tag_edit.get_untracked() else {
+                                        return;
+                                    };
+                                    overlays.bot_tag_edit.set(None);
+                                    overlays.bot_tag_draft.set(String::new());
+                                    on_clear(&bot_id, None);
+                                },
+                            )
+                            .test_id("mobile-bot-tag-clear")
+                            .w_full()
+                        },
+                    )),
+            ),
     )
 }
 
@@ -13061,7 +13179,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 close_usage();
                             }
                             let in_full_bot_mode = projects_collapsed_sig.get_untracked()
-                                && sidebar_bots_for_create.with_untracked(|list| !list.is_empty());
+                                && (sidebar_bots_for_create
+                                    .with_untracked(|list| !list.is_empty())
+                                    || bot_feature_enabled.get_untracked());
                             let can_create_bot = bot_feature_enabled.get_untracked()
                                 && new_bot_enabled
                                     .is_some_and(|enabled| enabled.get_untracked());
@@ -13085,14 +13205,20 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
         .child({
             let sidebar_bots_sig = host.bot.sidebar_bots;
             let sidebar_rooms_sig = host.bot.sidebar_rooms;
+            let bot_feature_enabled = host.bot.feature_enabled;
+            let bot_overview_loading = host.bot.overview_loading;
             let raw_projects_collapsed = host.bot.projects_collapsed;
             let on_toggle_projects = host.bot.on_toggle_projects_collapsed.clone();
             let has_bots = computed(move || {
                 sidebar_bots_sig.with(|items| !items.is_empty())
                     || sidebar_rooms_sig.with(|items| !items.is_empty())
             });
-            let projects_collapsed =
-                computed(move || raw_projects_collapsed.get() && has_bots.get());
+            // Keep Full Bot Mode active immediately on cold start whenever the
+            // user left with Projects collapsed and Vibex Bot is enabled —
+            // never flash Projects while Bots hydrate or sync.
+            let projects_collapsed = computed(move || {
+                raw_projects_collapsed.get() && (has_bots.get() || bot_feature_enabled.get())
+            });
 
             let on_select_bot = host.bot.on_select_bot.clone();
             let on_select_room = host.bot.on_select_room.clone();
@@ -13311,6 +13437,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let is_pinned = pinned_keys_sig
                             .with_untracked(|keys| keys.iter().any(|k| k == &pin_key));
                         let group_bot_id = bot_id.clone();
+                        let tag_bot_id = bot_id.clone();
+                        let current_tag = row.tag.clone().unwrap_or_default();
+                        let has_tag = !current_tag.trim().is_empty();
                         let topics_id = bot_id.clone();
                         let new_topic_id = bot_id.clone();
                         let detail_id = bot_id.clone();
@@ -13372,6 +13501,18 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 icon!("folder"),
                                 copy::text("Move to group", "移动分组", "移動分組"),
                                 move || overlays.bot_assign_group.set(Some(group_bot_id.clone())),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("hash"),
+                                if has_tag {
+                                    copy::text("Edit tag", "编辑标签", "編輯標籤")
+                                } else {
+                                    copy::text("Set tag", "设置标签", "設定標籤")
+                                },
+                                move || {
+                                    overlays.bot_tag_draft.set(current_tag.clone());
+                                    overlays.bot_tag_edit.set(Some(tag_bot_id.clone()));
+                                },
                             ))
                             .entry_if(row.topics_supported, move || {
                                 MenuEntry::new(
@@ -13940,6 +14081,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         .child(crate::screens::bot_chat::bot_sidebar_full_section(
                                             sidebar_bots_sig,
                                             sidebar_rooms_sig,
+                                            bot_overview_loading,
                                             bot_pinned_keys,
                                             bot_custom_groups_host,
                                             bot_needs_you,

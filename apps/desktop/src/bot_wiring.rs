@@ -5193,6 +5193,7 @@ impl VibexWorkbench {
         }
         self.ui_state.bot_sidebar.normalize();
         self.queue_ui_state();
+        self.publish_sidebar_invalidation();
         cx.notify();
     }
 

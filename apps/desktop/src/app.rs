@@ -7617,6 +7617,7 @@ fn remote_sidebar_mutation_allows_parked_authority(
             | vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::CreateGroup { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::RenameGroup { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup { .. }
@@ -21597,6 +21598,7 @@ impl VibexWorkbench {
             bot_pinned_keys: self.ui_state.bot_sidebar.pinned_keys.clone(),
             bot_custom_groups: self.ui_state.bot_sidebar.groups.clone(),
             bot_group_assignments: self.ui_state.bot_sidebar.bot_group_assignments.clone(),
+            bot_tags: self.ui_state.bot_sidebar.bot_tags.clone(),
         };
         // Keep the remote order complete even when a newly-created Worktree has
         // not been written to the persisted preference list yet. This lets a
@@ -25161,6 +25163,13 @@ impl VibexWorkbench {
                                 view.bot_group_assignments.clone();
                             self.ui_state.bot_sidebar.normalize();
                         }
+                        if matches!(
+                            mutation,
+                            vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
+                        ) {
+                            self.ui_state.bot_sidebar.bot_tags = view.bot_tags.clone();
+                            self.ui_state.bot_sidebar.normalize();
+                        }
                         if effect.organization || effect.navigation {
                             self.queue_ui_state();
                         }
@@ -25277,6 +25286,13 @@ impl VibexWorkbench {
                                 self.ui_state.bot_sidebar.groups = view.bot_custom_groups.clone();
                                 self.ui_state.bot_sidebar.bot_group_assignments =
                                     view.bot_group_assignments.clone();
+                                self.ui_state.bot_sidebar.normalize();
+                            }
+                            if matches!(
+                                mutation,
+                                vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
+                            ) {
+                                self.ui_state.bot_sidebar.bot_tags = view.bot_tags.clone();
                                 self.ui_state.bot_sidebar.normalize();
                             }
                             self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;

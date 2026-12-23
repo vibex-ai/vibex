@@ -5195,6 +5195,7 @@ fn BotShell() -> impl IntoElement {
             name: "Nova".to_owned(),
             avatar_svg: None,
             accent_hex: Some(0x6366F1),
+            tag: None,
             expression_label: "Working".to_owned(),
             second_line: "Running 1 background task".to_owned(),
             second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Accent,
@@ -5215,6 +5216,7 @@ fn BotShell() -> impl IntoElement {
             name: "Echo".to_owned(),
             avatar_svg: None,
             accent_hex: Some(0x0EA5E9),
+            tag: None,
             expression_label: "Idle".to_owned(),
             second_line: "Persistent engineering Bot".to_owned(),
             second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Muted,
@@ -5594,6 +5596,7 @@ fn BotTopicsShell() -> impl IntoElement {
                 name: "Nova".to_owned(),
                 avatar_svg: None,
                 accent_hex: None,
+                tag: None,
                 expression_label: "Working".to_owned(),
                 second_line: "Checking CI status".to_owned(),
                 second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Muted,
@@ -7626,6 +7629,7 @@ fn SidebarBadgesAndCreationShell() -> impl IntoElement {
         name: "Nova".to_owned(),
         avatar_svg: None,
         accent_hex: None,
+        tag: None,
         expression_label: "Online".to_owned(),
         second_line: "Release coordinator".to_owned(),
         second_line_tone: BotSecondLineTone::Muted,
@@ -7861,6 +7865,7 @@ fn BotRoomShell() -> impl IntoElement {
             name: "Nova".to_owned(),
             avatar_svg: None,
             accent_hex: None,
+            tag: None,
             expression_label: "Idle".to_owned(),
             second_line: "Release coordinator".to_owned(),
             second_line_tone: BotSecondLineTone::Muted,
@@ -7881,6 +7886,7 @@ fn BotRoomShell() -> impl IntoElement {
             name: "Echo".to_owned(),
             avatar_svg: None,
             accent_hex: None,
+            tag: None,
             expression_label: "Working".to_owned(),
             second_line: "Backend specialist".to_owned(),
             second_line_tone: BotSecondLineTone::Accent,
@@ -8213,6 +8219,7 @@ fn BotFavoritesShell() -> impl IntoElement {
             name: name.to_owned(),
             avatar_svg: None,
             accent_hex: hex,
+            tag: None,
             expression_label: "Idle".to_owned(),
             second_line: "Ready".to_owned(),
             second_line_tone: BotSecondLineTone::Muted,
@@ -8405,6 +8412,7 @@ fn BotCustomGroupsShell() -> impl IntoElement {
         name: name.to_owned(),
         avatar_svg: None,
         accent_hex: None,
+        tag: None,
         expression_label: "Idle".to_owned(),
         second_line: "Ready".to_owned(),
         second_line_tone: BotSecondLineTone::Muted,
@@ -8563,4 +8571,118 @@ fn bot_custom_groups_render_collapse_manage_and_assign_in_full_bot_mode() {
     app.wait_for("id:mobile-sidebar-full-bot-bot-cat").unwrap();
     app.wait_for("id:mobile-sidebar-full-bot-bot-capsule")
         .unwrap();
+}
+
+#[component]
+fn BotTagsAndColdStartShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotSecondLineTone, BotSidebarRowView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let bot = BotSessionHost::inert();
+    // Simulate cold start where user left in Full Bot Mode (`projects_collapsed = true`,
+    // `feature_enabled = true`) while Bot statuses are still loading and Project sessions
+    // are already present from cache.
+    bot.feature_enabled.set(true);
+    bot.projects_collapsed.set(true);
+    bot.overview_loading.set(true);
+    bot.pinned_keys.set(vec!["bot:bot-capsule".to_owned()]);
+
+    let sidebar_bots = bot.sidebar_bots;
+    let overview_loading = bot.overview_loading;
+    host.bot = bot;
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            nsh_base::button()
+                .test_id("bot-cold-start-finish-load")
+                .on_press(move || {
+                    let make_bot = |id: &str, name: &str, tag: Option<&str>| BotSidebarRowView {
+                        bot_id: id.to_owned(),
+                        name: name.to_owned(),
+                        avatar_svg: None,
+                        accent_hex: Some(0x0EA5E9),
+                        tag: tag.map(str::to_owned),
+                        expression_label: "Idle".to_owned(),
+                        second_line: "Ready".to_owned(),
+                        second_line_tone: BotSecondLineTone::Muted,
+                        activity_ts_ms: 1_000,
+                        active_workers: 0,
+                        managed_session_count: 0,
+                        needs_you_count: 0,
+                        unread_count: 0,
+                        is_running: false,
+                        is_paused: false,
+                        is_quota_limited: false,
+                        active: false,
+                        topics_supported: true,
+                        topics: Vec::new(),
+                    };
+                    sidebar_bots.set(vec![
+                        make_bot("bot-capsule", "Capsule", Some("Release")),
+                        make_bot("bot-cloud", "Cloud", None),
+                    ]);
+                    overview_loading.set(false);
+                })
+                .child(text("finish-bot-load").text_size(px(10.0))),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn bot_tags_and_full_bot_mode_cold_start_avoid_project_flash() {
+    let mut config = EngineConfig::new(Root::of::<BotTagsAndColdStartShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Cold start: opening left screen IMMEDIATELY shows Full Bot Mode (with Projects docked
+    // at bottom and loading state), never flashing the expanded Projects tree.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.wait_for("id:mobile-sidebar-projects-dock").unwrap();
+    app.wait_for("Loading Bots…").unwrap();
+    assert!(
+        !app.screen().shows("Fix the tests"),
+        "Projects sessions must not flash on cold start when Full Bot Mode was active"
+    );
+
+    // 2. Once Bots finish loading, tags render inline on Bot rows AND on Favorites Showcase tiles.
+    app.press("id:bot-cold-start-finish-load").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-capsule")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-tag-bot-capsule")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-tag-bot-capsule")
+        .unwrap();
+    app.wait_for("Release").unwrap();
+
+    // 3. Long-pressing an untagged Bot lets the user set a short tag, then clear it.
+    app.long_press("id:mobile-sidebar-full-bot-bot-cloud")
+        .unwrap();
+    app.wait_for("Set tag").unwrap();
+    app.press("Set tag").unwrap();
+    app.wait_for("id:mobile-bot-tag-sheet").unwrap();
+    app.type_text("id:mobile-bot-tag-input", "Ops").unwrap();
+    app.press("id:mobile-bot-tag-submit").unwrap();
+    app.wait_for_gone("id:mobile-bot-tag-sheet", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-tag-bot-cloud").unwrap();
+    app.wait_for("Ops").unwrap();
+
+    app.long_press("id:mobile-sidebar-full-bot-bot-cloud")
+        .unwrap();
+    app.wait_for("Edit tag").unwrap();
+    app.press("Edit tag").unwrap();
+    app.wait_for("id:mobile-bot-tag-clear").unwrap();
+    app.press("id:mobile-bot-tag-clear").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-tag-bot-cloud",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
 }
