@@ -51,6 +51,7 @@ jobs:
             gcc \
             lld \
             pkg-config \
+            libasound2-dev \
             libfontconfig1-dev \
             libglib2.0-dev \
             libgtk-3-dev \

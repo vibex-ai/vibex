@@ -68,6 +68,7 @@ fn every_catalogue_mark_is_bundled() {
 /// A themed mark is drawn in the caller's colour; a colored mark is left alone.
 /// This is the one distinction the raster path makes, so it is asserted on the
 /// text the renderer is handed rather than on pixels.
+#[cfg(feature = "raster")]
 #[test]
 fn a_themed_mark_resolves_current_color_and_a_colored_one_does_not() {
     let themed = mark!("agents/cursor.svg", true);
@@ -186,8 +187,8 @@ fn every_model_and_provider_mark_is_bundled() {
 /// colourful rectangle.
 #[test]
 fn antigravity_mark_uses_no_masks_or_filters() {
-    let source = mark_svg(mark!("agents/antigravity.svg", false), None)
-        .expect("antigravity mark should be bundled");
+    let bytes = mark_bytes("agents/antigravity.svg").expect("antigravity mark should be bundled");
+    let source = std::str::from_utf8(bytes).expect("antigravity mark should be UTF-8");
     assert!(
         !source.contains("<mask"),
         "antigravity.svg must not rely on <mask> elements"

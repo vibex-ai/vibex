@@ -17,6 +17,7 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/vibex-ai/vibex'
 license=('AGPL-3.0-or-later')
 depends=(
+  'alsa-lib'
   'dbus'
   'fontconfig'
   'gcc-libs'

@@ -7,19 +7,30 @@
 //! sample formats/channels, resamples to 16 kHz mono `i16`, and forwards fixed
 //! 20 ms (`320`-sample) chunks + RMS levels over an async channel.
 
+#[cfg(feature = "native-capture")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "native-capture")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "native-capture")]
 use std::thread::JoinHandle;
+#[cfg(feature = "native-capture")]
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(feature = "native-capture")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(feature = "native-capture")]
 use cpal::{SampleFormat, Stream};
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+#[cfg(feature = "native-capture")]
+use tracing::debug;
+use tracing::warn;
 use vibex_realtime::{
-    AudioBackend, CAPTURE_CHUNK_SAMPLES, CAPTURE_SAMPLE_RATE_HZ, PlaybackKey, RealtimeError,
-    RealtimeResult, SystemAudioBackend, VoiceDeviceState, pcm16_rms, resample_pcm16_mono,
+    AudioBackend, PlaybackKey, RealtimeError, RealtimeResult, SystemAudioBackend, VoiceDeviceState,
+};
+#[cfg(feature = "native-capture")]
+use vibex_realtime::{
+    CAPTURE_CHUNK_SAMPLES, CAPTURE_SAMPLE_RATE_HZ, pcm16_rms, resample_pcm16_mono,
 };
 
 use crate::{SpeechError, SpeechResult};
@@ -33,6 +44,7 @@ pub struct CpalInputProbe {
 
 /// Probes whether `cpal` sees a usable default microphone input device without
 /// opening a capture stream.
+#[cfg(feature = "native-capture")]
 pub fn probe_cpal_input() -> CpalInputProbe {
     let host = cpal::default_host();
     let Some(device) = host.default_input_device() else {
@@ -50,6 +62,14 @@ pub fn probe_cpal_input() -> CpalInputProbe {
     }
 }
 
+/// Probes whether `cpal` sees a usable default microphone input device without
+/// opening a capture stream. Returns unavailable when built without
+/// `native-capture` (e.g. headless server builds).
+#[cfg(not(feature = "native-capture"))]
+pub fn probe_cpal_input() -> CpalInputProbe {
+    CpalInputProbe::default()
+}
+
 /// One captured 20 ms 16 kHz mono PCM frame paired with normalized RMS level (`0.0..=1.0`).
 #[derive(Debug, Clone)]
 pub struct CapturedAudioChunk {
@@ -60,13 +80,16 @@ pub struct CapturedAudioChunk {
 /// Live handle to an active `cpal` native capture thread. Dropping or calling
 /// [`stop`](Self::stop) terminates capture cleanly.
 pub struct CpalCaptureHandle {
+    #[cfg(feature = "native-capture")]
     stop_flag: Arc<AtomicBool>,
+    #[cfg(feature = "native-capture")]
     thread: Option<JoinHandle<()>>,
     device_name: String,
 }
 
 impl CpalCaptureHandle {
     /// Starts capturing 16 kHz mono `i16` audio from the host default input device.
+    #[cfg(feature = "native-capture")]
     pub fn start() -> SpeechResult<(Self, mpsc::Receiver<CapturedAudioChunk>)> {
         let (tx, rx) = mpsc::channel::<CapturedAudioChunk>(128);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
@@ -103,14 +126,25 @@ impl CpalCaptureHandle {
         }
     }
 
+    /// Starts capturing 16 kHz mono `i16` audio from the host default input device.
+    #[cfg(not(feature = "native-capture"))]
+    pub fn start() -> SpeechResult<(Self, mpsc::Receiver<CapturedAudioChunk>)> {
+        Err(SpeechError::Audio(
+            "native cpal audio capture is disabled in this build".to_string(),
+        ))
+    }
+
     pub fn device_name(&self) -> &str {
         &self.device_name
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        #[cfg(feature = "native-capture")]
+        {
+            self.stop_flag.store(true, Ordering::Release);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -121,6 +155,7 @@ impl Drop for CpalCaptureHandle {
     }
 }
 
+#[cfg(feature = "native-capture")]
 fn run_cpal_capture_thread(
     tx: mpsc::Sender<CapturedAudioChunk>,
     init_tx: std::sync::mpsc::SyncSender<Result<String, String>>,
@@ -260,6 +295,7 @@ fn run_cpal_capture_thread(
     drop(stream);
 }
 
+#[cfg(feature = "native-capture")]
 fn push_resampled_chunks(
     mono_src: &[i16],
     src_rate: u32,

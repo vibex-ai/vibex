@@ -3,8 +3,8 @@
 //
 // The release contract is:
 //   * the ELF machine matches the requested architecture;
-//   * the binary does not need libdbus or libsystemd (the OS keychain is
-//     opt-in and the server leaves it out);
+//   * the binary does not need libdbus, libsystemd, or libasound (OS keychain
+//     and native microphone capture are opt-in and the server leaves them out);
 //   * every referenced GLIBC symbol is at most the supported floor, which is
 //     2.35 (Ubuntu 22.04). Building on Debian 12 is not enough on its own:
 //     its glibc is 2.36, so a dependency could silently raise the floor.
@@ -108,9 +108,9 @@ if (!MACHINES[arch].test(header)) {
 }
 
 const dynamic = readelf(["-d", binary]);
-for (const forbidden of ["libdbus", "libsystemd"]) {
+for (const forbidden of ["libdbus", "libsystemd", "libasound"]) {
   if (new RegExp(`NEEDED[^\\n]*${forbidden}`, "i").test(dynamic)) {
-    fail(`binary links ${forbidden}; the headless keychain split regressed`);
+    fail(`binary links ${forbidden}; the headless server feature split regressed`);
   }
 }
 

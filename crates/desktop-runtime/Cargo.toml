@@ -12,6 +12,10 @@ default = []
 # builds enable it; the headless server leaves it off so the artifact does not
 # link libdbus or the platform secret-service stack.
 os-keychain = ["vibex-config-switch/os-keychain"]
+# Turns on native microphone capture via `cpal` in `vibex-speech`. Desktop
+# builds enable it; the headless server leaves it off so it does not link
+# `libasound` in minimal Linux server environments.
+native-audio = ["vibex-speech/native-capture"]
 
 [dependencies]
 async-trait.workspace = true

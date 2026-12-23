@@ -6,10 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Native microphone capture via `cpal` (WASAPI / CoreAudio / ALSA-PipeWire).
+# Desktop builds enable it; the headless server leaves it off so Linux server
+# containers and cross-compiled server binaries do not link `libasound`.
+native-capture = ["dep:cpal"]
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
-cpal = "0.18.2"
+cpal = { version = "0.18.2", optional = true }
 flate2 = "1"
 futures-util.workspace = true
 libloading = "0.8"

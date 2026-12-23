@@ -88,7 +88,7 @@ rfd = { version = "0.17.2", default-features = false, features = ["wayland", "xd
 reqwest.workspace = true
 vibex-agent = { path = "../../crates/agent" }
 vibex-bot = { path = "../../crates/bot" }
-vibex-speech = { path = "../../crates/speech" }
+vibex-speech = { path = "../../crates/speech", features = ["native-capture"] }
 vibex-browser = { path = "../../crates/browser" }
 vibex-computer = { path = "../../crates/computer" }
 vibex-phone = { path = "../../crates/phone" }
@@ -99,7 +99,7 @@ vibex-config-switch = { path = "../../crates/config-switch", features = ["os-key
 vibex-content = { path = "../../crates/content" }
 vibex-core = { path = "../../crates/core" }
 vibex-desktop-model = { path = "../../crates/desktop-model" }
-vibex-desktop-runtime = { path = "../../crates/desktop-runtime", features = ["os-keychain"] }
+vibex-desktop-runtime = { path = "../../crates/desktop-runtime", features = ["os-keychain", "native-audio"] }
 vibex-backend = { path = "../../crates/vibex-backend", features = ["native"] }
 vibex-client = { path = "../tui" }
 vibex-tui = { path = "../../crates/vibex-tui" }

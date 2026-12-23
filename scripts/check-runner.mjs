@@ -69,7 +69,8 @@ export function spawnStreaming(command, args, options = {}) {
     shell = false,
     onLine = null,
     echoCommand = true,
-    pipeOutput = true
+    pipeOutput = true,
+    closeDrainMs = 2000
   } = options;
 
   if (echoCommand) {
@@ -95,8 +96,11 @@ export function spawnStreaming(command, args, options = {}) {
       stderr: new StringDecoder("utf8")
     };
     const buffers = { stdout: "", stderr: "" };
+    const flushed = { stdout: false, stderr: false };
+    let drainTimer = null;
 
     function handleChunk(streamName, targetStream, chunk) {
+      if (settled) return;
       if (pipeOutput) {
         targetStream.write(chunk);
       }
@@ -110,6 +114,8 @@ export function spawnStreaming(command, args, options = {}) {
     }
 
     function flushStream(streamName) {
+      if (flushed[streamName]) return;
+      flushed[streamName] = true;
       if (!onLine) return;
       buffers[streamName] += decoders[streamName].end();
       if (buffers[streamName].length > 0) {
@@ -122,18 +128,39 @@ export function spawnStreaming(command, args, options = {}) {
     child.stderr?.on("data", (chunk) => handleChunk("stderr", process.stderr, chunk));
 
     let settled = false;
-    child.on("error", (error) => {
+    function finish(status, signal, error) {
       if (settled) return;
       settled = true;
-      resolve({ status: null, signal: null, error });
+      if (drainTimer !== null) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+      flushStream("stdout");
+      flushStream("stderr");
+      resolve({ status, signal, error });
+    }
+
+    child.on("error", (error) => {
+      finish(null, null, error);
+    });
+
+    // On Windows (and occasionally Unix), a test binary may spawn a grandchild
+    // process that inherits stdout/stderr pipe handles. Waiting solely on
+    // `close` would block forever even after the child itself has exited. Wait
+    // briefly after `exit` for normal pipe draining, then tear down lingering
+    // streams so the runner can continue.
+    child.on("exit", (code, signal) => {
+      if (settled) return;
+      drainTimer = setTimeout(() => {
+        if (settled) return;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code, signal, null);
+      }, closeDrainMs);
     });
 
     child.on("close", (code, signal) => {
-      if (settled) return;
-      settled = true;
-      flushStream("stdout");
-      flushStream("stderr");
-      resolve({ status: code, signal, error: null });
+      finish(code, signal, null);
     });
   });
 }

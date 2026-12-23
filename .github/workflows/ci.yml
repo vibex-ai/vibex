@@ -17,6 +17,7 @@ jobs:
   default-check:
     name: Default check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -51,6 +52,7 @@ jobs:
             g++ \
             gcc \
             pkg-config \
+            libasound2-dev \
             libfontconfig1-dev \
             libglib2.0-dev \
             libgtk-3-dev \

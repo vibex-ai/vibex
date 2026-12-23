@@ -90,6 +90,7 @@
           ];
 
           buildInputs = with pkgs; [
+            alsa-lib
             dbus
             fontconfig
             freetype

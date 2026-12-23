@@ -6,6 +6,7 @@ pkgbase = vibex-bin
 	arch = x86_64
 	arch = aarch64
 	license = AGPL-3.0-or-later
+	depends = alsa-lib
 	depends = dbus
 	depends = fontconfig
 	depends = gcc-libs

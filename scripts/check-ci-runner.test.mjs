@@ -193,6 +193,33 @@ const streamResult = await spawnStreaming(
 assert.equal(streamResult.status, 0);
 assert.deepEqual(capturedLines.sort(), ["stderr:err-1", "stdout:line-1", "stdout:line-2"]);
 
+// 8b. Streaming process helper does not hang when a grandchild inherits stdout/stderr pipes.
+const leakedStarted = Date.now();
+const leakedLines = [];
+const leakedResult = await spawnStreaming(
+  process.execPath,
+  [
+    "-e",
+    `const { spawn } = require("node:child_process");
+     const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { detached: true, stdio: "inherit" });
+     holder.unref();
+     process.stdout.write("parent-done\\n");`
+  ],
+  {
+    echoCommand: false,
+    pipeOutput: false,
+    closeDrainMs: 150,
+    onLine: (line) => leakedLines.push(line)
+  }
+);
+const leakedElapsed = Date.now() - leakedStarted;
+assert.equal(leakedResult.status, 0);
+assert.ok(leakedLines.includes("parent-done"));
+assert.ok(
+  leakedElapsed < 2500,
+  `spawnStreaming waited ${leakedElapsed}ms for a grandchild holding inherited pipes`
+);
+
 // 9. Multi-failure summary formatting (terminal + GitHub Step Summary Markdown).
 const results = [];
 results.push(await executeCheck("c1", "Check One", () => ({ status: "pass", summary: "ok" })));
