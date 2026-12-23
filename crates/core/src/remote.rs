@@ -6308,6 +6308,11 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// control) currently being driven by each session on the host.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub active_control_tools: std::collections::BTreeMap<String, Vec<crate::AgentBuiltinTool>>,
+    /// Pinned Bot & Group Room keys (`"bot:{bot_id}"`, `"room:{room_id}"`)
+    /// rendered in the Favorites Showcase at the top of the Bot sidebar, in
+    /// user-pinned order. Mirrors Desktop's `ui_state.bot_sidebar.pinned_keys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_pinned_keys: Vec<String>,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.
@@ -6460,6 +6465,12 @@ pub enum RemoteSidebarOrganizationMutation {
     },
     SetSessionPinned {
         session_id: String,
+        pinned: bool,
+    },
+    /// Pins or unpins a Bot (`"bot:{bot_id}"`) or Group Room (`"room:{room_id}"`)
+    /// in the Bot sidebar's top Favorites Showcase.
+    SetBotPinned {
+        key: String,
         pinned: bool,
     },
     SetSessionAutoContinue {

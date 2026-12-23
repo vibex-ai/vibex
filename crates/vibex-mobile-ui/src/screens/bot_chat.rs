@@ -113,6 +113,7 @@ pub struct BotSidebarRowView {
     pub bot_id: String,
     pub name: String,
     pub avatar_svg: Option<String>,
+    pub accent_hex: Option<u32>,
     pub expression_label: String,
     pub second_line: String,
     pub second_line_tone: BotSecondLineTone,
@@ -461,6 +462,100 @@ pub(crate) fn bot_room_matches_needle(room: &BotRoomSidebarRowView, needle: &str
             .members
             .iter()
             .any(|m| m.name.to_lowercase().contains(needle))
+}
+
+/// Compact Bot tile fields projected into the Full Bot Mode Favorites Showcase.
+/// Keeps streaming preview/topic churn out of the showcase `Memo` so live
+/// favorite avatars never rebuild unnecessarily during Bot replies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BotFavoriteBotTile {
+    pub bot_id: String,
+    pub name: String,
+    pub avatar_svg: Option<String>,
+    pub accent_hex: Option<u32>,
+    pub active: bool,
+    pub unread_count: usize,
+    pub needs_you_count: usize,
+    pub is_running: bool,
+}
+
+/// Compact Group Room tile fields projected into the Favorites Showcase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BotFavoriteRoomTile {
+    pub room_id: String,
+    pub title: String,
+    pub members: Vec<crate::screens::bot_room::BotRoomMemberView>,
+    pub active: bool,
+    pub unread_count: usize,
+    pub needs_you_count: usize,
+    pub is_running: bool,
+}
+
+/// One pinned entry in the Full Bot Mode top Favorites Showcase (Desktop-aligned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BotFavoriteTile {
+    Bot(BotFavoriteBotTile),
+    Room(BotFavoriteRoomTile),
+}
+
+impl BotFavoriteTile {
+    fn key(&self) -> String {
+        match self {
+            Self::Bot(b) => format!("bot:{}", b.bot_id),
+            Self::Room(r) => format!("room:{}", r.room_id),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Bot(b) => &b.name,
+            Self::Room(r) => &r.title,
+        }
+    }
+}
+
+/// Resolves `pinned_keys` (`"bot:{id}"` / `"room:{id}"`) against the currently
+/// visible filtered Bots and Group Rooms in exact user-pinned order.
+pub(crate) fn collect_pinned_favorites(
+    pinned_keys: &[String],
+    bots: &[BotSidebarRowView],
+    rooms: &[BotRoomSidebarRowView],
+) -> Vec<BotFavoriteTile> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw_key in pinned_keys {
+        let key = raw_key.trim();
+        if key.is_empty() || !seen.insert(key.to_owned()) {
+            continue;
+        }
+        if let Some(bot_id) = key.strip_prefix("bot:") {
+            if let Some(bot) = bots.iter().find(|item| item.bot_id == bot_id) {
+                out.push(BotFavoriteTile::Bot(BotFavoriteBotTile {
+                    bot_id: bot.bot_id.clone(),
+                    name: bot.name.clone(),
+                    avatar_svg: bot.avatar_svg.clone(),
+                    accent_hex: bot.accent_hex,
+                    active: bot.active,
+                    unread_count: bot.unread_count,
+                    needs_you_count: bot.needs_you_count,
+                    is_running: bot.is_running,
+                }));
+            }
+        } else if let Some(room_id) = key.strip_prefix("room:")
+            && let Some(room) = rooms.iter().find(|item| item.room_id == room_id)
+        {
+            out.push(BotFavoriteTile::Room(BotFavoriteRoomTile {
+                room_id: room.room_id.clone(),
+                title: room.title.clone(),
+                members: room.members.clone(),
+                active: room.active,
+                unread_count: room.unread_count,
+                needs_you_count: room.needs_you_count,
+                is_running: room.is_running,
+            }));
+        }
+    }
+    out
 }
 
 /// Filters and sorts Bot group rooms for the sidebar by the shared search query
@@ -3825,6 +3920,7 @@ pub fn bot_sidebar_section(
 pub fn bot_sidebar_full_section(
     bots: Signal<Vec<BotSidebarRowView>>,
     rooms: Signal<Vec<BotRoomSidebarRowView>>,
+    pinned_keys: Signal<Vec<String>>,
     needs_you_count: Signal<usize>,
     query: Signal<String>,
     expanded_bots: Signal<BTreeSet<String>>,
@@ -3890,6 +3986,15 @@ pub fn bot_sidebar_full_section(
         let q = query.get();
         let active_filters = filters.get();
         bots.with(|items| filter_and_sort_full_sidebar_bots(items, &q, &active_filters))
+    });
+    let pinned_favorites = computed(move || {
+        pinned_keys.with(|keys| {
+            filtered_bots.with(|visible_bots| {
+                filtered_rooms.with(|visible_rooms| {
+                    collect_pinned_favorites(keys, visible_bots, visible_rooms)
+                })
+            })
+        })
     });
     let matching_project_sessions = computed(move || {
         if !is_searching.get() {
@@ -4293,6 +4398,17 @@ pub fn bot_sidebar_full_section(
                                 ))
                         },
                     ))
+                    // Desktop-aligned Pinned Favorites Showcase at top of Full Bot Mode
+                    .child(bot_favorites_showcase(
+                        pinned_favorites,
+                        bots,
+                        rooms,
+                        render_avatar.clone(),
+                        on_select_bot.clone(),
+                        on_long_press_bot.clone(),
+                        on_select_room.clone(),
+                        on_long_press_room.clone(),
+                    ))
                     // Desktop-ordered Group Rooms section above Direct Bots
                     .child(when(
                         move || !filtered_rooms.with(Vec::is_empty),
@@ -4332,6 +4448,22 @@ pub fn bot_sidebar_full_section(
                                         },
                                     ))
                             }
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            !filtered_bots.with(Vec::is_empty)
+                                && (!pinned_favorites.with(Vec::is_empty)
+                                    || !filtered_rooms.with(Vec::is_empty))
+                        },
+                        move || {
+                            text(copy::text("Bots", "Bots", "Bots"))
+                                .px(px(theme::SIDEBAR_ROW_INSET))
+                                .pt(px(4.0))
+                                .pb(px(2.0))
+                                .text_size(px(theme::font_micro()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted)
                         },
                     ))
                     .child(each(
@@ -4492,6 +4624,349 @@ pub fn bot_sidebar_full_section(
                     )),
             ),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_favorites_showcase(
+    favorites: Memo<Vec<BotFavoriteTile>>,
+    bots: Signal<Vec<BotSidebarRowView>>,
+    rooms: Signal<Vec<BotRoomSidebarRowView>>,
+    render_avatar: Option<BotAvatarRenderer>,
+    on_select_bot: Rc<dyn Fn(&str)>,
+    on_long_press_bot: BotSidebarLongPressCallback,
+    on_select_room: Rc<dyn Fn(&str)>,
+    on_long_press_room: BotRoomSidebarLongPressCallback,
+) -> impl IntoElement {
+    when(
+        move || !favorites.with(Vec::is_empty),
+        move || {
+            let render_avatar = render_avatar.clone();
+            let on_select_bot = on_select_bot.clone();
+            let on_long_press_bot = on_long_press_bot.clone();
+            let on_select_room = on_select_room.clone();
+            let on_long_press_room = on_long_press_room.clone();
+            view()
+                .test_id("mobile-sidebar-bot-favorites")
+                .w_full()
+                .flex_col()
+                .child(dynamic(move || {
+                    let entries = favorites.get();
+                    if entries.is_empty() {
+                        return view().into_element();
+                    }
+                    let count = entries.len();
+                    if count == 1 {
+                        return view()
+                            .w_full()
+                            .pt(px(2.0))
+                            .pb(px(10.0))
+                            .items_center()
+                            .child(render_favorite_showcase_tile(
+                                &entries[0],
+                                bots,
+                                rooms,
+                                render_avatar.clone(),
+                                on_select_bot.clone(),
+                                on_long_press_bot.clone(),
+                                on_select_room.clone(),
+                                on_long_press_room.clone(),
+                                true,
+                                false,
+                            ))
+                            .into_element();
+                    }
+                    if count <= 3 {
+                        let mut row = view()
+                            .w_full()
+                            .pt(px(2.0))
+                            .pb(px(10.0))
+                            .flex_row()
+                            .items_start()
+                            .justify_center()
+                            .gap(px(10.0));
+                        for entry in &entries {
+                            row = row.child(render_favorite_showcase_tile(
+                                entry,
+                                bots,
+                                rooms,
+                                render_avatar.clone(),
+                                on_select_bot.clone(),
+                                on_long_press_bot.clone(),
+                                on_select_room.clone(),
+                                on_long_press_room.clone(),
+                                false,
+                                false,
+                            ));
+                        }
+                        return row.into_element();
+                    }
+
+                    // 4+ pinned favorites: horizontally scrollable compact single-row strip
+                    // with pager horizontal scroll locking so swipes never close the drawer.
+                    let touch_lock = pager::track_horizontal_scroll();
+                    let scroll_lock = pager::track_horizontal_scroll();
+                    let mut strip = view()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.0))
+                        .px(px(4.0))
+                        .pt(px(2.0))
+                        .pb(px(8.0));
+                    for entry in &entries {
+                        strip = strip.child(render_favorite_showcase_tile(
+                            entry,
+                            bots,
+                            rooms,
+                            render_avatar.clone(),
+                            on_select_bot.clone(),
+                            on_long_press_bot.clone(),
+                            on_select_room.clone(),
+                            on_long_press_room.clone(),
+                            false,
+                            true,
+                        ));
+                    }
+                    scroll()
+                        .horizontal()
+                        .scrollbar(false)
+                        .w_full()
+                        .on_touch(move |event: &TouchEvent| match event.phase {
+                            TouchPhase::Start => touch_lock.set_active(true),
+                            TouchPhase::End | TouchPhase::Cancel => touch_lock.set_active(false),
+                            TouchPhase::Move => {}
+                        })
+                        .on_scroll_drag_start(move |_: &Point<Points>| scroll_lock.set_active(true))
+                        .on_scroll_drag_end(move |_: &Point<Points>| scroll_lock.set_active(false))
+                        .child(strip)
+                        .into_element()
+                }))
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_favorite_showcase_tile(
+    entry: &BotFavoriteTile,
+    bots: Signal<Vec<BotSidebarRowView>>,
+    rooms: Signal<Vec<BotRoomSidebarRowView>>,
+    render_avatar: Option<BotAvatarRenderer>,
+    on_select_bot: Rc<dyn Fn(&str)>,
+    on_long_press_bot: BotSidebarLongPressCallback,
+    on_select_room: Rc<dyn Fn(&str)>,
+    on_long_press_room: BotRoomSidebarLongPressCallback,
+    single_hero: bool,
+    compact_strip: bool,
+) -> AnyElement {
+    let bot_av_size = if single_hero {
+        58.0
+    } else if compact_strip {
+        42.0
+    } else {
+        50.0
+    };
+    let room_av_size = if single_hero {
+        52.0
+    } else if compact_strip {
+        38.0
+    } else {
+        46.0
+    };
+
+    let (tile_test_id, label_name, is_selected, unread, needs_you, is_running, accent_hex) =
+        match entry {
+            BotFavoriteTile::Bot(b) => (
+                format!("mobile-sidebar-favorite-bot-{}", b.bot_id),
+                b.name.clone(),
+                b.active,
+                b.unread_count,
+                b.needs_you_count,
+                b.is_running,
+                b.accent_hex,
+            ),
+            BotFavoriteTile::Room(r) => (
+                format!("mobile-sidebar-favorite-room-{}", r.room_id),
+                r.title.clone(),
+                r.active,
+                r.unread_count,
+                r.needs_you_count,
+                r.is_running,
+                None,
+            ),
+        };
+
+    let tile_bg = move || {
+        if !is_selected {
+            return transparent_black();
+        }
+        if let Some(hex) = accent_hex {
+            theme::tint(rgb(hex).into())
+        } else {
+            theme::sidebar_selected_bg()
+        }
+    };
+    let cutout_bg = if is_selected {
+        theme::sidebar_selected_bg()
+    } else {
+        theme::sidebar_bg()
+    };
+
+    let avatar_node = match entry {
+        BotFavoriteTile::Bot(b) => render_bot_avatar(
+            &render_avatar,
+            &b.bot_id,
+            b.avatar_svg.as_deref(),
+            bot_av_size,
+            false,
+        ),
+        BotFavoriteTile::Room(r) => {
+            render_bot_room_avatar(&render_avatar, &r.members, room_av_size, cutout_bg)
+        }
+    };
+
+    let mut avatar_frame = view().relative().flex_shrink_0().child(avatar_node);
+    if unread > 0 {
+        let count_str = if unread > 99 {
+            "99+".to_owned()
+        } else {
+            unread.to_string()
+        };
+        avatar_frame = avatar_frame.child(
+            view()
+                .absolute()
+                .top(px(-1.0))
+                .right(px(-2.0))
+                .min_w(px(16.0))
+                .h(px(16.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(theme::accent_green)
+                .border(px(1.5))
+                .border_color(cutout_bg)
+                .items_center()
+                .justify_center()
+                .child(
+                    text(count_str)
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::primary_foreground),
+                ),
+        );
+    } else if needs_you > 0 || is_running {
+        let dot_col: Hsla = if needs_you > 0 {
+            theme::accent_yellow()
+        } else if let Some(hex) = accent_hex {
+            rgb(hex).into()
+        } else {
+            theme::accent_green()
+        };
+        avatar_frame = avatar_frame.child(
+            view()
+                .absolute()
+                .bottom(px(1.0))
+                .right(px(1.0))
+                .size(px(9.0))
+                .rounded_full()
+                .bg(dot_col)
+                .border(px(1.6))
+                .border_color(cutout_bg),
+        );
+    }
+
+    let entry_key = entry.key();
+    let press_entry = entry.clone();
+    let long_press_entry = entry.clone();
+
+    let mut tile = view()
+        .test_id(&tile_test_id)
+        .role(AccessibilityRole::Button)
+        .label(label_name.clone())
+        .focusable(true)
+        .flex_col()
+        .items_center()
+        .gap(px(if compact_strip { 4.0 } else { 5.0 }))
+        .px(px(if single_hero {
+            18.0
+        } else if compact_strip {
+            5.0
+        } else {
+            8.0
+        }))
+        .py(px(if single_hero {
+            10.0
+        } else if compact_strip {
+            6.0
+        } else {
+            8.0
+        }))
+        .rounded(px(if compact_strip { 12.0 } else { 16.0 }))
+        .bg(tile_bg)
+        .active(|style| style.opacity(0.72))
+        .on_press(move || {
+            crate::motion::tick();
+            match &press_entry {
+                BotFavoriteTile::Bot(b) => on_select_bot(&b.bot_id),
+                BotFavoriteTile::Room(r) => on_select_room(&r.room_id),
+            }
+        })
+        .on_long_press(move |event: &PressEvent| {
+            crate::motion::tick();
+            match &long_press_entry {
+                BotFavoriteTile::Bot(b) => {
+                    if let Some(full) = bots.with_untracked(|items| {
+                        items.iter().find(|i| i.bot_id == b.bot_id).cloned()
+                    }) {
+                        on_long_press_bot(&full, event.page_position.y.0);
+                    }
+                }
+                BotFavoriteTile::Room(r) => {
+                    if let Some(full) = rooms.with_untracked(|items| {
+                        items.iter().find(|i| i.room_id == r.room_id).cloned()
+                    }) {
+                        on_long_press_room(&full, event.page_position.y.0);
+                    }
+                }
+            }
+        });
+
+    if compact_strip {
+        tile = tile.w(px(66.0)).flex_shrink_0();
+    } else if !single_hero {
+        tile = tile.w(px(84.0)).min_w(px(0.0));
+    }
+
+    let _ = entry_key;
+    tile.child(avatar_frame)
+        .child(
+            text(entry.name().to_owned())
+                .max_w(px(if single_hero {
+                    180.0
+                } else if compact_strip {
+                    58.0
+                } else {
+                    72.0
+                }))
+                .truncate()
+                .text_size(px(if single_hero {
+                    13.0
+                } else if compact_strip {
+                    11.0
+                } else {
+                    12.0
+                }))
+                .font_weight(if is_selected || single_hero {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(move || {
+                    if is_selected || single_hero {
+                        theme::foreground()
+                    } else {
+                        theme::sidebar_text_muted()
+                    }
+                }),
+        )
+        .into_element()
 }
 
 fn full_sidebar_room_entry(
@@ -6095,6 +6570,7 @@ mod tests {
             bot_id: "bot-1".to_string(),
             name: "Nova".to_string(),
             avatar_svg: None,
+            accent_hex: None,
             expression_label: "Idle".to_string(),
             second_line: "Ready".to_string(),
             second_line_tone: BotSecondLineTone::Muted,
@@ -6287,6 +6763,7 @@ mod tests {
             bot_id: "bot-a".to_string(),
             name: "FangFang".to_string(),
             avatar_svg: None,
+            accent_hex: Some(0x0EA5E9),
             expression_label: "Working".to_string(),
             second_line: "Running 1 background task".to_string(),
             second_line_tone: BotSecondLineTone::Accent,
@@ -6306,6 +6783,7 @@ mod tests {
             bot_id: "bot-b".to_string(),
             name: "Tuanzi".to_string(),
             avatar_svg: None,
+            accent_hex: None,
             expression_label: "Idle".to_string(),
             second_line: "Persistent engineering Bot".to_string(),
             second_line_tone: BotSecondLineTone::Muted,
@@ -6354,5 +6832,63 @@ mod tests {
         assert!(!is_full_bot_topics_expanded(&bot_a, &exp));
         assert!(is_full_bot_topics_expanded(&bot_b, &exp));
         copy::set_preference(previous);
+    }
+
+    #[test]
+    fn collect_pinned_favorites_preserves_order_mixes_bots_and_rooms_and_dedupes() {
+        let bot_a = BotSidebarRowView {
+            bot_id: "bot-capsule".to_string(),
+            name: "胶囊".to_string(),
+            avatar_svg: None,
+            accent_hex: Some(0xF59E0B),
+            expression_label: "Idle".to_string(),
+            second_line: "Ready".to_string(),
+            second_line_tone: BotSecondLineTone::Muted,
+            activity_ts_ms: 1_000,
+            active_workers: 0,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: 2,
+            is_running: false,
+            is_paused: false,
+            is_quota_limited: false,
+            active: false,
+            topics_supported: true,
+            topics: Vec::new(),
+        };
+        let bot_b = BotSidebarRowView {
+            bot_id: "bot-cloud".to_string(),
+            name: "云朵".to_string(),
+            accent_hex: Some(0x0EA5E9),
+            active: true,
+            unread_count: 0,
+            ..bot_a.clone()
+        };
+        let room = BotRoomSidebarRowView {
+            room_id: "room-team".to_string(),
+            title: "团子, 胶囊, 云朵".to_string(),
+            members: Vec::new(),
+            lead_bot_id: "bot-capsule".to_string(),
+            reply_mode: crate::screens::bot_room::BotRoomReplyModeView::DefaultBot,
+            preview: "Hi".to_string(),
+            streaming_label: None,
+            updated_at_ms: 2_000,
+            unread_count: 1,
+            is_running: false,
+            needs_you_count: 0,
+            active: false,
+        };
+        let pinned = vec![
+            "bot:bot-cloud".to_string(),
+            "room:room-team".to_string(),
+            "bot:bot-cloud".to_string(), // duplicate ignored
+            "bot:missing".to_string(),   // unknown ignored
+            "bot:bot-capsule".to_string(),
+        ];
+        let entries = collect_pinned_favorites(&pinned, &[bot_a, bot_b], &[room]);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].key(), "bot:bot-cloud");
+        assert_eq!(entries[1].key(), "room:room-team");
+        assert_eq!(entries[2].key(), "bot:bot-capsule");
     }
 }

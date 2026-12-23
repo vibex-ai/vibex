@@ -7610,6 +7610,7 @@ fn remote_sidebar_mutation_allows_parked_authority(
             | vibex_core::RemoteSidebarOrganizationMutation::SetProjectCollapsed { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::SetSessionPinned { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::CreateGroup { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::RenameGroup { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup { .. }
@@ -21587,6 +21588,7 @@ impl VibexWorkbench {
                     (!tools.is_empty()).then(|| (session_id.clone(), tools))
                 })
                 .collect(),
+            bot_pinned_keys: self.ui_state.bot_sidebar.pinned_keys.clone(),
         };
         // Keep the remote order complete even when a newly-created Worktree has
         // not been written to the persisted preference list yet. This lets a
@@ -25130,6 +25132,13 @@ impl VibexWorkbench {
                         ) {
                             self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;
                         }
+                        if matches!(
+                            mutation,
+                            vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
+                        ) {
+                            self.ui_state.bot_sidebar.pinned_keys = view.bot_pinned_keys.clone();
+                            self.ui_state.bot_sidebar.normalize();
+                        }
                         if effect.organization || effect.navigation {
                             self.queue_ui_state();
                         }
@@ -25226,6 +25235,14 @@ impl VibexWorkbench {
                             self.ui_state.sidebar.collapsed_workspace_ids =
                                 view.collapsed_workspace_ids.clone();
                             self.sidebar_state.pinned_ids = view.pinned_session_ids.clone();
+                            if matches!(
+                                mutation,
+                                vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
+                            ) {
+                                self.ui_state.bot_sidebar.pinned_keys =
+                                    view.bot_pinned_keys.clone();
+                                self.ui_state.bot_sidebar.normalize();
+                            }
                             self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;
                             self.ui_state.sidebar.workspace_order = view.workspace_order.clone();
                             self.ui_state.sidebar.worktree_titles = view.worktree_titles.clone();

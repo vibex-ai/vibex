@@ -1086,6 +1086,8 @@ pub struct BotSessionHost {
     pub feature_enabled: Signal<bool>,
     pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
     pub sidebar_rooms: Signal<Vec<crate::screens::bot_room::BotRoomSidebarRowView>>,
+    pub pinned_keys: Signal<Vec<String>>,
+    pub on_toggle_pin: Rc<dyn Fn(&str)>,
     pub needs_you_count: Signal<usize>,
     pub sidebar_collapsed: Signal<bool>,
     pub on_toggle_sidebar_collapsed: Action,
@@ -1122,10 +1124,21 @@ impl BotSessionHost {
         let sidebar_collapsed = signal(false);
         let projects_collapsed = signal(false);
         let expanded_bot_ids = signal(std::collections::BTreeSet::new());
+        let pinned_keys: Signal<Vec<String>> = signal(Vec::new());
         Self {
             feature_enabled: signal(false),
             sidebar_bots: signal(Vec::new()),
             sidebar_rooms: signal(Vec::new()),
+            pinned_keys,
+            on_toggle_pin: Rc::new(move |key: &str| {
+                pinned_keys.update(|keys| {
+                    if let Some(pos) = keys.iter().position(|existing| existing == key) {
+                        keys.remove(pos);
+                    } else {
+                        keys.push(key.to_owned());
+                    }
+                });
+            }),
             needs_you_count: signal(0),
             sidebar_collapsed,
             on_toggle_sidebar_collapsed: Rc::new(move || {
@@ -12923,11 +12936,16 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 let on_select_room = select_room_and_close.clone();
                 let room_settings_open = host.bot.room.settings_open;
                 let on_delete_room = host.bot.room.on_delete.clone();
+                let pinned_keys_sig = host.bot.pinned_keys;
+                let on_toggle_pin = host.bot.on_toggle_pin.clone();
                 Rc::new(
                     move |row: &crate::screens::bot_room::BotRoomSidebarRowView, anchor_y: f32| {
                         dismiss_keyboard();
                         let room_id = row.room_id.clone();
                         let open_id = room_id.clone();
+                        let pin_key = format!("room:{room_id}");
+                        let is_pinned = pinned_keys_sig
+                            .with_untracked(|keys| keys.iter().any(|k| k == &pin_key));
                         let settings_id = room_id.clone();
                         let rename_id = room_id.clone();
                         let delete_id = room_id.clone();
@@ -12939,6 +12957,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let on_select = on_select_room.clone();
                         let on_open_settings = on_select_room.clone();
                         let on_delete = on_delete_room.clone();
+                        let on_toggle_pin = on_toggle_pin.clone();
 
                         let raised = menu::MenuRow {
                             key: format!("room:{room_id}"),
@@ -12971,6 +12990,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 icon!("message-square"),
                                 copy::text("Open group chat", "打开群聊", "開啟群聊"),
                                 move || on_select(&open_id),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("pin"),
+                                if is_pinned {
+                                    copy::text("Unpin from top", "取消置顶", "取消置頂")
+                                } else {
+                                    copy::text("Pin to top", "收藏置顶", "收藏置頂")
+                                },
+                                move || on_toggle_pin(&pin_key),
                             ))
                             .entry(MenuEntry::new(
                                 icon!("sliders-horizontal"),
@@ -13019,6 +13047,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             });
             let on_long_press_bot: crate::screens::bot_chat::BotSidebarLongPressCallback = {
                 let bots_sig = host.bot.sidebar_bots;
+                let pinned_keys_sig = host.bot.pinned_keys;
+                let on_toggle_pin = host.bot.on_toggle_pin.clone();
                 let render_avatar = host.bot.chat.render_avatar.clone();
                 let on_select = select_and_close.clone();
                 let on_create_topic = create_topic_and_close.clone();
@@ -13039,6 +13069,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         });
                         let bot_id = row.bot_id.clone();
                         let open_id = bot_id.clone();
+                        let pin_key = format!("bot:{bot_id}");
+                        let is_pinned = pinned_keys_sig
+                            .with_untracked(|keys| keys.iter().any(|k| k == &pin_key));
                         let topics_id = bot_id.clone();
                         let new_topic_id = bot_id.clone();
                         let detail_id = bot_id.clone();
@@ -13052,6 +13085,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let next_paused = !row.is_paused;
 
                         let on_select = on_select.clone();
+                        let on_toggle_pin = on_toggle_pin.clone();
                         let on_create_topic = on_create_topic.clone();
                         let on_open_activity = on_open_activity.clone();
                         let on_toggle_pause = on_toggle_pause.clone();
@@ -13085,6 +13119,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 icon!("message-square"),
                                 copy::text("Open chat", "打开对话", "開啟對話"),
                                 move || on_select(&open_id),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("pin"),
+                                if is_pinned {
+                                    copy::text("Unpin from top", "取消置顶", "取消置頂")
+                                } else {
+                                    copy::text("Pin to top", "收藏置顶", "收藏置頂")
+                                },
+                                move || on_toggle_pin(&pin_key),
                             ))
                             .entry_if(row.topics_supported, move || {
                                 MenuEntry::new(
@@ -13285,6 +13328,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let bot_collapsed = host.bot.sidebar_collapsed;
             let bot_toggle_collapsed = host.bot.on_toggle_sidebar_collapsed.clone();
             let bot_expanded_ids = host.bot.expanded_bot_ids;
+            let bot_pinned_keys = host.bot.pinned_keys;
             let bot_set_topics_expanded = host.bot.on_set_bot_topics_expanded.clone();
             let bot_reorder = host.bot.on_reorder_bot.clone();
             let bot_open_needs_you = host.bot.on_open_needs_you.clone();
@@ -13530,6 +13574,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         .child(crate::screens::bot_chat::bot_sidebar_full_section(
                                             sidebar_bots_sig,
                                             sidebar_rooms_sig,
+                                            bot_pinned_keys,
                                             bot_needs_you,
                                             query,
                                             bot_expanded_ids,

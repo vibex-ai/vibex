@@ -2683,6 +2683,12 @@ impl SessionService {
                         });
                     })
                 },
+                on_set_bot_pinned: {
+                    let service = self.clone();
+                    Rc::new(move |key: String, pinned: bool| {
+                        service.set_bot_pinned(key, pinned);
+                    })
+                },
             }),
             forge: self.forge.host(crate::forge::ForgeNavigationCallbacks {
                 resolve_workspace: {
@@ -11397,6 +11403,34 @@ impl SessionService {
         });
     }
 
+    pub fn set_bot_pinned(&self, key: String, pinned: bool) {
+        let service = self.clone();
+        let key_for_sync = key.clone();
+        let mutation = RemoteSidebarOrganizationMutation::SetBotPinned { key, pinned };
+        Owner::detached().run(move || {
+            spawn(async move {
+                match service.submit_sidebar(mutation, None).await {
+                    Ok(()) => {
+                        service.bots.finish_bot_pin_sync(&key_for_sync, true);
+                    }
+                    Err(error) => {
+                        let unsupported = error.kind == BackendErrorKind::Unsupported
+                            || error.code == "remote_agent_payload_invalid"
+                            || error.message.contains("unknown variant")
+                            || error.message.contains("SetBotPinned")
+                            || error.message.contains("set_bot_pinned");
+                        service
+                            .bots
+                            .finish_bot_pin_sync(&key_for_sync, !unsupported);
+                        if !unsupported {
+                            let _ = service.reload_sidebar().await;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     fn create_folder(&self) {
         let name = self.folder_name.get_untracked().trim().to_owned();
         if name.is_empty() {
@@ -11576,6 +11610,8 @@ impl SessionService {
         self.unread.set(snapshot.unread_session_ids.clone());
         if authoritative {
             self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
+            self.bots
+                .sync_pinned_keys_from_host(&snapshot.bot_pinned_keys);
             self.bots.sync_sessions_and_unread();
             self.forge.set_feature_enabled(snapshot.repo_hub_enabled);
         }

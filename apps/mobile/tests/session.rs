@@ -5194,6 +5194,7 @@ fn BotShell() -> impl IntoElement {
             bot_id: "bot-nova".to_owned(),
             name: "Nova".to_owned(),
             avatar_svg: None,
+            accent_hex: Some(0x6366F1),
             expression_label: "Working".to_owned(),
             second_line: "Running 1 background task".to_owned(),
             second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Accent,
@@ -5213,6 +5214,7 @@ fn BotShell() -> impl IntoElement {
             bot_id: "bot-echo".to_owned(),
             name: "Echo".to_owned(),
             avatar_svg: None,
+            accent_hex: Some(0x0EA5E9),
             expression_label: "Idle".to_owned(),
             second_line: "Persistent engineering Bot".to_owned(),
             second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Muted,
@@ -5591,6 +5593,7 @@ fn BotTopicsShell() -> impl IntoElement {
                 bot_id: "bot-nova".to_owned(),
                 name: "Nova".to_owned(),
                 avatar_svg: None,
+                accent_hex: None,
                 expression_label: "Working".to_owned(),
                 second_line: "Checking CI status".to_owned(),
                 second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Muted,
@@ -7622,6 +7625,7 @@ fn SidebarBadgesAndCreationShell() -> impl IntoElement {
         bot_id: "bot-nova".to_owned(),
         name: "Nova".to_owned(),
         avatar_svg: None,
+        accent_hex: None,
         expression_label: "Online".to_owned(),
         second_line: "Release coordinator".to_owned(),
         second_line_tone: BotSecondLineTone::Muted,
@@ -7856,6 +7860,7 @@ fn BotRoomShell() -> impl IntoElement {
             bot_id: "bot-nova".to_owned(),
             name: "Nova".to_owned(),
             avatar_svg: None,
+            accent_hex: None,
             expression_label: "Idle".to_owned(),
             second_line: "Release coordinator".to_owned(),
             second_line_tone: BotSecondLineTone::Muted,
@@ -7875,6 +7880,7 @@ fn BotRoomShell() -> impl IntoElement {
             bot_id: "bot-echo".to_owned(),
             name: "Echo".to_owned(),
             avatar_svg: None,
+            accent_hex: None,
             expression_label: "Working".to_owned(),
             second_line: "Backend specialist".to_owned(),
             second_line_tone: BotSecondLineTone::Accent,
@@ -8186,4 +8192,198 @@ fn bot_group_rooms_sidebar_chat_mentions_settings_and_creation_work() {
         .unwrap();
     app.press("id:new-bot-room-submit").unwrap();
     app.wait_for("sent=@Nova ship it|created_rooms=1").unwrap();
+}
+
+#[component]
+fn BotFavoritesShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotSecondLineTone, BotSidebarRowView},
+        bot_room::{BotRoomMemberView, BotRoomReplyModeView, BotRoomSidebarRowView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let mut bot = BotSessionHost::inert();
+    bot.feature_enabled.set(true);
+    bot.projects_collapsed.set(true);
+
+    let make_bot =
+        |id: &str, name: &str, hex: Option<u32>, active: bool, unread: usize| BotSidebarRowView {
+            bot_id: id.to_owned(),
+            name: name.to_owned(),
+            avatar_svg: None,
+            accent_hex: hex,
+            expression_label: "Idle".to_owned(),
+            second_line: "Ready".to_owned(),
+            second_line_tone: BotSecondLineTone::Muted,
+            activity_ts_ms: 1_000,
+            active_workers: 0,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: unread,
+            is_running: false,
+            is_paused: false,
+            is_quota_limited: false,
+            active,
+            topics_supported: true,
+            topics: Vec::new(),
+        };
+
+    bot.sidebar_bots.set(vec![
+        make_bot("bot-capsule", "Capsule", Some(0xF59E0B), false, 0),
+        make_bot("bot-cloud", "Cloud", Some(0x0EA5E9), true, 0),
+        make_bot("bot-star", "Star", Some(0xF97316), false, 2),
+        make_bot("bot-cat", "Cat", None, false, 0),
+    ]);
+    bot.sidebar_rooms.set(vec![BotRoomSidebarRowView {
+        room_id: "room-team".to_owned(),
+        title: "Team Squad".to_owned(),
+        members: vec![BotRoomMemberView {
+            bot_id: "bot-capsule".to_owned(),
+            name: "Capsule".to_owned(),
+            avatar_svg: None,
+            expression_label: "Idle".to_owned(),
+            is_lead: true,
+            is_running: false,
+            is_paused: false,
+            is_remote: false,
+            instance_label: None,
+        }],
+        lead_bot_id: "bot-capsule".to_owned(),
+        reply_mode: BotRoomReplyModeView::DefaultBot,
+        preview: "Capsule: Ready".to_owned(),
+        streaming_label: None,
+        updated_at_ms: 2_000,
+        unread_count: 1,
+        is_running: false,
+        needs_you_count: 0,
+        active: false,
+    }]);
+
+    // Pre-populate pinned favorites (mirrors Desktop's ui_state.bot_sidebar.pinned_keys).
+    bot.pinned_keys.set(vec![
+        "bot:bot-capsule".to_owned(),
+        "bot:bot-cloud".to_owned(),
+        "room:room-team".to_owned(),
+    ]);
+
+    let selected_log: Signal<String> = signal(String::new());
+    bot.on_select_bot = Rc::new(move |id: &str| {
+        selected_log.set(format!("bot:{id}"));
+    });
+    bot.on_select_room = Rc::new(move |id: &str| {
+        selected_log.set(format!("room:{id}"));
+    });
+    let pinned_keys_sig = bot.pinned_keys;
+    host.bot = bot;
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(move || format!("selected={}", selected_log.get()))
+                        .text_size(px(10.0))
+                        .test_id("bot-favorites-telemetry"),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("bot-favorites-set-one")
+                        .on_press(move || {
+                            pinned_keys_sig.set(vec!["bot:bot-cloud".to_owned()]);
+                        })
+                        .child(text("set1").text_size(px(10.0))),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("bot-favorites-set-five")
+                        .on_press(move || {
+                            pinned_keys_sig.set(vec![
+                                "bot:bot-capsule".to_owned(),
+                                "bot:bot-cloud".to_owned(),
+                                "bot:bot-star".to_owned(),
+                                "bot:bot-cat".to_owned(),
+                                "room:room-team".to_owned(),
+                            ]);
+                        })
+                        .child(text("set5").text_size(px(10.0))),
+                ),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn bot_favorites_showcase_renders_at_top_of_full_bot_mode_and_supports_pin_unpin() {
+    let mut config = EngineConfig::new(Root::of::<BotFavoritesShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // Open left drawer into Full Bot Mode.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-favorites").unwrap();
+
+    // 1. All 3 pinned favorites (2 Bots + 1 Room) render in the top Favorites Showcase.
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-capsule")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-cloud")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-room-room-team")
+        .unwrap();
+
+    // 2. Tapping a favorite Bot selects it and closes the drawer; tapping a favorite Room selects the Room.
+    app.press("id:mobile-sidebar-favorite-bot-bot-cloud")
+        .unwrap();
+    app.wait_for("selected=bot:bot-cloud").unwrap();
+
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-room-room-team")
+        .unwrap();
+    app.press("id:mobile-sidebar-favorite-room-room-team")
+        .unwrap();
+    app.wait_for("selected=room:room-team").unwrap();
+
+    // 3. Long-pressing a pinned favorite tile offers "Unpin from top" and removes it live.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-capsule")
+        .unwrap();
+    app.long_press("id:mobile-sidebar-favorite-bot-bot-capsule")
+        .unwrap();
+    app.wait_for("Unpin from top").unwrap();
+    app.press("Unpin from top").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-favorite-bot-bot-capsule",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 4. Long-pressing an unpinned Bot row offers "Pin to top" and adds it to Favorites Showcase.
+    app.wait_for("id:mobile-sidebar-full-bot-bot-star").unwrap();
+    app.long_press("id:mobile-sidebar-full-bot-bot-star")
+        .unwrap();
+    app.wait_for("Pin to top").unwrap();
+    app.press("Pin to top").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-star")
+        .unwrap();
+
+    // 5. Verify 1-item hero layout and 4+-item compact strip layout both render cleanly.
+    app.press("id:bot-favorites-set-one").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-cloud")
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-favorite-bot-bot-star",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    app.press("id:bot-favorites-set-five").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-cat")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-room-room-team")
+        .unwrap();
 }

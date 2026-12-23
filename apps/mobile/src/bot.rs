@@ -76,6 +76,8 @@ const PROJECTS_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.projects_sidebar_coll
 /// Persistent storage key for Bot IDs whose topic sub-trees are expanded in
 /// Full Bot Mode (defaults to empty so every Bot starts collapsed).
 const BOT_SIDEBAR_EXPANDED_BOTS_KEY: &str = "vibex.mobile.bot_sidebar_expanded_bots.v1";
+/// Persistent storage key for pinned Bot & Group Room favorites (`"bot:{id}"` / `"room:{id}"`).
+const BOT_PINNED_KEYS_KEY: &str = "vibex.mobile.bot_pinned_keys.v1";
 
 /// Set of Bot-owned workspace and session ids excluded from the regular
 /// Projects/Sessions sidebar tree so Bot internals never leak into Projects.
@@ -114,6 +116,8 @@ pub(crate) struct BotNavigationCallbacks {
     pub on_reload_sessions: Rc<dyn Fn()>,
     /// Reloads the session list from the host and then opens `session_id`.
     pub on_reload_and_open_session: Rc<dyn Fn(String)>,
+    /// Syncs a Bot/Room favorite pin toggle (`"bot:{id}"` or `"room:{id}"`) to the host.
+    pub on_set_bot_pinned: Rc<dyn Fn(String, bool)>,
 }
 
 struct BotCache {
@@ -210,6 +214,9 @@ pub(crate) struct BotController {
     // Sidebar + header signals
     sidebar_bots: Signal<Vec<BotSidebarRowView>>,
     sidebar_rooms: Signal<Vec<BotRoomSidebarRowView>>,
+    pinned_keys: Signal<Vec<String>>,
+    pending_pin_overrides: Rc<RefCell<BTreeMap<String, bool>>>,
+    host_bot_pins_unsupported: Rc<Cell<bool>>,
     sidebar_collapsed: Signal<bool>,
     projects_collapsed: Signal<bool>,
     expanded_bot_ids: Signal<BTreeSet<String>>,
@@ -331,6 +338,9 @@ impl BotController {
             cache: Rc::new(RefCell::new(BotCache::default())),
             sidebar_bots: signal(Vec::new()),
             sidebar_rooms: signal(Vec::new()),
+            pinned_keys: signal(load_bot_pinned_keys()),
+            pending_pin_overrides: Rc::new(RefCell::new(BTreeMap::new())),
+            host_bot_pins_unsupported: Rc::new(Cell::new(false)),
             sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
             projects_collapsed: signal(load_projects_sidebar_collapsed()),
             expanded_bot_ids: signal(load_expanded_bot_ids()),
@@ -455,6 +465,56 @@ impl BotController {
     /// Returns whether the host currently has Vibex Bot enabled.
     pub(crate) fn is_feature_enabled(&self) -> bool {
         self.feature_enabled.get_untracked()
+    }
+
+    /// Reconciles Desktop's authoritative `bot_pinned_keys` from the latest
+    /// sidebar organization snapshot while preserving any in-flight optimistic
+    /// mobile pin toggles (or local pins if connected to an older host).
+    pub(crate) fn sync_pinned_keys_from_host(&self, host_keys: &[String]) {
+        if self.host_bot_pins_unsupported.get() {
+            return;
+        }
+        let pending = self.pending_pin_overrides.borrow().clone();
+        let next = merge_host_and_pending_pinned_keys(host_keys, &pending);
+        if self.pinned_keys.get_untracked() != next {
+            save_bot_pinned_keys(&next);
+            self.pinned_keys.set(next);
+        }
+    }
+
+    /// Optimistically toggles a pinned Bot (`"bot:{id}"`) or Room (`"room:{id}"`)
+    /// favorite in mobile storage & UI, then forwards the change to the host.
+    pub(crate) fn toggle_pin_key(&self, key: &str, on_sync: &Rc<dyn Fn(String, bool)>) {
+        let Some(normalized) = normalize_bot_pinned_key(key) else {
+            return;
+        };
+        let mut current = self.pinned_keys.get_untracked();
+        let next_pinned = if let Some(pos) = current.iter().position(|k| k == &normalized) {
+            current.remove(pos);
+            false
+        } else {
+            current.push(normalized.clone());
+            current = normalize_bot_pinned_keys(&current);
+            true
+        };
+        save_bot_pinned_keys(&current);
+        self.pinned_keys.set(current);
+        if !self.host_bot_pins_unsupported.get() {
+            self.pending_pin_overrides
+                .borrow_mut()
+                .insert(normalized.clone(), next_pinned);
+            on_sync(normalized, next_pinned);
+        }
+    }
+
+    /// Settles an in-flight `SetBotPinned` host mutation. If the host is an
+    /// older release that doesn't recognize `SetBotPinned`, mobile retains its
+    /// local favorites instead of overwriting them on subsequent polls.
+    pub(crate) fn finish_bot_pin_sync(&self, key: &str, supported: bool) {
+        self.pending_pin_overrides.borrow_mut().remove(key);
+        if !supported {
+            self.host_bot_pins_unsupported.set(true);
+        }
     }
 
     /// Mirrors the host's Vibex Bot availability (`bot_sidebar.enabled`).
@@ -3348,6 +3408,12 @@ impl BotController {
             feature_enabled: self.feature_enabled,
             sidebar_bots: self.sidebar_bots,
             sidebar_rooms: self.sidebar_rooms,
+            pinned_keys: self.pinned_keys,
+            on_toggle_pin: {
+                let controller = self.clone();
+                let on_sync = nav.on_set_bot_pinned.clone();
+                Rc::new(move |key: &str| controller.toggle_pin_key(key, &on_sync))
+            },
             needs_you_count: self.needs_you_count,
             sidebar_collapsed: self.sidebar_collapsed,
             on_toggle_sidebar_collapsed: {
@@ -4253,6 +4319,80 @@ fn save_expanded_bot_ids(ids: &BTreeSet<String>) {
     }
 }
 
+fn normalize_bot_pinned_key(raw: &str) -> Option<String> {
+    let trimmed: String = raw.trim().chars().take(128).collect();
+    let valid = trimmed
+        .strip_prefix("bot:")
+        .or_else(|| trimmed.strip_prefix("room:"))
+        .is_some_and(|id| !id.trim().is_empty());
+    valid.then_some(trimmed)
+}
+
+fn normalize_bot_pinned_keys(keys: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(keys.len().min(64));
+    for raw in keys {
+        let Some(key) = normalize_bot_pinned_key(raw) else {
+            continue;
+        };
+        if seen.insert(key.clone()) {
+            out.push(key);
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn merge_host_and_pending_pinned_keys(
+    host_keys: &[String],
+    pending: &BTreeMap<String, bool>,
+) -> Vec<String> {
+    let mut merged = normalize_bot_pinned_keys(host_keys);
+    for (key, pinned) in pending {
+        if *pinned {
+            if !merged.iter().any(|existing| existing == key) {
+                merged.push(key.clone());
+            }
+        } else {
+            merged.retain(|existing| existing != key);
+        }
+    }
+    normalize_bot_pinned_keys(&merged)
+}
+
+fn load_bot_pinned_keys() -> Vec<String> {
+    Storage::get_item(BOT_PINNED_KEYS_KEY)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|keys| normalize_bot_pinned_keys(&keys))
+        .unwrap_or_default()
+}
+
+fn save_bot_pinned_keys(keys: &[String]) {
+    if let Ok(serialized) = serde_json::to_string(keys) {
+        let _ = Storage::set_item(BOT_PINNED_KEYS_KEY, serialized);
+    }
+}
+
+fn bot_avatar_accent_hex(color: BotAvatarColor) -> Option<u32> {
+    match color {
+        BotAvatarColor::Sky => Some(0x0EA5E9),
+        BotAvatarColor::Indigo => Some(0x6366F1),
+        BotAvatarColor::Teal => Some(0x14B8A6),
+        BotAvatarColor::Emerald => Some(0x10B981),
+        BotAvatarColor::Amber => Some(0xF59E0B),
+        BotAvatarColor::Coral => Some(0xF97316),
+        BotAvatarColor::Rose => Some(0xF43F5E),
+        BotAvatarColor::Plum => Some(0xA855F7),
+        BotAvatarColor::Slate => Some(0x64748B),
+        BotAvatarColor::Obsidian | BotAvatarColor::Monochrome => None,
+        BotAvatarColor::Custom { r, g, b } => {
+            Some(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+        }
+    }
+}
+
 fn project_managed_session_badges(
     statuses: &[BotStatusSnapshot],
 ) -> BTreeMap<String, SidebarBotBadge> {
@@ -5058,6 +5198,7 @@ fn project_sidebar_rows(
                 bot_id: bot_id_str.to_owned(),
                 name: status.bot.name.clone(),
                 avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
+                accent_hex: bot_avatar_accent_hex(status.bot.avatar.tile_color),
                 expression_label: bot_expression_label_for_locale(status.expression, locale)
                     .to_owned(),
                 second_line,

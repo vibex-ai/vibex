@@ -80,6 +80,34 @@ pub struct SidebarOrganizationView {
     /// Active built-in control tools (browser / computer / phone) currently
     /// driven by each session on the authoritative host.
     pub active_control_tools: BTreeMap<String, Vec<vibex_core::AgentBuiltinTool>>,
+    /// Pinned Bot & Group Room keys (`"bot:{bot_id}"`, `"room:{room_id}"`)
+    /// displayed in the Bot sidebar's top Favorites Showcase, in user order.
+    pub bot_pinned_keys: Vec<String>,
+}
+
+fn normalize_bot_pinned_key(raw: &str) -> Option<String> {
+    let trimmed: String = raw.trim().chars().take(128).collect();
+    let valid = trimmed
+        .strip_prefix("bot:")
+        .or_else(|| trimmed.strip_prefix("room:"))
+        .is_some_and(|id| !id.trim().is_empty());
+    valid.then_some(trimmed)
+}
+
+fn normalize_bot_pinned_keys(keys: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(keys.len().min(64));
+    for key in keys {
+        let trimmed: String = key.trim().chars().take(128).collect();
+        if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
+            continue;
+        }
+        out.push(trimmed);
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
 }
 
 /// Moves one entry inside its session's block of `queue`.
@@ -495,6 +523,7 @@ impl SidebarOrganizationView {
                 .collect(),
             side_chat_parents: self.side_chat_parents.clone(),
             active_control_tools: self.active_control_tools.clone(),
+            bot_pinned_keys: normalize_bot_pinned_keys(&self.bot_pinned_keys),
         }
     }
 
@@ -654,6 +683,7 @@ impl SidebarOrganizationView {
                 .collect(),
             side_chat_parents: snapshot.side_chat_parents.clone(),
             active_control_tools: snapshot.active_control_tools.clone(),
+            bot_pinned_keys: normalize_bot_pinned_keys(&snapshot.bot_pinned_keys),
         }
     }
 
@@ -769,6 +799,7 @@ impl SidebarOrganizationView {
                 .map(|(parent, side)| (side.clone(), parent.clone()))
                 .collect(),
             active_control_tools: BTreeMap::new(),
+            bot_pinned_keys: normalize_bot_pinned_keys(&state.bot_sidebar.pinned_keys),
         };
         view.refresh_revision();
         view
@@ -844,6 +875,8 @@ impl SidebarOrganizationView {
         } else {
             crate::ComposerQueueSendMode::Manual
         };
+        state.bot_sidebar.pinned_keys = normalize_bot_pinned_keys(&self.bot_pinned_keys);
+        state.bot_sidebar.normalize();
     }
 
     /// Whether this arrangement says anything at all about where rows go.
@@ -1604,6 +1637,34 @@ impl SidebarOrganizationView {
                     self.pinned_session_ids.insert(session_id.clone())
                 } else {
                     self.pinned_session_ids.remove(session_id)
+                };
+                if changed {
+                    SidebarMutationEffect::NAVIGATION.into()
+                } else {
+                    SidebarMutationOutcome::AlreadyApplied
+                }
+            }
+            RemoteSidebarOrganizationMutation::SetBotPinned { key, pinned } => {
+                let Some(normalized) = normalize_bot_pinned_key(key) else {
+                    return Err(SidebarMutationRejection::Rejected);
+                };
+                let existing_pos = self
+                    .bot_pinned_keys
+                    .iter()
+                    .position(|candidate| candidate == &normalized);
+                let changed = if *pinned {
+                    if existing_pos.is_some() {
+                        false
+                    } else {
+                        self.bot_pinned_keys.push(normalized);
+                        self.bot_pinned_keys = normalize_bot_pinned_keys(&self.bot_pinned_keys);
+                        true
+                    }
+                } else if let Some(pos) = existing_pos {
+                    self.bot_pinned_keys.remove(pos);
+                    true
+                } else {
+                    false
                 };
                 if changed {
                     SidebarMutationEffect::NAVIGATION.into()
@@ -4315,6 +4376,110 @@ mod tests {
         assert_eq!(
             view.session_order,
             vec!["session-b".to_string(), "session-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn bot_pinned_keys_round_trip_and_mutate() {
+        let mut ui_state = crate::DesktopUiStateV1::default();
+        ui_state.bot_sidebar.pinned_keys = vec!["bot:bot-1".to_string(), "room:room-1".to_string()];
+
+        let mut view = SidebarOrganizationView::from_desktop_ui_state(&ui_state);
+        assert_eq!(
+            view.bot_pinned_keys,
+            vec!["bot:bot-1".to_string(), "room:room-1".to_string()]
+        );
+
+        let remote = view.to_remote();
+        assert_eq!(remote.bot_pinned_keys, view.bot_pinned_keys);
+        let decoded = SidebarOrganizationView::from_remote(&remote);
+        assert_eq!(decoded.bot_pinned_keys, view.bot_pinned_keys);
+
+        let empty_projects = BTreeMap::new();
+        let empty_workspaces = BTreeMap::new();
+
+        // Duplicate pin is idempotent.
+        let dup = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotPinned {
+                    key: "bot:bot-1".to_string(),
+                    pinned: true,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("duplicate pin is a no-op");
+        assert_eq!(dup, SidebarMutationOutcome::AlreadyApplied);
+
+        // Pinning a new Bot appends in order.
+        let added = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotPinned {
+                    key: "bot:bot-2".to_string(),
+                    pinned: true,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("pinning new bot succeeds");
+        assert!(matches!(
+            added,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert_eq!(
+            view.bot_pinned_keys,
+            vec![
+                "bot:bot-1".to_string(),
+                "room:room-1".to_string(),
+                "bot:bot-2".to_string()
+            ]
+        );
+
+        // Unpinning removes only the targeted key.
+        let removed = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotPinned {
+                    key: "room:room-1".to_string(),
+                    pinned: false,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("unpinning room succeeds");
+        assert!(matches!(
+            removed,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert_eq!(
+            view.bot_pinned_keys,
+            vec!["bot:bot-1".to_string(), "bot:bot-2".to_string()]
+        );
+
+        // Invalid keys are rejected.
+        let rejected = view.apply_remote(
+            &RemoteSidebarOrganizationMutation::SetBotPinned {
+                key: "session:bad".to_string(),
+                pinned: true,
+            },
+            &empty_projects,
+            &empty_workspaces,
+            "unused",
+            "unused",
+        );
+        assert_eq!(rejected, Err(SidebarMutationRejection::Rejected));
+
+        // Persists cleanly back into DesktopUiStateV1.
+        let mut persisted = crate::DesktopUiStateV1::default();
+        view.apply_to_desktop_ui_state(&mut persisted);
+        assert_eq!(
+            persisted.bot_sidebar.pinned_keys,
+            vec!["bot:bot-1".to_string(), "bot:bot-2".to_string()]
         );
     }
 }
