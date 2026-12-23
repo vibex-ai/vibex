@@ -6,11 +6,12 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     notification::NotificationType,
     progress::Progress,
+    spinner::Spinner,
     v_flex,
 };
 use vibex_core::{
@@ -20,6 +21,7 @@ use vibex_core::{
 
 use crate::assets::agent_brand_icon;
 use crate::locale;
+use crate::typography as type_scale;
 
 /// Interactive actions emitted from the Managed Agent updates section inside
 /// the title-bar update panel.
@@ -51,6 +53,206 @@ pub(crate) fn snapshot_mutated_installations(
     let check_changed_items =
         next.last_checked_at_ms != previous.last_checked_at_ms && next.items != previous.items;
     any_new_completion || check_changed_items
+}
+
+/// Returns the actionable managed adapter update item for `agent_id`, when one
+/// is ready to surface inline inside the desktop model picker.
+pub(crate) fn model_picker_update_item<'a>(
+    snapshot: &'a AgentUpdateSummarySnapshot,
+    agent_id: &AgentId,
+) -> Option<&'a AgentUpdateItem> {
+    snapshot
+        .items
+        .iter()
+        .find(|item| item.agent_id == *agent_id && item.is_actionable())
+}
+
+/// Renders a quiet, inline managed-adapter update strip inside the desktop
+/// model picker footer so users looking for newly released models can update
+/// the adapter in one click.
+pub(crate) fn render_model_picker_update_row<F>(
+    item: &AgentUpdateItem,
+    menu_prefix: &str,
+    on_action: F,
+    cx: &App,
+) -> AnyElement
+where
+    F: Fn(AgentUpdatePanelAction, &mut Window, &mut App) + 'static,
+{
+    let agent_key = item.agent_id.as_str().to_string();
+    let version_delta = format!("{} -> {}", item.installed_version, item.available_version);
+
+    let leading_icon: AnyElement = match &item.lifecycle {
+        AgentUpdateItemLifecycle::UpdateAvailable => Icon::new(IconName::ArrowDown)
+            .size(px(14.0))
+            .flex_none()
+            .text_color(cx.theme().primary)
+            .into_any_element(),
+        AgentUpdateItemLifecycle::PendingIdle { .. } => Icon::new(IconName::Info)
+            .size(px(14.0))
+            .flex_none()
+            .text_color(cx.theme().warning)
+            .into_any_element(),
+        AgentUpdateItemLifecycle::Updating => Spinner::new().xsmall().into_any_element(),
+        AgentUpdateItemLifecycle::Failed { .. } => Icon::new(IconName::TriangleAlert)
+            .size(px(14.0))
+            .flex_none()
+            .text_color(cx.theme().danger)
+            .into_any_element(),
+        AgentUpdateItemLifecycle::Updated { .. } => Icon::new(IconName::Check)
+            .size(px(14.0))
+            .flex_none()
+            .text_color(cx.theme().success)
+            .into_any_element(),
+    };
+
+    let title: &'static str = match &item.lifecycle {
+        AgentUpdateItemLifecycle::UpdateAvailable => locale::text(
+            "Newer models may be available",
+            "可能有新模型可用",
+            "可能有新模型可用",
+        ),
+        AgentUpdateItemLifecycle::PendingIdle { .. } => locale::text(
+            "Adapter update queued",
+            "适配器更新已排队",
+            "配接器更新已排隊",
+        ),
+        AgentUpdateItemLifecycle::Updating => {
+            locale::text("Updating adapter", "正在更新适配器", "正在更新配接器")
+        }
+        AgentUpdateItemLifecycle::Failed { .. } => {
+            locale::text("Adapter update failed", "适配器更新失败", "配接器更新失敗")
+        }
+        AgentUpdateItemLifecycle::Updated { .. } => {
+            locale::text("Adapter updated", "适配器已更新", "配接器已更新")
+        }
+    };
+
+    let subtitle = match &item.lifecycle {
+        AgentUpdateItemLifecycle::PendingIdle { active_sessions } => {
+            let count = *active_sessions;
+            match locale::current_locale() {
+                locale::ResolvedLocale::ZhCn => format!("等待 {count} 个活跃会话结束"),
+                locale::ResolvedLocale::ZhTw => format!("等待 {count} 個使用中工作階段結束"),
+                _ => {
+                    if count == 1 {
+                        "Waiting for 1 active session".to_string()
+                    } else {
+                        format!("Waiting for {count} active sessions")
+                    }
+                }
+            }
+        }
+        AgentUpdateItemLifecycle::Updating => version_delta,
+        _ => format!("{} {version_delta}", item.label),
+    };
+
+    let trailing_action: Option<AnyElement> = match &item.lifecycle {
+        AgentUpdateItemLifecycle::UpdateAvailable => {
+            let agent_id = item.agent_id.clone();
+            Some(
+                Button::new(SharedString::from(format!(
+                    "{menu_prefix}-runtime-model-picker-update-{agent_key}"
+                )))
+                .xsmall()
+                .outline()
+                .label(locale::text("Update", "更新", "更新"))
+                .on_click(move |_, window, cx| {
+                    on_action(
+                        AgentUpdatePanelAction::UpdateOne(agent_id.clone()),
+                        window,
+                        cx,
+                    );
+                })
+                .into_any_element(),
+            )
+        }
+        AgentUpdateItemLifecycle::PendingIdle { .. } => {
+            let agent_id = item.agent_id.clone();
+            Some(
+                Button::new(SharedString::from(format!(
+                    "{menu_prefix}-runtime-model-picker-cancel-{agent_key}"
+                )))
+                .xsmall()
+                .ghost()
+                .label(locale::text("Cancel", "取消", "取消"))
+                .on_click(move |_, window, cx| {
+                    on_action(
+                        AgentUpdatePanelAction::CancelPending(agent_id.clone()),
+                        window,
+                        cx,
+                    );
+                })
+                .into_any_element(),
+            )
+        }
+        AgentUpdateItemLifecycle::Failed { .. } => {
+            let agent_id = item.agent_id.clone();
+            Some(
+                Button::new(SharedString::from(format!(
+                    "{menu_prefix}-runtime-model-picker-retry-{agent_key}"
+                )))
+                .xsmall()
+                .outline()
+                .label(locale::text("Retry", "重试", "重試"))
+                .on_click(move |_, window, cx| {
+                    on_action(
+                        AgentUpdatePanelAction::UpdateOne(agent_id.clone()),
+                        window,
+                        cx,
+                    );
+                })
+                .into_any_element(),
+            )
+        }
+        AgentUpdateItemLifecycle::Updating | AgentUpdateItemLifecycle::Updated { .. } => None,
+    };
+
+    let mut row = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px(px(12.0))
+        .py(px(6.0))
+        .child(
+            h_flex()
+                .min_w_0()
+                .flex_1()
+                .items_center()
+                .gap_2()
+                .child(leading_icon)
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(type_scale::menu_row())
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(type_scale::menu_subline())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(subtitle),
+                        ),
+                ),
+        );
+
+    if let Some(action) = trailing_action {
+        row = row.child(div().flex_none().child(action));
+    }
+
+    row.into_any_element()
 }
 
 pub(crate) fn update_trigger_tooltip(
@@ -859,5 +1061,57 @@ mod tests {
             AgentUpdateItemLifecycle::UpdateAvailable,
         ));
         assert!(snapshot_mutated_installations(&base, &next_check));
+    }
+
+    #[test]
+    fn model_picker_update_item_matches_only_actionable_entry_for_selected_agent() {
+        let claude = AgentId::parse("claude").unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+        let gemini = AgentId::parse("gemini").unwrap();
+
+        let snapshot = AgentUpdateSummarySnapshot {
+            seq: 1,
+            checking: false,
+            last_checked_at_ms: Some(1_000),
+            managed_installed_count: 2,
+            items: vec![
+                sample_item(
+                    "claude",
+                    "Claude Code",
+                    AgentUpdateItemLifecycle::UpdateAvailable,
+                ),
+                sample_item(
+                    "codex",
+                    "Codex",
+                    AgentUpdateItemLifecycle::Updated {
+                        previous_version: "1.0.0".to_string(),
+                    },
+                ),
+            ],
+            last_notice: None,
+        };
+
+        assert_eq!(
+            model_picker_update_item(&snapshot, &claude).map(|item| item.agent_id.as_str()),
+            Some("claude")
+        );
+        assert!(
+            model_picker_update_item(&snapshot, &codex).is_none(),
+            "completed updates must not keep prompting in the model picker"
+        );
+        assert!(model_picker_update_item(&snapshot, &gemini).is_none());
+
+        for lifecycle in [
+            AgentUpdateItemLifecycle::PendingIdle { active_sessions: 1 },
+            AgentUpdateItemLifecycle::Updating,
+            AgentUpdateItemLifecycle::Failed {
+                code: "err".to_string(),
+                message: "boom".to_string(),
+            },
+        ] {
+            let mut active = snapshot.clone();
+            active.items[0].lifecycle = lifecycle;
+            assert!(model_picker_update_item(&active, &claude).is_some());
+        }
     }
 }

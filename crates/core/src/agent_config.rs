@@ -1562,6 +1562,16 @@ mod tests {
             None,
             "an Agent Vibex does not pin has no verified version"
         );
+        let claude = AgentId::parse("claude").unwrap();
+        assert_eq!(
+            installed(AgentManagedDistributionKind::Npm, "0.119.2").rollback_version(&claude),
+            Some(crate::provider_projection::CLAUDE_ADAPTER_VERSION),
+            "built-in managed Claude npm installs can roll back to Vibex's verified adapter pin"
+        );
+        assert_eq!(
+            installed(AgentManagedDistributionKind::Binary, "0.119.2").rollback_version(&claude),
+            None
+        );
         assert_eq!(
             AgentManagedInstallState::not_installed().rollback_version(&agent),
             None

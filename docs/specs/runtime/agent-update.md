@@ -61,6 +61,7 @@ Published over a `tokio::sync::watch` channel by `AgentUpdateMonitor`:
    - Batch checks share one forced ACP Registry cache refresh (`AgentInstallService::refresh_registry_cache`) and bound per-Agent network checks with `Semaphore(3)` plus per-Agent `20s` timeout.
    - Failed batch checks back off `15m -> 30m -> 60m` before the next automatic retry.
 2. **Version Target & Policy Resolution**
+   - `acp_agent_verified_version` resolves verified compatibility pins for both first-party built-in managed adapters (`claude`, `codex`, `zcode`) and catalog-managed Agents so `VerifiedOnly` auto-updates and verified-pin rollbacks work consistently across all pinned Agents.
    - For each managed Agent whose policy is not `pinned`:
      - Effective target is `ManagedInstallTarget::Verified` when effective mode is `VerifiedOnly`, and `ManagedInstallTarget::Latest` otherwise.
      - If `ignored_version` equals `available_version`, the item is suppressed until a newer version is published.
@@ -103,3 +104,5 @@ Published over a `tokio::sync::watch` channel by `AgentUpdateMonitor`:
      - Per-Agent mode override segmented control (`Follow global` / `Notify only` / `Verified` / `Latest`, disabled while pinned),
      - `Pin current version` toggle (pauses background checks, prompts, and auto-updates and surfaces a `Pinned` status badge in the card header),
      - Conditional `Skipped version` strip showing the muted version pill and a `Restore` action that clears `ignored_version` and immediately reconciles the Agent back into the title-bar update panel when an update is still available.
+6. **Contextual Model Picker Update Row (`apps/desktop/src/app.rs` & `agent_updates.rs`)**
+   - When the local desktop authority has an actionable managed adapter update (`UpdateAvailable`, `PendingIdle`, `Updating`, or `Failed`) for the Agent selected in the composer or new-session model picker (outside the cross-Agent Favorites view), the model picker footer shows a compact inline update row (`Newer models may be available`, version delta, and a one-click `Update` / `Retry` / `Cancel` button) directly above `Configure Agent`. Completing the update automatically refreshes the Agent's model catalog in place.

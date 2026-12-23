@@ -94931,6 +94931,11 @@ impl VibexWorkbench {
         }
 
         let agent_row = self.render_runtime_agent_row(catalog, agent_id, new_session, cx);
+        let model_picker_update = if self.local_authority().is_some() && !favorites_view {
+            agent_updates::model_picker_update_item(&self.agent_update_snapshot, agent_id).cloned()
+        } else {
+            None
+        };
 
         v_flex()
             .h_full()
@@ -95114,6 +95119,21 @@ impl VibexWorkbench {
                 v_flex()
                     .w_full()
                     .flex_none()
+                    .when_some(model_picker_update, |this, item| {
+                        let update_workbench = workbench.clone();
+                        this.child(runtime_menu_separator(cx)).child(
+                            agent_updates::render_model_picker_update_row(
+                                &item,
+                                menu_prefix,
+                                move |action, _window, cx| {
+                                    let _ = update_workbench.update(cx, |this, cx| {
+                                        this.handle_agent_update_panel_action(action, cx);
+                                    });
+                                },
+                                cx,
+                            ),
+                        )
+                    })
                     .child(runtime_menu_separator(cx))
                     .child(
                         h_flex().w_full().p(px(6.0)).child(

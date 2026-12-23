@@ -54,7 +54,7 @@ pub const CLAUDE_ADAPTER_VERSION: &str = "0.118.1";
 pub const CLAUDE_COMPATIBLE_ADAPTER_VERSION_REQUIREMENT: &str = ">=0.71.0";
 const CODEX_AGENT_ID: &str = "codex";
 const CODEX_ADAPTER_ID: &str = "codex-acp";
-const CODEX_ADAPTER_VERSION: &str = "2.16.1";
+pub const CODEX_ADAPTER_VERSION: &str = "2.16.1";
 /// The pin moved to 2.16.1 and its runtime to 0.178.0, but the typed
 /// projection is still the same contract 1.8.0 introduced: an installed older
 /// adapter keeps the provider editor and only misses the exact-identity alias

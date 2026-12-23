@@ -821,17 +821,23 @@ pub fn acp_agent_method_opens_host_browser(agent_id: &str, method_id: &str) -> b
         .any(|(agent, method)| *agent == agent_id && *method == method_id)
 }
 
-/// The Adapter version Vibex verified for an Agent — its catalog pin.
+/// The Adapter version Vibex verified for an Agent — either its built-in
+/// first-party adapter pin (`claude`, `codex`, `zcode`) or its ACP catalog pin.
 ///
-/// `None` when the Agent is not catalog-managed or its catalog entry declares
-/// no verified version. Callers that can act on the answer must also check
-/// that the Agent's distribution installs an exact version at all.
+/// `None` when the Agent has no Vibex-verified version pin. Callers that can
+/// act on the answer must also check that the Agent's distribution installs an
+/// exact version at all.
 pub fn acp_agent_verified_version(agent_id: &str) -> Option<&'static str> {
-    acp_agent_catalog_entries()
-        .iter()
-        .find(|entry| entry.id == agent_id)
-        .map(|entry| entry.version)
-        .filter(|version| *version != ACP_AGENT_MANUAL_VERSION)
+    match agent_id {
+        "claude" => Some(crate::provider_projection::CLAUDE_ADAPTER_VERSION),
+        "codex" => Some(crate::provider_projection::CODEX_ADAPTER_VERSION),
+        "zcode" => Some(crate::provider_projection::ZCODE_ADAPTER_VERSION),
+        _ => acp_agent_catalog_entries()
+            .iter()
+            .find(|entry| entry.id == agent_id)
+            .map(|entry| entry.version)
+            .filter(|version| *version != ACP_AGENT_MANUAL_VERSION),
+    }
 }
 
 /// The DeepSeek Harness bridge release whose bundled runtime substitutes a
@@ -984,6 +990,18 @@ mod tests {
 
     #[test]
     fn verified_versions_skip_agents_vibex_does_not_pin() {
+        assert_eq!(
+            acp_agent_verified_version("claude"),
+            Some(crate::provider_projection::CLAUDE_ADAPTER_VERSION)
+        );
+        assert_eq!(
+            acp_agent_verified_version("codex"),
+            Some(crate::provider_projection::CODEX_ADAPTER_VERSION)
+        );
+        assert_eq!(
+            acp_agent_verified_version("zcode"),
+            Some(crate::provider_projection::ZCODE_ADAPTER_VERSION)
+        );
         assert_eq!(
             acp_agent_verified_version("deepseek-harness"),
             Some("0.4.44")

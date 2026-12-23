@@ -4209,6 +4209,22 @@ fn pin_entry_to_target(
         )
         .with_diagnostic("agentId", agent_id.as_str().to_string())
     })?;
+    if entry.version != verified {
+        // Binary archive URLs hardcode the registry's latest release and
+        // cannot be repinned to an older verified version. When the entry also
+        // publishes an exact npm/uvx spec (such as `claude-acp`), drop the
+        // mismatched binary archive so installation uses the exact verified
+        // package instead.
+        if entry.distribution.npx.is_none() && entry.distribution.uvx.is_none() {
+            return Err(VibexError::capability(
+                "agent_verified_version_unavailable",
+                "Agent distribution cannot install an exact Vibex-verified Adapter version",
+            )
+            .with_diagnostic("agentId", agent_id.as_str().to_string())
+            .with_diagnostic("verifiedVersion", verified.to_string()));
+        }
+        entry.distribution.binary = None;
+    }
     if let Some(npx) = entry.distribution.npx.as_mut() {
         npx.package = repin_npm_spec(&npx.package, verified);
     }
@@ -7987,6 +8003,51 @@ mod tests {
         let error = pin_entry_to_target(&unpinned, unchanged, ManagedInstallTarget::Verified)
             .expect_err("an Agent Vibex does not pin has nothing to roll back to");
         assert_eq!(error.code, "agent_verified_version_unavailable");
+
+        // Dual-distribution entries like `claude-acp` drop the mismatched latest
+        // binary archive when pinned to Vibex's verified adapter version.
+        let claude = AgentId::parse("claude").unwrap();
+        let mut binary_targets = BTreeMap::new();
+        binary_targets.insert(
+            "linux-x86_64".to_string(),
+            RegistryBinaryTarget {
+                archive: "https://example.invalid/claude-agent-acp-0.119.2.tar.gz".to_string(),
+                cmd: "./claude-agent-acp".to_string(),
+                args: Vec::new(),
+                sha256: None,
+            },
+        );
+        let claude_entry = RegistryEntry {
+            id: "claude-acp".to_string(),
+            version: "0.119.2".to_string(),
+            distribution: RegistryDistribution {
+                binary: Some(binary_targets),
+                npx: Some(RegistryNpxDistribution {
+                    package: "@agentclientprotocol/claude-agent-acp@0.119.2".to_string(),
+                    args: Vec::new(),
+                }),
+                uvx: None,
+                kiro: None,
+            },
+        };
+        let pinned_claude =
+            pin_entry_to_target(&claude, claude_entry, ManagedInstallTarget::Verified)
+                .expect("claude exposes its verified adapter version");
+        assert_eq!(
+            pinned_claude.version,
+            vibex_core::provider_projection::CLAUDE_ADAPTER_VERSION
+        );
+        assert!(
+            pinned_claude.distribution.binary.is_none(),
+            "mismatched latest binary archive must not override the verified npm spec"
+        );
+        assert_eq!(
+            pinned_claude.distribution.npx.as_ref().unwrap().package,
+            format!(
+                "@agentclientprotocol/claude-agent-acp@{}",
+                vibex_core::provider_projection::CLAUDE_ADAPTER_VERSION
+            )
+        );
     }
 
     #[test]
