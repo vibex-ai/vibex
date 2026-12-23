@@ -1105,6 +1105,13 @@ impl VibexWorkbench {
                 })
             })
             .collect();
+        let runtime_selection_usage = self.ui_state.composer.runtime_selection_usage.clone();
+        let runtime_agent_order = self
+            .runtime_agent_choices()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect();
+        let runtime_route_group_order = self.ui_state.composer.route_group_order.clone();
 
         let mut statuses = self.bot_shell.statuses.clone();
         for status in &mut statuses {
@@ -1407,6 +1414,9 @@ impl VibexWorkbench {
             runtime_model_icons,
             runtime_source_icons,
             favorite_runtime_models,
+            runtime_selection_usage,
+            runtime_agent_order,
+            runtime_route_group_order,
             mention_sessions,
             direct_predicted_input,
             composer_attachments: self.bot_shell.composer_attachments.clone(),
@@ -4485,6 +4495,12 @@ impl VibexWorkbench {
             return;
         };
         let active_session_id = self.bot_shell.active_session_id_for_bot(&bot_id);
+        let prev_runtime = self.resolve_active_bot_runtime(&bot_id);
+        let model_triple_changed = prev_runtime.as_ref().is_none_or(|prev| {
+            prev.agent_id != selection.agent_id
+                || prev.auth_source != selection.auth_source
+                || prev.model != selection.model
+        });
 
         self.bot_shell
             .optimistic_bot_runtimes
@@ -4505,6 +4521,13 @@ impl VibexWorkbench {
         // is never polluted with modes/efforts unsupported by this model, while
         // preserving saved per-agent mode/effort defaults when `selection` leaves them unset.
         self.persist_runtime_selection(&selection);
+        if model_triple_changed {
+            // Feed the shared frequency counter whenever the user switches
+            // Agent/provider/model (not on pure effort/mode tweaks) so Bot
+            // choices rank alongside Project choices on the next open.
+            self.record_runtime_selection_use(&selection);
+            self.queue_ui_state();
+        }
         if let Some((prev_mode, prev_effort)) = prev_agent_defaults
             && let Some(saved_agent) = self
                 .ui_state

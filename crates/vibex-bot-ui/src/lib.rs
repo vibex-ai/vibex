@@ -59,7 +59,8 @@ use crate::{
         BotInspectorRoute, BotInspectorSignals, render_bot_inspector, render_room_inspector,
     },
     runtime_picker::{
-        BotRuntimePickerSignals, render_runtime_popover_card, resolve_effective_selection,
+        BotRuntimePickerSignals, RuntimePickerViewInput, render_reactive_runtime_popover_card,
+        resolve_effective_selection,
     },
     sidebar::BotSidebarSignals,
     studio::{
@@ -1062,76 +1063,94 @@ pub fn BotMainRoot() -> impl IntoElement {
         .child(when(
             move || inspector_open.get() && inspector_signals.runtime_edit_open.get(),
             move || {
+                let MainStageKey::DirectChat(bot_id) = stage_key.get_untracked() else {
+                    return view().into_element();
+                };
                 let b_rt = bridge_inspector_rt.clone();
-                dynamic(move || {
-                    let MainStageKey::DirectChat(bot_id) = stage_key.get() else {
-                        return view().into_element();
-                    };
-                    let snap = snapshot.get();
-                    let theme = SpaceTheme::from_snapshot(&snap);
-                    let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
-                        return view().into_element();
-                    };
-                    let effective = resolve_effective_selection(
+                let bid_read = bot_id.clone();
+                let bid_untracked = bot_id.clone();
+                let scope_read = format!("inspector:{}", bot_id.as_str());
+                let scope_untracked = scope_read.clone();
+
+                let build_input = |snap: &BotSpaceSnapshot, bid: &BotId, scope: &str| {
+                    let theme = SpaceTheme::from_snapshot(snap);
+                    let default_rt = snap
+                        .statuses
+                        .iter()
+                        .find(|s| &s.bot.id == bid)
+                        .and_then(|s| s.bot.default_runtime.as_ref());
+                    let active_selection = resolve_effective_selection(
                         snap.runtime_catalog.as_ref(),
-                        snap.active_bot_runtime
-                            .as_ref()
-                            .or(status.bot.default_runtime.as_ref()),
+                        snap.active_bot_runtime.as_ref().or(default_rt),
                     );
-                    let scope_key = format!("inspector:{}", bot_id.as_str());
-                    let b_set = b_rt.clone();
-                    let bid_set = bot_id.clone();
-                    let b_fav = b_rt.clone();
-                    let b_auth = b_rt.clone();
-                    let b_ref = b_rt.clone();
-                    view()
-                        .absolute()
-                        .inset(px(0.0))
-                        .z_index(25)
-                        .flex_col()
-                        .items_end()
-                        .justify_start()
-                        .pt(px(64.0))
-                        .pr(px(16.0))
-                        .on_press(move || inspector_signals.runtime_edit_open.set(false))
-                        .child(render_runtime_popover_card(
-                            snap.runtime_catalog.as_ref(),
-                            effective.as_ref(),
-                            &snap.saved_runtime_selections_by_agent,
-                            &snap.runtime_agent_icons,
-                            &snap.runtime_model_icons,
-                            &snap.runtime_source_icons,
-                            &snap.favorite_runtime_models,
-                            &scope_key,
-                            snap.locale,
-                            theme,
-                            inspector_signals.runtime_picker,
-                            move |selection| {
-                                b_set.send(BotSpaceCommand::SetBotRuntime {
-                                    bot_id: bid_set.clone(),
-                                    selection,
-                                });
-                            },
-                            move |agent_id, auth_source, model_key| {
-                                b_fav.send(BotSpaceCommand::ToggleRuntimeModelFavorite {
-                                    agent_id,
-                                    auth_source,
-                                    model_key,
-                                });
-                            },
-                            move |agent_id| {
-                                inspector_signals.runtime_edit_open.set(false);
-                                b_auth.send(BotSpaceCommand::OpenAgentAuthManagement(agent_id));
-                            },
-                            move || {
-                                b_ref.send(BotSpaceCommand::RefreshRuntimeCatalog);
-                            },
-                            move || {
-                                inspector_signals.runtime_edit_open.set(false);
-                            },
-                        ))
-                        .into_element()
-                })
+                    RuntimePickerViewInput {
+                        catalog: snap.runtime_catalog.clone(),
+                        active_selection,
+                        saved_runtime_selections_by_agent: snap
+                            .saved_runtime_selections_by_agent
+                            .clone(),
+                        agent_icons: snap.runtime_agent_icons.clone(),
+                        model_icons: snap.runtime_model_icons.clone(),
+                        source_icons: snap.runtime_source_icons.clone(),
+                        favorites: snap.favorite_runtime_models.clone(),
+                        runtime_selection_usage: snap.runtime_selection_usage.clone(),
+                        runtime_agent_order: snap.runtime_agent_order.clone(),
+                        runtime_route_group_order: snap.runtime_route_group_order.clone(),
+                        scope_key: scope.to_string(),
+                        locale: snap.locale,
+                        theme,
+                    }
+                };
+
+                let b_set = b_rt.clone();
+                let bid_set = bot_id;
+                let b_fav = b_rt.clone();
+                let b_auth = b_rt.clone();
+                let b_ref = b_rt;
+
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .z_index(25)
+                    .flex_col()
+                    .items_end()
+                    .justify_start()
+                    .pt(px(64.0))
+                    .pr(px(16.0))
+                    .on_press(move || inspector_signals.runtime_edit_open.set(false))
+                    .child(render_reactive_runtime_popover_card(
+                        move || snapshot.with(|s| build_input(s, &bid_read, &scope_read)),
+                        move || {
+                            snapshot.with_untracked(|s| {
+                                build_input(s, &bid_untracked, &scope_untracked)
+                            })
+                        },
+                        inspector_signals.runtime_picker,
+                        move |selection| {
+                            b_set.send(BotSpaceCommand::SetBotRuntime {
+                                bot_id: bid_set.clone(),
+                                selection,
+                            });
+                        },
+                        move |agent_id, auth_source, model_key| {
+                            b_fav.send(BotSpaceCommand::ToggleRuntimeModelFavorite {
+                                agent_id,
+                                auth_source,
+                                model_key,
+                            });
+                        },
+                        move |agent_id| {
+                            inspector_signals.runtime_edit_open.set(false);
+                            b_auth.send(BotSpaceCommand::OpenAgentAuthManagement(agent_id));
+                        },
+                        move || {
+                            b_ref.send(BotSpaceCommand::RefreshRuntimeCatalog);
+                        },
+                        move || {
+                            inspector_signals.runtime_edit_open.set(false);
+                        },
+                    ))
+                    .into_element()
             },
         ))
         // Floating toast banner for errors / copy / export notices

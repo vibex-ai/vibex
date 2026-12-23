@@ -683,6 +683,7 @@ pub fn render_create_bot_studio(
         let rt_rest_bg = theme.surface_subtle;
         let rt_hover_bg = theme.surface_hover;
         let rt_active_bg = with_alpha(theme.fg, if theme.dark { 0.12 } else { 0.07 });
+        let resolved_for_open = resolved_runtime.clone();
         let mut runtime_trigger = button()
             .on_press(move || {
                 let next = if sig
@@ -691,6 +692,8 @@ pub fn render_create_bot_studio(
                 {
                     None
                 } else {
+                    sig.runtime_picker
+                        .prepare_open("create-bot-studio", resolved_for_open.as_ref());
                     Some(AdoptionTray::Runtime)
                 };
                 sig.open_tray.set(next);
@@ -1551,6 +1554,9 @@ pub fn render_create_bot_studio(
                     &snap.runtime_model_icons,
                     &snap.runtime_source_icons,
                     &snap.favorite_runtime_models,
+                    &snap.runtime_selection_usage,
+                    &snap.runtime_agent_order,
+                    &snap.runtime_route_group_order,
                     "create-bot-studio",
                     locale,
                     theme,

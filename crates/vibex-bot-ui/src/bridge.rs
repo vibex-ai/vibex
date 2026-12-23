@@ -720,6 +720,16 @@ pub struct BotSpaceSnapshot {
     pub runtime_model_icons: HashMap<String, BotBrandIcon>,
     pub runtime_source_icons: HashMap<String, BotBrandIcon>,
     pub favorite_runtime_models: Vec<BotFavoriteRuntimeModel>,
+    /// Shared per-triple usage counts (`agent\x1fsource\x1fmodel` -> count)
+    /// from desktop `ComposerUiState` so frequently used providers, routes,
+    /// and models rise to the top identically to Project sessions.
+    pub runtime_selection_usage: BTreeMap<String, u64>,
+    /// Shared Agent display order matching the Project session runtime picker's
+    /// frequency / user-drag order (`runtime_agent_choices()`).
+    pub runtime_agent_order: Vec<AgentId>,
+    /// Shared ModelRoute drag order (`"{agent_id}:{model_route_id}"` -> rank)
+    /// from desktop `ComposerUiState`.
+    pub runtime_route_group_order: BTreeMap<String, i64>,
 
     /// Project sessions (excluding Bot home/thread sessions) available for `@`
     /// mentions and inline token resolution.
@@ -1095,6 +1105,9 @@ impl BotSpaceSnapshot {
             runtime_model_icons: self.runtime_model_icons.clone(),
             runtime_source_icons: self.runtime_source_icons.clone(),
             favorite_runtime_models: self.favorite_runtime_models.clone(),
+            runtime_selection_usage: self.runtime_selection_usage.clone(),
+            runtime_agent_order: self.runtime_agent_order.clone(),
+            runtime_route_group_order: self.runtime_route_group_order.clone(),
             peer_instances: self.peer_instances.clone(),
             remote_grants: self.remote_grants.clone(),
             remote_delegations: self.remote_delegations.clone(),

@@ -75,9 +75,9 @@ use crate::{
         trim_message_preserving_inline_offsets,
     },
     runtime_picker::{
-        BotRuntimePickerSignals, BotRuntimeSummary, render_brand_icon, render_runtime_popover_card,
-        resolve_effective_selection, resolve_runtime_summary_icon, runtime_status_badge,
-        summarize_runtime,
+        BotRuntimePickerSignals, BotRuntimeSummary, RuntimePickerViewInput, render_brand_icon,
+        render_reactive_runtime_popover_card, resolve_effective_selection,
+        resolve_runtime_summary_icon, runtime_status_badge, summarize_runtime,
     },
     sidebar::clamp_menu_position,
     theme::{BotPalette, SpaceTheme, avatar_color_label, bot_palette, contrast_fg, with_alpha},
@@ -13063,11 +13063,7 @@ pub fn render_direct_chat_stage(
         let exec_slash = execute_direct_slash.clone();
         let confirm_tab = confirm_active_popover;
         when(
-            move || {
-                runtime_menu_open.get()
-                    || quick_menu_open.get()
-                    || active_popover_memo.get().is_some()
-            },
+            move || quick_menu_open.get() || active_popover_memo.get().is_some(),
             move || {
                 let bot_id = bot_id.clone();
                 let bridge = bridge.clone();
@@ -13082,8 +13078,10 @@ pub fn render_direct_chat_stage(
                         ..Default::default()
                     },
                     move |_| {
-                        if runtime_menu_open.get_untracked() || quick_menu_open.get_untracked() {
-                            runtime_menu_open.set(false);
+                        if runtime_menu_open.get_untracked() {
+                            return;
+                        }
+                        if quick_menu_open.get_untracked() {
                             quick_menu_open.set(false);
                         } else if active_popover_memo.get_untracked().is_some() {
                             popover_dismissed_text.set(Some(composer_text.get_untracked()));
@@ -13204,7 +13202,7 @@ pub fn render_direct_chat_stage(
                     },
                 );
 
-                let is_modal_menu = runtime_menu_open.get() || quick_menu_open.get();
+                let is_modal_menu = quick_menu_open.get();
                 let mut container = view()
                     .absolute()
                     .inset(px(0.0))
@@ -13219,7 +13217,6 @@ pub fn render_direct_chat_stage(
 
                 if is_modal_menu {
                     container = container.on_press(move || {
-                        runtime_menu_open.set(false);
                         quick_menu_open.set(false);
                     });
                 } else {
@@ -13235,66 +13232,7 @@ pub fn render_direct_chat_stage(
                     let locale = snap.locale;
                     let content_max_w = content_max_w_length(&snap.appearance);
                     let bot = &status.bot;
-                    let rt_open = runtime_menu_open.get();
                     let menu_open = quick_menu_open.get();
-
-                    if rt_open {
-                        let effective_runtime = resolve_effective_selection(
-                            snap.runtime_catalog.as_ref(),
-                            snap.active_bot_runtime
-                                .as_ref()
-                                .or(bot.default_runtime.as_ref()),
-                        );
-                        let b_set_rt = bridge.clone();
-                        let bid_set_rt = bot.id.clone();
-                        let b_fav_rt = bridge.clone();
-                        let b_cfg_rt = bridge.clone();
-                        let b_ref_rt = bridge.clone();
-                        let scope_key = format!("chat:{}", bot.id.as_str());
-
-                        return view()
-                            .w_full()
-                            .max_w(content_max_w)
-                            .flex_row()
-                            .justify_end()
-                            .child(render_runtime_popover_card(
-                                snap.runtime_catalog.as_ref(),
-                                effective_runtime.as_ref(),
-                                &snap.saved_runtime_selections_by_agent,
-                                &snap.runtime_agent_icons,
-                                &snap.runtime_model_icons,
-                                &snap.runtime_source_icons,
-                                &snap.favorite_runtime_models,
-                                &scope_key,
-                                locale,
-                                theme,
-                                runtime_picker,
-                                move |selection| {
-                                    b_set_rt.send(BotSpaceCommand::SetBotRuntime {
-                                        bot_id: bid_set_rt.clone(),
-                                        selection,
-                                    });
-                                },
-                                move |agent_id, auth_source, model_key| {
-                                    b_fav_rt.send(BotSpaceCommand::ToggleRuntimeModelFavorite {
-                                        agent_id,
-                                        auth_source,
-                                        model_key,
-                                    });
-                                },
-                                move |agent_id| {
-                                    b_cfg_rt
-                                        .send(BotSpaceCommand::OpenAgentAuthManagement(agent_id));
-                                },
-                                move || {
-                                    b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
-                                },
-                                move || {
-                                    runtime_menu_open.set(false);
-                                },
-                            ))
-                            .into_element();
-                    }
 
                     if menu_open {
                         let routine_seed = locale
@@ -13608,6 +13546,112 @@ pub fn render_direct_chat_stage(
         )
     };
 
+    // Dedicated persistent floating overlay for the Agent/Provider/Model &
+    // Runtime Options picker so its search input and scroll containers stay
+    // mounted across live streaming snapshots, model clicks, and parameter tweaks.
+    let runtime_menu_overlay = {
+        let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
+        when(
+            move || runtime_menu_open.get(),
+            move || {
+                let bid_read = bot_id.clone();
+                let bid_untracked = bot_id.clone();
+                let scope_read = format!("chat:{}", bot_id.as_str());
+                let scope_untracked = scope_read.clone();
+
+                let build_input = |snap: &BotSpaceSnapshot, bid: &BotId, scope: &str| {
+                    let theme = SpaceTheme::from_snapshot(snap);
+                    let default_rt = snap
+                        .statuses
+                        .iter()
+                        .find(|s| &s.bot.id == bid)
+                        .and_then(|s| s.bot.default_runtime.as_ref());
+                    let active_selection = resolve_effective_selection(
+                        snap.runtime_catalog.as_ref(),
+                        snap.active_bot_runtime.as_ref().or(default_rt),
+                    );
+                    RuntimePickerViewInput {
+                        catalog: snap.runtime_catalog.clone(),
+                        active_selection,
+                        saved_runtime_selections_by_agent: snap
+                            .saved_runtime_selections_by_agent
+                            .clone(),
+                        agent_icons: snap.runtime_agent_icons.clone(),
+                        model_icons: snap.runtime_model_icons.clone(),
+                        source_icons: snap.runtime_source_icons.clone(),
+                        favorites: snap.favorite_runtime_models.clone(),
+                        runtime_selection_usage: snap.runtime_selection_usage.clone(),
+                        runtime_agent_order: snap.runtime_agent_order.clone(),
+                        runtime_route_group_order: snap.runtime_route_group_order.clone(),
+                        scope_key: scope.to_string(),
+                        locale: snap.locale,
+                        theme,
+                    }
+                };
+
+                let b_set_rt = bridge.clone();
+                let bid_set_rt = bot_id.clone();
+                let b_fav_rt = bridge.clone();
+                let b_cfg_rt = bridge.clone();
+                let b_ref_rt = bridge.clone();
+
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .z_index(21)
+                    .flex_col()
+                    .justify_end()
+                    .items_center()
+                    .pt(px(12.0))
+                    .px(px(24.0))
+                    .pb(move || px(composer_height.get() + 4.0))
+                    .on_press(move || {
+                        runtime_menu_open.set(false);
+                    })
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(move || content_max_w_memo.get())
+                            .flex_row()
+                            .justify_end()
+                            .child(render_reactive_runtime_popover_card(
+                                move || snapshot.with(|s| build_input(s, &bid_read, &scope_read)),
+                                move || {
+                                    snapshot.with_untracked(|s| {
+                                        build_input(s, &bid_untracked, &scope_untracked)
+                                    })
+                                },
+                                runtime_picker,
+                                move |selection| {
+                                    b_set_rt.send(BotSpaceCommand::SetBotRuntime {
+                                        bot_id: bid_set_rt.clone(),
+                                        selection,
+                                    });
+                                },
+                                move |agent_id, auth_source, model_key| {
+                                    b_fav_rt.send(BotSpaceCommand::ToggleRuntimeModelFavorite {
+                                        agent_id,
+                                        auth_source,
+                                        model_key,
+                                    });
+                                },
+                                move |agent_id| {
+                                    b_cfg_rt
+                                        .send(BotSpaceCommand::OpenAgentAuthManagement(agent_id));
+                                },
+                                move || {
+                                    b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
+                                },
+                                move || {
+                                    runtime_menu_open.set(false);
+                                },
+                            )),
+                    )
+            },
+        )
+    };
+
     view()
         .relative()
         .overflow_hidden()
@@ -13648,6 +13692,7 @@ pub fn render_direct_chat_stage(
         .child(direct_needs_you_tray_overlay)
         .child(activity_pill_overlay)
         .child(composer_overlay)
+        .child(runtime_menu_overlay)
         .child(history_popover_overlay)
 }
 
