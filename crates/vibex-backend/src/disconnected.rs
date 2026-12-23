@@ -2010,6 +2010,14 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn delete_direct_topic(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: VibexSessionId,
+    ) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
     fn fork_btw_to_topic(
         &self,
         _bot_id: vibex_core::BotId,

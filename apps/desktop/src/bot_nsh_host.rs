@@ -1754,6 +1754,9 @@ impl VibexWorkbench {
             } => {
                 self.archive_direct_topic_from_ui(bot_id, session_id, archived, cx);
             }
+            BotSpaceCommand::DeleteDirectTopic { bot_id, session_id } => {
+                self.delete_direct_topic_from_ui(bot_id, session_id, cx);
+            }
             BotSpaceCommand::ForkBtwToTopic {
                 bot_id,
                 source_session_id,

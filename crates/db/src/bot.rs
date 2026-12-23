@@ -2702,6 +2702,9 @@ pub fn collect_bot_active_workers(
         if link.kind == BotSessionKind::StandbyTopic {
             continue;
         }
+        if SessionRepository::get(conn, &link.session_id)?.is_none() {
+            continue;
+        }
         let delegations = AgentDelegationRepository::list_for_parent(conn, &link.session_id)?;
         for delegation in delegations {
             if delegation.phase().is_terminal() {

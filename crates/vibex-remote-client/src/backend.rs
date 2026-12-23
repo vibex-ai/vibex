@@ -10294,6 +10294,14 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         })
     }
 
+    fn delete_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DeleteDirectTopic { bot_id, session_id })
+    }
+
     fn fork_btw_to_topic(
         &self,
         bot_id: vibex_core::BotId,

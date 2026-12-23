@@ -3365,6 +3365,89 @@ impl VibexWorkbench {
         }));
     }
 
+    pub(super) fn delete_direct_topic_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let target_bot_id = bot_id.clone();
+        let target_sid = session_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().delete_direct_topic(bot_id, session_id).await
+        });
+        self.bot_shell.topic_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.sessions.retain(|s| s.id != target_sid);
+                        if let Some(topics) =
+                            this.bot_shell.home_sessions_by_bot.get_mut(&target_bot_id)
+                        {
+                            topics.retain(|t| t.session_id != target_sid);
+                        }
+                        this.bot_shell
+                            .selected_home_sessions
+                            .retain(|t| t.session_id != target_sid);
+                        let scope_key = this
+                            .bot_shell
+                            .direct_scope_key_for_bot(&target_bot_id, Some(&target_sid));
+                        this.bot_shell.composer_queue.remove(&scope_key);
+                        this.bot_shell.composer_queue_paused.remove(&scope_key);
+                        this.bot_shell.clear_queue_steer_for_scope(&scope_key);
+                        this.bot_shell.selected_btw_by_session.remove(&target_sid);
+                        this.bot_shell.btw_tasks.remove(&target_sid);
+                        this.bot_shell
+                            .mark_topic_session_read(&target_bot_id, &target_sid);
+                        if this.bot_shell.selected_session_by_bot.get(&target_bot_id)
+                            == Some(&target_sid)
+                        {
+                            this.bot_shell
+                                .selected_session_by_bot
+                                .remove(&target_bot_id);
+                            let viewing_target_bot = this.bot_shell.bot_mode
+                                && this.bot_shell.space_target.as_ref()
+                                    == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
+                            if viewing_target_bot {
+                                if let Some(host) = this.bot_shell.nsh_host.as_ref() {
+                                    host.bridge.clear_active_bubble_selection();
+                                }
+                                if let Some(home_sid) = this
+                                    .bot_shell
+                                    .bots
+                                    .iter()
+                                    .find(|b| b.id == target_bot_id)
+                                    .and_then(|b| b.home_session_id.clone())
+                                {
+                                    this.bot_shell
+                                        .mark_topic_session_read(&target_bot_id, &home_sid);
+                                    this.select_session(home_sid, cx);
+                                }
+                            }
+                        }
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
+                        if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
+                            this.refresh_bot_detail(target_bot_id, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn request_direct_context_reset_from_ui(
         &mut self,
         bot_id: BotId,

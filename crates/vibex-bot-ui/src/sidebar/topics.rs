@@ -5,13 +5,13 @@
 //! - Automatically folds older (> 24h inactive) active subtopics beyond the top 4
 //!   behind a stable "Show earlier N topics" toggle
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    AgentSessionState, BotHomeSessionSummary, BotId, BotManagedSessionState, BotStatusSnapshot,
-    VibexSessionId,
+    AgentSessionState, BotHomeSessionSummary, BotId, BotManagedSessionState,
+    BotManagedSessionSummary, BotStatusSnapshot, BotWorkerSummary, VibexSessionId,
 };
 
 use crate::{
@@ -30,6 +30,103 @@ use super::{
 
 pub(crate) const RECENT_ACTIVE_SUBTOPIC_LIMIT: usize = 4;
 pub(crate) const OLDER_SUBTOPIC_THRESHOLD_MS: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const SIDEBAR_ACTIVE_WORKERS_LIMIT: usize = 3;
+pub(crate) const SIDEBAR_MANAGED_SESSIONS_LIMIT: usize = 2;
+
+/// Bounded projection of a Bot's live delegated workers and managed project
+/// sessions for the expanded left-sidebar tree, deduplicating any managed
+/// session already surfaced as an active worker row.
+#[derive(Debug, Clone)]
+pub(crate) struct BotSidebarWorkSlice<'a> {
+    pub workers: Vec<&'a BotWorkerSummary>,
+    pub total_workers: usize,
+    pub managed_sessions: Vec<&'a BotManagedSessionSummary>,
+    pub total_managed_sessions: usize,
+}
+
+pub(crate) fn select_visible_bot_sidebar_work(
+    status: &BotStatusSnapshot,
+) -> BotSidebarWorkSlice<'_> {
+    let total_workers = status.active_workers.len();
+    let workers: Vec<&BotWorkerSummary> = status
+        .active_workers
+        .iter()
+        .take(SIDEBAR_ACTIVE_WORKERS_LIMIT)
+        .collect();
+    let shown_worker_sids: HashSet<&VibexSessionId> = workers
+        .iter()
+        .filter_map(|worker| worker.child_session_id.as_ref())
+        .collect();
+    let eligible_managed: Vec<&BotManagedSessionSummary> = status
+        .managed_sessions
+        .iter()
+        .filter(|ms| {
+            !shown_worker_sids.contains(&ms.session_id)
+                && (ms.custody_state == BotManagedSessionState::Controlled
+                    || matches!(
+                        ms.session_state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    ))
+        })
+        .collect();
+    let total_managed_sessions = eligible_managed.len();
+    let managed_sessions = eligible_managed
+        .into_iter()
+        .take(SIDEBAR_MANAGED_SESSIONS_LIMIT)
+        .collect();
+    BotSidebarWorkSlice {
+        workers,
+        total_workers,
+        managed_sessions,
+        total_managed_sessions,
+    }
+}
+
+pub(crate) fn format_work_section_count(shown: usize, total: usize) -> String {
+    if total > shown {
+        format!("{shown}/{total}")
+    } else {
+        total.to_string()
+    }
+}
+
+fn render_sublist_divider(theme: SpaceTheme) -> impl IntoElement {
+    view()
+        .w_full()
+        .h(px(1.0))
+        .my(px(2.5))
+        .bg(with_alpha(theme.border_subtle, 0.9))
+}
+
+fn render_sublist_section_header(
+    label: impl Into<String>,
+    count: impl Into<String>,
+    theme: SpaceTheme,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .px(px(6.0))
+        .pt(px(2.0))
+        .pb(px(1.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            text(label.into())
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(with_alpha(theme.fg_muted, 0.88))
+                .truncate(),
+        )
+        .child(
+            text(count.into())
+                .flex_shrink_0()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(with_alpha(theme.fg_muted, 0.72)),
+        )
+}
 
 /// Highest-priority live state among a Bot's non-archived subtopics, surfaced
 /// beside the fold chevron when the Bot's topic tree is collapsed.
@@ -155,15 +252,15 @@ pub(crate) fn render_bot_topic_sublist(
         .get()
         .contains(&status.bot.id);
 
-    let mut list = view()
+    let mut tree = view()
         .w_full()
-        .pl(px(18.0))
-        .pr(px(4.0))
-        .pb(px(3.0))
+        .pl(px(8.0))
+        .border_l_1()
+        .border_color(with_alpha(theme.border, 0.72))
         .gap(px(1.5));
 
     if let Some(main) = main_topic.or(fallback_main.as_ref()) {
-        list = list.child(render_topic_row(
+        tree = tree.child(render_topic_row(
             &status.bot.id,
             main,
             bot_is_selected && active_session_id == Some(&main.session_id),
@@ -177,7 +274,7 @@ pub(crate) fn render_bot_topic_sublist(
     }
 
     for topic in recent_subtopics {
-        list = list.child(render_topic_row(
+        tree = tree.child(render_topic_row(
             &status.bot.id,
             topic,
             bot_is_selected && active_session_id == Some(&topic.session_id),
@@ -193,7 +290,7 @@ pub(crate) fn render_bot_topic_sublist(
     if !older_subtopics.is_empty() {
         if older_expanded {
             for topic in &older_subtopics {
-                list = list.child(render_topic_row(
+                tree = tree.child(render_topic_row(
                     &status.bot.id,
                     topic,
                     bot_is_selected && active_session_id == Some(&topic.session_id),
@@ -220,12 +317,12 @@ pub(crate) fn render_bot_topic_sublist(
                 &[("count", older_count.to_string())],
             )
         };
-        list = list.child(
+        tree = tree.child(
             button()
                 .on_press(move || signals.toggle_bot_older_topics(&bid_older))
                 .w_full()
                 .h(px(23.0))
-                .px(px(7.0))
+                .px(px(6.0))
                 .rounded(px(6.0))
                 .flex_row()
                 .items_center()
@@ -252,6 +349,189 @@ pub(crate) fn render_bot_topic_sublist(
         );
     }
 
+    // Active background workers & managed project sessions appear above Archived
+    // under explicit quiet headers so live work is never visually absorbed into
+    // the collapsed/expanded Archived topics block.
+    let work = select_visible_bot_sidebar_work(status);
+    if !work.workers.is_empty() || !work.managed_sessions.is_empty() {
+        tree = tree.child(render_sublist_divider(theme));
+
+        if !work.workers.is_empty() {
+            tree = tree.child(render_sublist_section_header(
+                locale.tr("Background tasks", "后台任务", "背景任務"),
+                format_work_section_count(work.workers.len(), work.total_workers),
+                theme,
+            ));
+
+            for worker in work.workers {
+                let title = if worker.title.trim().is_empty() {
+                    locale
+                        .tr("Background worker", "后台任务", "背景任務")
+                        .to_string()
+                } else {
+                    worker.title.clone()
+                };
+                let ts = format_short_relative_time(worker.updated_at_ms, now_ms, locale);
+                let b_open = bridge.clone();
+                let child_sid = worker.child_session_id.clone();
+                let bid_fallback = status.bot.id.clone();
+                let worker_color = if worker.needs_attention {
+                    theme.warning
+                } else {
+                    accent_col
+                };
+                let mut icon = svg(icons::cpu())
+                    .size(px(10.5))
+                    .flex_shrink_0()
+                    .text_color(worker_color);
+                if !worker.human_controlled {
+                    icon = icon.animate_pulse();
+                }
+
+                let mut w_row = button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        if let Some(sid) = &child_sid {
+                            b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
+                        } else {
+                            b_open.send(BotSpaceCommand::SelectBot(bid_fallback.clone()));
+                            b_open.reveal_inspector(RevealInspectorRequest {
+                                bot_id: bid_fallback.clone(),
+                                target: RevealInspectorTarget::Activity,
+                            });
+                        }
+                    })
+                    .w_full()
+                    .h(px(23.0))
+                    .px(px(6.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(theme.surface_hover))
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .child(icon),
+                    )
+                    .child(
+                        text(title)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if worker.needs_attention {
+                                theme.warning
+                            } else {
+                                theme.fg_secondary
+                            })
+                            .truncate(),
+                    );
+                if !ts.is_empty() {
+                    w_row = w_row.child(
+                        text(ts)
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .text_color(theme.fg_muted),
+                    );
+                }
+                tree = tree.child(w_row);
+            }
+        }
+
+        if !work.managed_sessions.is_empty() {
+            let managed_header = render_sublist_section_header(
+                locale.tr("Managed sessions", "托管会话", "託管會話"),
+                format_work_section_count(work.managed_sessions.len(), work.total_managed_sessions),
+                theme,
+            );
+            tree = tree.child(
+                view()
+                    .w_full()
+                    .pt(px(if work.total_workers > 0 { 3.0 } else { 0.0 }))
+                    .child(managed_header),
+            );
+
+            for ms in work.managed_sessions {
+                let title = if ms.title.trim().is_empty() {
+                    ms.project_name.clone()
+                } else {
+                    ms.title.clone()
+                };
+                let ts = format_short_relative_time(ms.updated_at_ms, now_ms, locale);
+                let b_open = bridge.clone();
+                let sid = ms.session_id.clone();
+                let is_running = matches!(
+                    ms.session_state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                );
+                let ms_color = if ms.needs_attention {
+                    theme.warning
+                } else if is_running {
+                    accent_col
+                } else {
+                    theme.fg_muted
+                };
+                let mut icon = svg(icons::terminal())
+                    .size(px(10.5))
+                    .flex_shrink_0()
+                    .text_color(ms_color);
+                if is_running || ms.needs_attention {
+                    icon = icon.animate_pulse();
+                }
+
+                let mut ms_row = button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
+                    })
+                    .w_full()
+                    .h(px(23.0))
+                    .px(px(6.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(theme.surface_hover))
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .child(icon),
+                    )
+                    .child(
+                        text(title)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if ms.needs_attention {
+                                theme.warning
+                            } else {
+                                theme.fg_secondary
+                            })
+                            .truncate(),
+                    );
+                if !ts.is_empty() {
+                    ms_row = ms_row.child(
+                        text(ts)
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .text_color(theme.fg_muted),
+                    );
+                }
+                tree = tree.child(ms_row);
+            }
+        }
+    }
+
     if !archived_subtopics.is_empty() {
         let archived_count = archived_subtopics.len();
         let archived_expanded = signals
@@ -259,12 +539,14 @@ pub(crate) fn render_bot_topic_sublist(
             .get()
             .contains(&status.bot.id);
         let bid_arch_toggle = status.bot.id.clone();
-        list = list.child(
+
+        tree = tree.child(render_sublist_divider(theme));
+        tree = tree.child(
             button()
                 .on_press(move || signals.toggle_bot_archived_topics(&bid_arch_toggle))
                 .w_full()
                 .h(px(23.0))
-                .px(px(7.0))
+                .px(px(6.0))
                 .rounded(px(6.0))
                 .flex_row()
                 .items_center()
@@ -278,11 +560,13 @@ pub(crate) fn render_bot_topic_sublist(
                         icons::chevron_right()
                     })
                     .size(px(10.0))
+                    .flex_shrink_0()
                     .text_color(theme.fg_muted),
                 )
                 .child(
                     svg(icons::archive())
                         .size(px(10.5))
+                        .flex_shrink_0()
                         .text_color(theme.fg_muted),
                 )
                 .child(
@@ -300,8 +584,14 @@ pub(crate) fn render_bot_topic_sublist(
         );
 
         if archived_expanded {
+            let mut archived_rows = view()
+                .w_full()
+                .pl(px(7.0))
+                .border_l_1()
+                .border_color(with_alpha(theme.border_subtle, 0.9))
+                .gap(px(1.5));
             for topic in archived_subtopics {
-                list = list.child(render_topic_row(
+                archived_rows = archived_rows.child(render_topic_row(
                     &status.bot.id,
                     topic,
                     bot_is_selected && active_session_id == Some(&topic.session_id),
@@ -313,179 +603,17 @@ pub(crate) fn render_bot_topic_sublist(
                     signals,
                 ));
             }
+            tree = tree.child(view().w_full().pl(px(9.0)).pt(px(1.0)).child(archived_rows));
         }
     }
 
-    // Active background Worker sub-rows (up to 3) & active Managed Project Sessions (up to 2)
-    let active_managed: Vec<_> = status
-        .managed_sessions
-        .iter()
-        .filter(|ms| {
-            ms.custody_state == BotManagedSessionState::Controlled
-                || matches!(
-                    ms.session_state,
-                    AgentSessionState::Running | AgentSessionState::Initializing
-                )
-        })
-        .take(2)
-        .collect();
-
-    if !status.active_workers.is_empty() || !active_managed.is_empty() {
-        for worker in status.active_workers.iter().take(3) {
-            let title = if worker.title.trim().is_empty() {
-                locale
-                    .tr("Background worker", "后台任务", "背景任務")
-                    .to_string()
-            } else {
-                worker.title.clone()
-            };
-            let ts = format_short_relative_time(worker.updated_at_ms, now_ms, locale);
-            let b_open = bridge.clone();
-            let child_sid = worker.child_session_id.clone();
-            let bid_fallback = status.bot.id.clone();
-            let worker_color = if worker.needs_attention {
-                theme.warning
-            } else {
-                accent_col
-            };
-            let mut icon = svg(icons::cpu())
-                .size(px(10.5))
-                .flex_shrink_0()
-                .text_color(worker_color);
-            if !worker.human_controlled {
-                icon = icon.animate_pulse();
-            }
-
-            let mut w_row = button()
-                .on_press(move || {
-                    signals.close_menus();
-                    if let Some(sid) = &child_sid {
-                        b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
-                    } else {
-                        b_open.send(BotSpaceCommand::SelectBot(bid_fallback.clone()));
-                        b_open.reveal_inspector(RevealInspectorRequest {
-                            bot_id: bid_fallback.clone(),
-                            target: RevealInspectorTarget::Activity,
-                        });
-                    }
-                })
-                .w_full()
-                .h(px(23.0))
-                .px(px(6.0))
-                .rounded(px(6.0))
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .hover(move |st| st.bg(theme.surface_hover))
-                .child(
-                    view()
-                        .w(px(14.0))
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .child(icon),
-                )
-                .child(
-                    text(title)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if worker.needs_attention {
-                            theme.warning
-                        } else {
-                            theme.fg_secondary
-                        })
-                        .truncate(),
-                );
-            if !ts.is_empty() {
-                w_row = w_row.child(
-                    text(ts)
-                        .flex_shrink_0()
-                        .text_size(px(9.5))
-                        .text_color(theme.fg_muted),
-                );
-            }
-            list = list.child(w_row);
-        }
-
-        for ms in active_managed {
-            let title = if ms.title.trim().is_empty() {
-                ms.project_name.clone()
-            } else {
-                ms.title.clone()
-            };
-            let ts = format_short_relative_time(ms.updated_at_ms, now_ms, locale);
-            let b_open = bridge.clone();
-            let sid = ms.session_id.clone();
-            let is_running = matches!(
-                ms.session_state,
-                AgentSessionState::Running | AgentSessionState::Initializing
-            );
-            let ms_color = if ms.needs_attention {
-                theme.warning
-            } else if is_running {
-                accent_col
-            } else {
-                theme.fg_muted
-            };
-            let mut icon = svg(icons::terminal())
-                .size(px(10.5))
-                .flex_shrink_0()
-                .text_color(ms_color);
-            if is_running || ms.needs_attention {
-                icon = icon.animate_pulse();
-            }
-
-            let mut ms_row = button()
-                .on_press(move || {
-                    signals.close_menus();
-                    b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
-                })
-                .w_full()
-                .h(px(23.0))
-                .px(px(6.0))
-                .rounded(px(6.0))
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .hover(move |st| st.bg(theme.surface_hover))
-                .child(
-                    view()
-                        .w(px(14.0))
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .child(icon),
-                )
-                .child(
-                    text(title)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if ms.needs_attention {
-                            theme.warning
-                        } else {
-                            theme.fg_secondary
-                        })
-                        .truncate(),
-                );
-            if !ts.is_empty() {
-                ms_row = ms_row.child(
-                    text(ts)
-                        .flex_shrink_0()
-                        .text_size(px(9.5))
-                        .text_color(theme.fg_muted),
-                );
-            }
-            list = list.child(ms_row);
-        }
-    }
-
-    list
+    view()
+        .w_full()
+        .pl(px(16.0))
+        .pr(px(4.0))
+        .pt(px(1.0))
+        .pb(px(4.0))
+        .child(tree)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -636,15 +764,20 @@ fn render_topic_row(
             .child(icon)
             .into_element()
     } else {
-        let dot_color = if has_attention {
+        let dot_color = if is_archived {
+            with_alpha(theme.fg_muted, 0.35)
+        } else if has_attention {
             theme.warning
         } else if is_running {
             accent_col
         } else {
             with_alpha(theme.fg_muted, 0.45)
         };
-        let mut dot = view().size(px(6.0)).rounded_full().bg(dot_color);
-        if has_attention || is_running {
+        let mut dot = view()
+            .size(px(if is_archived { 5.0 } else { 6.0 }))
+            .rounded_full()
+            .bg(dot_color);
+        if !is_archived && (has_attention || is_running) {
             dot = dot.animate_pulse();
         }
         view()
@@ -881,9 +1014,9 @@ pub(crate) fn render_mirrored_topic_sublist(
 
     let mut sublist = view()
         .w_full()
-        .pl(px(18.0))
-        .pr(px(4.0))
-        .pb(px(3.0))
+        .pl(px(8.0))
+        .border_l_1()
+        .border_color(with_alpha(theme.border, 0.72))
         .gap(px(1.5));
 
     let visible_topics = main_topic
@@ -1019,5 +1152,11 @@ pub(crate) fn render_mirrored_topic_sublist(
         );
     }
 
-    sublist
+    view()
+        .w_full()
+        .pl(px(16.0))
+        .pr(px(4.0))
+        .pt(px(1.0))
+        .pb(px(4.0))
+        .child(sublist)
 }

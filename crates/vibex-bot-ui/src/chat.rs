@@ -10901,6 +10901,7 @@ pub fn render_direct_chat_stage(
             .get()
             .is_some_and(|h| h.active_topic_is_archived)
     });
+    let archived_delete_armed: Signal<Option<VibexSessionId>> = signal(None);
     let archived_topic_banner = {
         let bridge_restore = bridge.clone();
         when(
@@ -10951,9 +10952,16 @@ pub fn render_direct_chat_stage(
                                 ),
                         );
                     if let Some(sid) = hdr.active_session_id.clone() {
+                        let armed = archived_delete_armed.get().as_ref() == Some(&sid);
+                        let mut actions = view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0));
                         let b = b_restore.clone();
                         let bid = hdr.bot_id.clone();
-                        bar = bar.child(pill_button(
+                        let sid_restore = sid.clone();
+                        actions = actions.child(pill_button(
                             hdr.locale.tr("Restore topic", "恢复话题", "恢復話題"),
                             Some(icons::undo_ccw()),
                             with_alpha(theme.primary, 0.14),
@@ -10961,13 +10969,54 @@ pub fn render_direct_chat_stage(
                             theme.primary,
                             None,
                             move || {
+                                archived_delete_armed.set(None);
                                 b.send(BotSpaceCommand::ArchiveDirectTopic {
                                     bot_id: bid.clone(),
-                                    session_id: sid.clone(),
+                                    session_id: sid_restore.clone(),
                                     archived: false,
                                 });
                             },
                         ));
+                        if !hdr.active_topic_is_home {
+                            if armed {
+                                actions = actions.child(pill_button(
+                                    hdr.locale.tr("Cancel", "取消", "取消"),
+                                    None,
+                                    theme.surface_subtle,
+                                    theme.surface_hover,
+                                    theme.fg_secondary,
+                                    None,
+                                    move || archived_delete_armed.set(None),
+                                ));
+                            }
+                            let b_del = b_restore.clone();
+                            let bid_del = hdr.bot_id.clone();
+                            let sid_del = sid.clone();
+                            actions = actions.child(pill_button(
+                                if armed {
+                                    hdr.locale.tr("Confirm delete", "确认删除", "確認刪除")
+                                } else {
+                                    hdr.locale.tr("Delete topic", "删除话题", "刪除話題")
+                                },
+                                Some(icons::trash()),
+                                with_alpha(theme.danger, if armed { 0.22 } else { 0.11 }),
+                                with_alpha(theme.danger, 0.20),
+                                theme.danger,
+                                None,
+                                move || {
+                                    if armed {
+                                        archived_delete_armed.set(None);
+                                        b_del.send(BotSpaceCommand::DeleteDirectTopic {
+                                            bot_id: bid_del.clone(),
+                                            session_id: sid_del.clone(),
+                                        });
+                                    } else {
+                                        archived_delete_armed.set(Some(sid_del.clone()));
+                                    }
+                                },
+                            ));
+                        }
+                        bar = bar.child(actions);
                     }
                     bar.into_element()
                 })

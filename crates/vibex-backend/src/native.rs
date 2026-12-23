@@ -6670,6 +6670,22 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn delete_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .delete_direct_topic(&bot_id, &session_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn fork_btw_to_topic(
         &self,
         bot_id: vibex_core::BotId,

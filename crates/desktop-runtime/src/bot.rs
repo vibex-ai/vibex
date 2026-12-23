@@ -612,6 +612,14 @@ impl BotHandle {
             .archive_direct_topic(bot_id, session_id, archived)
     }
 
+    pub async fn delete_direct_topic(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        self.service.delete_direct_topic(bot_id, session_id).await
+    }
+
     pub async fn fork_btw_to_topic(
         &self,
         bot_id: &BotId,
@@ -1655,6 +1663,7 @@ impl BotHandle {
             | RemoteBotAction::PrepareStandbyTopic { .. }
             | RemoteBotAction::RenameDirectTopic { .. }
             | RemoteBotAction::ArchiveDirectTopic { .. }
+            | RemoteBotAction::DeleteDirectTopic { .. }
             | RemoteBotAction::ForkBtwToTopic { .. }
             | RemoteBotAction::RequestDirectContextReset { .. }
             | RemoteBotAction::CancelDirectContextReset { .. }
@@ -1825,6 +1834,9 @@ impl BotHandle {
                 &session_id,
                 archived,
             )?)),
+            RemoteBotAction::DeleteDirectTopic { bot_id, session_id } => encode(
+                serde_json::to_value(self.delete_direct_topic(&bot_id, &session_id).await?),
+            ),
             RemoteBotAction::ForkBtwToTopic {
                 bot_id,
                 source_session_id,
@@ -5488,6 +5500,41 @@ impl BotService {
             self.emit(BotEvent::BotUpdated { bot: current });
         }
         Ok(updated_session)
+    }
+
+    async fn delete_direct_topic(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        let bot = self.get_bot(bot_id)?;
+        {
+            let conn = self.open()?;
+            let link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
+            if link.is_home || bot.home_session_id.as_ref() == Some(session_id) {
+                return Err(VibexError::validation(
+                    "bot_main_topic_protected",
+                    "the default main topic cannot be deleted",
+                ));
+            }
+        }
+
+        // Best-effort interrupt any active turn before deleting the topic session.
+        let _ = self.manager.interrupt(session_id).await;
+
+        {
+            let mut conn = self.open()?;
+            let _ = self.pause_routines_bound_to_session(&mut conn, &bot, session_id, "deleted")?;
+        }
+
+        self.manager.delete_session(session_id).await?;
+
+        if let Ok(conn) = self.open()
+            && let Ok(Some(current)) = BotRepository::get(&conn, &bot.id)
+        {
+            self.emit(BotEvent::BotUpdated { bot: current });
+        }
+        Ok(true)
     }
 
     fn validate_direct_context_reset_target(
@@ -20078,6 +20125,42 @@ mod tests {
         )
         .expect("decode rpc archived topic");
         assert!(rpc_archived.archived_at_ms.is_some());
+
+        // Main topic is protected against deletion.
+        let main_delete_err = bots
+            .delete_direct_topic(&bot.id, &home_sid)
+            .await
+            .expect_err("main topic must not be deletable");
+        assert_eq!(main_delete_err.code, "bot_main_topic_protected");
+
+        // Remote RPC deletes the archived sub-topic and removes it from list_home_sessions.
+        let rpc_deleted: bool = serde_json::from_value(
+            bots.execute_remote_action(
+                RemoteBotAction::DeleteDirectTopic {
+                    bot_id: bot.id.clone(),
+                    session_id: rpc_created.id.clone(),
+                },
+                "Owner".to_string(),
+            )
+            .await
+            .expect("rpc delete topic"),
+        )
+        .expect("decode rpc delete topic");
+        assert!(rpc_deleted);
+        let remaining_topics = bots
+            .list_home_sessions(&bot.id)
+            .expect("list topics after delete");
+        assert!(
+            remaining_topics
+                .iter()
+                .all(|t| t.session_id != rpc_created.id),
+            "deleted topic must disappear from list_home_sessions"
+        );
+        let delete_again_err = bots
+            .delete_direct_topic(&bot.id, &rpc_created.id)
+            .await
+            .expect_err("deleting already-deleted topic must fail");
+        assert_eq!(delete_again_err.code, "bot_session_not_owned");
 
         let rpc_forked: AgentSession = serde_json::from_value(
             bots.execute_remote_action(

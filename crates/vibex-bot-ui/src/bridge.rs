@@ -1186,6 +1186,10 @@ pub enum BotSpaceCommand {
         session_id: VibexSessionId,
         archived: bool,
     },
+    DeleteDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
     ForkBtwToTopic {
         bot_id: BotId,
         source_session_id: VibexSessionId,

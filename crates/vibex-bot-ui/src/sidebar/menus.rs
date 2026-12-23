@@ -479,7 +479,14 @@ pub(crate) fn render_context_menu_overlay(
     let menu_w = 196.0_f32;
     let estimated_h = match &menu_state.target {
         SidebarContextTarget::Bot(_) => 252.0 + (snap.custom_groups.len() as f32) * 30.0,
-        SidebarContextTarget::Topic { .. } => 86.0,
+        SidebarContextTarget::Topic { bot_id, session_id } => {
+            let is_archived = snap
+                .topics_for_bot(bot_id)
+                .iter()
+                .find(|t| &t.session_id == session_id)
+                .is_some_and(|t| t.archived_at_ms.is_some());
+            if is_archived { 126.0 } else { 86.0 }
+        }
         SidebarContextTarget::Room(_) => 128.0,
         SidebarContextTarget::Group(gid) => {
             let addable = snap
@@ -926,7 +933,7 @@ pub(crate) fn render_context_menu_overlay(
                 if !topic.is_home {
                     let bid_arch = bot_id.clone();
                     let sid_arch = session_id.clone();
-                    let b_arch = bridge;
+                    let b_arch = bridge.clone();
                     card = card.child(render_menu_row(
                         if is_archived {
                             locale.tr("Restore topic", "恢复话题", "恢復話題")
@@ -950,6 +957,39 @@ pub(crate) fn render_context_menu_overlay(
                             signals.context_menu.set(None);
                         },
                     ));
+
+                    if is_archived {
+                        card = card.child(render_menu_divider(theme));
+                        let delete_armed = menu_state.delete_armed;
+                        let menu_clone = menu_state.clone();
+                        let bid_del = bot_id.clone();
+                        let sid_del = session_id.clone();
+                        let b_del = bridge;
+                        card = card.child(render_menu_row(
+                            if delete_armed {
+                                locale.tr("Confirm delete?", "确认删除话题？", "確認刪除話題？")
+                            } else {
+                                locale.tr("Delete topic", "删除话题", "刪除話題")
+                            },
+                            Some(icons::trash()),
+                            false,
+                            true,
+                            theme,
+                            move || {
+                                if delete_armed {
+                                    b_del.send(BotSpaceCommand::DeleteDirectTopic {
+                                        bot_id: bid_del.clone(),
+                                        session_id: sid_del.clone(),
+                                    });
+                                    signals.context_menu.set(None);
+                                } else {
+                                    let mut next = menu_clone.clone();
+                                    next.delete_armed = true;
+                                    signals.context_menu.set(Some(next));
+                                }
+                            },
+                        ));
+                    }
                 }
             }
         }

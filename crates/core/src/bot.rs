@@ -2301,6 +2301,10 @@ pub enum RemoteBotAction {
         session_id: VibexSessionId,
         archived: bool,
     },
+    DeleteDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
     ForkBtwToTopic {
         bot_id: BotId,
         source_session_id: VibexSessionId,
@@ -2928,6 +2932,13 @@ mod tests {
                 bot_id: b1.clone(),
                 session_id: sid.clone(),
                 archived: true,
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::DeleteDirectTopic {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
             }
             .is_mutation()
         );

@@ -88,6 +88,12 @@ pub trait BotBackend: BackendBound {
         archived: bool,
     ) -> BackendFuture<'_, AgentSession>;
 
+    fn delete_direct_topic(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, bool>;
+
     fn fork_btw_to_topic(
         &self,
         bot_id: BotId,

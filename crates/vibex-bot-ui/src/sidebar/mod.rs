@@ -3279,4 +3279,104 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn select_visible_bot_sidebar_work_caps_and_deduplicates_managed_sessions() {
+        let mut status = make_bot_status("b1", "Fangfang", 10_000);
+        let shared_sid = VibexSessionId::parse("session_shared_worker").unwrap();
+        let make_worker =
+            |id: &str, child_sid: Option<VibexSessionId>| vibex_core::BotWorkerSummary {
+                delegation_id: vibex_core::AgentDelegationId::parse(id).unwrap(),
+                bot_id: status.bot.id.clone(),
+                parent_session_id: status.bot.home_session_id.clone(),
+                item_id: None,
+                item_number: None,
+                child_session_id: child_sid,
+                project_id: None,
+                workspace_id: None,
+                title: id.to_string(),
+                status: "running".to_string(),
+                needs_attention: false,
+                human_controlled: false,
+                updated_at_ms: 10_000,
+            };
+        let make_managed =
+            |sid: VibexSessionId, custody: BotManagedSessionState, state: AgentSessionState| {
+                vibex_core::BotManagedSessionSummary {
+                    bot_id: status.bot.id.clone(),
+                    bot_name: status.bot.name.clone(),
+                    bot_avatar: status.bot.avatar.clone(),
+                    session_id: sid,
+                    project_id: vibex_core::ProjectId::parse("project_test").unwrap(),
+                    project_name: "vibex".to_string(),
+                    workspace_id: vibex_core::WorkspaceId::parse("workspace_test").unwrap(),
+                    workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+                    branch_name: None,
+                    title: "Managed task".to_string(),
+                    session_state: state,
+                    origin: vibex_core::BotManagedSessionOrigin::Created,
+                    custody_state: custody,
+                    keep_open: false,
+                    needs_attention: false,
+                    item_id: None,
+                    item_number: None,
+                    created_at_ms: 9_000,
+                    updated_at_ms: 10_000,
+                }
+            };
+
+        status.active_workers = vec![
+            make_worker("delegation_1", Some(shared_sid.clone())),
+            make_worker("delegation_2", None),
+            make_worker("delegation_3", None),
+            make_worker("delegation_4", None),
+        ];
+        status.managed_sessions = vec![
+            // Duplicate of delegation_1's child session: must be filtered out.
+            make_managed(
+                shared_sid,
+                BotManagedSessionState::Controlled,
+                AgentSessionState::Idle,
+            ),
+            // Paused & idle: not eligible.
+            make_managed(
+                VibexSessionId::parse("session_paused_idle").unwrap(),
+                BotManagedSessionState::PausedByHuman,
+                AgentSessionState::Idle,
+            ),
+            // Eligible #1 (controlled idle).
+            make_managed(
+                VibexSessionId::parse("session_managed_1").unwrap(),
+                BotManagedSessionState::Controlled,
+                AgentSessionState::Idle,
+            ),
+            // Eligible #2 (paused by human, but running).
+            make_managed(
+                VibexSessionId::parse("session_managed_2").unwrap(),
+                BotManagedSessionState::PausedByHuman,
+                AgentSessionState::Running,
+            ),
+            // Eligible #3 (capped beyond limit 2).
+            make_managed(
+                VibexSessionId::parse("session_managed_3").unwrap(),
+                BotManagedSessionState::Controlled,
+                AgentSessionState::Idle,
+            ),
+        ];
+
+        let work = topics::select_visible_bot_sidebar_work(&status);
+        assert_eq!(work.total_workers, 4);
+        assert_eq!(work.workers.len(), 3);
+        assert_eq!(work.total_managed_sessions, 3);
+        assert_eq!(work.managed_sessions.len(), 2);
+        assert_eq!(
+            work.managed_sessions
+                .iter()
+                .map(|ms| ms.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session_managed_1", "session_managed_2"]
+        );
+        assert_eq!(topics::format_work_section_count(3, 4), "3/4");
+        assert_eq!(topics::format_work_section_count(2, 2), "2");
+    }
 }
