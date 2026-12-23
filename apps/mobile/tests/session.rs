@@ -5775,10 +5775,11 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1200.0));
     let mut app = Headless::start(config).unwrap();
 
-    // 1. In-chat topic bar displays the active side topic and opens the Topics sheet.
-    app.wait_for("id:mobile-bot-chat-topic-bar").unwrap();
-    app.wait_for("Release triage").unwrap();
-    app.press("id:mobile-bot-chat-topic-pill").unwrap();
+    // 1. In-chat topic bar is omitted to preserve reading area; Topics sheet opens
+    //    from the top-left header Topics button.
+    app.wait_for("id:mobile-bot-chat-topics-button").unwrap();
+    assert!(!app.screen().shows("id:mobile-bot-chat-topic-bar"));
+    app.press("id:mobile-bot-chat-topics-button").unwrap();
     app.wait_for("id:mobile-bot-topics-sheet").unwrap();
     app.wait_for("id:mobile-bot-topic-sheet-row-sess-home")
         .unwrap();
@@ -5792,13 +5793,13 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     app.press("role:button[Save]").unwrap();
     app.wait_for_gone("Rename topic", std::time::Duration::from_secs(3))
         .unwrap();
-    app.wait_for("Release triage v2").unwrap();
 
     // 3. Archive the active side topic from the Topics sheet -> falls back to Main chat,
     //    then expand Archived and confirm permanent deletion via the native alert dialog.
     app.answer_dialogs_myself();
     app.press("id:mobile-bot-chat-topics-button").unwrap();
     app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+    app.wait_for("Release triage v2").unwrap();
     app.press("id:mobile-bot-topic-archive-sess-side").unwrap();
     app.wait_for("Main chat").unwrap();
     app.press("id:mobile-bot-topics-archived-toggle").unwrap();
@@ -5831,22 +5832,19 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     )
     .unwrap();
 
-    // 4. Back on single-topic Main chat, the compact topic bar stays tucked away while
-    //    the header Topics button opens the Topics sheet to create a new side topic.
-    app.press("id:mobile-bot-chat-topics-button").unwrap();
-    app.wait_for("id:mobile-bot-topics-sheet").unwrap();
-    app.press("id:mobile-bot-topics-sheet-new").unwrap();
-    app.wait_for_gone(
-        "id:mobile-bot-topics-sheet",
-        std::time::Duration::from_secs(3),
-    )
-    .unwrap();
-    app.wait_for("id:mobile-bot-chat-topic-bar").unwrap();
-    app.wait_for("Side topic 1").unwrap();
-
-    // Creating another topic directly from the in-chat topic bar's '+' button switches straight into it.
-    app.press("id:mobile-bot-chat-new-topic-button").unwrap();
-    app.wait_for("Side topic 2").unwrap();
+    // 4. Creating side topics from the Topics sheet keeps the top transcript area free
+    //    of any redundant in-chat topic bar.
+    for _ in 0..2 {
+        app.press("id:mobile-bot-chat-topics-button").unwrap();
+        app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+        app.press("id:mobile-bot-topics-sheet-new").unwrap();
+        app.wait_for_gone(
+            "id:mobile-bot-topics-sheet",
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(!app.screen().shows("id:mobile-bot-chat-topic-bar"));
+    }
 
     // 5. Opening the Sessions drawer renders the Bot's unarchived direct topics and switches on tap.
     app.press("role:button[Sessions]").unwrap();
@@ -5858,7 +5856,11 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     app.wait_for("id:mobile-sidebar-bot-topic-sess-new-2")
         .unwrap();
     app.press("id:mobile-sidebar-bot-topic-sess-home").unwrap();
-    app.wait_for("Main chat").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-topics",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
 }
 
 #[component]

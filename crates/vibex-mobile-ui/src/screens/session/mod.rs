@@ -1746,17 +1746,13 @@ fn shell(
         })
     };
     let transcript_bounds = signal(None::<(f32, f32)>);
-    let bot_topic_bar_visible =
-        computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_topic_bar));
     let bot_topics_error_signal = host.bot.chat.topics_error;
     let bot_notices_visible = computed(move || {
         bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices)
             || bot_topics_error_signal.with(Option::is_some)
     });
-    let strip_above_bot_notices =
-        computed(move || strip_above_bot_banner.get() || bot_topic_bar_visible.get());
     let terminal_strip_above =
-        computed(move || strip_above_bot_notices.get() || bot_notices_visible.get());
+        computed(move || strip_above_bot_banner.get() || bot_notices_visible.get());
     let create_host = NewSessionHost {
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
@@ -1921,45 +1917,6 @@ fn shell(
                 phone_control_above,
                 sibling_strip_above,
             ));
-            let column = column.child(when(move || bot_topic_bar_visible.get(), {
-                let bot_chat_host = bot_chat_host.clone();
-                move || {
-                    let on_open_topics: Rc<dyn Fn()> = Rc::new(move || {
-                        if let Some(bot_id) = bot_banner_signal
-                            .with_untracked(|b| b.as_ref().map(|v| v.bot_id.clone()))
-                        {
-                            dismiss_keyboard();
-                            overlays.bot_topics.set(Some(bot_id));
-                        }
-                    });
-                    let on_request_rename: crate::screens::bot_chat::BotTopicRenameRequestCallback =
-                        Rc::new(move |bot_id: &str, session_id: &str, current_title: &str| {
-                            dismiss_keyboard();
-                            overlays
-                                .bot_topic_rename_draft
-                                .set(current_title.to_owned());
-                            overlays
-                                .bot_topic_rename
-                                .set(Some((bot_id.to_owned(), session_id.to_owned())));
-                        });
-                    view()
-                        .z_index(2)
-                        .w_full()
-                        .flex_shrink_0()
-                        .pt(move || {
-                            if strip_above_bot_banner.get() {
-                                px(0.0)
-                            } else {
-                                px(top_bar_inset_for(bot_chat_active.get()))
-                            }
-                        })
-                        .child(crate::screens::bot_chat::bot_chat_topic_bar(
-                            bot_chat_host.clone(),
-                            on_open_topics,
-                            on_request_rename,
-                        ))
-                }
-            }));
             let column = column.child(when(
                 move || bot_notices_visible.get(),
                 move || {
@@ -1968,7 +1925,7 @@ fn shell(
                         .w_full()
                         .flex_shrink_0()
                         .pt(move || {
-                            if strip_above_bot_notices.get() {
+                            if strip_above_bot_banner.get() {
                                 px(0.0)
                             } else {
                                 px(top_bar_inset_for(bot_chat_active.get()))

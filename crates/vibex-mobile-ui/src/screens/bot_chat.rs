@@ -268,15 +268,6 @@ pub fn bot_topic_display_title(topic: &BotDirectTopicView) -> String {
     }
 }
 
-/// Returns `true` when the compact in-chat direct-topic switcher bar should render
-/// below the floating Bot header (always on a side topic, or when the Bot has
-/// multiple active direct topics).
-pub fn has_bot_chat_topic_bar(banner: &Option<BotChatBannerView>) -> bool {
-    banner
-        .as_ref()
-        .is_some_and(|v| v.topics_supported && (!v.active_topic_is_home || v.topic_count > 1))
-}
-
 /// Returns `true` when the active Bot chat has any genuinely actionable notice
 /// or live work / needs-you summary strip to render below the floating Bot header.
 pub fn has_bot_chat_notices(banner: &Option<BotChatBannerView>) -> bool {
@@ -443,10 +434,10 @@ pub(crate) fn filter_full_sidebar_bots(
         .collect()
 }
 
-/// Returns `true` when either the topic bar or notice strip occupies space above
-/// the Bot chat transcript.
+/// Returns `true` when an actionable notice strip occupies space above the Bot
+/// chat transcript.
 pub fn has_bot_chat_strip(banner: &Option<BotChatBannerView>) -> bool {
-    has_bot_chat_topic_bar(banner) || has_bot_chat_notices(banner)
+    has_bot_chat_notices(banner)
 }
 
 /// Returns whether a Bot should display its compact direct-topics sub-list in
@@ -1042,229 +1033,6 @@ pub(crate) fn bot_chat_identity_overlay(
                     },
                 )),
         )
-}
-
-/// Compact in-chat direct-topic bar rendered below the floating Bot header
-/// whenever the user is viewing a side topic or the Bot has multiple active
-/// direct topics. Aligned with Desktop's floating topic pill (semantic status
-/// dot, inline rename trigger for side topics, topic switcher, and quick `+`).
-pub fn bot_chat_topic_bar(
-    host: BotChatBannerHost,
-    on_open_topics: Rc<dyn Fn()>,
-    on_request_rename: BotTopicRenameRequestCallback,
-) -> impl IntoElement {
-    let banner = host.banner;
-    let busy = host.busy;
-    let on_create_topic = host.on_create_topic.clone();
-
-    when(
-        move || banner.with(has_bot_chat_topic_bar),
-        move || {
-            let on_open_topics = on_open_topics.clone();
-            let on_create_topic = on_create_topic.clone();
-            let on_request_rename = on_request_rename.clone();
-            view()
-                .test_id("mobile-bot-chat-topic-bar")
-                .w_full()
-                .flex_shrink_0()
-                .px(px(theme::SPACING_MD))
-                .pt(px(theme::SPACING_XS))
-                .pb(px(theme::SPACING_XS))
-                .flex_row()
-                .items_center()
-                .gap(px(theme::SPACING_XS))
-                .child(
-                    button()
-                        .test_id("mobile-bot-chat-topic-pill")
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h(px(36.0))
-                        .px(px(theme::SPACING_MD))
-                        .rounded(px(14.0))
-                        .bg(theme::block_surface)
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(theme::SPACING_XS))
-                        .active(|style| style.opacity(0.7))
-                        .accessibility_label(copy::text("Switch topic", "切换话题", "切換話題"))
-                        .on_press(move || {
-                            crate::motion::tick();
-                            on_open_topics();
-                        })
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(view().size(px(6.5)).rounded_full().flex_shrink_0().bg(
-                                    move || {
-                                        banner.with(|b| match b.as_ref() {
-                                            Some(v) if v.active_topic_is_archived => {
-                                                theme::accent_yellow()
-                                            }
-                                            Some(v) if v.active_topic_is_home => theme::primary(),
-                                            _ => theme::accent_green(),
-                                        })
-                                    },
-                                ))
-                                .child(
-                                    text(move || {
-                                        banner.with(|b| {
-                                            let Some(v) = b.as_ref() else {
-                                                return String::new();
-                                            };
-                                            if v.active_topic_is_home {
-                                                copy::text("Main chat", "主聊", "主聊").to_owned()
-                                            } else {
-                                                let trimmed = v.active_topic_title.trim();
-                                                if trimmed.is_empty() {
-                                                    copy::text(
-                                                        "Untitled topic",
-                                                        "未命名旁聊",
-                                                        "未命名旁聊",
-                                                    )
-                                                    .to_owned()
-                                                } else {
-                                                    trimmed.to_owned()
-                                                }
-                                            }
-                                        })
-                                    })
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(theme::font_caption()))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::foreground),
-                                )
-                                .child(when(
-                                    move || {
-                                        banner.with(|b| {
-                                            b.as_ref().is_some_and(|v| v.active_topic_is_archived)
-                                        })
-                                    },
-                                    move || {
-                                        surface::badge(
-                                            copy::text("Archived", "已归档", "已封存"),
-                                            theme::accent_yellow,
-                                        )
-                                    },
-                                )),
-                        )
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(when(
-                                    move || {
-                                        banner
-                                            .with(|b| b.as_ref().is_some_and(|v| v.topic_count > 1))
-                                    },
-                                    move || {
-                                        text(move || {
-                                            let count = banner.with(|b| {
-                                                b.as_ref().map(|v| v.topic_count).unwrap_or(0)
-                                            });
-                                            format!("· {count}")
-                                        })
-                                        .text_size(px(theme::font_micro()))
-                                        .text_color(theme::text_muted)
-                                    },
-                                ))
-                                .child(
-                                    svg(icon!("chevron-down"))
-                                        .size(px(14.0))
-                                        .flex_shrink_0()
-                                        .text_color(theme::text_muted),
-                                ),
-                        ),
-                )
-                .child(when(
-                    move || {
-                        banner.with(|b| {
-                            b.as_ref().is_some_and(|v| {
-                                !v.active_topic_is_home && v.active_session_id.is_some()
-                            })
-                        })
-                    },
-                    {
-                        let on_request_rename = on_request_rename.clone();
-                        move || {
-                            let on_request_rename = on_request_rename.clone();
-                            button()
-                                .test_id("mobile-bot-chat-rename-topic-button")
-                                .accessibility_label(copy::text(
-                                    "Edit topic name",
-                                    "编辑话题名",
-                                    "編輯話題名稱",
-                                ))
-                                .size(px(36.0))
-                                .flex_shrink_0()
-                                .rounded(px(14.0))
-                                .bg(theme::block_surface)
-                                .items_center()
-                                .justify_center()
-                                .active(|style| style.opacity(0.7))
-                                .disabled(move || busy.get())
-                                .on_press(move || {
-                                    if let Some((bot_id, session_id, title)) = banner
-                                        .with_untracked(|b| {
-                                            b.as_ref().and_then(|v| {
-                                                v.active_session_id.clone().map(|sid| {
-                                                    (
-                                                        v.bot_id.clone(),
-                                                        sid,
-                                                        v.active_topic_title.clone(),
-                                                    )
-                                                })
-                                            })
-                                        })
-                                    {
-                                        crate::motion::tick();
-                                        on_request_rename(&bot_id, &session_id, &title);
-                                    }
-                                })
-                                .child(
-                                    svg(icon!("pencil"))
-                                        .size(px(14.0))
-                                        .text_color(theme::text_secondary),
-                                )
-                        }
-                    },
-                ))
-                .child(
-                    button()
-                        .test_id("mobile-bot-chat-new-topic-button")
-                        .accessibility_label(copy::text("New topic", "新建旁聊", "新增旁聊"))
-                        .size(px(36.0))
-                        .flex_shrink_0()
-                        .rounded(px(14.0))
-                        .bg(theme::block_surface)
-                        .items_center()
-                        .justify_center()
-                        .active(|style| style.opacity(0.7))
-                        .disabled(move || busy.get())
-                        .on_press(move || {
-                            if let Some(bot_id) =
-                                banner.with_untracked(|b| b.as_ref().map(|v| v.bot_id.clone()))
-                            {
-                                crate::motion::tick();
-                                on_create_topic(&bot_id, None);
-                            }
-                        })
-                        .child(
-                            svg(icon!("plus"))
-                                .size(px(15.0))
-                                .text_color(theme::foreground),
-                        ),
-                )
-        },
-    )
 }
 
 /// Compact floating inline notice cards rendered below the Bot chat header ONLY
@@ -4871,28 +4639,23 @@ mod tests {
     fn normal_active_bot_chat_hides_notice_strip() {
         let idle = sample_banner();
         assert!(!has_bot_chat_notices(&Some(idle.clone())));
-        assert!(!has_bot_chat_topic_bar(&Some(idle.clone())));
         assert!(!has_bot_chat_strip(&Some(idle)));
         assert!(!has_bot_chat_notices(&None));
     }
 
     #[test]
-    fn topic_bar_shows_for_side_topics_or_multiple_topics_when_supported() {
-        let mut single_home = sample_banner();
-        assert!(!has_bot_chat_topic_bar(&Some(single_home.clone())));
-
-        single_home.topic_count = 2;
-        assert!(has_bot_chat_topic_bar(&Some(single_home.clone())));
-        assert!(has_bot_chat_strip(&Some(single_home.clone())));
+    fn multiple_or_side_topics_do_not_occupy_top_strip_without_notices() {
+        let mut multi_home = sample_banner();
+        multi_home.topic_count = 2;
+        assert!(!has_bot_chat_strip(&Some(multi_home)));
 
         let mut side_topic = sample_banner();
         side_topic.active_topic_is_home = false;
         side_topic.active_topic_title = "Release triage".to_string();
-        assert!(has_bot_chat_topic_bar(&Some(side_topic.clone())));
+        assert!(!has_bot_chat_strip(&Some(side_topic.clone())));
 
-        // Older hosts without direct-topic RPCs hide the topic bar even if fields vary.
-        side_topic.topics_supported = false;
-        assert!(!has_bot_chat_topic_bar(&Some(side_topic)));
+        side_topic.active_topic_is_archived = true;
+        assert!(has_bot_chat_strip(&Some(side_topic)));
     }
 
     #[test]
