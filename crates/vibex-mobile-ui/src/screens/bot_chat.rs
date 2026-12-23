@@ -4324,6 +4324,12 @@ fn full_sidebar_topic_row(
 
 /// Corner radius for standalone Bot chat IM bubbles, matching Desktop `bot-ui`.
 const BOT_BUBBLE_RADIUS: f32 = 19.0;
+/// Maximum horizontal share of the transcript row for right-aligned user bubbles.
+const BOT_USER_BUBBLE_MAX_WIDTH: f32 = 0.86;
+/// Maximum horizontal share of the transcript row for left-aligned Bot replies:
+/// wide enough for comfortable Markdown/code reading on phones while preserving
+/// a subtle right-side gap that keeps the left-aligned IM bubble silhouette.
+const BOT_AGENT_BUBBLE_MAX_WIDTH: f32 = 0.96;
 /// Subtle inner corner radius when adjacent bubbles share the same sender.
 const BOT_BUBBLE_GROUPED_RADIUS: f32 = 7.0;
 /// Tail corner radius on the trailing edge of a bubble group.
@@ -4372,7 +4378,7 @@ pub(crate) fn bot_user_bubble(
         })
         .child(
             view()
-                .max_w(relative(0.86))
+                .max_w(relative(BOT_USER_BUBBLE_MAX_WIDTH))
                 .relative()
                 .child(
                     view()
@@ -4488,7 +4494,7 @@ pub(crate) fn bot_agent_bubble(
         })
         .child(
             view()
-                .max_w(relative(0.86))
+                .max_w(relative(BOT_AGENT_BUBBLE_MAX_WIDTH))
                 .rounded(px(BOT_BUBBLE_RADIUS))
                 .style_when(
                     move || same_as_prev.get(),
@@ -4503,7 +4509,7 @@ pub(crate) fn bot_agent_bubble(
                     |style| style.rounded_bl(px(BOT_BUBBLE_TAIL_RADIUS)),
                 )
                 .bg(theme::block_surface)
-                .px(px(surface::ROW_INSET))
+                .px(px(14.0))
                 .py(px(10.0))
                 .flex_col()
                 .gap(px(6.0))
@@ -4559,7 +4565,7 @@ pub(crate) fn bot_typing_bubble(body: Memo<String>, same_as_prev: Memo<bool>) ->
         .pb(px(theme::SPACING_SM))
         .child(
             view()
-                .max_w(relative(0.86))
+                .max_w(relative(BOT_AGENT_BUBBLE_MAX_WIDTH))
                 .rounded(px(BOT_BUBBLE_RADIUS))
                 .style_when(
                     move || same_as_prev.get(),
@@ -4567,7 +4573,7 @@ pub(crate) fn bot_typing_bubble(body: Memo<String>, same_as_prev: Memo<bool>) ->
                 )
                 .rounded_bl(px(BOT_BUBBLE_TAIL_RADIUS))
                 .bg(theme::block_surface)
-                .px(px(surface::ROW_INSET))
+                .px(px(14.0))
                 .py(px(10.0))
                 .flex_row()
                 .items_center()
