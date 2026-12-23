@@ -2790,20 +2790,32 @@ impl VibexWorkbench {
 
     /// Returns workspaces and sessions with all Bot isolated `home` workspaces
     /// and Bot home sessions removed, for project lists, sidebar projections,
-    /// and project pickers.
+    /// and project pickers. Projects a Project Port moved to another machine
+    /// are left out the same way, with their sessions; the sidebar lists them
+    /// under "Moved projects" instead.
     pub(super) fn sidebar_visible_workspaces_and_sessions(
         &self,
     ) -> (Vec<(ProjectRecord, WorkspaceRecord)>, Vec<AgentSession>) {
+        let moved: std::collections::BTreeSet<&vibex_core::ProjectId> = self
+            .workspaces
+            .iter()
+            .filter(|(project, _)| project.is_moved())
+            .map(|(project, _)| &project.id)
+            .collect();
         let workspaces = self
             .workspaces
             .iter()
-            .filter(|(_, workspace)| !self.is_bot_home_workspace_record(workspace))
+            .filter(|(project, workspace)| {
+                !self.is_bot_home_workspace_record(workspace) && !moved.contains(&project.id)
+            })
             .cloned()
             .collect();
         let sessions = self
             .sessions
             .iter()
-            .filter(|session| !self.is_bot_session_record(session))
+            .filter(|session| {
+                !self.is_bot_session_record(session) && !moved.contains(&session.project_id)
+            })
             .cloned()
             .collect();
         (workspaces, sessions)

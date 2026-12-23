@@ -1,7 +1,9 @@
 //! Project Port: engine round trips over fake backends (pause/resume, chunk
-//! retries, sessions, hostile sources), the target conflict matrix, and the
-//! dialog's preview and progress views.
+//! retries, sessions, hostile sources), move mode (busy refusal, archive
+//! outcomes, idempotent finalisation), the target conflict matrix, and the
+//! dialog's preview, progress and move summary views.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,8 +15,9 @@ use vibex_backend::{
     BackendResult, DisconnectedBackend, MutationRequest, WorkspaceBackend, WorkspaceSummary,
 };
 use vibex_core::project_port::{
-    PROJECT_PORT_MANIFEST_PART_ID, ProjectPortChunk, ProjectPortChunkRequest,
-    ProjectPortExportStartRequest, ProjectPortExportState, ProjectPortPartInfo,
+    PROJECT_PORT_MANIFEST_PART_ID, ProjectPortArchiveOutcome, ProjectPortArchiveSessionRequest,
+    ProjectPortChunk, ProjectPortChunkRequest, ProjectPortExportStartRequest,
+    ProjectPortExportState, ProjectPortPartInfo, ProjectPortSetMovedRequest,
     ProjectPortTransferStatus,
 };
 use vibex_core::workspace_snapshot::{SnapshotRootKind, WORKSPACE_SNAPSHOT_CHUNK_BYTES};
@@ -108,10 +111,10 @@ fn exported(session: &AgentSession) -> ExportedCloneSession {
         native_artifact: None,
         native_artifact_omitted: false,
         source_workspace_root: Some(session.workspace_root.clone()),
+        timeline_end_sequence: None,
     }
 }
 
-        timeline_end_sequence: None,
 macro_rules! offline_methods {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {$ (
         fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $result> {
@@ -179,6 +182,29 @@ struct FakeSource {
     pause_after: Mutex<Option<(usize, Arc<PortControl>)>>,
     /// Lie about the next part chunk's hash once.
     corrupt_once: AtomicBool,
+    /// Packing exports started.
+    export_starts: AtomicUsize,
+    /// The source advertises `project_port.move.v1`.
+    move_supported: AtomicBool,
+    /// Sessions running a turn on the source.
+    busy: Mutex<BTreeSet<VibexSessionId>>,
+    /// Each session's current timeline end on the source (default 5).
+    ends: Mutex<BTreeMap<VibexSessionId, i64>>,
+    /// Sessions that gain a timeline item right after they are exported.
+    append_after_export: Mutex<BTreeSet<VibexSessionId>>,
+    /// Sessions archived on the source.
+    archived: Mutex<BTreeSet<VibexSessionId>>,
+    archive_calls: Mutex<Vec<ProjectPortArchiveSessionRequest>>,
+    /// Archive the next session, then lose the answer (the receiver crashes
+    /// before it journals the outcome).
+    lose_archive_answer_once: AtomicBool,
+    moved_requests: Mutex<Vec<ProjectPortSetMovedRequest>>,
+}
+
+impl FakeSource {
+    fn end_of(&self, id: &VibexSessionId) -> i64 {
+        self.ends.lock().unwrap().get(id).copied().unwrap_or(5)
+    }
 }
 
 fn owner() -> TransferOwner {
@@ -237,6 +263,7 @@ impl WorkspaceBackend for FakeSource {
     ) -> BackendFuture<'_, ProjectPortTransferStatus> {
         assert!(request.idempotency_key.is_some());
         assert_eq!(request.payload.project_id, self.project_id);
+        self.export_starts.fetch_add(1, Ordering::SeqCst);
         let result = match &self.crafted_manifest {
             Some(bytes) => Ok(crafted_status(bytes)),
             None => {
@@ -316,14 +343,91 @@ impl WorkspaceBackend for FakeSource {
             .map_err(to_backend);
         Box::pin(async move { result })
     }
+
+    fn supports_project_port_move(&self) -> bool {
+        self.move_supported.load(Ordering::SeqCst)
+    }
+
+    fn project_port_set_moved(
+        &self,
+        request: MutationRequest<ProjectPortSetMovedRequest>,
+    ) -> BackendFuture<'_, ProjectRecord> {
+        assert!(request.idempotency_key.is_some());
+        assert_eq!(request.payload.project_id, self.project_id);
+        let moved = request
+            .payload
+            .moved_to
+            .clone()
+            .map(|target_label| ProjectMovedMarker {
+                target_label,
+                moved_at_ms: 1,
+            });
+        self.moved_requests.lock().unwrap().push(request.payload);
+        let project = ProjectRecord {
+            id: self.project_id.clone(),
+            name: "app".to_string(),
+            root_path: self.registered_root.to_string_lossy().into_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            moved,
+        };
+        Box::pin(async move { Ok(project) })
+    }
 }
 
 impl vibex_backend::AgentBackend for FakeSource {
     offline_agent!();
 
+    /// Like the runtime: archived sessions are left out, a running turn
+    /// shows in the state.
     fn list_sessions(&self, _include_archived: bool) -> BackendFuture<'_, Vec<AgentSession>> {
-        let sessions = self.sessions.clone();
+        let busy = self.busy.lock().unwrap().clone();
+        let archived = self.archived.lock().unwrap().clone();
+        let sessions = self
+            .sessions
+            .iter()
+            .filter(|session| !archived.contains(&session.id))
+            .cloned()
+            .map(|mut session| {
+                if busy.contains(&session.id) {
+                    session.state = AgentSessionState::Running;
+                }
+                session
+            })
+            .collect();
         Box::pin(async move { Ok(sessions) })
+    }
+
+    /// The runtime's compare-and-set archive (`archive_for_port`).
+    fn archive_session_if_timeline_unchanged(
+        &self,
+        request: MutationRequest<ProjectPortArchiveSessionRequest>,
+    ) -> BackendFuture<'_, ProjectPortArchiveOutcome> {
+        assert!(request.idempotency_key.is_some());
+        let payload = request.payload;
+        self.archive_calls.lock().unwrap().push(payload.clone());
+        let id = payload.session_id.clone();
+        let outcome = if !self.sessions.iter().any(|session| session.id == id) {
+            ProjectPortArchiveOutcome::NotFound
+        } else if self.archived.lock().unwrap().contains(&id) {
+            ProjectPortArchiveOutcome::AlreadyArchived
+        } else if self.end_of(&id) != payload.expected_end_sequence {
+            ProjectPortArchiveOutcome::SourceChanged
+        } else if self.busy.lock().unwrap().contains(&id) {
+            ProjectPortArchiveOutcome::Busy
+        } else {
+            self.archived.lock().unwrap().insert(id);
+            ProjectPortArchiveOutcome::Archived
+        };
+        let lost = outcome == ProjectPortArchiveOutcome::Archived
+            && self.lose_archive_answer_once.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if lost {
+                Err(BackendError::offline("test_offline", "the answer was lost"))
+            } else {
+                Ok(outcome)
+            }
+        })
     }
 
     fn export_session_clone_bundle(
@@ -331,12 +435,23 @@ impl vibex_backend::AgentBackend for FakeSource {
         request: SessionCloneExportRequest,
     ) -> BackendFuture<'_, SessionCloneBundle> {
         assert!(request.session_ids.len() <= 3, "remote batches stay small");
+        // Where each timeline ends is read before its items, as the runtime
+        // does; a session in `append_after_export` gains an item afterwards.
         let sessions = self
             .sessions
             .iter()
             .filter(|session| request.session_ids.contains(&session.id))
-            .map(exported)
+            .map(|session| ExportedCloneSession {
+                timeline_end_sequence: Some(self.end_of(&session.id)),
+                ..exported(session)
+            })
             .collect();
+        for id in &request.session_ids {
+            if self.append_after_export.lock().unwrap().contains(id) {
+                let end = self.end_of(id);
+                self.ends.lock().unwrap().insert(id.clone(), end + 1);
+            }
+        }
         let project_id = self.project_id.clone();
         Box::pin(async move {
             Ok(SessionCloneBundle {
@@ -366,6 +481,7 @@ fn summary(root: &str) -> WorkspaceSummary {
             root_path: root.to_string(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            moved: None,
         },
         workspace: WorkspaceRecord {
             id: WorkspaceId::new(),
@@ -481,10 +597,18 @@ fn fixture(crafted_manifest: Option<Vec<u8>>) -> Fixture {
             session("session_port_other", &ProjectId::new(), false),
         ],
         crafted_manifest,
-            moved: None,
         chunk_reads: AtomicUsize::new(0),
         pause_after: Mutex::new(None),
         corrupt_once: AtomicBool::new(false),
+        export_starts: AtomicUsize::new(0),
+        move_supported: AtomicBool::new(true),
+        busy: Mutex::default(),
+        ends: Mutex::default(),
+        append_after_export: Mutex::default(),
+        archived: Mutex::default(),
+        archive_calls: Mutex::default(),
+        lose_archive_answer_once: AtomicBool::new(false),
+        moved_requests: Mutex::default(),
     });
     let target_backend = Arc::new(FakeTarget::default());
     let target = PortTarget {
@@ -498,6 +622,8 @@ fn fixture(crafted_manifest: Option<Vec<u8>>) -> Fixture {
         project_name: "app".to_string(),
         selection: Default::default(),
         include_sessions: true,
+        mode: PortMode::Copy,
+        target_label: "Laptop".to_string(),
     };
     Fixture {
         temp,
@@ -952,6 +1078,7 @@ fn open_dialog(
                     target: None,
                     active: None,
                     preselect: None,
+                    target_label: "Laptop".to_string(),
                 },
                 window,
                 cx,
@@ -977,6 +1104,8 @@ fn sample_journal() -> PortJournal {
             project_name: "app".to_string(),
             selection: Default::default(),
             include_sessions: true,
+            mode: PortMode::Copy,
+            target_label: "Laptop".to_string(),
         },
         phase: PortPhase::Preparing,
         transfer_id: None,
@@ -986,6 +1115,11 @@ fn sample_journal() -> PortJournal {
         restored: None,
         sessions_imported: Default::default(),
         sessions_failed: Default::default(),
+        session_end_sequences: Default::default(),
+        session_titles: Default::default(),
+        move_outcomes: Default::default(),
+        sessions_not_moved: Default::default(),
+        source_marked_moved: false,
     }
 }
 
@@ -1073,6 +1207,7 @@ fn an_older_source_hides_the_project_list(cx: &mut TestAppContext) {
                 backend: facade(Arc::new(FakeTarget::default())),
                 _lease: None,
                 supports_port: false,
+                supports_move: false,
             });
             dialog.projects = vec![SourceProject {
                 id: ProjectId::new(),
@@ -1124,4 +1259,352 @@ fn completed_journals_are_not_offered_for_resume() {
     )
     .unwrap();
     assert!(list_journals(&root).is_empty());
+}
+
+fn moving(fixture: &Fixture) -> PortRequest {
+    PortRequest {
+        mode: PortMode::Move,
+        // A move always takes the sessions along.
+        include_sessions: false,
+        ..fixture.request.clone()
+    }
+}
+
+/// Prepares, confirms a fresh target folder and runs to completion.
+async fn port(
+    fixture: &Fixture,
+    request: PortRequest,
+) -> (PortJournal, Result<PortOutcome, PortStop>) {
+    let source = facade(fixture.source.clone());
+    let control = PortControl::default();
+    let (mut journal, _) = prepare(&source, &fixture.target, request, &control)
+        .await
+        .unwrap();
+    let primary = fixture.temp.path().join("dest").join("app");
+    confirm_target(&fixture.target, &mut journal, &primary).unwrap();
+    let progress = Mutex::new(PortProgress::default());
+    let outcome = run(
+        &source,
+        &fixture.target,
+        &journal.import_id,
+        &control,
+        &progress,
+    )
+    .await;
+    (journal, outcome)
+}
+
+fn id(raw: &str) -> VibexSessionId {
+    VibexSessionId::parse(raw).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_refuses_a_running_session_before_anything_is_packed() {
+    let fixture = fixture(None);
+    fixture
+        .source
+        .busy
+        .lock()
+        .unwrap()
+        .insert(id("session_port_b"));
+    let source = facade(fixture.source.clone());
+    let refused = prepare(
+        &source,
+        &fixture.target,
+        moving(&fixture),
+        &PortControl::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code(), PORT_SESSION_BUSY);
+    // The message names the running session, for the dialog.
+    assert!(
+        matches!(&refused, PortStop::Failed { message, .. } if message.contains("session_port_b"))
+    );
+    assert_eq!(fixture.source.export_starts.load(Ordering::SeqCst), 0);
+    assert!(list_journals(&fixture.target.staging_root).is_empty());
+
+    // A copy of the same project is fine: the source keeps its sessions.
+    let (_, copied) = port(&fixture, fixture.request.clone()).await;
+    let copied = copied.unwrap();
+    assert!(copied.moved.is_none());
+    assert!(fixture.source.archive_calls.lock().unwrap().is_empty());
+    assert!(fixture.source.moved_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_needs_a_source_that_can_finish_it() {
+    let fixture = fixture(None);
+    fixture.source.move_supported.store(false, Ordering::SeqCst);
+    let source = facade(fixture.source.clone());
+    let refused = prepare(
+        &source,
+        &fixture.target,
+        moving(&fixture),
+        &PortControl::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code(), "project_port_move_unavailable");
+    assert_eq!(fixture.source.export_starts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_archives_unchanged_sessions_and_marks_the_source_project() {
+    let fixture = fixture(None);
+    fixture
+        .source
+        .ends
+        .lock()
+        .unwrap()
+        .extend([(id("session_port_a"), 3), (id("session_port_b"), 9)]);
+    let (_, outcome) = port(&fixture, moving(&fixture)).await;
+    let outcome = outcome.unwrap();
+    assert!(outcome.layout.verified);
+    assert_eq!(outcome.sessions_imported, 2);
+
+    // Each source session was archived against the end its export saw.
+    let calls = fixture.source.archive_calls.lock().unwrap().clone();
+    let expected: Vec<(String, i64)> = calls
+        .iter()
+        .map(|call| {
+            (
+                call.session_id.as_str().to_string(),
+                call.expected_end_sequence,
+            )
+        })
+        .collect();
+    assert_eq!(
+        expected,
+        [
+            ("session_port_a".to_string(), 3),
+            ("session_port_b".to_string(), 9)
+        ]
+    );
+    let moved = outcome.moved.expect("a move reports what it did");
+    assert_eq!(moved.archived, ["session_port_a", "session_port_b"]);
+    assert!(moved.changed.is_empty() && moved.not_moved.is_empty());
+    assert!(moved.marked);
+    assert_eq!(moved.blocked, None);
+    // The source project is marked as moved here, under this machine's name.
+    let marks = fixture.source.moved_requests.lock().unwrap().clone();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].moved_to.as_deref(), Some("Laptop"));
+    // Terminal sessions never port and are never archived.
+    assert!(
+        !fixture
+            .source
+            .archived
+            .lock()
+            .unwrap()
+            .contains(&id("session_port_terminal"))
+    );
+    assert!(list_journals(&fixture.target.staging_root).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_changed_after_export_stays_active_and_keeps_the_project_visible() {
+    let fixture = fixture(None);
+    // `session_port_b` gains an item after it was exported: the archive
+    // compare-and-set race the spec names.
+    fixture
+        .source
+        .append_after_export
+        .lock()
+        .unwrap()
+        .insert(id("session_port_b"));
+    let (_, outcome) = port(&fixture, moving(&fixture)).await;
+    let outcome = outcome.unwrap();
+    let moved = outcome.moved.unwrap();
+    assert_eq!(moved.archived, ["session_port_a"]);
+    assert_eq!(moved.changed, ["session_port_b"]);
+    assert!(!moved.marked, "an active session keeps the project visible");
+    assert!(fixture.source.moved_requests.lock().unwrap().is_empty());
+    let archived = fixture.source.archived.lock().unwrap().clone();
+    assert!(archived.contains(&id("session_port_a")));
+    assert!(!archived.contains(&id("session_port_b")));
+    // Its copy here is kept.
+    assert_eq!(outcome.sessions_imported, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finalising_again_after_a_crash_archives_only_what_is_left() {
+    let fixture = fixture(None);
+    // The first archive goes through on the source, but its answer never
+    // reaches the journal.
+    fixture
+        .source
+        .lose_archive_answer_once
+        .store(true, Ordering::SeqCst);
+    let (journal, first) = port(&fixture, moving(&fixture)).await;
+    assert_eq!(first.unwrap_err().code(), "test_offline");
+    let stored = load_journal(&fixture.target, &journal.import_id).unwrap();
+    assert_eq!(stored.phase, PortPhase::Finalizing);
+    assert!(stored.move_outcomes.is_empty());
+    assert!(
+        fixture
+            .source
+            .archived
+            .lock()
+            .unwrap()
+            .contains(&id("session_port_a"))
+    );
+
+    // Resume: the source reports the first session as archived already, the
+    // second is archived now, the project is marked once.
+    let source = facade(fixture.source.clone());
+    let control = PortControl::default();
+    let progress = Mutex::new(PortProgress::default());
+    let outcome = run(
+        &source,
+        &fixture.target,
+        &journal.import_id,
+        &control,
+        &progress,
+    )
+    .await
+    .unwrap();
+    let moved = outcome.moved.unwrap();
+    assert_eq!(moved.archived, ["session_port_a", "session_port_b"]);
+    assert!(moved.marked);
+    assert_eq!(fixture.source.moved_requests.lock().unwrap().len(), 1);
+    let calls: Vec<String> = fixture
+        .source
+        .archive_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.session_id.as_str().to_string())
+        .collect();
+    assert_eq!(
+        calls,
+        ["session_port_a", "session_port_a", "session_port_b"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_outcome_is_never_sent_again_and_unverified_files_archive_nothing() {
+    let fixture = fixture(None);
+    let source = facade(fixture.source.clone());
+    let import_id = "6f1c1f5e-2b0a-4c3e-9a7d-0f6f1f0b8e21";
+    let staging =
+        vibex_workspace_snapshot::ImportStaging::open(&fixture.target.staging_root, import_id)
+            .unwrap();
+    let mut journal = sample_journal();
+    journal.request = moving(&fixture);
+    journal.phase = PortPhase::Finalizing;
+    journal.restored = Some(RestoredLayout {
+        roots: Vec::new(),
+        root_map: Default::default(),
+        verified: false,
+        verify_failures: vec!["src/lib.rs".to_string()],
+        skipped_symlinks: Vec::new(),
+        workspace_id: None,
+    });
+    journal.sessions_imported = [id("session_port_a"), id("session_port_b")].into();
+    journal.session_end_sequences = [(id("session_port_a"), 5), (id("session_port_b"), 5)].into();
+
+    // Unverified files: nothing is archived or marked.
+    finalize_move(&source, &staging, &mut journal, &PortControl::default())
+        .await
+        .unwrap();
+    assert!(fixture.source.archive_calls.lock().unwrap().is_empty());
+    assert!(fixture.source.moved_requests.lock().unwrap().is_empty());
+    assert!(journal.move_outcomes.is_empty());
+
+    // Verified, with one outcome recorded by an earlier run: only the other
+    // session is sent.
+    if let Some(layout) = journal.restored.as_mut() {
+        layout.verified = true;
+    }
+    journal
+        .move_outcomes
+        .insert(id("session_port_a"), ProjectPortArchiveOutcome::Archived);
+    fixture
+        .source
+        .archived
+        .lock()
+        .unwrap()
+        .insert(id("session_port_a"));
+    finalize_move(&source, &staging, &mut journal, &PortControl::default())
+        .await
+        .unwrap();
+    let calls = fixture.source.archive_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].session_id, id("session_port_b"));
+    assert!(journal.source_marked_moved);
+}
+
+#[gpui::test]
+fn the_dialog_offers_move_only_when_the_source_can_finish_it(cx: &mut TestAppContext) {
+    let (dialog, cx) = open_dialog(cx);
+    cx.update(|window, cx| {
+        dialog.update(cx, |dialog, cx| {
+            dialog.connection = Some(SourceConnection {
+                runtime_id: "remote-1".to_string(),
+                label: "Build box".to_string(),
+                backend: facade(Arc::new(FakeTarget::default())),
+                _lease: None,
+                supports_port: true,
+                supports_move: false,
+            });
+            dialog.projects = vec![SourceProject {
+                id: ProjectId::new(),
+                name: "app".to_string(),
+                root: "/src/app".to_string(),
+            }];
+            dialog.phase = PortDialogPhase::PickProject;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("project-port-mode").is_some());
+    cx.update(|window, cx| {
+        dialog.update(cx, |dialog, cx| {
+            dialog.mode = PortMode::Move;
+            if let Some(connection) = dialog.connection.as_mut() {
+                connection.supports_move = true;
+            }
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("project-port-mode").is_some());
+}
+
+#[gpui::test]
+fn the_move_summary_lists_archived_and_changed_sessions(cx: &mut TestAppContext) {
+    let (dialog, cx) = open_dialog(cx);
+    cx.update(|window, cx| {
+        dialog.update(cx, |dialog, cx| {
+            let mut journal = sample_journal();
+            journal.request.mode = PortMode::Move;
+            dialog.journal = Some(journal);
+            dialog.outcome = Some(PortOutcome {
+                layout: RestoredLayout {
+                    roots: Vec::new(),
+                    root_map: Default::default(),
+                    verified: true,
+                    verify_failures: Vec::new(),
+                    skipped_symlinks: Vec::new(),
+                    workspace_id: None,
+                },
+                sessions_imported: 2,
+                sessions_failed: 0,
+                moved: Some(MoveSummary {
+                    archived: vec!["Refactor".to_string()],
+                    changed: vec!["Fix tests".to_string()],
+                    not_moved: Vec::new(),
+                    marked: false,
+                    blocked: None,
+                }),
+            });
+            dialog.phase = PortDialogPhase::Completed;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("project-port-completed").is_some());
+    assert!(cx.debug_bounds("project-port-move-summary").is_some());
+    assert!(cx.debug_bounds("project-port-move-archived").is_some());
 }

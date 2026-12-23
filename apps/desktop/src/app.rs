@@ -37250,6 +37250,7 @@ impl VibexWorkbench {
         for (project, ws) in &self.workspaces {
             if self.is_bot_home_workspace_record(ws)
                 || self.is_bot_home_root_path(&project.root_path)
+                || project.is_moved()
             {
                 continue;
             }
@@ -40430,6 +40431,9 @@ impl VibexWorkbench {
             );
         } else {
             body.extend(tree_items);
+        }
+        if use_focal_live && let Some(row) = self.render_moved_projects_row(cx) {
+            body.push(row);
         }
 
         body
@@ -77181,11 +77185,11 @@ impl VibexWorkbench {
                     root_path: p.root_path.clone(),
                     created_at_ms: 0,
                     updated_at_ms: 0,
+                    moved: None,
                 };
                 sidebar_project_default_appearance(&project)
             })
             .unwrap_or_default()
-                    moved: None,
     }
 
     fn default_sidebar_project_appearance_for_runtime(
@@ -77338,11 +77342,11 @@ impl VibexWorkbench {
                 root_path: project.root_path.clone(),
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                moved: None,
             };
             if project_record.is_temporary() {
                 SidebarProjectLogo::Sparkles
             } else {
-                moved: None,
                 sidebar_project_logo_for_new_project(&project.id, &project.name)
             }
         };
@@ -86594,7 +86598,13 @@ impl VibexWorkbench {
                 0,
                 cx,
             );
-            (Vec::new(), single_elements)
+            let moved_row = use_focal_live
+                .then(|| self.render_moved_projects_row(cx))
+                .flatten();
+            (
+                Vec::new(),
+                single_elements.into_iter().chain(moved_row).collect(),
+            )
         };
         let root_drop_active = toolbar_target_runtime_id.as_deref().is_some_and(|rt_id| {
             self.sidebar_organization_root_drop_active_for_runtime(
@@ -99155,6 +99165,7 @@ impl VibexWorkbench {
                                     root_path: project.root_path.clone(),
                                     created_at_ms: 0,
                                     updated_at_ms: 0,
+                                    moved: None,
                                 };
                                 self.sidebar_project_display_name(&record)
                             })
@@ -99165,7 +99176,6 @@ impl VibexWorkbench {
             .new_session_project_search
             .read(cx)
             .value()
-                                    moved: None,
             .trim()
             .to_lowercase();
         let project_groups = self.sidebar_workspace_groups(&project_query);
@@ -160958,6 +160968,7 @@ mod tests {
                 root_path: "/tmp/project_alpha".into(),
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                moved: None,
             };
             let workspace = WorkspaceRecord {
                 id: workspace_id,
@@ -160968,7 +160979,6 @@ mod tests {
                 updated_at_ms: 1,
             };
             this.workspaces = vec![(project, workspace)];
-                moved: None,
             this.ui_state
                 .sidebar
                 .collapsed_project_ids
@@ -180091,6 +180101,7 @@ Intro paragraph.
             root_path: "/tmp/vibex/sessions".into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            moved: None,
         };
         let checkout = ProjectRecord {
             id: ProjectId::new(),
@@ -180098,10 +180109,10 @@ Intro paragraph.
             root_path: "/home/reader/code/vibex".into(),
             created_at_ms: 2,
             updated_at_ms: 2,
+            moved: None,
         };
 
         for (locale, expected) in [
-            moved: None,
             (locale::ResolvedLocale::En, "Temporary session"),
             (locale::ResolvedLocale::ZhCn, "临时会话"),
             (locale::ResolvedLocale::ZhTw, "臨時會話"),
@@ -180109,7 +180120,6 @@ Intro paragraph.
             assert_eq!(project_display_name(locale, &temporary), expected);
             assert_eq!(project_display_name(locale, &checkout), "vibex");
         }
-            moved: None,
 
         assert_eq!(
             sidebar_project_default_appearance(&temporary),
@@ -183837,6 +183847,7 @@ Intro paragraph.
             root_path: "/repo".into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            moved: None,
         };
         let worktree = WorkspaceRecord {
             id: WorkspaceId::new(),
@@ -183847,7 +183858,6 @@ Intro paragraph.
             updated_at_ms: 1,
         };
         let projects = vibex_desktop_model::sidebar_project_projections(
-            moved: None,
             &[(project, worktree)],
             &[],
             &BTreeMap::new(),
@@ -183915,6 +183925,7 @@ Intro paragraph.
             root_path: "/home/user/code/vibex".into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            moved: None,
         };
         let workspace = WorkspaceRecord {
             id: WorkspaceId::parse("workspace_search").unwrap(),
@@ -183925,7 +183936,6 @@ Intro paragraph.
             updated_at_ms: 1,
         };
 
-            moved: None,
         assert!(project_workspace_matches_search(&project, &workspace, ""));
         assert!(project_workspace_matches_search(
             &project, &workspace, "desktop"
@@ -189688,6 +189698,7 @@ mod route_picker_tests {
             root_path: "/tmp/vibex/sessions".into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            moved: None,
         };
         assert_eq!(
             project_display_name(locale::ResolvedLocale::En, &temp_default_project),
@@ -189698,7 +189709,6 @@ mod route_picker_tests {
             ..temp_default_project
         };
         assert_eq!(
-            moved: None,
             project_display_name(locale::ResolvedLocale::En, &temp_renamed_project),
             "Scratchpad"
         );
@@ -189744,6 +189754,7 @@ mod route_picker_tests {
                 root_path: "/workspace/project_alpha".into(),
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                moved: None,
             };
             let workspace = WorkspaceRecord {
                 id: workspace_id.clone(),
@@ -189754,7 +189765,6 @@ mod route_picker_tests {
                 updated_at_ms: 1,
             };
             this.workspaces = vec![(project, workspace)];
-                moved: None,
             let make_session = |id: &VibexSessionId, title: &str| AgentSession {
                 id: id.clone(),
                 title: title.into(),
@@ -190601,6 +190611,7 @@ mod route_picker_tests {
                     root_path: "/srv/focal-a".to_string(),
                     created_at_ms: 1,
                     updated_at_ms: 1,
+                    moved: None,
                 },
                 WorkspaceRecord {
                     id: focal_ws.clone(),
@@ -190611,7 +190622,6 @@ mod route_picker_tests {
                     updated_at_ms: 1,
                 },
             )];
-                    moved: None,
             this.sessions_loaded = true;
             this.selected_session_id = Some(focal_sess.clone());
 
@@ -193528,6 +193538,7 @@ mod route_picker_tests {
                 root_path: "/srv/tmp/vibex/sessions".to_string(),
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                moved: None,
             };
             assert!(temp_project_record.is_temporary());
             let expected_temp_appearance = sidebar_project_default_appearance(&temp_project_record);
@@ -193538,7 +193549,6 @@ mod route_picker_tests {
             );
             let mut mirrored_project_appearances = BTreeMap::new();
             mirrored_project_appearances.insert(
-                moved: None,
                 project_id.as_str().to_string(),
                 vibex_core::RemoteSidebarProjectAppearance {
                     logo: "rocket".to_string(),
@@ -194117,6 +194127,7 @@ mod route_picker_tests {
                 root_path: "/workspace/vibex".to_string(),
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                moved: None,
             };
             let workspace = WorkspaceRecord {
                 id: workspace_id.clone(),
@@ -194127,7 +194138,6 @@ mod route_picker_tests {
                 updated_at_ms: 1,
             };
             let make_session = |id: &VibexSessionId, title: &str| AgentSession {
-                moved: None,
                 id: id.clone(),
                 title: title.into(),
                 project_id: project_id.clone(),

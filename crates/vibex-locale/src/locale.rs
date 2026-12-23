@@ -799,6 +799,27 @@ mod tests {
             "Import Project from Another Machine",
             "Import Project from Another Machine…",
             "Import to This Machine…",
+            // Move mode (#46 Phase 3).
+            "Copy",
+            "Move",
+            "A session in this project is still working: {sessions}. Wait until it finishes, then move the project.",
+            "After the import",
+            "When everything has arrived, {machine} archives the project's sessions and hides the project. Its files stay on {machine}. Sessions that change in the meantime stay active there.",
+            "{machine} keeps the project and its sessions as they are.",
+            "{machine} keeps the project. Moving needs a newer Vibex on {machine}.",
+            "Move: archive and hide on the source",
+            "Archiving the moved sessions on the source…",
+            "The restored files did not verify, so nothing was archived or hidden on {machine}.",
+            "{count} sessions archived on {machine}",
+            "{count} sessions changed on {machine} after they were copied and stay active there: {sessions}. Their copies here are from before the change.",
+            "{count} sessions were not moved and stay active on {machine}: {sessions}",
+            "The project is hidden on {machine}. Its files are still there; show it again from Moved projects in the sidebar.",
+            "The project stays visible on {machine} because some of its sessions are still active there.",
+            "Moved projects ({count})",
+            "Moved projects",
+            "These projects were moved to another machine. Their files are still here. Showing one again puts it back in the sidebar; its archived sessions stay archived.",
+            "Moved to {machine} on {date}",
+            "Show again",
         ];
         let placeholders = [
             "{count}",
@@ -808,6 +829,8 @@ mod tests {
             "{path}",
             "{machine}",
             "{project}",
+            "{sessions}",
+            "{date}",
         ];
 
         for key in keys {

@@ -7,6 +7,13 @@
 //! lives in [`engine`]; this module is the dialog and its workbench entry
 //! points. Closing the dialog mid-transfer pauses the import: its journal
 //! stays on disk and the dialog offers to resume it next time.
+//!
+//! The dialog offers *Copy* (the source keeps everything) or *Move* (#46
+//! Phase 3, when the source advertises `project_port.move.v1`): after a
+//! verified import the source archives its unchanged sessions and hides the
+//! project; the summary says which sessions moved and which changed and stay
+//! active there. A moved project is listed under "Moved projects" in the
+//! sidebar, where it can be shown again.
 
 pub(crate) mod engine;
 #[cfg(test)]
@@ -31,13 +38,14 @@ use gpui_component::{
     scroll::ScrollbarAxis,
     v_flex,
 };
-use vibex_backend::{BackendFacade, NativeBackend};
-use vibex_core::ProjectId;
+use vibex_backend::{BackendFacade, MutationRequest, NativeBackend};
+use vibex_core::project_port::ProjectPortSetMovedRequest;
 use vibex_core::workspace_snapshot::WorkspaceSnapshotManifest;
+use vibex_core::{ProjectId, ProjectRecord};
 
 use self::engine::{
-    PortControl, PortJournal, PortOutcome, PortPhase, PortPreview, PortProgress, PortRequest,
-    PortStop, PortTarget, TargetConflict,
+    MoveSummary, PortControl, PortJournal, PortMode, PortOutcome, PortPhase, PortPreview,
+    PortProgress, PortRequest, PortStop, PortTarget, TargetConflict,
 };
 use super::session_clone::{
     CloneTargetInstance, CloneTargetKind, EphemeralTargetLease, connect_instance_backend,
@@ -83,6 +91,8 @@ struct SourceConnection {
     backend: BackendFacade,
     _lease: Option<Arc<EphemeralTargetLease>>,
     supports_port: bool,
+    /// The source advertises `project_port.move.v1`.
+    supports_move: bool,
 }
 
 /// What the workbench hands the dialog.
@@ -93,6 +103,8 @@ pub(super) struct ProjectPortDialogInit {
     pub active: Option<(String, String, BackendFacade)>,
     /// Open straight on this machine and project.
     pub preselect: Option<(String, ProjectId)>,
+    /// This machine as a source names it in its "moved" marker.
+    pub target_label: String,
 }
 
 pub(super) struct ProjectPortDialog {
@@ -103,6 +115,8 @@ pub(super) struct ProjectPortDialog {
     pub(super) projects: Vec<SourceProject>,
     pub(super) selected_project: Option<usize>,
     pub(super) include_sessions: bool,
+    pub(super) mode: PortMode,
+    target_label: String,
     pub(super) journals: Vec<PortJournal>,
     pub(super) journal: Option<PortJournal>,
     pub(super) preview: Option<PortPreview>,
@@ -159,6 +173,15 @@ fn import_busy_message() -> String {
 fn stop_message(stop: &PortStop) -> String {
     match stop {
         PortStop::Failed { code, .. } if code == engine::IMPORT_BUSY_CODE => import_busy_message(),
+        // The message lists the running sessions' titles.
+        PortStop::Failed { code, message } if code == engine::PORT_SESSION_BUSY => {
+            locale::text_filled(
+                "A session in this project is still working: {sessions}. Wait until it finishes, then move the project.",
+                "此项目中有会话仍在运行：{sessions}。请等待其完成后再移动项目。",
+                "此專案中有會話仍在執行：{sessions}。請等待其完成後再移動專案。",
+                &[("sessions", message.clone())],
+            )
+        }
         PortStop::Failed { code, message } => format!("{code}: {message}"),
         other => other.code().to_string(),
     }
@@ -194,6 +217,8 @@ impl ProjectPortDialog {
             projects: Vec::new(),
             selected_project: None,
             include_sessions: true,
+            mode: PortMode::Copy,
+            target_label: init.target_label,
             journals,
             journal: None,
             preview: None,
@@ -272,6 +297,7 @@ impl ProjectPortDialog {
                 None => connect_instance_backend(instance.as_ref().expect("checked above")).await?,
             };
             let supports_port = backend.workspace().supports_project_port();
+            let supports_move = supports_port && backend.workspace().supports_project_port_move();
             let projects = if supports_port {
                 backend
                     .workspace()
@@ -281,7 +307,7 @@ impl ProjectPortDialog {
             } else {
                 Vec::new()
             };
-            Ok::<_, String>((backend, lease, supports_port, projects))
+            Ok::<_, String>((backend, lease, supports_port, supports_move, projects))
         });
         self.active_task = Some(cx.spawn_in(
             window,
@@ -289,10 +315,13 @@ impl ProjectPortDialog {
                 let outcome = runner.await;
                 let _ = entity.update_in(cx, |this, window, cx| {
                     match outcome {
-                        Ok(Ok((backend, lease, supports_port, workspaces))) => {
+                        Ok(Ok((backend, lease, supports_port, supports_move, workspaces))) => {
                             let mut projects: Vec<SourceProject> = Vec::new();
                             for summary in workspaces {
+                                // A project moved away already is not offered
+                                // again until it is shown on its machine.
                                 if summary.project.is_temporary()
+                                    || summary.project.is_moved()
                                     || projects.iter().any(|known| known.id == summary.project.id)
                                 {
                                     continue;
@@ -313,7 +342,11 @@ impl ProjectPortDialog {
                                 backend,
                                 _lease: lease,
                                 supports_port,
+                                supports_move,
                             });
+                            if !supports_move {
+                                this.mode = PortMode::Copy;
+                            }
                             this.phase = PortDialogPhase::PickProject;
                             if let Some(journal) = resume
                                 && supports_port
@@ -353,7 +386,9 @@ impl ProjectPortDialog {
             project_id: project.id.clone(),
             project_name: project.name.clone(),
             selection: Default::default(),
-            include_sessions: self.include_sessions,
+            include_sessions: self.include_sessions || self.mode == PortMode::Move,
+            mode: self.mode,
+            target_label: self.target_label.clone(),
         };
         self.control = Arc::new(PortControl::default());
         let control = self.control.clone();
@@ -796,10 +831,17 @@ impl ProjectPortDialog {
                 button.ghost()
             });
         }
+        let moving = self.mode == PortMode::Move;
         column
+            .child(div().pt_2().child(Self::render_section_title(
+                locale::text("After the import", "导入之后", "匯入之後"),
+                cx,
+            )))
+            .child(self.render_mode_choice(connection.supports_move, &machine, cx))
             .child(
                 Checkbox::new("project-port-include-sessions")
-                    .checked(self.include_sessions)
+                    .checked(self.include_sessions || moving)
+                    .disabled(moving)
                     .label(locale::text(
                         "Include agent sessions",
                         "包含 Agent 会话",
@@ -810,6 +852,75 @@ impl ProjectPortDialog {
                         cx.notify();
                     })),
             )
+            .into_any_element()
+    }
+
+    /// Copy or move. Move is offered only by a source that can finish it.
+    pub(super) fn render_mode_choice(
+        &self,
+        supports_move: bool,
+        machine: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let choice =
+            |id: &'static str, label: &'static str, mode: PortMode, cx: &mut Context<Self>| {
+                let button = Button::new(id).small().label(label).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.mode = mode;
+                        cx.notify();
+                    },
+                ));
+                if self.mode == mode {
+                    button.primary()
+                } else {
+                    button.ghost()
+                }
+            };
+        let explanation = match (self.mode, supports_move) {
+            (PortMode::Move, _) => locale::text_filled(
+                "When everything has arrived, {machine} archives the project's sessions and hides the project. Its files stay on {machine}. Sessions that change in the meantime stay active there.",
+                "全部到达后，{machine} 会归档该项目的会话并隐藏项目。文件仍保留在 {machine} 上。期间有变化的会话会在那里保持活动。",
+                "全部到達後，{machine} 會封存該專案的會話並隱藏專案。檔案仍保留在 {machine} 上。期間有變化的會話會在那裡保持活動。",
+                &[("machine", machine.to_string())],
+            ),
+            (PortMode::Copy, true) => locale::text_filled(
+                "{machine} keeps the project and its sessions as they are.",
+                "{machine} 会保留项目及其会话不变。",
+                "{machine} 會保留專案及其會話不變。",
+                &[("machine", machine.to_string())],
+            ),
+            (PortMode::Copy, false) => locale::text_filled(
+                "{machine} keeps the project. Moving needs a newer Vibex on {machine}.",
+                "{machine} 会保留项目。移动需要 {machine} 上较新的 Vibex。",
+                "{machine} 會保留專案。移動需要 {machine} 上較新的 Vibex。",
+                &[("machine", machine.to_string())],
+            ),
+        };
+        v_flex()
+            .w_full()
+            .gap_1()
+            .debug_selector(|| "project-port-mode".to_string())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(choice(
+                        "project-port-mode-copy",
+                        locale::text("Copy", "复制", "複製"),
+                        PortMode::Copy,
+                        cx,
+                    ))
+                    .child(
+                        choice(
+                            "project-port-mode-move",
+                            locale::text("Move", "移动", "移動"),
+                            PortMode::Move,
+                            cx,
+                        )
+                        .disabled(!supports_move),
+                    ),
+            )
+            .child(div().text_xs().text_color(muted).child(explanation))
             .into_any_element()
     }
 
@@ -905,6 +1016,24 @@ impl ProjectPortDialog {
                     ))
                 },
             )
+            .when(
+                self.journal
+                    .as_ref()
+                    .is_some_and(|journal| journal.request.mode == PortMode::Move),
+                |stats| {
+                    stats.child(Self::stat_row(
+                        locale::text("After the import", "导入之后", "匯入之後"),
+                        locale::text(
+                            "Move: archive and hide on the source",
+                            "移动：在源设备上归档并隐藏",
+                            "移動：在來源裝置上封存並隱藏",
+                        )
+                        .to_string(),
+                        "project-port-preview-mode",
+                        cx,
+                    ))
+                },
+            )
             .when(preview.exclusion_count > 0, |stats| {
                 stats.child(Self::stat_row(
                     locale::text("Excluded files", "排除的文件", "排除的檔案"),
@@ -979,7 +1108,7 @@ impl ProjectPortDialog {
             Some(PortPhase::Sessions) if progress.sessions_total > 0 => {
                 progress.sessions_done as f32 / progress.sessions_total as f32
             }
-            Some(PortPhase::Restoring | PortPhase::Sessions) => 1.0,
+            Some(PortPhase::Restoring | PortPhase::Sessions | PortPhase::Finalizing) => 1.0,
             _ if progress.bytes_total > 0 => {
                 (progress.bytes_done as f64 / progress.bytes_total as f64).clamp(0.0, 1.0) as f32
             }
@@ -995,6 +1124,12 @@ impl ProjectPortDialog {
                 "Restoring files and Git history…",
                 "正在恢复文件与 Git 历史…",
                 "正在還原檔案與 Git 歷史…",
+            )
+            .to_string(),
+            Some(PortPhase::Finalizing) => locale::text(
+                "Archiving the moved sessions on the source…",
+                "正在源设备上归档已移动的会话…",
+                "正在來源裝置上封存已移動的會話…",
             )
             .to_string(),
             Some(PortPhase::Sessions) => locale::text_filled(
@@ -1136,6 +1271,106 @@ impl ProjectPortDialog {
                 &[("count", outcome.layout.skipped_symlinks.len().to_string())],
             )));
         }
+        if let Some(moved) = outcome.moved.as_ref() {
+            let machine = self
+                .journal
+                .as_ref()
+                .map(|journal| journal.request.source_label.clone())
+                .unwrap_or_default();
+            column = column.child(Self::render_move_summary(moved, &machine, cx));
+        }
+        column.into_any_element()
+    }
+
+    /// What the move did on the source: sessions archived there, sessions
+    /// that changed after the export and stay active, and whether the
+    /// project is hidden there now.
+    pub(super) fn render_move_summary(
+        moved: &MoveSummary,
+        machine: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let titles = |titles: &[String]| titles.join(", ");
+        let mut column = v_flex()
+            .w_full()
+            .gap_2()
+            .pt_1()
+            .debug_selector(|| "project-port-move-summary".to_string());
+        if moved.blocked.is_some() {
+            return column
+                .child(Alert::warning(
+                    "project-port-move-blocked",
+                    locale::text_filled(
+                        "The restored files did not verify, so nothing was archived or hidden on {machine}.",
+                        "恢复的文件未通过校验，因此 {machine} 上没有归档或隐藏任何内容。",
+                        "還原的檔案未通過驗證，因此 {machine} 上沒有封存或隱藏任何內容。",
+                        &[("machine", machine.to_string())],
+                    ),
+                ))
+                .into_any_element();
+        }
+        if !moved.archived.is_empty() {
+            column = column.child(
+                div()
+                    .text_xs()
+                    .debug_selector(|| "project-port-move-archived".to_string())
+                    .child(locale::text_filled(
+                        "{count} sessions archived on {machine}",
+                        "已在 {machine} 上归档 {count} 个会话",
+                        "已在 {machine} 上封存 {count} 個會話",
+                        &[
+                            ("count", moved.archived.len().to_string()),
+                            ("machine", machine.to_string()),
+                        ],
+                    )),
+            );
+        }
+        if !moved.changed.is_empty() {
+            column = column.child(Alert::warning(
+                "project-port-move-changed",
+                locale::text_filled(
+                    "{count} sessions changed on {machine} after they were copied and stay active there: {sessions}. Their copies here are from before the change.",
+                    "{count} 个会话在复制后于 {machine} 上有变化，将在那里保持活动：{sessions}。此处的副本是变化之前的版本。",
+                    "{count} 個會話在複製後於 {machine} 上有變化，將在那裡保持活動：{sessions}。此處的副本是變化之前的版本。",
+                    &[
+                        ("count", moved.changed.len().to_string()),
+                        ("machine", machine.to_string()),
+                        ("sessions", titles(&moved.changed)),
+                    ],
+                ),
+            ));
+        }
+        if !moved.not_moved.is_empty() {
+            column = column.child(Alert::warning(
+                "project-port-move-not-moved",
+                locale::text_filled(
+                    "{count} sessions were not moved and stay active on {machine}: {sessions}",
+                    "{count} 个会话未移动，将在 {machine} 上保持活动：{sessions}",
+                    "{count} 個會話未移動，將在 {machine} 上保持活動：{sessions}",
+                    &[
+                        ("count", moved.not_moved.len().to_string()),
+                        ("machine", machine.to_string()),
+                        ("sessions", titles(&moved.not_moved)),
+                    ],
+                ),
+            ));
+        }
+        column = column.child(div().text_xs().text_color(muted).child(if moved.marked {
+            locale::text_filled(
+                "The project is hidden on {machine}. Its files are still there; show it again from Moved projects in the sidebar.",
+                "该项目已在 {machine} 上隐藏。文件仍在那里；可在侧栏的“已移动的项目”中重新显示。",
+                "該專案已在 {machine} 上隱藏。檔案仍在那裡；可在側欄的「已移動的專案」中重新顯示。",
+                &[("machine", machine.to_string())],
+            )
+        } else {
+            locale::text_filled(
+                "The project stays visible on {machine} because some of its sessions are still active there.",
+                "由于部分会话仍在 {machine} 上活动，该项目在那里保持可见。",
+                "由於部分會話仍在 {machine} 上活動，該專案在那裡保持可見。",
+                &[("machine", machine.to_string())],
+            )
+        }));
         column.into_any_element()
     }
 
@@ -1386,6 +1621,7 @@ impl VibexWorkbench {
                 .filter(|_| active.is_some())
                 .map(|id| (active_id, id)),
             active,
+            target_label: self.local_runtime_label(),
         };
         let view = cx.new(|cx| ProjectPortDialog::new(init, window, cx));
         let title = locale::text(
@@ -1424,4 +1660,204 @@ impl VibexWorkbench {
         });
         cx.notify();
     }
+
+    /// Projects of the live runtime a Project Port moved to another machine,
+    /// hidden from the default sidebar. One entry per project.
+    pub(super) fn moved_projects(&self) -> Vec<ProjectRecord> {
+        let mut projects: Vec<ProjectRecord> = Vec::new();
+        for (project, workspace) in &self.workspaces {
+            if project.is_moved()
+                && !self.is_bot_home_workspace_record(workspace)
+                && !projects.iter().any(|known| known.id == project.id)
+            {
+                projects.push(project.clone());
+            }
+        }
+        projects
+    }
+
+    /// The muted "Moved projects" row under the live runtime's projects, or
+    /// nothing when no project moved away.
+    pub(super) fn render_moved_projects_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let count = self.moved_projects().len();
+        if count == 0 {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        Some(
+            h_flex()
+                .id("sidebar-moved-projects")
+                .debug_selector(|| "sidebar-moved-projects".to_string())
+                .w_full()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(muted.opacity(0.85))
+                .hover(|style| style.bg(cx.theme().sidebar_accent.opacity(0.35)))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_moved_projects_dialog(window, cx);
+                }))
+                .child(sidebar_icon("icons/vibex/package.svg").small())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(locale::text_filled(
+                            "Moved projects ({count})",
+                            "已移动的项目（{count}）",
+                            "已移動的專案（{count}）",
+                            &[("count", count.to_string())],
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Lists the moved projects with where they went, each with a button
+    /// that shows it in the sidebar again (clears its "moved" marker on the
+    /// runtime that owns it).
+    pub(super) fn open_moved_projects_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let projects = self.moved_projects();
+        if projects.is_empty() {
+            return;
+        }
+        let workbench = cx.weak_entity();
+        let title = locale::text("Moved projects", "已移动的项目", "已移動的專案").to_string();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let is_dark = cx.theme().is_dark();
+            let muted = cx.theme().muted_foreground;
+            let mut list = v_flex()
+                .w_full()
+                .gap_2()
+                .debug_selector(|| "moved-projects-dialog".to_string())
+                .child(div().text_xs().text_color(muted).child(locale::text(
+                    "These projects were moved to another machine. Their files are still here. Showing one again puts it back in the sidebar; its archived sessions stay archived.",
+                    "这些项目已移动到其他设备，文件仍在此处。重新显示后会回到侧栏；已归档的会话保持归档。",
+                    "這些專案已移動到其他裝置，檔案仍在此處。重新顯示後會回到側欄；已封存的會話保持封存。",
+                )));
+            for (index, project) in projects.iter().enumerate() {
+                let marker = project.moved.clone();
+                let detail = marker
+                    .map(|marker| {
+                        locale::text_filled(
+                            "Moved to {machine} on {date}",
+                            "已于 {date} 移动到 {machine}",
+                            "已於 {date} 移動到 {machine}",
+                            &[
+                                ("machine", marker.target_label),
+                                ("date", moved_at_label(marker.moved_at_ms)),
+                            ],
+                        )
+                    })
+                    .unwrap_or_default();
+                let project_id = project.id.clone();
+                let workbench = workbench.clone();
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().truncate().child(project.name.clone()))
+                                .child(div().text_xs().text_color(muted).truncate().child(detail)),
+                        )
+                        .child(
+                            Button::new(("moved-project-show", index))
+                                .small()
+                                .secondary()
+                                .label(locale::text("Show again", "重新显示", "重新顯示"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = workbench.update(cx, |this, cx| {
+                                        this.show_moved_project(project_id.clone(), cx);
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                );
+            }
+            dialog
+                .title(title.clone())
+                .w(px(440.0))
+                .rounded(px(14.0))
+                .bg(theme::semantic_color("popover", is_dark))
+                .text_color(theme::semantic_color("popover-foreground", is_dark))
+                .overlay(true)
+                .child(list)
+        });
+        cx.notify();
+    }
+
+    /// Clears the project's "moved" marker on the runtime that owns it and
+    /// shows the project in the sidebar again.
+    pub(super) fn show_moved_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .workspace()
+                .project_port_set_moved(MutationRequest::new(ProjectPortSetMovedRequest {
+                    project_id,
+                    moved_to: None,
+                }))
+                .await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    match outcome {
+                        Ok(Ok(updated)) => this.apply_project_record(updated),
+                        Ok(Err(error)) => {
+                            this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        }
+                        Err(error) => this.agent_error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    /// Replaces the live runtime's copy of a project with `updated`.
+    pub(super) fn apply_project_record(&mut self, updated: ProjectRecord) {
+        let mut changed = false;
+        for (project, _) in &mut self.workspaces {
+            if project.id == updated.id && *project != updated {
+                *project = updated.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_sidebar_projection_cache();
+            self.publish_sidebar_invalidation();
+        }
+    }
+}
+
+/// A move time as the user's local date and time.
+fn moved_at_label(moved_at_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(moved_at_ms)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
 }

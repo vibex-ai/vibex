@@ -9,8 +9,16 @@
 //! onto its restored root. Every step is recorded in a journal
 //! (`<staging>/imports/<importId>/job.json`), so a paused, interrupted or
 //! crashed port resumes where it stopped. No GPUI here: the dialog drives it.
+//!
+//! Move mode (#46 Phase 3) refuses a project with a running session before
+//! anything is packed, records where each source timeline ended when its
+//! session was exported, and after a verified restore and the session import
+//! archives every source session that is still unchanged and marks the source
+//! project as moved. Sessions that changed meanwhile stay active on the
+//! source; their copies here are kept. Finalisation is journaled per session,
+//! so running it again after a crash archives only what is left.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -21,17 +29,18 @@ use futures_util::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
 use vibex_backend::{BackendError, BackendFacade, MutationRequest};
 use vibex_core::project_port::{
-    PROJECT_PORT_MANIFEST_PART_ID, PROJECT_PORT_MAX_CHUNKS_IN_FLIGHT, ProjectPortChunkRequest,
-    ProjectPortExportStartRequest, ProjectPortExportState, ProjectPortPartInfo,
+    PROJECT_PORT_MANIFEST_PART_ID, PROJECT_PORT_MAX_CHUNKS_IN_FLIGHT, ProjectPortArchiveOutcome,
+    ProjectPortArchiveSessionRequest, ProjectPortChunkRequest, ProjectPortExportStartRequest,
+    ProjectPortExportState, ProjectPortPartInfo, ProjectPortSetMovedRequest,
     ProjectPortTransferStatus,
 };
 use vibex_core::workspace_snapshot::{
     SecretFinding, SnapshotPartRef, SnapshotRootKind, SnapshotSelection, WorkspaceSnapshotManifest,
 };
 use vibex_core::{
-    ImportCloneSessionEntry, MAX_CLONE_SESSIONS_PER_BUNDLE, OpenWorkspaceRequest, PathRewriteMap,
-    ProjectId, SessionCloneExportRequest, SessionCloneImportRequest, VibexSessionId, WorkspaceId,
-    WorkspaceMode,
+    AgentSession, AgentSessionState, ImportCloneSessionEntry, MAX_CLONE_SESSIONS_PER_BUNDLE,
+    OpenWorkspaceRequest, PathRewriteMap, ProjectId, SessionCloneExportRequest,
+    SessionCloneImportRequest, VibexSessionId, WorkspaceId, WorkspaceMode,
 };
 use vibex_workspace_snapshot::{
     IMPORTS_DIR_NAME, ImportStaging, RestoreOptions, TargetOs, restore_workspace_snapshot,
@@ -52,6 +61,19 @@ const PART_RETRIES: u32 = 1;
 /// Free space the receiver needs, as a multiple of what it will write.
 const FREE_SPACE_FACTOR: u64 = 2;
 
+/// Whether the source keeps the project afterwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PortMode {
+    /// The source keeps everything as it was.
+    #[default]
+    Copy,
+    /// Once the files verified and the sessions arrived, the source archives
+    /// its unchanged sessions and marks the project as moved here. Its files,
+    /// Git data and native transcripts are left untouched.
+    Move,
+}
+
 /// What the user asked to port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +85,12 @@ pub(crate) struct PortRequest {
     #[serde(default)]
     pub selection: SnapshotSelection,
     pub include_sessions: bool,
+    /// Journals written before move mode existed are copies.
+    #[serde(default)]
+    pub mode: PortMode,
+    /// This machine as the source should name it in its "moved" marker.
+    #[serde(default)]
+    pub target_label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +101,9 @@ pub(crate) enum PortPhase {
     Downloading,
     Restoring,
     Sessions,
+    /// Move mode only: archiving the unchanged source sessions and marking
+    /// the source project as moved.
+    Finalizing,
     Completed,
 }
 
@@ -125,6 +156,25 @@ pub(crate) struct PortJournal {
     pub sessions_imported: BTreeSet<VibexSessionId>,
     #[serde(default)]
     pub sessions_failed: BTreeSet<VibexSessionId>,
+    /// Where each imported session's source timeline ended when it was
+    /// exported; move mode archives a source session only while it still
+    /// ends there.
+    #[serde(default)]
+    pub session_end_sequences: BTreeMap<VibexSessionId, i64>,
+    /// Session titles as exported, for the move summary.
+    #[serde(default)]
+    pub session_titles: BTreeMap<VibexSessionId, String>,
+    /// Move mode: what archiving each source session did, recorded as soon
+    /// as the source answered, so a finalisation run again skips it.
+    #[serde(default)]
+    pub move_outcomes: BTreeMap<VibexSessionId, ProjectPortArchiveOutcome>,
+    /// Move mode: active source sessions this port never copied (created
+    /// after the session step, or failed to import). They stay active.
+    #[serde(default)]
+    pub sessions_not_moved: BTreeSet<VibexSessionId>,
+    /// Move mode: the source project carries the "moved" marker.
+    #[serde(default)]
+    pub source_marked_moved: bool,
 }
 
 /// What the dialog shows before anything is downloaded beyond the manifest.
@@ -182,6 +232,62 @@ impl PortPreview {
         }
     }
 }
+
+/// What move mode did on the source, for the result summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MoveSummary {
+    /// Titles of the source sessions archived now or before.
+    pub archived: Vec<String>,
+    /// Titles of the source sessions that changed after the export or were
+    /// running a turn (`port_source_changed`); they stay active there.
+    pub changed: Vec<String>,
+    /// Titles of active source sessions this port did not copy.
+    pub not_moved: Vec<String>,
+    /// The source project is marked as moved and hidden there.
+    pub marked: bool,
+    /// Why nothing was archived, e.g. `port_verify_failed`.
+    pub blocked: Option<String>,
+}
+
+impl MoveSummary {
+    fn from_journal(journal: &PortJournal) -> Self {
+        let title = |id: &VibexSessionId| {
+            journal
+                .session_titles
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.as_str().to_string())
+        };
+        let mut summary = Self {
+            marked: journal.source_marked_moved,
+            ..Self::default()
+        };
+        for (id, outcome) in &journal.move_outcomes {
+            match outcome {
+                outcome if outcome.is_archived() => summary.archived.push(title(id)),
+                ProjectPortArchiveOutcome::SourceChanged | ProjectPortArchiveOutcome::Busy => {
+                    summary.changed.push(title(id))
+                }
+                _ => {}
+            }
+        }
+        summary.not_moved = journal.sessions_not_moved.iter().map(title).collect();
+        if journal
+            .restored
+            .as_ref()
+            .is_some_and(|layout| !layout.verified)
+        {
+            summary.blocked = Some(PORT_VERIFY_FAILED.to_string());
+        }
+        summary
+    }
+}
+
+/// Move mode stops before archiving anything when the restored files did not
+/// verify.
+pub(crate) const PORT_VERIFY_FAILED: &str = "port_verify_failed";
+/// Move mode refuses a project with a session that is running a turn.
+pub(crate) const PORT_SESSION_BUSY: &str = "port_session_busy";
 
 /// Live progress the dialog renders.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -308,6 +414,8 @@ pub(crate) struct PortOutcome {
     pub layout: RestoredLayout,
     pub sessions_imported: usize,
     pub sessions_failed: usize,
+    /// Set for a move.
+    pub moved: Option<MoveSummary>,
 }
 
 /// Where the local runtime keeps this machine's port staging.
@@ -375,21 +483,69 @@ pub(crate) struct PortTarget {
     pub staging_root: PathBuf,
 }
 
-/// The source project's root sessions (terminal sessions never port).
-async fn source_sessions(
+/// The source project's active root sessions (terminal sessions never port).
+async fn source_project_sessions(
     source: &BackendFacade,
     project_id: &ProjectId,
-) -> Result<Vec<VibexSessionId>, PortStop> {
+) -> Result<Vec<AgentSession>, PortStop> {
     let sessions = source.agent().list_sessions(false).await?;
     Ok(sessions
         .into_iter()
         .filter(|session| {
             &session.project_id == project_id
                 && session.deleted_at_ms.is_none()
+                && session.archived_at_ms.is_none()
                 && !session.is_terminal()
         })
+        .collect())
+}
+
+async fn source_sessions(
+    source: &BackendFacade,
+    project_id: &ProjectId,
+) -> Result<Vec<VibexSessionId>, PortStop> {
+    Ok(source_project_sessions(source, project_id)
+        .await?
+        .into_iter()
         .map(|session| session.id)
         .collect())
+}
+
+/// A session whose turn is running or waiting for the user: archiving it
+/// would cut that turn off, so move mode refuses the project.
+fn session_busy(session: &AgentSession) -> bool {
+    matches!(
+        session.state,
+        AgentSessionState::Running
+            | AgentSessionState::NeedsInput
+            | AgentSessionState::Initializing
+    )
+}
+
+/// Move mode needs a source that archives only unchanged sessions, and no
+/// session of the project may be running a turn (`port_session_busy`),
+/// checked before anything is packed.
+async fn check_move_allowed(
+    source: &BackendFacade,
+    project_id: &ProjectId,
+) -> Result<(), PortStop> {
+    if !source.workspace().supports_project_port_move() {
+        return Err(PortStop::failed(
+            "project_port_move_unavailable",
+            "the source runtime cannot finish a project move; update it or copy instead",
+        ));
+    }
+    let busy: Vec<String> = source_project_sessions(source, project_id)
+        .await?
+        .into_iter()
+        .filter(session_busy)
+        .map(|session| session.title)
+        .collect();
+    if busy.is_empty() {
+        Ok(())
+    } else {
+        Err(PortStop::failed(PORT_SESSION_BUSY, busy.join(", ")))
+    }
 }
 
 async fn start_export(
@@ -511,9 +667,15 @@ async fn fetch_chunk(
 pub(crate) async fn prepare(
     source: &BackendFacade,
     target: &PortTarget,
-    request: PortRequest,
+    mut request: PortRequest,
     control: &PortControl,
 ) -> Result<(PortJournal, PortPreview), PortStop> {
+    if request.mode == PortMode::Move {
+        // A move hands every session over, so none is left active behind
+        // a hidden project.
+        request.include_sessions = true;
+        check_move_allowed(source, &request.project_id).await?;
+    }
     let import_id = uuid::Uuid::new_v4().hyphenated().to_string();
     let staging = ImportStaging::open(&target.staging_root, &import_id)?;
     let now = vibex_core::unix_timestamp_ms();
@@ -531,6 +693,11 @@ pub(crate) async fn prepare(
         restored: None,
         sessions_imported: BTreeSet::new(),
         sessions_failed: BTreeSet::new(),
+        session_end_sequences: BTreeMap::new(),
+        session_titles: BTreeMap::new(),
+        move_outcomes: BTreeMap::new(),
+        sessions_not_moved: BTreeSet::new(),
+        source_marked_moved: false,
     };
     save_journal(&staging, &mut journal)?;
     let result = async {
@@ -897,6 +1064,16 @@ pub(crate) async fn run(
         if journal.request.include_sessions {
             import_sessions(source, target, &staging, &mut journal, control, progress).await?;
         }
+        journal.phase = match journal.request.mode {
+            PortMode::Move => PortPhase::Finalizing,
+            PortMode::Copy => PortPhase::Completed,
+        };
+        save_journal(&staging, &mut journal)?;
+    }
+
+    if journal.phase == PortPhase::Finalizing {
+        set_phase(progress, PortPhase::Finalizing);
+        finalize_move(source, &staging, &mut journal, control).await?;
         journal.phase = PortPhase::Completed;
         save_journal(&staging, &mut journal)?;
     }
@@ -912,6 +1089,8 @@ pub(crate) async fn run(
         layout,
         sessions_imported: journal.sessions_imported.len(),
         sessions_failed: journal.sessions_failed.len(),
+        moved: (journal.request.mode == PortMode::Move)
+            .then(|| MoveSummary::from_journal(&journal)),
     };
     let _ = discard(source, target, &journal).await;
     Ok(outcome)
@@ -1034,6 +1213,16 @@ async fn import_sessions(
                     .iter()
                     .map(|session| session.source_session_id.clone())
                     .collect();
+                for session in &bundle.sessions {
+                    journal
+                        .session_titles
+                        .insert(session.source_session_id.clone(), session.title.clone());
+                    if let Some(end) = session.timeline_end_sequence {
+                        journal
+                            .session_end_sequences
+                            .insert(session.source_session_id.clone(), end);
+                    }
+                }
                 let request = SessionCloneImportRequest {
                     source_workspace_root: primary.source_path.clone(),
                     target_workspace_root: primary.target_path.clone(),
@@ -1075,6 +1264,109 @@ async fn import_sessions(
         if let Ok(mut progress) = progress.lock() {
             progress.sessions_done += batch.len();
         }
+    }
+    Ok(())
+}
+
+/// Move mode's last step. Archives every imported source session whose
+/// timeline still ends where its export recorded, one at a time with the
+/// outcome journaled as soon as the source answers, then marks the source
+/// project as moved, but only when nothing is left active there: no session
+/// changed, none failed to import, and none was created after the session
+/// step. Nothing is archived when the restored files did not verify. Running
+/// this again after a crash only sends what has no recorded outcome yet; the
+/// source answers `already_archived` for a session it archived before the
+/// crash, and setting the marker again keeps the first move time.
+pub(crate) async fn finalize_move(
+    source: &BackendFacade,
+    staging: &ImportStaging,
+    journal: &mut PortJournal,
+    control: &PortControl,
+) -> Result<(), PortStop> {
+    let verified = journal
+        .restored
+        .as_ref()
+        .is_some_and(|layout| layout.verified);
+    if !verified {
+        return Ok(());
+    }
+    let pending: Vec<(VibexSessionId, Option<i64>)> = journal
+        .sessions_imported
+        .iter()
+        .filter(|id| !journal.move_outcomes.contains_key(*id))
+        .map(|id| (id.clone(), journal.session_end_sequences.get(id).copied()))
+        .collect();
+    for (session_id, end) in pending {
+        control.check()?;
+        let Some(expected_end_sequence) = end else {
+            // Exported by a runtime that did not report where the timeline
+            // ended: there is nothing to compare against, so it stays active.
+            journal.sessions_not_moved.insert(session_id);
+            continue;
+        };
+        let outcome = source
+            .agent()
+            .archive_session_if_timeline_unchanged(
+                MutationRequest::new(ProjectPortArchiveSessionRequest {
+                    session_id: session_id.clone(),
+                    expected_end_sequence,
+                })
+                .with_idempotency_key(format!(
+                    "project-port-archive:{}:{}",
+                    journal.import_id,
+                    session_id.as_str()
+                )),
+            )
+            .await?;
+        if outcome.is_final() {
+            journal.move_outcomes.insert(session_id, outcome);
+            save_journal(staging, journal)?;
+        }
+    }
+    // Active source sessions this port has no copy of stay where they are.
+    let handled: BTreeSet<&VibexSessionId> = journal
+        .sessions_imported
+        .iter()
+        .chain(journal.move_outcomes.keys())
+        .collect();
+    let left_behind: Vec<VibexSessionId> = source_sessions(source, &journal.request.project_id)
+        .await?
+        .into_iter()
+        .filter(|id| !handled.contains(id))
+        .collect();
+    journal.sessions_not_moved.extend(left_behind);
+    journal
+        .sessions_not_moved
+        .extend(journal.sessions_failed.iter().cloned());
+    save_journal(staging, journal)?;
+
+    let everything_moved = journal.sessions_not_moved.is_empty()
+        && journal.move_outcomes.values().all(|outcome| {
+            outcome.is_archived() || *outcome == ProjectPortArchiveOutcome::NotFound
+        })
+        && journal
+            .sessions_imported
+            .iter()
+            .all(|id| journal.move_outcomes.contains_key(id));
+    if everything_moved && !journal.source_marked_moved {
+        control.check()?;
+        let label = if journal.request.target_label.trim().is_empty() {
+            "another machine".to_string()
+        } else {
+            journal.request.target_label.clone()
+        };
+        source
+            .workspace()
+            .project_port_set_moved(
+                MutationRequest::new(ProjectPortSetMovedRequest {
+                    project_id: journal.request.project_id.clone(),
+                    moved_to: Some(label),
+                })
+                .with_idempotency_key(format!("project-port-moved:{}", journal.import_id)),
+            )
+            .await?;
+        journal.source_marked_moved = true;
+        save_journal(staging, journal)?;
     }
     Ok(())
 }

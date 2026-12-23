@@ -743,9 +743,12 @@ pub async fn fetch_runtime_sidebar_mirror(
     let mut project_map: BTreeMap<String, SidebarProjectMirror> = BTreeMap::new();
     let mut workspaces = Vec::with_capacity(workspace_summaries.len());
     for summary in workspace_summaries {
+        // A project moved to another machine is hidden like a Bot home:
+        // neither it nor anything in its workspaces reaches the sidebar.
         if bot_home_workspace_ids.contains(&summary.workspace.id)
             || vibex_core::is_bot_home_root_path(&summary.workspace.root_path, None)
             || vibex_core::is_bot_home_root_path(&summary.project.root_path, None)
+            || summary.project.is_moved()
         {
             bot_home_workspace_ids.insert(summary.workspace.id.clone());
             continue;
