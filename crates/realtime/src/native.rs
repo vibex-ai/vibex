@@ -422,7 +422,9 @@ async fn run_realtime_supervisor(
                             Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
                             Message::Ping(_) | Message::Pong(_) => continue,
                             Message::Close(_) => {
-                                if pending_rotation_delay_ms.is_some() {
+                                if pending_rotation_delay_ms.is_some()
+                                    || wire_ref.lock().await.has_resumption_handle()
+                                {
                                     rotate_now = true;
                                 } else {
                                     return;
@@ -482,7 +484,9 @@ async fn run_realtime_supervisor(
                         }
                     }
                     Some(Err(err)) => {
-                        if pending_rotation_delay_ms.is_some() {
+                        if pending_rotation_delay_ms.is_some()
+                            || wire_ref.lock().await.has_resumption_handle()
+                        {
                             rotate_now = true;
                         } else {
                             let _ = event_tx
@@ -497,7 +501,9 @@ async fn run_realtime_supervisor(
                         }
                     }
                     None => {
-                        if pending_rotation_delay_ms.is_some() {
+                        if pending_rotation_delay_ms.is_some()
+                            || wire_ref.lock().await.has_resumption_handle()
+                        {
                             rotate_now = true;
                         } else {
                             return;
@@ -528,16 +534,24 @@ async fn run_realtime_supervisor(
             }
 
             let mut reconnected = None;
+            let mut resumed_with_handle = false;
             let mut last_err = None;
             for attempt in 1..=MAX_ROTATION_CONNECT_RETRIES {
+                let attempting_resume = wire_ref.lock().await.has_resumption_handle();
                 match connect_and_setup(&config, &wire_ref, &active_resp_ref, &init, &event_tx)
                     .await
                 {
                     Ok(pair) => {
                         reconnected = Some(pair);
+                        resumed_with_handle = attempting_resume;
                         break;
                     }
                     Err(err) => {
+                        if attempting_resume {
+                            // Clear a potentially expired handle so the next retry
+                            // falls back cleanly to a fresh session.
+                            wire_ref.lock().await.clear_resumption_handle();
+                        }
                         last_err = Some(err);
                         if attempt < MAX_ROTATION_CONNECT_RETRIES {
                             tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt)))
@@ -561,13 +575,17 @@ async fn run_realtime_supervisor(
                 return;
             };
 
-            // Inject a quiet continuity handoff note on the fresh upstream session.
-            let handoff_frames = wire_ref.lock().await.encode(RealtimeOutbound::Text(
-                SESSION_ROTATION_HANDOFF_NOTE.to_string(),
-            ));
-            for frame in handoff_frames {
-                if let Ok(encoded) = serde_json::to_string(&frame) {
-                    let _ = next_sink.send(Message::Text(encoded.into())).await;
+            // Inject a quiet continuity handoff note only on stateless rotations;
+            // when the wire resumed state server-side via a resumption handle,
+            // injecting a synthetic user turn would disturb the restored session.
+            if !resumed_with_handle {
+                let handoff_frames = wire_ref.lock().await.encode(RealtimeOutbound::Text(
+                    SESSION_ROTATION_HANDOFF_NOTE.to_string(),
+                ));
+                for frame in handoff_frames {
+                    if let Ok(encoded) = serde_json::to_string(&frame) {
+                        let _ = next_sink.send(Message::Text(encoded.into())).await;
+                    }
                 }
             }
             ws_sink = next_sink;

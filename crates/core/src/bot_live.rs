@@ -28,9 +28,25 @@ pub const BOT_LIVE_MAX_OVERLAY_SHAPES: usize = 24;
 pub const BOT_LIVE_MAX_DEMO_STEPS: usize = 32;
 /// Attribution header value sent to Model Gateway by Live Co-Pilot composed turns.
 pub const BOT_LIVE_GATEWAY_AGENT: &str = "vibex-bot-live";
+/// Default model ID for OpenAI-compatible Native Realtime WebSocket sessions.
+pub const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-realtime";
+/// Default model ID for Gemini Live (`BidiGenerateContent`) WebSocket sessions.
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-4-live";
+/// Default model ID for Qwen-Omni DashScope Realtime WebSocket sessions.
+pub const DEFAULT_QWEN_OMNI_MODEL: &str = "qwen-omni-turbo-realtime";
 /// Correlation ID prefix used when archiving a redacted Live Co-Pilot summary
 /// into the owning Bot's home session timeline.
 pub const BOT_LIVE_SUMMARY_CORRELATION_PREFIX: &str = "bot_live_summary:";
+
+/// Returns the default native realtime model ID for a protocol identifier.
+/// Used strictly for default selection/placeholders without mutating saved configs.
+pub fn default_native_realtime_model(protocol: &str) -> &'static str {
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "gemini_live" | "gemini" => DEFAULT_GEMINI_LIVE_MODEL,
+        "qwen_omni_dashscope" | "qwen_omni" | "dashscope" => DEFAULT_QWEN_OMNI_MODEL,
+        _ => DEFAULT_OPENAI_REALTIME_MODEL,
+    }
+}
 
 /// Stable typed error codes surfaced by Bot Live Co-Pilot.
 pub mod bot_live_codes {

@@ -610,7 +610,7 @@ mod live_copilot_inspector_tests {
                 protocol: "gemini_live".to_string(),
                 provider_profile_id: None,
                 endpoint_url: None,
-                model: "gemini-2.5-flash-native-audio".to_string(),
+                model: vibex_core::DEFAULT_GEMINI_LIVE_MODEL.to_string(),
             }),
             Some(BotLiveBackendSelection::Composed {
                 brain_source: BotLiveBrainSource::Gateway {

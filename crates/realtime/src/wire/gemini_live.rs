@@ -1,11 +1,13 @@
 //! Gemini Live (`BidiGenerateContent`) multimodal WebSocket wire adapter.
 //!
-//! Supports `setup` + `setupComplete`, 16 kHz PCM16 audio & JPEG video via
+//! Supports `setup` + `setupComplete` (with `contextWindowCompression` sliding
+//! window and `sessionResumption` handles), 16 kHz PCM16 audio & JPEG video via
 //! `realtimeInput`, `inputTranscription` / `outputTranscription`,
 //! `serverContent.interrupted` barge-in, `toolCall` / `toolCallCancellation` /
-//! `toolResponse`, and `goAway` graceful session rotation.
+//! `toolResponse`, `sessionResumptionUpdate`, and `goAway` graceful session rotation.
 
 use serde_json::{Value, json};
+use vibex_core::DEFAULT_GEMINI_LIVE_MODEL;
 
 use crate::backend::{LiveCortexEvent, LiveCortexInit, LiveCortexUsage, LiveToolCall};
 use crate::error::RealtimeResult;
@@ -17,13 +19,26 @@ use crate::wire::{
 #[derive(Debug)]
 pub struct GeminiLiveWire {
     model: String,
+    resumption_handle: Option<String>,
 }
 
 impl GeminiLiveWire {
     pub fn new(model: impl Into<String>) -> Self {
+        let model = model.into();
+        let normalized = if model.trim().is_empty() {
+            DEFAULT_GEMINI_LIVE_MODEL.to_string()
+        } else {
+            model
+        };
         Self {
-            model: model.into(),
+            model: normalized,
+            resumption_handle: None,
         }
+    }
+
+    /// Latest server-issued session resumption handle, if any.
+    pub fn resumption_handle(&self) -> Option<&str> {
+        self.resumption_handle.as_deref()
     }
 
     fn normalized_model_path(&self) -> String {
@@ -86,6 +101,11 @@ impl RealtimeWire for GeminiLiveWire {
             })
             .collect();
 
+        let session_resumption = match self.resumption_handle.as_deref() {
+            Some(handle) if !handle.is_empty() => json!({ "handle": handle }),
+            _ => json!({}),
+        };
+
         let mut setup = json!({
             "model": self.normalized_model_path(),
             "generationConfig": generation_config,
@@ -94,6 +114,10 @@ impl RealtimeWire for GeminiLiveWire {
             },
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
+            "contextWindowCompression": {
+                "slidingWindow": {},
+            },
+            "sessionResumption": session_resumption,
         });
         if !function_declarations.is_empty() {
             setup["tools"] = json!([{
@@ -177,6 +201,22 @@ impl RealtimeWire for GeminiLiveWire {
 
         if frame.get("setupComplete").is_some() {
             out.push(WireDecodeOutcome::SetupComplete);
+        }
+
+        if let Some(update) = frame.get("sessionResumptionUpdate") {
+            let resumable = update
+                .get("resumable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if resumable
+                && let Some(new_handle) = update
+                    .get("newHandle")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+            {
+                self.resumption_handle = Some(new_handle.to_string());
+            }
         }
 
         if let Some(go_away) = frame.get("goAway") {
@@ -332,5 +372,81 @@ impl RealtimeWire for GeminiLiveWire {
                 "activityStart": {}
             }
         }))
+    }
+
+    fn has_resumption_handle(&self) -> bool {
+        self.resumption_handle.is_some()
+    }
+
+    fn clear_resumption_handle(&mut self) {
+        self.resumption_handle = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_init() -> LiveCortexInit {
+        LiveCortexInit {
+            instructions: "Be concise.".to_string(),
+            tools: Vec::new(),
+            voice: None,
+            speak_replies: true,
+            language_hint: None,
+        }
+    }
+
+    #[test]
+    fn setup_includes_sliding_window_compression_and_tracks_resumption_handle() {
+        let mut wire = GeminiLiveWire::new("");
+        let init = sample_init();
+
+        let initial = wire.setup_messages(&init);
+        assert_eq!(initial.len(), 1);
+        let setup = &initial[0]["setup"];
+        assert_eq!(
+            setup["model"].as_str(),
+            Some(format!("models/{DEFAULT_GEMINI_LIVE_MODEL}").as_str())
+        );
+        assert_eq!(
+            setup["contextWindowCompression"],
+            json!({ "slidingWindow": {} })
+        );
+        assert_eq!(setup["sessionResumption"], json!({}));
+        assert!(!wire.has_resumption_handle());
+
+        // Non-resumable or empty updates do not overwrite or populate handle.
+        wire.decode(json!({
+            "sessionResumptionUpdate": { "resumable": false, "newHandle": "ignored" }
+        }))
+        .unwrap();
+        assert_eq!(wire.resumption_handle(), None);
+
+        // Resumable update caches the handle for reconnect setup frames.
+        wire.decode(json!({
+            "sessionResumptionUpdate": { "resumable": true, "newHandle": "handle_v1" }
+        }))
+        .unwrap();
+        assert_eq!(wire.resumption_handle(), Some("handle_v1"));
+        assert!(wire.has_resumption_handle());
+
+        // Mid-turn `resumable: false` preserves the last known good checkpoint handle.
+        wire.decode(json!({
+            "sessionResumptionUpdate": { "resumable": false }
+        }))
+        .unwrap();
+        assert_eq!(wire.resumption_handle(), Some("handle_v1"));
+
+        let resumed = wire.setup_messages(&init);
+        assert_eq!(
+            resumed[0]["setup"]["sessionResumption"],
+            json!({ "handle": "handle_v1" })
+        );
+
+        wire.clear_resumption_handle();
+        assert!(!wire.has_resumption_handle());
+        let reset = wire.setup_messages(&init);
+        assert_eq!(reset[0]["setup"]["sessionResumption"], json!({}));
     }
 }

@@ -189,9 +189,10 @@ pub use bot_live::{
     BotLiveCoPilotSnapshot, BotLiveConfirmRequest, BotLiveConfirmResolution, BotLiveConfirmSource,
     BotLiveDemoRecording, BotLiveDemoStep, BotLiveDemoStepKind, BotLiveExpressionHint,
     BotLiveOverlayShape, BotLivePlatformCapabilities, BotLivePointerGesture, BotLiveSttConfig,
-    BotLiveSummary, BotLiveTranscriptRole, BotLiveTtsConfig, DeicticPointerContext,
-    StartBotLiveCoPilotRequest, bot_live_codes, encode_live_summary_notice,
-    parse_live_summary_notice,
+    BotLiveSummary, BotLiveTranscriptRole, BotLiveTtsConfig, DEFAULT_GEMINI_LIVE_MODEL,
+    DEFAULT_OPENAI_REALTIME_MODEL, DEFAULT_QWEN_OMNI_MODEL, DeicticPointerContext,
+    StartBotLiveCoPilotRequest, bot_live_codes, default_native_realtime_model,
+    encode_live_summary_notice, parse_live_summary_notice,
 };
 pub use canonical_json::canonical_json_vec;
 pub use compute_exec::{

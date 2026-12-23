@@ -9,8 +9,9 @@ use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotLiveBackendSelection, BotLiveBrainSource,
     BotLiveCapabilitySupport, BotLiveCaptureScope, BotLiveCoPilotConfig, BotLiveCoPilotMode,
     BotLiveCoPilotPhase, BotLiveSttConfig, BotLiveTtsConfig, BotMemoryScope, BotRemoteGrantKind,
-    BotReplyStyle, BotStatusSnapshot, ComputerPlatform, REMOTE_CAPABILITY_BOT_EVENTS_V1,
-    REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus, default_bot_silhouette,
+    BotReplyStyle, BotStatusSnapshot, ComputerPlatform, DEFAULT_GEMINI_LIVE_MODEL,
+    REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus,
+    default_bot_silhouette, default_native_realtime_model,
 };
 use vibex_ui::bot_avatar::{parse_silhouette_json, to_silhouette_json};
 
@@ -1997,7 +1998,6 @@ fn render_memory_maintenance_subpage(
 // Subpage 6: Bot SayGo & Host Readiness
 // ---------------------------------------------------------------------------
 
-const DEFAULT_NATIVE_REALTIME_MODEL: &str = "gpt-realtime";
 const DEFAULT_COMPOSED_BRAIN_MODEL: &str = "default";
 
 pub(crate) fn is_loopback_endpoint(url: &str) -> bool {
@@ -2145,11 +2145,7 @@ fn live_backend_fingerprint(backend: Option<&BotLiveBackendSelection>) -> String
 }
 
 fn default_native_backend(protocol: &str) -> BotLiveBackendSelection {
-    let model = match protocol {
-        "gemini_live" => "gemini-2.5-flash-native-audio",
-        "qwen_omni_dashscope" => "qwen-omni-turbo-realtime",
-        _ => DEFAULT_NATIVE_REALTIME_MODEL,
-    };
+    let model = default_native_realtime_model(protocol);
     BotLiveBackendSelection::NativeRealtime {
         protocol: protocol.to_string(),
         provider_profile_id: None,
@@ -2614,11 +2610,7 @@ fn render_saygo_host_subpage(
                     theme,
                     move || {
                         let mut next = cfg_proto.clone();
-                        let default_model = match proto_id {
-                            "gemini_live" => "gemini-2.5-flash-native-audio",
-                            "qwen_omni_dashscope" => "qwen-omni-turbo-realtime",
-                            _ => DEFAULT_NATIVE_REALTIME_MODEL,
-                        };
+                        let default_model = default_native_realtime_model(proto_id);
                         next.backend = Some(BotLiveBackendSelection::NativeRealtime {
                             protocol: proto_id.to_string(),
                             provider_profile_id: cur_profile.clone(),
@@ -2705,6 +2697,23 @@ fn render_saygo_host_subpage(
             let proto_save = protocol;
             let prof_save = provider_profile_id;
 
+            let model_placeholder = if proto_save == "gemini_live" {
+                locale.tr_fmt(
+                    "Realtime model ID (e.g. {model})",
+                    "实时模型名（如 {model}）",
+                    "即時模型名稱（如 {model}）",
+                    &[("model", DEFAULT_GEMINI_LIVE_MODEL.to_string())],
+                )
+            } else {
+                locale
+                    .tr(
+                        "Realtime model ID (e.g. gpt-realtime)",
+                        "实时模型名（如 gpt-realtime）",
+                        "即時模型名稱（如 gpt-realtime）",
+                    )
+                    .to_string()
+            };
+
             backend_body = backend_body
                 .child(styled_input(
                     endpoint_draft,
@@ -2720,11 +2729,7 @@ fn render_saygo_host_subpage(
                 ))
                 .child(styled_input(
                     model_draft,
-                    locale.tr(
-                        "Realtime model ID (e.g. gpt-realtime)",
-                        "实时模型名（如 gpt-realtime）",
-                        "即時模型名稱（如 gpt-realtime）",
-                    ),
+                    &model_placeholder,
                     pal.accent,
                     theme,
                     false,
@@ -2748,7 +2753,7 @@ fn render_saygo_host_subpage(
                                 provider_profile_id: prof_save.clone(),
                                 endpoint_url: (!ep.is_empty()).then_some(ep),
                                 model: if mdl.is_empty() {
-                                    DEFAULT_NATIVE_REALTIME_MODEL.to_string()
+                                    default_native_realtime_model(&proto_save).to_string()
                                 } else {
                                     mdl
                                 },

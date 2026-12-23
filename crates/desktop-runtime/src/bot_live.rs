@@ -3785,13 +3785,7 @@ impl BotLiveCoPilotRuntime {
                     endpoint_url.as_deref(),
                     model,
                 )?;
-                let mut cfg = NativeRealtimeConfig::new(resolved_url);
-                if let Some(secret) = resolved_secret {
-                    cfg = cfg.with_bearer(secret);
-                }
-                if protocol.eq_ignore_ascii_case("openai_realtime_compat") {
-                    cfg = cfg.with_header("OpenAI-Beta", "realtime=v1");
-                }
+                let cfg = build_native_realtime_config(protocol, resolved_url, resolved_secret);
                 let wire = wire_for_protocol(protocol, model).map_err(VibexError::from)?;
                 Ok(Box::new(NativeRealtimeBackend::new(cfg, wire)))
             }
@@ -4670,6 +4664,77 @@ fn resolve_native_realtime_connection(
     Ok((endpoint, secret))
 }
 
+fn strip_gemini_url_api_key(endpoint_url: &str) -> (String, Option<String>) {
+    let Ok(mut parsed) = url::Url::parse(endpoint_url) else {
+        return (endpoint_url.to_string(), None);
+    };
+    let mut extracted_key: Option<String> = None;
+    let mut kept_pairs: Vec<(String, String)> = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("key") {
+            let trimmed = v.trim();
+            if extracted_key.is_none() && !trimmed.is_empty() {
+                extracted_key = Some(trimmed.to_string());
+            }
+        } else {
+            kept_pairs.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    if extracted_key.is_none() {
+        return (endpoint_url.to_string(), None);
+    }
+    if kept_pairs.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in kept_pairs {
+            serializer.append_pair(&k, &v);
+        }
+        let query = serializer.finish();
+        parsed.set_query(Some(&query));
+    }
+    (parsed.to_string(), extracted_key)
+}
+
+fn build_native_realtime_config(
+    protocol: &str,
+    endpoint_url: String,
+    secret: Option<String>,
+) -> NativeRealtimeConfig {
+    let normalized = protocol.trim().to_ascii_lowercase();
+    let trimmed_secret = secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match normalized.as_str() {
+        // Gemini Live (`BidiGenerateContent`) authenticates via `x-goog-api-key`
+        // (never `Authorization: Bearer`). Also strip any user-pasted `?key=...`
+        // query param into the header so raw keys never stay in URLs or logs.
+        "gemini_live" | "gemini" => {
+            let (clean_url, url_key) = strip_gemini_url_api_key(&endpoint_url);
+            let mut cfg = NativeRealtimeConfig::new(clean_url);
+            if let Some(api_key) = trimmed_secret.or(url_key) {
+                cfg = cfg.with_header("x-goog-api-key", api_key);
+            }
+            cfg
+        }
+        "openai_realtime_compat" | "openai" | "local_omni" => {
+            let mut cfg = NativeRealtimeConfig::new(endpoint_url);
+            if let Some(token) = trimmed_secret {
+                cfg = cfg.with_bearer(token);
+            }
+            cfg.with_header("OpenAI-Beta", "realtime=v1")
+        }
+        _ => {
+            let mut cfg = NativeRealtimeConfig::new(endpoint_url);
+            if let Some(token) = trimmed_secret {
+                cfg = cfg.with_bearer(token);
+            }
+            cfg
+        }
+    }
+}
+
 fn http_to_ws_realtime_url(base_url: &str, protocol: &str, model: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
@@ -4686,9 +4751,15 @@ fn http_to_ws_realtime_url(base_url: &str, protocol: &str, model: &str) -> Strin
         "qwen_omni_dashscope" | "qwen_omni" | "dashscope" => {
             format!("{ws_base}/api-ws/v1/realtime?model={model}")
         }
-        "gemini_live" | "gemini" => format!(
-            "{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-        ),
+        "gemini_live" | "gemini" => {
+            let origin = ws_base
+                .strip_suffix("/v1beta")
+                .or_else(|| ws_base.strip_suffix("/v1"))
+                .unwrap_or(&ws_base);
+            format!(
+                "{origin}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            )
+        }
         _ => {
             if ws_base.ends_with("/v1") {
                 format!("{ws_base}/realtime?model={model}")
@@ -5374,6 +5445,62 @@ mod tests {
         assert_eq!(
             super::arg_element_ref(&json!({ "element": "c1-5" })).as_deref(),
             Some("c1-5")
+        );
+    }
+
+    #[test]
+    fn native_realtime_config_splits_gemini_api_key_header_and_strips_url_key() {
+        // Gemini Live with profile secret: x-goog-api-key header, never Bearer, no key in URL.
+        let gemini_url = super::http_to_ws_realtime_url(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini_live",
+            vibex_core::DEFAULT_GEMINI_LIVE_MODEL,
+        );
+        assert_eq!(
+            gemini_url,
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        );
+        let gemini_cfg = super::build_native_realtime_config(
+            "gemini_live",
+            gemini_url,
+            Some("AIza-profile-secret".to_string()),
+        );
+        assert!(gemini_cfg.bearer_token.is_none());
+        assert_eq!(
+            gemini_cfg.extra_headers,
+            vec![(
+                "x-goog-api-key".to_string(),
+                "AIza-profile-secret".to_string()
+            )]
+        );
+        assert!(!gemini_cfg.endpoint_url.contains("key="));
+
+        // User-pasted Gemini URL carrying `?key=` has key promoted to header and stripped from URL.
+        let pasted_cfg = super::build_native_realtime_config(
+            "gemini_live",
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=AIza-url-secret&alt=json".to_string(),
+            None,
+        );
+        assert!(pasted_cfg.bearer_token.is_none());
+        assert_eq!(
+            pasted_cfg.endpoint_url,
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?alt=json"
+        );
+        assert_eq!(
+            pasted_cfg.extra_headers,
+            vec![("x-goog-api-key".to_string(), "AIza-url-secret".to_string())]
+        );
+
+        // OpenAI-compatible protocol keeps Bearer + OpenAI-Beta header.
+        let openai_cfg = super::build_native_realtime_config(
+            "openai_realtime_compat",
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime".to_string(),
+            Some("sk-openai".to_string()),
+        );
+        assert_eq!(openai_cfg.bearer_token.as_deref(), Some("sk-openai"));
+        assert_eq!(
+            openai_cfg.extra_headers,
+            vec![("OpenAI-Beta".to_string(), "realtime=v1".to_string())]
         );
     }
 }

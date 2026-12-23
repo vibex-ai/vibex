@@ -536,7 +536,7 @@ mod tests {
 
         let mut backend = NativeRealtimeBackend::new(
             NativeRealtimeConfig::new(format!("ws://{addr}/gemini-rotate")),
-            Box::new(GeminiLiveWire::new("gemini-2.5-flash-native-audio")),
+            Box::new(GeminiLiveWire::new(vibex_core::DEFAULT_GEMINI_LIVE_MODEL)),
         );
         let mut events = backend.start(sample_init()).await.unwrap();
 
@@ -587,6 +587,181 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("Session rotated seamlessly")),
             "continuity handoff prompt must be sent on rotated connection"
+        );
+
+        backend.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_realtime_resumes_gemini_live_session_with_handle_and_api_key_header() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let connections = Arc::new(AtomicUsize::new(0));
+        let setups = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_headers = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let received_after_resume = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let conn_srv = Arc::clone(&connections);
+        let setups_srv = Arc::clone(&setups);
+        let headers_srv = Arc::clone(&seen_headers);
+        let recv_srv = Arc::clone(&received_after_resume);
+
+        let app = Router::new().route(
+            "/gemini-resume",
+            get(
+                move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| {
+                    let conn_srv = Arc::clone(&conn_srv);
+                    let setups_srv = Arc::clone(&setups_srv);
+                    let headers_srv = Arc::clone(&headers_srv);
+                    let recv_srv = Arc::clone(&recv_srv);
+                    let api_key = headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    headers_srv.lock().unwrap().push((api_key, auth));
+                    async move {
+                        ws.on_upgrade(move |mut socket: WebSocket| async move {
+                            let conn_idx = conn_srv.fetch_add(1, Ordering::AcqRel);
+                            if let Some(Ok(AxumWsMessage::Text(setup_txt))) = socket.recv().await {
+                                if let Ok(parsed) =
+                                    serde_json::from_str::<serde_json::Value>(&setup_txt)
+                                {
+                                    setups_srv.lock().unwrap().push(parsed);
+                                }
+                                let _ = socket
+                                    .send(AxumWsMessage::Text(
+                                        json!({ "setupComplete": {} }).to_string().into(),
+                                    ))
+                                    .await;
+                            }
+                            if conn_idx == 0 {
+                                let _ = socket
+                                    .send(AxumWsMessage::Text(
+                                        json!({
+                                            "sessionResumptionUpdate": {
+                                                "resumable": true,
+                                                "newHandle": "resume_handle_99"
+                                            }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxumWsMessage::Text(
+                                        json!({ "goAway": { "timeLeft": "0s" } })
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                let _ = socket.send(AxumWsMessage::Close(None)).await;
+                                return;
+                            }
+                            while let Some(Ok(AxumWsMessage::Text(text))) = socket.recv().await {
+                                let s = text.to_string();
+                                recv_srv.lock().unwrap().push(s.clone());
+                                if s.contains("resumed-ping") {
+                                    let _ = socket
+                                        .send(AxumWsMessage::Text(
+                                            json!({
+                                                "serverContent": {
+                                                    "modelTurn": {
+                                                        "parts": [{ "text": "resumed-pong" }]
+                                                    },
+                                                    "turnComplete": true
+                                                }
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await;
+                                    break;
+                                }
+                            }
+                        })
+                    }
+                },
+            ),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = NativeRealtimeConfig::new(format!("ws://{addr}/gemini-resume"))
+            .with_header("x-goog-api-key", "test-gemini-key");
+        let mut backend = NativeRealtimeBackend::new(
+            cfg,
+            Box::new(GeminiLiveWire::new(vibex_core::DEFAULT_GEMINI_LIVE_MODEL)),
+        );
+        let mut events = backend.start(sample_init()).await.unwrap();
+
+        let rotated_ev = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            rotated_ev,
+            LiveCortexEvent::SessionRotating { .. }
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if connections.load(Ordering::Acquire) >= 2 && setups.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("resumed connection completed setup");
+
+        backend.send_text("resumed-ping".to_string()).await.unwrap();
+        let mut saw_pong = false;
+        for _ in 0..4 {
+            if let Ok(Some(LiveCortexEvent::OutputTextDelta { text, .. })) =
+                tokio::time::timeout(Duration::from_secs(3), events.recv()).await
+                && text.contains("resumed-pong")
+            {
+                saw_pong = true;
+                break;
+            }
+        }
+        assert!(saw_pong);
+
+        {
+            let seen = seen_headers.lock().unwrap();
+            assert!(seen.len() >= 2);
+            for (api_key, auth) in seen.iter() {
+                assert_eq!(api_key.as_deref(), Some("test-gemini-key"));
+                assert_eq!(auth.as_deref(), None);
+            }
+
+            let captured_setups = setups.lock().unwrap();
+            assert_eq!(
+                captured_setups[0]["setup"]["contextWindowCompression"],
+                json!({ "slidingWindow": {} })
+            );
+            assert_eq!(captured_setups[0]["setup"]["sessionResumption"], json!({}));
+            assert_eq!(
+                captured_setups[1]["setup"]["sessionResumption"],
+                json!({ "handle": "resume_handle_99" })
+            );
+        }
+        assert!(
+            !received_after_resume
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("Session rotated seamlessly")),
+            "server-side resumed session must not receive synthetic user handoff turn"
         );
 
         backend.close().await.unwrap();

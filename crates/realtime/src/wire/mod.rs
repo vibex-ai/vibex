@@ -89,6 +89,17 @@ pub trait RealtimeWire: Send + Sync {
 
     /// Builds an optional explicit response cancellation frame for barge-in.
     fn cancel_response(&self, response_id: Option<&str>) -> Option<Value>;
+
+    /// Returns `true` when this wire currently holds a server-issued session
+    /// resumption handle that will be sent inside `setup_messages` on reconnect
+    /// so the server restores prior conversation state automatically.
+    fn has_resumption_handle(&self) -> bool {
+        false
+    }
+
+    /// Clears any cached session resumption handle so a retry can fall back
+    /// cleanly to a fresh session if the server rejects an expired handle.
+    fn clear_resumption_handle(&mut self) {}
 }
 
 /// Encodes mono PCM16LE samples into standard base64.
