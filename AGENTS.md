@@ -1,6 +1,6 @@
 # Vibex Project Instructions
 
-Vibex is a Rust-first, local-first AI coding workbench (`0.1.17`, AGPL-3.0-or-later).
+Vibex is a Rust-first, local-first AI coding workbench (`0.2.0`, AGPL-3.0-or-later).
 A GPUI desktop app, a native mobile client, and a terminal client share one design system and render the same authoritative runtime.
 
 ## 1. Repository Layout
