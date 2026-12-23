@@ -40164,6 +40164,22 @@ for line in sys.stdin:
                 &config,
             );
             drop(conn);
+            // Force the managed mock runtime so a host-installed `opencode`
+            // binary on PATH cannot hijack this unit test under `PreferUser`.
+            service
+                .update_agent_config(vibex_core::AgentUpdateConfigRequest {
+                    agent_id: vibex_core::AgentId::parse(OPENCODE_AGENT_ID).unwrap(),
+                    added: None,
+                    enabled: None,
+                    label_override: None,
+                    description_override: None,
+                    order_index: None,
+                    command: None,
+                    env: None,
+                    params: None,
+                    program_preference: Some(vibex_core::AgentProgramPreference::PreferManaged),
+                })
+                .unwrap();
             service
                 .update_acp_profile_config(vibex_core::AcpProviderProfileUpdateRequest {
                     provider_profile_id: self.profile_id.clone(),

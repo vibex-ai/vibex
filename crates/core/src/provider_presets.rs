@@ -862,7 +862,6 @@ pub fn provider_presets() -> Vec<ProviderPreset> {
             )
         },
         ProviderPreset {
-            catalog_id: Some("ai21".to_string()),
             website: Some("https://www.ai21.com".to_string()),
             keys_url: Some("https://studio.ai21.com/account/api-key".to_string()),
             ..preset(
