@@ -879,6 +879,17 @@ impl RemoteGateway {
         )
     }
 
+    /// Tells connected clients a session's runtime selection changed outside
+    /// a request they made, such as an Agent switching its own mode, so they
+    /// refetch the runtime and its selection.
+    pub fn publish_runtime_invalidation(&self) -> VibexResult<()> {
+        self.inner.domain_events.publish(
+            "runtime",
+            self.inner.session_epoch.load(Ordering::Acquire),
+            None,
+        )
+    }
+
     /// Publishes an updated Agent subscription quota snapshot to connected
     /// remote clients so they reflect fresh quotas without polling.
     pub fn publish_agent_quota_updated(
@@ -6525,13 +6536,15 @@ fn spawn_domain_events(
                     let active = subscriptions
                         .lock()
                         .map(|subscriptions| {
-                            ["file", "git", "sidebar", "provider", "device", "bot"]
-                                .into_iter()
-                                .filter(|topic| {
-                                    subscriptions.wants_domain_event(topic)
-                                        && domain_event_permitted(permission_level, topic)
-                                })
-                                .collect::<Vec<_>>()
+                            [
+                                "file", "git", "sidebar", "provider", "device", "bot", "runtime",
+                            ]
+                            .into_iter()
+                            .filter(|topic| {
+                                subscriptions.wants_domain_event(topic)
+                                    && domain_event_permitted(permission_level, topic)
+                            })
+                            .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
                     for domain in active {
@@ -6585,7 +6598,7 @@ fn subscription_topic_permitted(
 fn domain_event_permitted(permission_level: RemoteDevicePermissionLevel, channel: &str) -> bool {
     let action = match channel {
         "file" | "git" => RemoteActionClass::ReadProject,
-        "sidebar" | "bot" => RemoteActionClass::ReadAgentSession,
+        "sidebar" | "bot" | "runtime" => RemoteActionClass::ReadAgentSession,
         "provider" | "scheduled" | "automation" => RemoteActionClass::ReadProviderSettings,
         "device" => RemoteActionClass::ReadDeviceManagement,
         _ => return false,
@@ -15397,6 +15410,33 @@ mod tests {
         assert!(new_frames < EVENTS, "batched into {new_frames} frames");
         assert_eq!(old_sequences, new_sequences);
         assert!(old_sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        gateway.stop().await.unwrap();
+    }
+
+    /// A runtime selection that changed outside any client request, such as
+    /// an Agent switching its own mode, reaches a client subscribed to the
+    /// `runtime` topic as an invalidation it refetches on.
+    #[tokio::test]
+    async fn a_runtime_invalidation_reaches_runtime_subscribers() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database_path = directory.path().join("gateway.db");
+        let address = gateway.start().await.unwrap().unwrap();
+        let mut client =
+            topic_subscriber(&gateway, &database_path, address, Vec::new(), "runtime").await;
+        gateway.publish_runtime_invalidation().unwrap();
+        let event = loop {
+            match next_json_message(&mut client).await {
+                RemoteJsonMessageV2::Event(event) => break event,
+                RemoteJsonMessageV2::EventBatch(mut batch) => break batch.events.remove(0),
+                _ => continue,
+            }
+        };
+        assert_eq!(event.channel, "runtime");
+        assert!(event.payload.is_none());
         gateway.stop().await.unwrap();
     }
 

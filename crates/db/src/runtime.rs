@@ -10,17 +10,18 @@ use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use vibex_core::{
-    AcpAdapterId, AgentAuthContextId, AgentId, AgentSessionRestoreCompatibilityKey,
-    AgentSessionRestoreResult, AgentSessionState, BindingState, EventId,
-    MAX_MESSAGE_IDEMPOTENCY_KEY_LEN, MAX_RUNTIME_SELECTION_ERROR_CODE_LEN, MessageSubmissionId,
-    MessageSubmissionState, MessageSubmissionStatus, ModelRouteId, NativeStateHomeId,
-    ProviderProfileId, RetrySemantics, RuntimeAuthSource, RuntimeAuthSourceKind, RuntimeBinding,
-    RuntimeBindingId, RuntimeSwitchActiveWorkPolicy, RuntimeSwitchEventKind,
-    RuntimeSwitchEventProjection, RuntimeSwitchId, RuntimeSwitchOperationId, RuntimeSwitchPolicy,
-    RuntimeSwitchStatus, SendAgentMessageRequest, SessionRuntimeConfigState,
-    SessionRuntimeSelection, SessionRuntimeSelectionStatus, SwitchOperationStatus, TimelineItem,
-    TimelineItemId, TimelineItemKind, TimelinePayload, TimelineRedactionState, TimelineSource,
-    TransportKind, UsageExecutionId, UserMessagePayload, VibexError, VibexResult, VibexSessionId,
+    AcpAdapterId, AgentAuthContextId, AgentId, AgentModeConsent,
+    AgentSessionRestoreCompatibilityKey, AgentSessionRestoreResult, AgentSessionSafety,
+    AgentSessionState, BindingState, EventId, MAX_MESSAGE_IDEMPOTENCY_KEY_LEN,
+    MAX_RUNTIME_SELECTION_ERROR_CODE_LEN, MessageSubmissionId, MessageSubmissionState,
+    MessageSubmissionStatus, ModelRouteId, NativeStateHomeId, ProviderProfileId, RetrySemantics,
+    RuntimeAuthSource, RuntimeAuthSourceKind, RuntimeBinding, RuntimeBindingId,
+    RuntimeSwitchActiveWorkPolicy, RuntimeSwitchEventKind, RuntimeSwitchEventProjection,
+    RuntimeSwitchId, RuntimeSwitchOperationId, RuntimeSwitchPolicy, RuntimeSwitchStatus,
+    SendAgentMessageRequest, SessionRuntimeConfigState, SessionRuntimeSelection,
+    SessionRuntimeSelectionStatus, SwitchOperationStatus, TimelineItem, TimelineItemId,
+    TimelineItemKind, TimelinePayload, TimelineRedactionState, TimelineSource, TransportKind,
+    UsageExecutionId, UserMessagePayload, VibexError, VibexResult, VibexSessionId,
     unix_timestamp_ms,
 };
 
@@ -6678,6 +6679,205 @@ impl AgentSessionRuntimeRepository {
         ))?;
         Ok(repaired)
     }
+
+    /// Records a mode the Agent switched to on its own as the session's mode.
+    ///
+    /// An Agent can change its permission mode without being asked: Claude Code
+    /// leaves plan mode for the mode the user picked when approving the plan,
+    /// and enters plan mode when it decides to plan. Only the live attachment
+    /// heard about it, so the durable selection and the binding kept the old
+    /// mode. The next prompt then failed its turn fence, or a rebuilt
+    /// attachment replayed the old mode over the Agent's.
+    ///
+    /// Both halves move together, in one transaction, and only for the
+    /// binding and generation that reported the change. A session with a
+    /// runtime switch in flight, or whose desired selection already differs
+    /// from its effective one, is left alone: the user's own change wins.
+    /// The mode is checked against the session's safety ceiling inside the
+    /// same transaction (see [`vibex_core::agent_mode_within_ceiling`]), so a
+    /// ceiling-capped session never records a mode above it.
+    ///
+    /// The selection names the mode afterwards even when it named none
+    /// before: the binding already pins the mode the Agent runs, and a
+    /// selection that kept saying "Agent default" would show the wrong mode
+    /// and make choosing the default again a no-op. `selection_revision` is not
+    /// consumed, because this is not a user selection; the row revision is.
+    pub fn adopt_agent_reported_mode(
+        conn: &mut Connection,
+        session_id: &VibexSessionId,
+        binding_id: &RuntimeBindingId,
+        activation_generation: i64,
+        mode: &str,
+        consent: Option<AgentModeConsent>,
+    ) -> VibexResult<AgentReportedModeOutcome> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err(
+                "runtime_agent_mode_transaction_failed",
+                "failed to start recording the Agent's mode",
+            ))?;
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            String,
+            String,
+            i64,
+            String,
+            bool,
+            bool,
+        )> = tx
+            .query_row(
+                "SELECT s.desired_runtime_selection_json, s.effective_runtime_selection_json,
+                        s.runtime_selection_status, s.pending_switch_id,
+                        s.activation_generation, b.session_runtime_config_state_json,
+                        b.binding_state, b.activation_generation,
+                        s.permission_mode, s.ask_on_risk, s.bypass_all_permissions
+                 FROM agent_sessions s
+                 JOIN session_runtime_bindings b ON b.binding_id = s.current_binding_id
+                 WHERE s.session_id = ?1
+                   AND s.current_binding_id = ?2
+                   AND s.deleted_at_ms IS NULL",
+                params![session_id.as_str(), binding_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage_err(
+                "runtime_agent_mode_lookup_failed",
+                "failed to load the session the Agent changed mode in",
+            ))?;
+        let Some((
+            desired_raw,
+            effective_raw,
+            status_raw,
+            pending_switch_id,
+            session_generation,
+            config_raw,
+            binding_state_raw,
+            binding_generation,
+            permission_mode_raw,
+            ask_on_risk,
+            bypass_all_permissions,
+        )) = row
+        else {
+            return Ok(AgentReportedModeOutcome::Superseded);
+        };
+        let safety = AgentSessionSafety {
+            permission_mode: enum_from_db(permission_mode_raw)?,
+            ask_on_risk,
+            bypass_all_permissions,
+        };
+        if !vibex_core::agent_mode_within_ceiling(mode, &safety, consent) {
+            return Ok(AgentReportedModeOutcome::AboveCeiling);
+        }
+        let status: Option<SessionRuntimeSelectionStatus> =
+            status_raw.map(enum_from_db).transpose()?;
+        let binding_state: BindingState = enum_from_db(binding_state_raw)?;
+        if pending_switch_id.is_some()
+            || status != Some(SessionRuntimeSelectionStatus::Ready)
+            || binding_state != BindingState::Current
+            || session_generation != activation_generation
+            || binding_generation != activation_generation
+        {
+            return Ok(AgentReportedModeOutcome::Superseded);
+        }
+        let (Some(desired_raw), Some(effective_raw)) = (desired_raw, effective_raw) else {
+            return Ok(AgentReportedModeOutcome::Superseded);
+        };
+        let desired: SessionRuntimeSelection = json_from_db(desired_raw)?;
+        let effective: SessionRuntimeSelection = json_from_db(effective_raw)?;
+        if desired != effective {
+            return Ok(AgentReportedModeOutcome::Superseded);
+        }
+        let config: SessionRuntimeConfigState = json_from_db(config_raw)?;
+        let mut next_config = config.clone();
+        next_config.preferred_mode = Some(mode.to_string());
+        next_config.effective_mode = Some(mode.to_string());
+        // Only a binding already confirmed for this generation stays
+        // confirmed; an older marker is never promoted to this one.
+        if config.applied_activation_generation == Some(activation_generation) {
+            next_config.mark_generation_if_converged(activation_generation);
+        }
+        let mut next_selection = effective.clone();
+        next_selection.mode_id = Some(mode.to_string());
+        if next_config == config && next_selection == effective {
+            return Ok(AgentReportedModeOutcome::Unchanged);
+        }
+        let now = unix_timestamp_ms();
+        if next_config != config {
+            tx.execute(
+                "UPDATE session_runtime_bindings
+                 SET session_runtime_config_state_json = ?2, updated_at_ms = ?3
+                 WHERE binding_id = ?1",
+                params![binding_id.as_str(), json_to_db(&next_config)?, now],
+            )
+            .map_err(storage_err(
+                "runtime_agent_mode_binding_update_failed",
+                "failed to record the Agent's mode on its binding",
+            ))?;
+        }
+        if next_selection != effective {
+            let selection_json = json_to_db(&next_selection)?;
+            tx.execute(
+                "UPDATE agent_sessions
+                 SET desired_runtime_selection_json = ?2,
+                     effective_runtime_selection_json = ?2,
+                     revision = revision + 1,
+                     updated_at_ms = ?3
+                 WHERE session_id = ?1",
+                params![session_id.as_str(), selection_json, now],
+            )
+            .map_err(storage_err(
+                "runtime_agent_mode_selection_update_failed",
+                "failed to record the Agent's mode on the session",
+            ))?;
+        }
+        tx.commit().map_err(storage_err(
+            "runtime_agent_mode_transaction_failed",
+            "failed to commit the Agent's mode",
+        ))?;
+        Ok(AgentReportedModeOutcome::Recorded)
+    }
+}
+
+/// What [`AgentSessionRuntimeRepository::adopt_agent_reported_mode`] did with
+/// a mode the Agent switched to on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentReportedModeOutcome {
+    /// The session and its binding now record the mode.
+    Recorded,
+    /// They already did; nothing was written.
+    Unchanged,
+    /// The report no longer applies: another binding or generation is
+    /// current, a runtime switch is pending, or the user's own change is not
+    /// applied yet. Nothing was written.
+    Superseded,
+    /// The mode is above the session's safety ceiling. Nothing was written.
+    AboveCeiling,
+}
+
+impl AgentReportedModeOutcome {
+    /// Whether the database now records the mode as the session's mode.
+    pub const fn is_recorded(self) -> bool {
+        matches!(self, Self::Recorded | Self::Unchanged)
+    }
 }
 
 #[cfg(test)]
@@ -9299,6 +9499,303 @@ mod tests {
             AgentSessionRuntimeRepository::settle_selections_with_effective_config(&mut conn)
                 .unwrap();
         assert!(again.is_empty());
+        cleanup_db(temp);
+    }
+
+    /// A ready session on `plan` whose current binding is converged for
+    /// generation 2.
+    fn session_on_plan_mode(conn: &Connection, label: &str) -> (VibexSessionId, RuntimeBinding) {
+        let session_id = seeded_session(conn, label);
+        let mut binding = sample_binding(&session_id, BindingState::Current);
+        binding.activation_generation = 2;
+        binding.session_runtime_config_state = SessionRuntimeConfigState {
+            preferred_model: Some("claude-sonnet-4-5".to_string()),
+            effective_model: Some("claude-sonnet-4-5".to_string()),
+            preferred_mode: Some("plan".to_string()),
+            effective_mode: Some("plan".to_string()),
+            applied_activation_generation: Some(2),
+            ..Default::default()
+        };
+        RuntimeBindingRepository::insert(conn, &binding).unwrap();
+        let selection = SessionRuntimeSelection {
+            mode_id: Some("plan".to_string()),
+            ..sample_selection()
+        };
+        conn.execute(
+            "UPDATE agent_sessions
+             SET current_binding_id = ?2,
+                 desired_runtime_selection_json = ?3,
+                 effective_runtime_selection_json = ?3,
+                 runtime_selection_status = 'ready',
+                 activation_generation = 2
+             WHERE session_id = ?1",
+            params![
+                session_id.as_str(),
+                binding.binding_id.as_str(),
+                json_to_db(&selection).unwrap(),
+            ],
+        )
+        .unwrap();
+        (session_id, binding)
+    }
+
+    #[test]
+    fn an_agent_mode_change_moves_the_selection_and_the_binding_together() {
+        let temp = temp_db_path("agent-mode");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (session_id, binding) = session_on_plan_mode(&conn, "agent-mode");
+        let before = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session_id)
+            .unwrap()
+            .unwrap();
+
+        let outcome = AgentSessionRuntimeRepository::adopt_agent_reported_mode(
+            &mut conn,
+            &session_id,
+            &binding.binding_id,
+            2,
+            "acceptEdits",
+            Some(AgentModeConsent::PersonChoice),
+        )
+        .unwrap();
+        assert_eq!(outcome, AgentReportedModeOutcome::Recorded);
+
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session_id)
+            .unwrap()
+            .unwrap();
+        let stored = RuntimeBindingRepository::get(&conn, &binding.binding_id)
+            .unwrap()
+            .unwrap();
+        let effective = state.effective_runtime_selection.as_ref().unwrap();
+        assert_eq!(effective.mode_id.as_deref(), Some("acceptEdits"));
+        assert_eq!(state.desired_runtime_selection.as_ref(), Some(effective));
+        let config = &stored.session_runtime_config_state;
+        assert_eq!(config.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(config.effective_mode.as_deref(), Some("acceptEdits"));
+        // The turn fence's two halves still agree, for the same generation.
+        assert!(effective.matches_effective_config(config));
+        assert!(config.is_applied_to_generation(2));
+        // Not a user selection: the selection revision is untouched.
+        assert_eq!(state.selection_revision, before.selection_revision);
+        assert_eq!(state.revision, before.revision + 1);
+
+        let again = AgentSessionRuntimeRepository::adopt_agent_reported_mode(
+            &mut conn,
+            &session_id,
+            &binding.binding_id,
+            2,
+            "acceptEdits",
+            Some(AgentModeConsent::PersonChoice),
+        )
+        .unwrap();
+        assert_eq!(
+            again,
+            AgentReportedModeOutcome::Unchanged,
+            "the same mode is not written twice"
+        );
+        assert!(again.is_recorded());
+        cleanup_db(temp);
+    }
+
+    #[test]
+    fn an_agent_mode_change_never_overrides_a_user_change_or_another_binding() {
+        let temp = temp_db_path("agent-mode-guarded");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (session_id, binding) = session_on_plan_mode(&conn, "agent-mode-guarded");
+        let adopt = |conn: &mut Connection, generation: i64| {
+            AgentSessionRuntimeRepository::adopt_agent_reported_mode(
+                conn,
+                &session_id,
+                &binding.binding_id,
+                generation,
+                "acceptEdits",
+                Some(AgentModeConsent::PersonChoice),
+            )
+            .unwrap()
+        };
+
+        // A report from an older generation of the binding.
+        assert_eq!(adopt(&mut conn, 1), AgentReportedModeOutcome::Superseded);
+
+        // The user asked for another mode that is not applied yet.
+        let user_choice = SessionRuntimeSelection {
+            mode_id: Some("default".to_string()),
+            ..sample_selection()
+        };
+        conn.execute(
+            "UPDATE agent_sessions SET desired_runtime_selection_json = ?2
+             WHERE session_id = ?1",
+            params![session_id.as_str(), json_to_db(&user_choice).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(adopt(&mut conn, 2), AgentReportedModeOutcome::Superseded);
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.desired_runtime_selection, Some(user_choice));
+        let stored = RuntimeBindingRepository::get(&conn, &binding.binding_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored
+                .session_runtime_config_state
+                .preferred_mode
+                .as_deref(),
+            Some("plan")
+        );
+        cleanup_db(temp);
+    }
+
+    /// A new session's selection names no mode while its binding pins the one
+    /// the Agent runs. Recording the Agent's change on the binding alone left
+    /// every client showing "Default", and choosing "Default" was a no-op.
+    #[test]
+    fn an_agent_mode_change_names_the_mode_on_a_selection_that_had_none() {
+        let temp = temp_db_path("agent-mode-unpinned");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (session_id, binding) = session_on_plan_mode(&conn, "agent-mode-unpinned");
+        let unpinned = sample_selection();
+        assert!(unpinned.mode_id.is_none());
+        conn.execute(
+            "UPDATE agent_sessions
+             SET desired_runtime_selection_json = ?2, effective_runtime_selection_json = ?2
+             WHERE session_id = ?1",
+            params![session_id.as_str(), json_to_db(&unpinned).unwrap()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            AgentSessionRuntimeRepository::adopt_agent_reported_mode(
+                &mut conn,
+                &session_id,
+                &binding.binding_id,
+                2,
+                "default",
+                None,
+            )
+            .unwrap(),
+            AgentReportedModeOutcome::Recorded
+        );
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session_id)
+            .unwrap()
+            .unwrap();
+        let effective = state.effective_runtime_selection.as_ref().unwrap();
+        assert_eq!(effective.mode_id.as_deref(), Some("default"));
+        assert_eq!(state.desired_runtime_selection.as_ref(), Some(effective));
+        let stored = RuntimeBindingRepository::get(&conn, &binding.binding_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored
+                .session_runtime_config_state
+                .preferred_mode
+                .as_deref(),
+            Some("default")
+        );
+        assert!(effective.matches_effective_config(&stored.session_runtime_config_state));
+        cleanup_db(temp);
+    }
+
+    /// The session's safety ceiling holds inside the transaction: nothing an
+    /// Agent switched to on its own is recorded above it unless the session
+    /// already held that rank, and a person's choice lifts it only to
+    /// `AutoEdit`.
+    #[test]
+    fn an_agent_mode_change_never_lifts_a_session_above_its_safety_ceiling() {
+        let temp = temp_db_path("agent-mode-ceiling");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (session_id, binding) = session_on_plan_mode(&conn, "agent-mode-ceiling");
+        let adopt = |conn: &mut Connection, mode: &str, consent: Option<AgentModeConsent>| {
+            AgentSessionRuntimeRepository::adopt_agent_reported_mode(
+                conn,
+                &session_id,
+                &binding.binding_id,
+                2,
+                mode,
+                consent,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            adopt(&mut conn, "acceptEdits", None),
+            AgentReportedModeOutcome::AboveCeiling
+        );
+        for mode in ["bypassPermissions", "agent-full-access", "dontAsk"] {
+            assert_eq!(
+                adopt(&mut conn, mode, Some(AgentModeConsent::PersonChoice)),
+                AgentReportedModeOutcome::AboveCeiling,
+                "{mode}"
+            );
+        }
+        let stored = RuntimeBindingRepository::get(&conn, &binding.binding_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored
+                .session_runtime_config_state
+                .preferred_mode
+                .as_deref(),
+            Some("plan")
+        );
+
+        // The user opened this session with bypass allowed.
+        conn.execute(
+            "UPDATE agent_sessions
+             SET permission_mode = 'bypass_all', ask_on_risk = 0, bypass_all_permissions = 1
+             WHERE session_id = ?1",
+            params![session_id.as_str()],
+        )
+        .unwrap();
+        assert_eq!(
+            adopt(
+                &mut conn,
+                "bypassPermissions",
+                Some(AgentModeConsent::PersonChoice)
+            ),
+            AgentReportedModeOutcome::Recorded
+        );
+        cleanup_db(temp);
+    }
+
+    #[test]
+    fn an_agent_mode_change_never_promotes_an_older_generation_marker() {
+        let temp = temp_db_path("agent-mode-stale-marker");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (session_id, binding) = session_on_plan_mode(&conn, "agent-mode-stale-marker");
+        let mut stale = binding.session_runtime_config_state.clone();
+        stale.applied_activation_generation = Some(1);
+        conn.execute(
+            "UPDATE session_runtime_bindings SET session_runtime_config_state_json = ?2
+             WHERE binding_id = ?1",
+            params![binding.binding_id.as_str(), json_to_db(&stale).unwrap()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            AgentSessionRuntimeRepository::adopt_agent_reported_mode(
+                &mut conn,
+                &session_id,
+                &binding.binding_id,
+                2,
+                "default",
+                None,
+            )
+            .unwrap(),
+            AgentReportedModeOutcome::Recorded
+        );
+        let stored = RuntimeBindingRepository::get(&conn, &binding.binding_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !stored
+                .session_runtime_config_state
+                .is_applied_to_generation(2)
+        );
         cleanup_db(temp);
     }
 

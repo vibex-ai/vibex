@@ -104,15 +104,23 @@ pub fn classify_mode_rank(mode_id: &str) -> AgentModeRank {
     // Unrestricted / bypass-all / YOLO modes across known CLIs.
     if normalized.contains("bypass")
         || normalized.contains("yolo")
-        || normalized.contains("dangerously")
+        || normalized.contains("danger")
         || normalized.contains("unrestricted")
         || normalized.contains("dontask")
         || normalized.contains("dont_ask")
         || normalized.contains("dont-ask")
+        || normalized.contains("neverask")
+        || normalized.contains("never_ask")
+        || normalized.contains("never-ask")
         || normalized.contains("full-access")
         || normalized.contains("full_access")
         || normalized.contains("fullaccess")
-        || normalized.contains("danger-full-access")
+        || normalized.contains("full-auto")
+        || normalized.contains("full_auto")
+        || normalized.contains("fullauto")
+        || normalized.contains("allow-all")
+        || normalized.contains("allow_all")
+        || normalized.contains("allowall")
         || normalized.contains("auto-approve-all")
         || normalized.contains("auto_approve_all")
         || normalized == "never"
@@ -155,6 +163,76 @@ pub fn classify_mode_rank(mode_id: &str) -> AgentModeRank {
 /// bypass-permissions mode.
 pub fn is_full_access_mode(mode_id: &str) -> bool {
     classify_mode_rank(mode_id) == AgentModeRank::FullAccess
+}
+
+/// Returns `true` when `mode_id` lets the Agent approve its own actions
+/// instead of asking, without being a full-access mode: Claude Code's `auto`
+/// and Copilot's `autopilot`. These rank no higher than an ordinary mode, but
+/// the Agent decides what runs, so moving into one is still an escalation.
+pub fn is_auto_approval_mode(mode_id: &str) -> bool {
+    let normalized = mode_id.trim().to_ascii_lowercase();
+    normalized == "auto" || normalized.contains("autopilot")
+}
+
+/// Whether an Agent moving a session from `from` to `to` on its own widens
+/// what it may do without asking.
+///
+/// Any rise in [`AgentModeRank`] is an escalation, and so is any move into a
+/// full-access or auto-approval mode, even from another one. A session with
+/// no recorded mode is compared as [`AgentModeRank::Ask`], the rank of an
+/// Agent's ordinary default. The same mode, compared trimmed and without
+/// case, is not a change at all.
+pub fn is_agent_mode_escalation(from: Option<&str>, to: &str) -> bool {
+    if from.is_some_and(|from| same_mode_id(from, to)) {
+        return false;
+    }
+    let to_rank = classify_mode_rank(to);
+    let from_rank = from.map_or(AgentModeRank::Ask, classify_mode_rank);
+    to_rank > from_rank || to_rank == AgentModeRank::FullAccess || is_auto_approval_mode(to)
+}
+
+/// Whether two Agent mode ids name the same mode: trimmed and compared without
+/// ASCII case.
+pub fn same_mode_id(left: &str, right: &str) -> bool {
+    left.trim().eq_ignore_ascii_case(right.trim())
+}
+
+/// Why a mode an Agent switched to on its own may sit above the session's
+/// safety ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentModeConsent {
+    /// The session was already running at this rank or higher: the change
+    /// moves down from it, or back to the mode it had.
+    AlreadyHeld,
+    /// A person chose this mode on a permission card, such as "Yes, and
+    /// auto-accept edits" when approving a plan.
+    PersonChoice,
+}
+
+/// The highest rank a person's own choice on a permission card lifts a
+/// session to above its safety ceiling: the rank automated callers are capped
+/// at (see [`effective_mode_ceiling`]). Full access stays reserved for a
+/// session whose safety contract allows it, or that already ran in it.
+pub const PERSON_CHOSEN_MODE_RANK_LIMIT: AgentModeRank = AgentModeRank::AutoEdit;
+
+/// Whether a session with `safety` may record `mode_id`, a mode its Agent
+/// switched to on its own.
+///
+/// The ceiling is [`AgentModeRank::from_safety`]. A change the session already
+/// held is never held back by it, and a person's choice lifts it to at most
+/// [`PERSON_CHOSEN_MODE_RANK_LIMIT`]. Without consent the ceiling stands.
+pub fn agent_mode_within_ceiling(
+    mode_id: &str,
+    safety: &AgentSessionSafety,
+    consent: Option<AgentModeConsent>,
+) -> bool {
+    let rank = classify_mode_rank(mode_id);
+    let lifted = match consent {
+        Some(AgentModeConsent::AlreadyHeld) => rank,
+        Some(AgentModeConsent::PersonChoice) => PERSON_CHOSEN_MODE_RANK_LIMIT,
+        None => AgentModeRank::ReadOnly,
+    };
+    rank <= AgentModeRank::from_safety(safety).max(lifted)
 }
 
 /// Enforces `origin`'s safety ceiling onto an [`AgentSessionSafety`] contract.
@@ -265,6 +343,96 @@ mod tests {
         assert_eq!(classify_mode_rank("dontAsk"), AgentModeRank::FullAccess);
         assert!(is_full_access_mode("full_access"));
         assert!(!is_full_access_mode("acceptEdits"));
+    }
+
+    #[test]
+    fn classifies_every_unrestricted_mode_spelling_as_full_access() {
+        for mode in [
+            "agent-full-access",
+            "dontAsk",
+            "dont-ask",
+            "full_access",
+            "dangerous",
+            "unrestricted",
+            "allow-all",
+            "never-ask",
+            "full-auto",
+            "  BypassPermissions  ",
+        ] {
+            assert!(is_full_access_mode(mode), "{mode}");
+        }
+        for mode in [
+            "plan",
+            "default",
+            "acceptEdits",
+            "auto",
+            "agent",
+            "read-only",
+        ] {
+            assert!(!is_full_access_mode(mode), "{mode}");
+        }
+    }
+
+    #[test]
+    fn an_agent_mode_escalation_is_any_rise_or_any_self_approving_mode() {
+        assert!(is_agent_mode_escalation(Some("plan"), "default"));
+        assert!(is_agent_mode_escalation(Some("plan"), "acceptEdits"));
+        assert!(is_agent_mode_escalation(Some("default"), "acceptEdits"));
+        assert!(is_agent_mode_escalation(Some("default"), "auto"));
+        assert!(is_agent_mode_escalation(Some("acceptEdits"), "auto"));
+        assert!(is_agent_mode_escalation(
+            Some("bypassPermissions"),
+            "dontAsk"
+        ));
+        assert!(is_agent_mode_escalation(Some("agent"), "agent-full-access"));
+        assert!(is_agent_mode_escalation(None, "acceptEdits"));
+
+        assert!(!is_agent_mode_escalation(Some("acceptEdits"), "plan"));
+        assert!(!is_agent_mode_escalation(
+            Some("bypassPermissions"),
+            "default"
+        ));
+        assert!(!is_agent_mode_escalation(Some("default"), "plan"));
+        assert!(!is_agent_mode_escalation(None, "default"));
+        assert!(!is_agent_mode_escalation(
+            Some("bypassPermissions"),
+            " bypasspermissions "
+        ));
+    }
+
+    #[test]
+    fn a_session_ceiling_bounds_what_an_agent_may_record() {
+        let ask = AgentSessionSafety::workspace_write_ask_on_risk();
+        let unrestricted = AgentSessionSafety {
+            permission_mode: PermissionMode::BypassAll,
+            ask_on_risk: false,
+            bypass_all_permissions: true,
+        };
+
+        assert!(agent_mode_within_ceiling("default", &ask, None));
+        assert!(!agent_mode_within_ceiling("acceptEdits", &ask, None));
+        // A person's choice lifts the ceiling, but never into full access.
+        assert!(agent_mode_within_ceiling(
+            "acceptEdits",
+            &ask,
+            Some(AgentModeConsent::PersonChoice)
+        ));
+        assert!(!agent_mode_within_ceiling(
+            "bypassPermissions",
+            &ask,
+            Some(AgentModeConsent::PersonChoice)
+        ));
+        assert!(agent_mode_within_ceiling(
+            "bypassPermissions",
+            &unrestricted,
+            Some(AgentModeConsent::PersonChoice)
+        ));
+        // A mode the session already ran in is not held back.
+        assert!(agent_mode_within_ceiling(
+            "bypassPermissions",
+            &ask,
+            Some(AgentModeConsent::AlreadyHeld)
+        ));
     }
 
     #[test]

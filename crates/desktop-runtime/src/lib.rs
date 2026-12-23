@@ -4118,6 +4118,47 @@ impl DesktopRuntime {
             if let Some(acp_quota_task) = runtime.agent_quota.spawn_acp_quota_listener() {
                 bot_tasks.push(acp_quota_task);
             }
+            // The ACP runtime records a mode the Agent switched to on its own
+            // as the session's mode; republish the selection so every client
+            // shows it.
+            // Remote clients refetch the runtime selection on a `runtime`
+            // invalidation. The selection is read from SQLite, so the read
+            // runs on a blocking thread.
+            let mut agent_mode_changes = acp_runtime.subscribe_agent_mode_changes();
+            let mode_runtime_selection = runtime.agent.runtime_selection();
+            let mode_gateway = runtime.remote.gateway.clone();
+            bot_tasks.push(tokio::spawn(async move {
+                loop {
+                    let session_id = match agent_mode_changes.recv().await {
+                        Ok(session_id) => Some(session_id),
+                        // Some changes were missed: remote clients refetch all
+                        // the same, and local ones on their next selection read.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if let Some(session_id) = session_id {
+                        let runtime_selection = Arc::clone(&mode_runtime_selection);
+                        let published = tokio::task::spawn_blocking(move || {
+                            runtime_selection.publish_selection(&session_id)
+                        })
+                        .await;
+                        if let Ok(Err(error)) = published {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                error_code = %error.code,
+                                "failed to publish the mode the Agent switched to"
+                            );
+                        }
+                    }
+                    if let Err(error) = mode_gateway.publish_runtime_invalidation() {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error_code = %error.code,
+                            "Remote runtime selection invalidation failed"
+                        );
+                    }
+                }
+            }));
             let mut bot_events_rx = runtime.bots.subscribe_events();
             let remote_gateway = runtime.remote.gateway.clone();
             bot_tasks.push(tokio::spawn(async move {
