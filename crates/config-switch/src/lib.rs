@@ -6312,7 +6312,10 @@ fn executable_candidate_variants(candidate: PathBuf) -> Vec<PathBuf> {
         if candidate.extension().is_some() {
             return vec![candidate];
         }
-        let mut variants = vec![candidate.clone()];
+        // Windows cannot start a file without an extension. npm, pnpm and
+        // others put an extensionless shell script for Git Bash next to the
+        // real `.cmd`/`.exe`, so the bare name is never a candidate here.
+        let mut variants = Vec::new();
         let base = candidate.to_string_lossy();
         for extension in windows_executable_extensions() {
             variants.push(PathBuf::from(format!("{base}{extension}")));
@@ -11621,6 +11624,23 @@ mod tests {
         let resolved = resolve_binary_path(&command_path.to_string_lossy()).unwrap();
 
         assert_eq!(PathBuf::from(resolved), executable);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_skips_the_extensionless_npm_shell_script() {
+        let dir = tempdir().unwrap();
+        let bin_dir = dir.path().join("npm");
+        fs::create_dir_all(&bin_dir).unwrap();
+        // npm writes a Git Bash script named `claude` beside `claude.cmd`.
+        fs::write(bin_dir.join("vibex-shim-agent"), "#!/bin/sh\nexit 0\n").unwrap();
+        let wrapper = bin_dir.join("vibex-shim-agent.cmd");
+        fs::write(&wrapper, "@echo off\r\nexit /b 0\r\n").unwrap();
+
+        let resolved =
+            resolve_binary_path(&bin_dir.join("vibex-shim-agent").to_string_lossy()).unwrap();
+
+        assert_eq!(PathBuf::from(resolved), wrapper);
     }
 
     #[test]

@@ -744,8 +744,12 @@ where
             }
         }
         AgentLaunchClass::AdapterBridgedCli => {
-            let user_cli =
-                resolve_user_native_cli_with_resolver(&definition.id, managed_root, resolve_bin);
+            let user_cli = resolve_bridged_cli_with_resolver(
+                &definition.id,
+                managed_root,
+                resolve_bin,
+                cfg!(windows),
+            );
             let user_adapter = resolve_user_acp_command(definition, managed_root, resolve_bin);
             let is_claude = definition.id.as_str() == "claude";
             let is_codex = definition.id.as_str() == "codex";
@@ -889,6 +893,30 @@ where
     None
 }
 
+/// Resolves the user CLI an ACP adapter is told to launch (for Claude, through
+/// `CLAUDE_CODE_EXECUTABLE`).
+///
+/// The Claude adapter starts that path directly, without a shell. On Windows
+/// only a native `claude.exe` can be started that way: the npm `claude` shell
+/// script and the `claude.cmd` wrapper cannot, and an npm install may also be
+/// an older JavaScript build than the adapter's bundled Claude Code. So on
+/// Windows only `claude.exe` is looked up; without one the adapter keeps its
+/// bundled Claude Code.
+fn resolve_bridged_cli_with_resolver<F>(
+    agent_id: &AgentId,
+    managed_root: Option<&Path>,
+    resolve_bin: &F,
+    windows: bool,
+) -> Option<(String, CliInstallMethod)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if windows && agent_id.as_str() == "claude" {
+        return resolve_user_cli_names_with_resolver(&["claude.exe"], managed_root, resolve_bin);
+    }
+    resolve_user_native_cli_with_resolver(agent_id, managed_root, resolve_bin)
+}
+
 fn resolve_user_native_cli_with_resolver<F>(
     agent_id: &AgentId,
     managed_root: Option<&Path>,
@@ -897,7 +925,22 @@ fn resolve_user_native_cli_with_resolver<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    for binary_name in builtin_agent_user_native_cli_names(agent_id) {
+    resolve_user_cli_names_with_resolver(
+        builtin_agent_user_native_cli_names(agent_id),
+        managed_root,
+        resolve_bin,
+    )
+}
+
+fn resolve_user_cli_names_with_resolver<F>(
+    binary_names: &[&str],
+    managed_root: Option<&Path>,
+    resolve_bin: &F,
+) -> Option<(String, CliInstallMethod)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for binary_name in binary_names {
         let Some(resolved_path) = resolve_bin(binary_name) else {
             continue;
         };
@@ -1012,8 +1055,10 @@ mod tests {
             "/home/user/.vibex/agents/claude/0.26.1",
         );
 
+        // On Windows the bridge looks up `claude.exe`; elsewhere `claude`.
         let bridged = resolve_agent_program_with_resolver(&claude, None, Some(&managed), |bin| {
-            (bin == "claude").then(|| "/home/user/.claude/local/claude".to_string())
+            matches!(bin, "claude" | "claude.exe")
+                .then(|| "/home/user/.claude/local/claude".to_string())
         });
         assert_eq!(bridged.command, managed.command);
         assert_eq!(
@@ -1034,6 +1079,39 @@ mod tests {
                         .to_string(),
                 adapter_version: Some("0.26.1".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn windows_claude_bridge_only_uses_a_native_exe() {
+        let claude = AgentId::parse("claude").unwrap();
+        let npm_shim = r"C:\Users\u\AppData\Roaming\npm\claude";
+        let native = r"C:\Users\u\.local\bin\claude.exe";
+
+        // npm's extensionless shell script (or claude.cmd) comes first on PATH,
+        // and a native install exists: the bridge must pick the native exe.
+        let both = |bin: &str| match bin {
+            "claude" => Some(npm_shim.to_string()),
+            "claude.exe" => Some(native.to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_bridged_cli_with_resolver(&claude, None, &both, true).map(|(path, _)| path),
+            Some(native.to_string())
+        );
+
+        // Only the npm shim: no bridge, so the adapter keeps its bundled CLI.
+        let npm_only = |bin: &str| (bin == "claude").then(|| npm_shim.to_string());
+        assert_eq!(
+            resolve_bridged_cli_with_resolver(&claude, None, &npm_only, true),
+            None
+        );
+
+        // Other platforms keep resolving `claude`.
+        assert_eq!(
+            resolve_bridged_cli_with_resolver(&claude, None, &npm_only, false)
+                .map(|(path, _)| path),
+            Some(npm_shim.to_string())
         );
     }
 
