@@ -7,11 +7,12 @@
 use crate::locale::Locale;
 use std::collections::BTreeSet;
 use vibex_core::{
-    AgentEventRawExtension, CommandPayload, FileOperationKind, PlanStepStatus, TimelineItem,
-    TimelinePayload, ToolCallPayload,
+    FileOperationKind, PlanStepStatus, TimelineItem, TimelinePayload, ToolCallPayload,
 };
+pub use vibex_desktop_model::command_description;
 use vibex_desktop_model::{
     TimelineConversationTurn, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
+    extension_description,
 };
 
 /// The common height of a live reasoning window, in text rows.
@@ -104,7 +105,7 @@ impl Activity {
                 // itself stays one disclosure away.
                 let described = (icon == Icon::Command)
                     .then(|| {
-                        description_from_extension(
+                        extension_description(
                             tool.raw_extension.as_ref(),
                             tool.input_summary.as_deref(),
                         )
@@ -565,68 +566,6 @@ fn humanize_tool_name(name: &str) -> String {
     let mut characters = words.chars();
     characters.next().map_or_else(String::new, |first| {
         first.to_uppercase().collect::<String>() + characters.as_str()
-    })
-}
-
-const DESCRIPTION_INPUT_KEYS: &[&str] = &[
-    "description",
-    "Description",
-    "toolSummary",
-    "tool_summary",
-    "toolAction",
-    "tool_action",
-];
-
-const DESCRIPTION_META_KEYS: &[&str] = &["description", "tool_summary", "tool_action", "prompt"];
-
-/// Human-readable intent description carried alongside a command execution, if any.
-///
-/// Agents attach a short intent summary either inside `raw_input` (e.g.
-/// Claude/DeepSeek `description`, Antigravity `toolSummary`/`toolAction`) or in
-/// `raw_extension.meta` (`description`/`prompt`).
-pub fn command_description(command: &CommandPayload) -> Option<String> {
-    description_from_extension(command.raw_extension.as_ref(), None)
-        .map(|description| single_line(&description))
-        .filter(|description| !description.is_empty())
-}
-
-fn description_from_extension(
-    raw_extension: Option<&AgentEventRawExtension>,
-    fallback_input: Option<&str>,
-) -> Option<String> {
-    if let Some(description) =
-        input_json_string(raw_extension, fallback_input, DESCRIPTION_INPUT_KEYS)
-    {
-        return Some(description);
-    }
-    let meta = &raw_extension?.meta;
-    DESCRIPTION_META_KEYS.iter().find_map(|key| {
-        meta.get(*key)
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
-    })
-}
-
-/// One string argument from a tool call's raw JSON input, by the first of `keys` it carries.
-fn input_json_string(
-    raw_extension: Option<&AgentEventRawExtension>,
-    fallback_input: Option<&str>,
-    keys: &[&str],
-) -> Option<String> {
-    let source = raw_extension
-        .and_then(|extension| extension.raw_input.as_deref())
-        .filter(|source| !source.trim().is_empty())
-        .or(fallback_input)?;
-    let value = serde_json::from_str::<serde_json::Value>(source).ok()?;
-    keys.iter().find_map(|key| {
-        value
-            .get(*key)?
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
     })
 }
 
@@ -1105,7 +1044,7 @@ pub fn file_display_name(path: &str) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use vibex_core::{CommandStatus, ToolCallStatus};
+    use vibex_core::{AgentEventRawExtension, CommandPayload, CommandStatus, ToolCallStatus};
 
     fn row_for(payload: &TimelinePayload) -> TimelineRow {
         use vibex_core::{

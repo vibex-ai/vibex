@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use vibex_core::{
-    AgentDelegationId, AgentMessagePhase, AgentSession, AgentSessionState,
-    ElicitationRequestStatus, GoalAction, GoalChangeKind, GoalSnapshot, PermissionRequestStatus,
-    PlanStepPayload, PlanStepStatus, RetryPhase, TimelineItem, TimelineItemKind, TimelinePayload,
-    TimelineTurnStart, ToolCallPayload, ToolCallStatus, UiSurfaceStatus, VibexSessionId,
-    unix_timestamp_ms,
+    AgentDelegationId, AgentEventRawExtension, AgentMessagePhase, AgentSession, AgentSessionState,
+    CommandPayload, ElicitationRequestStatus, GoalAction, GoalChangeKind, GoalSnapshot,
+    PermissionRequestStatus, PlanStepPayload, PlanStepStatus, RetryPhase, TimelineItem,
+    TimelineItemKind, TimelinePayload, TimelineTurnStart, ToolCallPayload, ToolCallStatus,
+    UiSurfaceStatus, VibexSessionId, unix_timestamp_ms,
 };
 
 use crate::{ReasoningDisplayMode, SidebarState};
@@ -1099,28 +1099,174 @@ fn timeline_row_newest_item<'a>(
         })
 }
 
+const COMMAND_DESCRIPTION_INPUT_KEYS: &[&str] = &[
+    "description",
+    "Description",
+    "toolSummary",
+    "tool_summary",
+    "toolAction",
+    "tool_action",
+];
+
+const COMMAND_DESCRIPTION_META_KEYS: &[&str] =
+    &["description", "tool_summary", "tool_action", "prompt"];
+
+/// Human-readable intent description carried alongside an invocation, if any.
+///
+/// Agents attach a short intent summary either inside `raw_input` (e.g.
+/// Claude/DeepSeek `description`, Antigravity `toolSummary`/`toolAction`) or in
+/// `raw_extension.meta` (`description`/`prompt`).
+pub fn extension_description(
+    raw_extension: Option<&AgentEventRawExtension>,
+    fallback_input: Option<&str>,
+) -> Option<String> {
+    if let Some(description) = input_json_string(
+        raw_extension,
+        fallback_input,
+        COMMAND_DESCRIPTION_INPUT_KEYS,
+    ) {
+        return Some(description);
+    }
+    let meta = &raw_extension?.meta;
+    COMMAND_DESCRIPTION_META_KEYS.iter().find_map(|key| {
+        meta.get(*key)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Human-readable intent description carried alongside a command execution, if any.
+pub fn command_description(command: &CommandPayload) -> Option<String> {
+    extension_description(command.raw_extension.as_ref(), None)
+        .map(|description| single_line_whitespace(&description))
+        .filter(|description| !description.is_empty())
+}
+
+fn input_json_string(
+    raw_extension: Option<&AgentEventRawExtension>,
+    fallback_input: Option<&str>,
+    keys: &[&str],
+) -> Option<String> {
+    let candidates = [
+        raw_extension.and_then(|extension| extension.raw_input.as_deref()),
+        raw_extension
+            .and_then(|extension| extension.full_detail.as_deref())
+            .and_then(|detail| detail.raw_input.as_deref()),
+        fallback_input,
+    ];
+    for source in candidates.into_iter().flatten() {
+        if source.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(source) else {
+            continue;
+        };
+        if let Some(found) = keys.iter().find_map(|key| {
+            value
+                .get(*key)?
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        }) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn single_line_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_command_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with("mcp__") {
+        return false;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let bare = normalized
+        .strip_prefix("client_")
+        .or_else(|| normalized.strip_prefix("acp_"))
+        .or_else(|| normalized.strip_prefix("developer__"))
+        .unwrap_or(normalized.as_str());
+    matches!(
+        bare,
+        "command"
+            | "command_execution"
+            | "execute"
+            | "exec"
+            | "exec_command"
+            | "execute_code"
+            | "shell"
+            | "shell_command"
+            | "run_shell_command"
+            | "run_command"
+            | "terminal"
+            | "bash"
+            | "powershell"
+    )
+}
+
+fn is_command_tool_call(tool: &ToolCallPayload) -> bool {
+    is_command_tool_name(&tool.tool_name)
+        || tool
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.meta.get(vibex_core::CLAUDE_TOOL_NAME_META_KEY))
+            .is_some_and(|name| is_command_tool_name(name))
+}
+
+fn fallback_activity_label(primary: &str, row_title: &str) -> Option<String> {
+    let primary = primary.trim();
+    if !primary.is_empty() {
+        return Some(primary.to_string());
+    }
+    let title = row_title.trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
 /// What a reader calls the activity `row` stands for: the tool call's own
-/// title, the command line, the file, rather than the provider's tool kind.
+/// title, the command's intent description, the file, rather than the
+/// provider's tool kind or a raw shell command line.
+///
+/// Command rows (and command-executing tool calls) return their human-readable
+/// description when present and an empty string otherwise, so raw shell lines
+/// do not surface in compact status bars.
 pub fn timeline_row_activity_label(row: &TimelineRow, items: &[TimelineItem]) -> String {
-    let label = timeline_row_newest_item(row, items).and_then(|item| match &item.payload {
-        TimelinePayload::ToolCall(tool) => Some(tool.summary.clone()),
-        TimelinePayload::Command(command) => Some(command.command.clone()),
-        TimelinePayload::FileOperation(file) => Some(file.summary.clone()),
-        TimelinePayload::WebSearch(search) => Some(search.query.clone()),
-        TimelinePayload::Collaboration(collaboration) => Some(collaboration.summary.clone()),
-        _ => None,
-    });
-    let label = label
-        .map(|label| label.trim().to_string())
-        .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| row.title.clone());
+    let label = match timeline_row_newest_item(row, items).map(|item| &item.payload) {
+        Some(TimelinePayload::Command(command)) => command_description(command),
+        Some(TimelinePayload::ToolCall(tool)) if is_command_tool_call(tool) => {
+            extension_description(tool.raw_extension.as_ref(), tool.input_summary.as_deref())
+                .map(|description| single_line_whitespace(&description))
+                .filter(|description| !description.is_empty())
+        }
+        Some(TimelinePayload::ToolCall(tool)) => fallback_activity_label(&tool.summary, &row.title),
+        Some(TimelinePayload::FileOperation(file)) => {
+            fallback_activity_label(&file.summary, &row.title)
+        }
+        Some(TimelinePayload::WebSearch(search)) => {
+            fallback_activity_label(&search.query, &row.title)
+        }
+        Some(TimelinePayload::Collaboration(collaboration)) => {
+            fallback_activity_label(&collaboration.summary, &row.title)
+        }
+        _ if row.kind == TimelineRowKind::Command => None,
+        _ => fallback_activity_label("", &row.title),
+    };
     label
-        .lines()
-        .next()
+        .map(|label| {
+            label
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect()
+        })
         .unwrap_or_default()
-        .chars()
-        .take(160)
-        .collect()
 }
 
 /// What a subagent card states about its subagent.
@@ -1263,9 +1409,8 @@ pub fn turn_wait_reason(
     if turn.pending_permission
         && let Some(row) = rows.iter().rev().find(|row| row.pending_permission)
     {
-        return Some(TurnWaitReason::Approval {
-            title: timeline_row_activity_label(row, items),
-        });
+        let title = timeline_row_activity_label(row, items);
+        return (!title.is_empty()).then_some(TurnWaitReason::Approval { title });
     }
     if let Some(row) = turn
         .process_rows
@@ -1292,9 +1437,8 @@ pub fn turn_wait_reason(
     if let Some(row) = turn.process_rows.iter().rev().find(|row| {
         is_subagent_tool_row(row.kind) && row.streaming && !is_background_task_row(row, items)
     }) {
-        return Some(TurnWaitReason::Tool {
-            title: timeline_row_activity_label(row, items),
-        });
+        let title = timeline_row_activity_label(row, items);
+        return (!title.is_empty()).then_some(TurnWaitReason::Tool { title });
     }
     // Background work only explains a turn that shows nothing else going on:
     // while the model writes or thinks, that is what the turn is doing.
@@ -4090,6 +4234,241 @@ mod tests {
             turn_wait_reason(turns.last().unwrap(), &items, Vec::new),
             Some(TurnWaitReason::Retry { .. })
         ));
+    }
+
+    #[test]
+    fn running_command_wait_reason_prefers_description_and_omits_raw_command() {
+        let user = item(
+            1,
+            None,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Run clippy".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+
+        let mut meta = BTreeMap::new();
+        meta.insert("description".to_string(), "Run targeted clippy".to_string());
+        let described_by_meta = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::Command(CommandPayload {
+                    command: "mkdir -p ~/tmp && \\\ncargo clippy".into(),
+                    cwd: None,
+                    status: vibex_core::CommandStatus::Started,
+                    exit_code: None,
+                    output_summary: None,
+                    raw_extension: Some(AgentEventRawExtension::new(
+                        Vec::new(),
+                        Some(r#"{"CommandLine":"mkdir -p ~/tmp && \\\ncargo clippy"}"#.into()),
+                        None,
+                        Vec::new(),
+                        meta,
+                        false,
+                    )),
+                }),
+            ),
+        ];
+        let turns =
+            timeline_conversation_turns(&described_by_meta, Some(AgentSessionState::Running), true);
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &described_by_meta, Vec::new),
+            Some(TurnWaitReason::Tool {
+                title: "Run targeted clippy".into(),
+            })
+        );
+
+        let described_by_input = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::Command(CommandPayload {
+                    command: "mkdir -p ~/tmp && \\\ncargo clippy".into(),
+                    cwd: None,
+                    status: vibex_core::CommandStatus::Started,
+                    exit_code: None,
+                    output_summary: None,
+                    raw_extension: Some(AgentEventRawExtension::new(
+                        Vec::new(),
+                        Some(
+                            r#"{"CommandLine":"mkdir -p ~/tmp && \\\ncargo clippy","toolSummary":"Prepare temp dir and lint"}"#
+                                .into(),
+                        ),
+                        None,
+                        Vec::new(),
+                        BTreeMap::new(),
+                        false,
+                    )),
+                }),
+            ),
+        ];
+        let turns = timeline_conversation_turns(
+            &described_by_input,
+            Some(AgentSessionState::Running),
+            true,
+        );
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &described_by_input, Vec::new),
+            Some(TurnWaitReason::Tool {
+                title: "Prepare temp dir and lint".into(),
+            })
+        );
+
+        let mut truncated_ext = AgentEventRawExtension::new(
+            Vec::new(),
+            Some(r#"{"CommandLine":"mkdir -p ~/tmp && ...(truncated)"#.into()),
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            true,
+        );
+        truncated_ext.full_detail = Some(Box::new(vibex_core::AgentEventFullDetail {
+            raw_input: Some(
+                r#"{"CommandLine":"mkdir -p ~/tmp && cargo clippy","toolAction":"Running clippy checks"}"#
+                    .into(),
+            ),
+            raw_output: None,
+            display_output: None,
+            diffs: Vec::new(),
+            truncated: false,
+        }));
+        let described_by_full_detail = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::Command(CommandPayload {
+                    command: "mkdir -p ~/tmp && cargo clippy".into(),
+                    cwd: None,
+                    status: vibex_core::CommandStatus::Started,
+                    exit_code: None,
+                    output_summary: None,
+                    raw_extension: Some(truncated_ext),
+                }),
+            ),
+        ];
+        let turns = timeline_conversation_turns(
+            &described_by_full_detail,
+            Some(AgentSessionState::Running),
+            true,
+        );
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &described_by_full_detail, Vec::new),
+            Some(TurnWaitReason::Tool {
+                title: "Running clippy checks".into(),
+            })
+        );
+
+        let undescribed = vec![
+            user,
+            item(
+                2,
+                None,
+                TimelinePayload::Command(CommandPayload {
+                    command: "mkdir -p ~/tmp && \\\ncargo clippy".into(),
+                    cwd: None,
+                    status: vibex_core::CommandStatus::Started,
+                    exit_code: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            background_task_item(3, "task-a", ToolCallStatus::Started),
+        ];
+        let turns =
+            timeline_conversation_turns(&undescribed, Some(AgentSessionState::Running), true);
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &undescribed, || {
+                panic!("a running command does not fall through to background tasks")
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn running_command_tool_call_wait_reason_prefers_description_and_omits_raw_command() {
+        let user = item(
+            1,
+            None,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Check workspace".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+
+        let mut claude_meta = BTreeMap::new();
+        claude_meta.insert(
+            vibex_core::CLAUDE_TOOL_NAME_META_KEY.to_string(),
+            "Bash".to_string(),
+        );
+        let described = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "call-1".into(),
+                    tool_name: "execute".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "mkdir -p ~/tmp && \\\ncargo test".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: Some(AgentEventRawExtension::new(
+                        Vec::new(),
+                        Some(
+                            r#"{"command":"mkdir -p ~/tmp && cargo test","description":"Run desktop-model tests"}"#
+                                .into(),
+                        ),
+                        None,
+                        Vec::new(),
+                        claude_meta.clone(),
+                        false,
+                    )),
+                }),
+            ),
+        ];
+        let turns = timeline_conversation_turns(&described, Some(AgentSessionState::Running), true);
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &described, Vec::new),
+            Some(TurnWaitReason::Tool {
+                title: "Run desktop-model tests".into(),
+            })
+        );
+
+        let undescribed = vec![
+            user,
+            item(
+                2,
+                None,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "call-2".into(),
+                    tool_name: "execute".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "mkdir -p ~/tmp && \\\ncargo test".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: Some(AgentEventRawExtension::new(
+                        Vec::new(),
+                        Some(r#"{"command":"mkdir -p ~/tmp && cargo test"}"#.into()),
+                        None,
+                        Vec::new(),
+                        claude_meta,
+                        false,
+                    )),
+                }),
+            ),
+        ];
+        let turns =
+            timeline_conversation_turns(&undescribed, Some(AgentSessionState::Running), true);
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &undescribed, Vec::new),
+            None
+        );
     }
 
     /// A subagent's thinking is drawn under its card in every display mode;
