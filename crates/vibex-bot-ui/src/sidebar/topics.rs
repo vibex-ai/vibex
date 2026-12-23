@@ -21,7 +21,7 @@ use crate::{
     },
     controls::{direct_topic_display_title, format_short_relative_time, icon_btn},
     icons,
-    theme::{SpaceTheme, contrast_fg, with_alpha},
+    theme::{SpaceTheme, contrast_fg, scale_alpha, with_alpha},
 };
 
 use super::{
@@ -32,6 +32,18 @@ pub(crate) const RECENT_ACTIVE_SUBTOPIC_LIMIT: usize = 4;
 pub(crate) const OLDER_SUBTOPIC_THRESHOLD_MS: i64 = 24 * 60 * 60 * 1000;
 pub(crate) const SIDEBAR_ACTIVE_WORKERS_LIMIT: usize = 3;
 pub(crate) const SIDEBAR_MANAGED_SESSIONS_LIMIT: usize = 2;
+
+/// Tree guide geometry aligned to the desktop Projects sidebar (`delegated_tree_guide_line`):
+/// trunk centered beneath the 38px Bot avatar (`9px` card inset + `19px` half-avatar = `28px`),
+/// soft `scale_alpha(theme.border, 0.70)` stroke, and `├─` / `└─` elbows into each 28px row.
+const TREE_TRUNK_LEFT: f32 = 28.0;
+const TREE_ELBOW_WIDTH: f32 = 10.0;
+const TREE_CHILD_INDENT: f32 = 40.0;
+const TREE_ARCHIVED_TRUNK_LEFT: f32 = 52.0;
+const TREE_ARCHIVED_ELBOW_WIDTH: f32 = 10.0;
+const TREE_ARCHIVED_CHILD_INDENT: f32 = 64.0;
+const TREE_ROW_GAP: f32 = 2.0;
+const TREE_ROW_HEIGHT: f32 = 28.0;
 
 /// Bounded projection of a Bot's live delegated workers and managed project
 /// sessions for the expanded left-sidebar tree, deduplicating any managed
@@ -90,42 +102,105 @@ pub(crate) fn format_work_section_count(shown: usize, total: usize) -> String {
     }
 }
 
-fn render_sublist_divider(theme: SpaceTheme) -> impl IntoElement {
-    view()
-        .w_full()
-        .h(px(1.0))
-        .my(px(2.5))
-        .bg(with_alpha(theme.border_subtle, 0.9))
+fn tree_guide_color(theme: SpaceTheme) -> Hsla {
+    // Match GPUI Projects sidebar's `cx.theme().border.opacity(0.70)` using
+    // multiplicative `scale_alpha` (never `with_alpha`, which overwrites alpha).
+    scale_alpha(theme.border, 0.70)
 }
 
-fn render_sublist_section_header(
+fn wrap_tree_row(
+    child: impl IntoElement,
+    trunk_left: f32,
+    elbow_width: f32,
+    child_indent: f32,
+    is_first: bool,
+    is_last: bool,
+    trunk_color: Hsla,
+) -> AnyElement {
+    let mid_y = TREE_ROW_HEIGHT * 0.5;
+    let top_offset = if is_first { 0.0 } else { -TREE_ROW_GAP };
+    let trunk_seg = if is_last {
+        view()
+            .absolute()
+            .left(px(trunk_left))
+            .top(px(top_offset))
+            .w(px(1.0))
+            .h(px(mid_y - top_offset + 0.5))
+            .bg(trunk_color)
+    } else {
+        view()
+            .absolute()
+            .left(px(trunk_left))
+            .top(px(top_offset))
+            .bottom(px(0.0))
+            .w(px(1.0))
+            .bg(trunk_color)
+    };
+    let elbow_seg = view()
+        .absolute()
+        .left(px(trunk_left))
+        .top(px(mid_y))
+        .w(px(elbow_width))
+        .h(px(1.0))
+        .bg(trunk_color);
+
+    view()
+        .relative()
+        .w_full()
+        .pl(px(child_indent))
+        .pr(px(4.0))
+        .child(trunk_seg)
+        .child(elbow_seg)
+        .child(child)
+        .into_element()
+}
+
+fn render_tree_section_header(
     label: impl Into<String>,
     count: impl Into<String>,
+    trunk_color: Hsla,
     theme: SpaceTheme,
-) -> impl IntoElement {
+) -> AnyElement {
+    let trunk_seg = view()
+        .absolute()
+        .left(px(TREE_TRUNK_LEFT))
+        .top(px(-TREE_ROW_GAP))
+        .bottom(px(0.0))
+        .w(px(1.0))
+        .bg(trunk_color);
+
     view()
+        .relative()
         .w_full()
-        .px(px(6.0))
-        .pt(px(2.0))
-        .pb(px(1.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
+        .pl(px(TREE_CHILD_INDENT))
+        .pr(px(4.0))
+        .child(trunk_seg)
         .child(
-            text(label.into())
-                .text_size(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(with_alpha(theme.fg_muted, 0.88))
-                .truncate(),
+            view()
+                .w_full()
+                .px(px(6.0))
+                .pt(px(5.0))
+                .pb(px(1.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    text(label.into())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(scale_alpha(theme.fg_muted, 0.85))
+                        .truncate(),
+                )
+                .child(
+                    text(count.into())
+                        .flex_shrink_0()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(scale_alpha(theme.fg_muted, 0.70)),
+                ),
         )
-        .child(
-            text(count.into())
-                .flex_shrink_0()
-                .text_size(px(9.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(with_alpha(theme.fg_muted, 0.72)),
-        )
+        .into_element()
 }
 
 /// Highest-priority live state among a Bot's non-archived subtopics, surfaced
@@ -252,54 +327,66 @@ pub(crate) fn render_bot_topic_sublist(
         .get()
         .contains(&status.bot.id);
 
-    let mut tree = view()
-        .w_full()
-        .pl(px(8.0))
-        .border_l_1()
-        .border_color(with_alpha(theme.border, 0.72))
-        .gap(px(1.5));
+    let trunk_color = tree_guide_color(theme);
+    let work = select_visible_bot_sidebar_work(status);
+
+    enum TreeEntry {
+        Row(AnyElement),
+        Header(AnyElement),
+    }
+
+    let mut entries: Vec<TreeEntry> = Vec::new();
 
     if let Some(main) = main_topic.or(fallback_main.as_ref()) {
-        tree = tree.child(render_topic_row(
-            &status.bot.id,
-            main,
-            bot_is_selected && active_session_id == Some(&main.session_id),
-            snap,
-            accent_col,
-            locale,
-            theme,
-            bridge.clone(),
-            signals,
+        entries.push(TreeEntry::Row(
+            render_topic_row(
+                &status.bot.id,
+                main,
+                bot_is_selected && active_session_id == Some(&main.session_id),
+                snap,
+                accent_col,
+                locale,
+                theme,
+                bridge.clone(),
+                signals,
+            )
+            .into_element(),
         ));
     }
 
     for topic in recent_subtopics {
-        tree = tree.child(render_topic_row(
-            &status.bot.id,
-            topic,
-            bot_is_selected && active_session_id == Some(&topic.session_id),
-            snap,
-            accent_col,
-            locale,
-            theme,
-            bridge.clone(),
-            signals,
+        entries.push(TreeEntry::Row(
+            render_topic_row(
+                &status.bot.id,
+                topic,
+                bot_is_selected && active_session_id == Some(&topic.session_id),
+                snap,
+                accent_col,
+                locale,
+                theme,
+                bridge.clone(),
+                signals,
+            )
+            .into_element(),
         ));
     }
 
     if !older_subtopics.is_empty() {
         if older_expanded {
             for topic in &older_subtopics {
-                tree = tree.child(render_topic_row(
-                    &status.bot.id,
-                    topic,
-                    bot_is_selected && active_session_id == Some(&topic.session_id),
-                    snap,
-                    accent_col,
-                    locale,
-                    theme,
-                    bridge.clone(),
-                    signals,
+                entries.push(TreeEntry::Row(
+                    render_topic_row(
+                        &status.bot.id,
+                        topic,
+                        bot_is_selected && active_session_id == Some(&topic.session_id),
+                        snap,
+                        accent_col,
+                        locale,
+                        theme,
+                        bridge.clone(),
+                        signals,
+                    )
+                    .into_element(),
                 ));
             }
         }
@@ -317,13 +404,13 @@ pub(crate) fn render_bot_topic_sublist(
                 &[("count", older_count.to_string())],
             )
         };
-        tree = tree.child(
+        entries.push(TreeEntry::Row(
             button()
                 .on_press(move || signals.toggle_bot_older_topics(&bid_older))
                 .w_full()
-                .h(px(23.0))
+                .h(px(TREE_ROW_HEIGHT))
                 .px(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
@@ -341,213 +428,203 @@ pub(crate) fn render_bot_topic_sublist(
                 )
                 .child(
                     text(toggle_label)
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.fg_muted)
                         .truncate(),
-                ),
-        );
+                )
+                .into_element(),
+        ));
     }
 
     // Active background workers & managed project sessions appear above Archived
-    // under explicit quiet headers so live work is never visually absorbed into
-    // the collapsed/expanded Archived topics block.
-    let work = select_visible_bot_sidebar_work(status);
-    if !work.workers.is_empty() || !work.managed_sessions.is_empty() {
-        tree = tree.child(render_sublist_divider(theme));
+    // under quiet headers along the same soft tree trunk.
+    if !work.workers.is_empty() {
+        entries.push(TreeEntry::Header(render_tree_section_header(
+            locale.tr("Background tasks", "后台任务", "背景任務"),
+            format_work_section_count(work.workers.len(), work.total_workers),
+            trunk_color,
+            theme,
+        )));
 
-        if !work.workers.is_empty() {
-            tree = tree.child(render_sublist_section_header(
-                locale.tr("Background tasks", "后台任务", "背景任務"),
-                format_work_section_count(work.workers.len(), work.total_workers),
-                theme,
-            ));
-
-            for worker in work.workers {
-                let title = if worker.title.trim().is_empty() {
-                    locale
-                        .tr("Background worker", "后台任务", "背景任務")
-                        .to_string()
-                } else {
-                    worker.title.clone()
-                };
-                let ts = format_short_relative_time(worker.updated_at_ms, now_ms, locale);
-                let b_open = bridge.clone();
-                let child_sid = worker.child_session_id.clone();
-                let bid_fallback = status.bot.id.clone();
-                let worker_color = if worker.needs_attention {
-                    theme.warning
-                } else {
-                    accent_col
-                };
-                let mut icon = svg(icons::cpu())
-                    .size(px(10.5))
-                    .flex_shrink_0()
-                    .text_color(worker_color);
-                if !worker.human_controlled {
-                    icon = icon.animate_pulse();
-                }
-
-                let mut w_row = button()
-                    .on_press(move || {
-                        signals.close_menus();
-                        if let Some(sid) = &child_sid {
-                            b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
-                        } else {
-                            b_open.send(BotSpaceCommand::SelectBot(bid_fallback.clone()));
-                            b_open.reveal_inspector(RevealInspectorRequest {
-                                bot_id: bid_fallback.clone(),
-                                target: RevealInspectorTarget::Activity,
-                            });
-                        }
-                    })
-                    .w_full()
-                    .h(px(23.0))
-                    .px(px(6.0))
-                    .rounded(px(6.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .hover(move |st| st.bg(theme.surface_hover))
-                    .child(
-                        view()
-                            .w(px(14.0))
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .child(icon),
-                    )
-                    .child(
-                        text(title)
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if worker.needs_attention {
-                                theme.warning
-                            } else {
-                                theme.fg_secondary
-                            })
-                            .truncate(),
-                    );
-                if !ts.is_empty() {
-                    w_row = w_row.child(
-                        text(ts)
-                            .flex_shrink_0()
-                            .text_size(px(9.5))
-                            .text_color(theme.fg_muted),
-                    );
-                }
-                tree = tree.child(w_row);
+        for worker in work.workers {
+            let title = if worker.title.trim().is_empty() {
+                locale
+                    .tr("Background worker", "后台任务", "背景任務")
+                    .to_string()
+            } else {
+                worker.title.clone()
+            };
+            let ts = format_short_relative_time(worker.updated_at_ms, now_ms, locale);
+            let b_open = bridge.clone();
+            let child_sid = worker.child_session_id.clone();
+            let bid_fallback = status.bot.id.clone();
+            let worker_color = if worker.needs_attention {
+                theme.warning
+            } else {
+                accent_col
+            };
+            let mut icon = svg(icons::cpu())
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(worker_color);
+            if !worker.human_controlled {
+                icon = icon.animate_pulse();
             }
-        }
 
-        if !work.managed_sessions.is_empty() {
-            let managed_header = render_sublist_section_header(
-                locale.tr("Managed sessions", "托管会话", "託管會話"),
-                format_work_section_count(work.managed_sessions.len(), work.total_managed_sessions),
-                theme,
-            );
-            tree = tree.child(
-                view()
-                    .w_full()
-                    .pt(px(if work.total_workers > 0 { 3.0 } else { 0.0 }))
-                    .child(managed_header),
-            );
-
-            for ms in work.managed_sessions {
-                let title = if ms.title.trim().is_empty() {
-                    ms.project_name.clone()
-                } else {
-                    ms.title.clone()
-                };
-                let ts = format_short_relative_time(ms.updated_at_ms, now_ms, locale);
-                let b_open = bridge.clone();
-                let sid = ms.session_id.clone();
-                let is_running = matches!(
-                    ms.session_state,
-                    AgentSessionState::Running | AgentSessionState::Initializing
-                );
-                let ms_color = if ms.needs_attention {
-                    theme.warning
-                } else if is_running {
-                    accent_col
-                } else {
-                    theme.fg_muted
-                };
-                let mut icon = svg(icons::terminal())
-                    .size(px(10.5))
-                    .flex_shrink_0()
-                    .text_color(ms_color);
-                if is_running || ms.needs_attention {
-                    icon = icon.animate_pulse();
-                }
-
-                let mut ms_row = button()
-                    .on_press(move || {
-                        signals.close_menus();
+            let mut w_row = button()
+                .on_press(move || {
+                    signals.close_menus();
+                    if let Some(sid) = &child_sid {
                         b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
-                    })
-                    .w_full()
-                    .h(px(23.0))
-                    .px(px(6.0))
-                    .rounded(px(6.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .hover(move |st| st.bg(theme.surface_hover))
-                    .child(
-                        view()
-                            .w(px(14.0))
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .child(icon),
-                    )
-                    .child(
-                        text(title)
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if ms.needs_attention {
-                                theme.warning
-                            } else {
-                                theme.fg_secondary
-                            })
-                            .truncate(),
-                    );
-                if !ts.is_empty() {
-                    ms_row = ms_row.child(
-                        text(ts)
-                            .flex_shrink_0()
-                            .text_size(px(9.5))
-                            .text_color(theme.fg_muted),
-                    );
-                }
-                tree = tree.child(ms_row);
+                    } else {
+                        b_open.send(BotSpaceCommand::SelectBot(bid_fallback.clone()));
+                        b_open.reveal_inspector(RevealInspectorRequest {
+                            bot_id: bid_fallback.clone(),
+                            target: RevealInspectorTarget::Activity,
+                        });
+                    }
+                })
+                .w_full()
+                .h(px(TREE_ROW_HEIGHT))
+                .px(px(6.0))
+                .rounded(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .hover(move |st| st.bg(theme.surface_hover))
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(icon),
+                )
+                .child(
+                    text(title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if worker.needs_attention {
+                            theme.warning
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .truncate(),
+                );
+            if !ts.is_empty() {
+                w_row = w_row.child(
+                    text(ts)
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(theme.fg_muted),
+                );
             }
+            entries.push(TreeEntry::Row(w_row.into_element()));
         }
     }
 
-    if !archived_subtopics.is_empty() {
-        let archived_count = archived_subtopics.len();
-        let archived_expanded = signals
+    if !work.managed_sessions.is_empty() {
+        entries.push(TreeEntry::Header(render_tree_section_header(
+            locale.tr("Managed sessions", "托管会话", "託管會話"),
+            format_work_section_count(work.managed_sessions.len(), work.total_managed_sessions),
+            trunk_color,
+            theme,
+        )));
+
+        for ms in work.managed_sessions {
+            let title = if ms.title.trim().is_empty() {
+                ms.project_name.clone()
+            } else {
+                ms.title.clone()
+            };
+            let ts = format_short_relative_time(ms.updated_at_ms, now_ms, locale);
+            let b_open = bridge.clone();
+            let sid = ms.session_id.clone();
+            let is_running = matches!(
+                ms.session_state,
+                AgentSessionState::Running | AgentSessionState::Initializing
+            );
+            let ms_color = if ms.needs_attention {
+                theme.warning
+            } else if is_running {
+                accent_col
+            } else {
+                theme.fg_muted
+            };
+            let mut icon = svg(icons::terminal())
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(ms_color);
+            if is_running || ms.needs_attention {
+                icon = icon.animate_pulse();
+            }
+
+            let mut ms_row = button()
+                .on_press(move || {
+                    signals.close_menus();
+                    b_open.send(BotSpaceCommand::OpenWorkerSession(sid.clone()));
+                })
+                .w_full()
+                .h(px(TREE_ROW_HEIGHT))
+                .px(px(6.0))
+                .rounded(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .hover(move |st| st.bg(theme.surface_hover))
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(icon),
+                )
+                .child(
+                    text(title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if ms.needs_attention {
+                            theme.warning
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .truncate(),
+                );
+            if !ts.is_empty() {
+                ms_row = ms_row.child(
+                    text(ts)
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(theme.fg_muted),
+                );
+            }
+            entries.push(TreeEntry::Row(ms_row.into_element()));
+        }
+    }
+
+    let archived_expanded = !archived_subtopics.is_empty()
+        && signals
             .expanded_archived_bots
             .get()
             .contains(&status.bot.id);
+    if !archived_subtopics.is_empty() {
+        let archived_count = archived_subtopics.len();
         let bid_arch_toggle = status.bot.id.clone();
-
-        tree = tree.child(render_sublist_divider(theme));
-        tree = tree.child(
+        entries.push(TreeEntry::Row(
             button()
                 .on_press(move || signals.toggle_bot_archived_topics(&bid_arch_toggle))
                 .w_full()
-                .h(px(23.0))
+                .h(px(TREE_ROW_HEIGHT))
                 .px(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
@@ -565,7 +642,7 @@ pub(crate) fn render_bot_topic_sublist(
                 )
                 .child(
                     svg(icons::archive())
-                        .size(px(10.5))
+                        .size(px(11.0))
                         .flex_shrink_0()
                         .text_color(theme.fg_muted),
                 )
@@ -576,44 +653,69 @@ pub(crate) fn render_bot_topic_sublist(
                         "已封存 ({count})",
                         &[("count", archived_count.to_string())],
                     ))
-                    .text_size(px(10.5))
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg_muted)
                     .truncate(),
-                ),
-        );
+                )
+                .into_element(),
+        ));
+    }
 
-        if archived_expanded {
-            let mut archived_rows = view()
-                .w_full()
-                .pl(px(7.0))
-                .border_l_1()
-                .border_color(with_alpha(theme.border_subtle, 0.9))
-                .gap(px(1.5));
-            for topic in archived_subtopics {
-                archived_rows = archived_rows.child(render_topic_row(
-                    &status.bot.id,
-                    topic,
-                    bot_is_selected && active_session_id == Some(&topic.session_id),
-                    snap,
-                    accent_col,
-                    locale,
-                    theme,
-                    bridge.clone(),
-                    signals,
+    let total_entries = entries.len();
+    let mut tree = view()
+        .w_full()
+        .pt(px(1.0))
+        .pb(px(4.0))
+        .gap(px(TREE_ROW_GAP));
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let is_first = idx == 0;
+        let is_last = idx + 1 == total_entries;
+        match entry {
+            TreeEntry::Row(row_el) => {
+                tree = tree.child(wrap_tree_row(
+                    row_el,
+                    TREE_TRUNK_LEFT,
+                    TREE_ELBOW_WIDTH,
+                    TREE_CHILD_INDENT,
+                    is_first,
+                    is_last,
+                    trunk_color,
                 ));
             }
-            tree = tree.child(view().w_full().pl(px(9.0)).pt(px(1.0)).child(archived_rows));
+            TreeEntry::Header(header_el) => {
+                tree = tree.child(header_el);
+            }
         }
     }
 
-    view()
-        .w_full()
-        .pl(px(16.0))
-        .pr(px(4.0))
-        .pt(px(1.0))
-        .pb(px(4.0))
-        .child(tree)
+    if archived_expanded {
+        let archived_total = archived_subtopics.len();
+        for (idx, topic) in archived_subtopics.into_iter().enumerate() {
+            let row_el = render_topic_row(
+                &status.bot.id,
+                topic,
+                bot_is_selected && active_session_id == Some(&topic.session_id),
+                snap,
+                accent_col,
+                locale,
+                theme,
+                bridge.clone(),
+                signals,
+            );
+            tree = tree.child(wrap_tree_row(
+                row_el,
+                TREE_ARCHIVED_TRUNK_LEFT,
+                TREE_ARCHIVED_ELBOW_WIDTH,
+                TREE_ARCHIVED_CHILD_INDENT,
+                idx == 0,
+                idx + 1 == archived_total,
+                trunk_color,
+            ));
+        }
+    }
+
+    tree
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,16 +908,9 @@ fn render_topic_row(
 
     let mut row = view()
         .w_full()
-        .min_h(px(26.0))
+        .h(px(TREE_ROW_HEIGHT))
         .px(px(6.0))
-        .py(px(3.0))
         .rounded(px(7.0))
-        .border_1()
-        .border_color(if is_selected {
-            with_alpha(theme.primary, 0.24)
-        } else {
-            Hsla::transparent_black()
-        })
         .bg(move || {
             let is_ctx = signals.context_menu.with(|m| {
                 matches!(
@@ -1012,22 +1107,18 @@ pub(crate) fn render_mirrored_topic_sublist(
         .get()
         .contains(&status.bot.id);
 
-    let mut sublist = view()
-        .w_full()
-        .pl(px(8.0))
-        .border_l_1()
-        .border_color(with_alpha(theme.border, 0.72))
-        .gap(px(1.5));
-
-    let visible_topics = main_topic
+    let trunk_color = tree_guide_color(theme);
+    let visible_topics: Vec<&BotHomeSessionSummary> = main_topic
         .into_iter()
         .chain(recent_subtopics)
         .chain(if older_expanded {
             older_subtopics.clone()
         } else {
             Vec::new()
-        });
+        })
+        .collect();
 
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_topics.len() + 1);
     for topic in visible_topics {
         let display_title = direct_topic_display_title(topic, &status.bot.name, locale);
         let is_running = is_online
@@ -1051,7 +1142,7 @@ pub(crate) fn render_mirrored_topic_sublist(
                 .flex_shrink_0()
                 .items_center()
                 .justify_center()
-                .child(svg(icons::home()).size(px(11.0)).text_color(color))
+                .child(svg(icons::home()).size(px(11.5)).text_color(color))
                 .into_element()
         } else {
             let dot_color = if has_attention {
@@ -1074,7 +1165,7 @@ pub(crate) fn render_mirrored_topic_sublist(
         let bid_topic = status.bot.id.clone();
         let sid_topic = topic.session_id.clone();
         let b_topic = bridge.clone();
-        sublist = sublist.child(
+        rows.push(
             button()
                 .on_press(move || {
                     signals.close_menus();
@@ -1085,9 +1176,9 @@ pub(crate) fn render_mirrored_topic_sublist(
                     });
                 })
                 .w_full()
-                .h(px(24.0))
+                .h(px(TREE_ROW_HEIGHT))
                 .px(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
@@ -1101,7 +1192,8 @@ pub(crate) fn render_mirrored_topic_sublist(
                         .text_size(px(11.5))
                         .text_color(theme.fg_secondary)
                         .truncate(),
-                ),
+                )
+                .into_element(),
         );
     }
 
@@ -1120,13 +1212,13 @@ pub(crate) fn render_mirrored_topic_sublist(
                 &[("count", older_count.to_string())],
             )
         };
-        sublist = sublist.child(
+        rows.push(
             button()
                 .on_press(move || signals.toggle_bot_older_topics(&bid_older))
                 .w_full()
-                .h(px(22.0))
+                .h(px(TREE_ROW_HEIGHT))
                 .px(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
@@ -1144,19 +1236,32 @@ pub(crate) fn render_mirrored_topic_sublist(
                 )
                 .child(
                     text(toggle_label)
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.fg_muted)
                         .truncate(),
-                ),
+                )
+                .into_element(),
         );
     }
 
-    view()
+    let total_rows = rows.len();
+    let mut sublist = view()
         .w_full()
-        .pl(px(16.0))
-        .pr(px(4.0))
         .pt(px(1.0))
         .pb(px(4.0))
-        .child(sublist)
+        .gap(px(TREE_ROW_GAP));
+    for (idx, row_el) in rows.into_iter().enumerate() {
+        sublist = sublist.child(wrap_tree_row(
+            row_el,
+            TREE_TRUNK_LEFT,
+            TREE_ELBOW_WIDTH,
+            TREE_CHILD_INDENT,
+            idx == 0,
+            idx + 1 == total_rows,
+            trunk_color,
+        ));
+    }
+
+    sublist
 }

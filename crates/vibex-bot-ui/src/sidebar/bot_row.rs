@@ -608,7 +608,7 @@ pub(crate) fn render_bot_row(
         .gap(px(6.0))
         .child(name_cluster)
         .child(when(
-            move || has_ts,
+            move || has_ts && (multi_select_active || !row_hovered.get()),
             move || {
                 text(ts_label.clone())
                     .flex_shrink_0()
@@ -617,13 +617,6 @@ pub(crate) fn render_bot_row(
                         accent_col
                     } else {
                         theme.fg_muted
-                    })
-                    .opacity(move || {
-                        if !multi_select_active && row_hovered.get() {
-                            0.0_f32
-                        } else {
-                            1.0_f32
-                        }
                     })
             },
         ));
@@ -672,56 +665,61 @@ pub(crate) fn render_bot_row(
         .gap(px(5.0))
         .child(preview_lead);
 
-    // Working slot + unread badge in trailing preview edge (yields cleanly under the hover overlay).
+    // Working slot + unread badge in trailing preview edge (yields cleanly under the hover actions).
     if is_working || unread > 0 {
-        let mut trailing_status = view()
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .opacity(move || {
-                if !multi_select_active && row_hovered.get() {
-                    0.0_f32
-                } else {
-                    1.0_f32
-                }
-            });
-        if is_working {
-            trailing_status = trailing_status.child(
-                view()
+        preview_row = preview_row.child(when(
+            move || multi_select_active || !row_hovered.get(),
+            move || {
+                let mut trailing_status = view()
                     .flex_shrink_0()
-                    .size(px(6.5))
-                    .rounded_full()
-                    .bg(accent_col)
-                    .animate_pulse(),
-            );
-        }
-        if unread > 0 {
-            trailing_status = trailing_status.child(
-                view()
-                    .flex_shrink_0()
-                    .min_w(px(16.0))
-                    .h(px(16.0))
-                    .px(px(4.5))
-                    .rounded_full()
-                    .bg(theme.success)
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .child(
-                        text(unread.to_string())
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(contrast_fg(theme.success)),
-                    ),
-            );
-        }
-        preview_row = preview_row.child(trailing_status);
+                    .gap(px(5.0));
+                if is_working {
+                    trailing_status = trailing_status.child(
+                        view()
+                            .flex_shrink_0()
+                            .size(px(6.5))
+                            .rounded_full()
+                            .bg(accent_col)
+                            .animate_pulse(),
+                    );
+                }
+                if unread > 0 {
+                    trailing_status = trailing_status.child(
+                        view()
+                            .flex_shrink_0()
+                            .min_w(px(16.0))
+                            .h(px(16.0))
+                            .px(px(4.5))
+                            .rounded_full()
+                            .bg(theme.success)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(unread.to_string())
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(contrast_fg(theme.success)),
+                            ),
+                    );
+                }
+                trailing_status
+            },
+        ));
     }
 
     main_hit = main_hit.child(av_box).child(
         view()
             .flex_1()
             .min_w(px(0.0))
+            .pr(move || {
+                if !multi_select_active && row_hovered.get() {
+                    px(54.0)
+                } else {
+                    px(0.0)
+                }
+            })
             .gap(px(1.5))
             .child(title_row)
             .child(preview_row),
@@ -732,12 +730,7 @@ pub(crate) fn render_bot_row(
         let bid_new_topic = s.bot.id.clone();
         let b_new_topic = bridge.clone();
         let bid_toggle = s.bot.id.clone();
-        let overlay_bg = if is_highlighted {
-            row_bg
-        } else {
-            theme.surface_hover
-        };
-        let btn_hover_bg = with_alpha(theme.fg, 0.08);
+        let btn_hover_bg = theme.surface_hover;
         row = row.child(when(
             move || row_hovered.get(),
             move || {
@@ -790,28 +783,24 @@ pub(crate) fn render_bot_row(
                     } else {
                         icons::chevron_right()
                     })
-                    .size(px(12.0))
-                    .text_color(theme.fg_muted),
+                    .size(px(12.5))
+                    .text_color(theme.fg_secondary),
                 );
 
                 view()
                     .absolute()
                     .z_index(2)
-                    .right(px(6.0))
-                    .top(px(4.0))
-                    .bottom(px(4.0))
-                    .pl(px(10.0))
-                    .pr(px(2.0))
-                    .rounded(px(8.0))
-                    .bg(overlay_bg)
+                    .right(px(8.0))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
                     .flex_row()
                     .items_center()
                     .gap(px(2.0))
                     .child(icon_btn(
                         icons::plus(),
                         24.0,
-                        12.0,
-                        theme.fg_muted,
+                        12.5,
+                        theme.fg_secondary,
                         btn_hover_bg,
                         None,
                         move || {
@@ -1285,7 +1274,7 @@ pub(crate) fn render_mirrored_bot_row(
                 .truncate(),
         )
         .child(when(
-            move || has_ts,
+            move || has_ts && !row_hovered.get(),
             move || {
                 text(ts_label.clone())
                     .flex_shrink_0()
@@ -1295,7 +1284,6 @@ pub(crate) fn render_mirrored_bot_row(
                     } else {
                         theme.fg_muted
                     })
-                    .opacity(move || if row_hovered.get() { 0.0_f32 } else { 1.0_f32 })
             },
         ));
 
@@ -1341,42 +1329,46 @@ pub(crate) fn render_mirrored_bot_row(
         .gap(px(5.0))
         .child(preview_lead);
     if is_working || unread > 0 {
-        let mut trailing_status = view()
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .opacity(move || if row_hovered.get() { 0.0_f32 } else { 1.0_f32 });
-        if is_working {
-            trailing_status = trailing_status.child(
-                view()
+        preview_row = preview_row.child(when(
+            move || !row_hovered.get(),
+            move || {
+                let mut trailing_status = view()
                     .flex_shrink_0()
-                    .size(px(6.5))
-                    .rounded_full()
-                    .bg(accent_col)
-                    .animate_pulse(),
-            );
-        }
-        if unread > 0 {
-            trailing_status = trailing_status.child(
-                view()
-                    .flex_shrink_0()
-                    .min_w(px(16.0))
-                    .h(px(16.0))
-                    .px(px(4.5))
-                    .rounded_full()
-                    .bg(theme.success)
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .child(
-                        text(unread.to_string())
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(contrast_fg(theme.success)),
-                    ),
-            );
-        }
-        preview_row = preview_row.child(trailing_status);
+                    .gap(px(5.0));
+                if is_working {
+                    trailing_status = trailing_status.child(
+                        view()
+                            .flex_shrink_0()
+                            .size(px(6.5))
+                            .rounded_full()
+                            .bg(accent_col)
+                            .animate_pulse(),
+                    );
+                }
+                if unread > 0 {
+                    trailing_status = trailing_status.child(
+                        view()
+                            .flex_shrink_0()
+                            .min_w(px(16.0))
+                            .h(px(16.0))
+                            .px(px(4.5))
+                            .rounded_full()
+                            .bg(theme.success)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(unread.to_string())
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(contrast_fg(theme.success)),
+                            ),
+                    );
+                }
+                trailing_status
+            },
+        ));
     }
 
     let rt_select = runtime_id.to_string();
@@ -1402,13 +1394,14 @@ pub(crate) fn render_mirrored_bot_row(
             view()
                 .flex_1()
                 .min_w(px(0.0))
+                .pr(move || if row_hovered.get() { px(30.0) } else { px(0.0) })
                 .gap(px(1.5))
                 .child(title_row)
                 .child(preview_row),
         );
 
     let bid_toggle = s.bot.id.clone();
-    let btn_hover_bg = with_alpha(theme.fg, 0.08);
+    let btn_hover_bg = theme.surface_hover;
     let mut row = view()
         .relative()
         .on_mouse_enter(move |_ev: &MouseEvent| row_hovered.set(true))
@@ -1486,20 +1479,16 @@ pub(crate) fn render_mirrored_bot_row(
                     } else {
                         icons::chevron_right()
                     })
-                    .size(px(12.0))
-                    .text_color(theme.fg_muted),
+                    .size(px(12.5))
+                    .text_color(theme.fg_secondary),
                 );
 
                 view()
                     .absolute()
                     .z_index(2)
-                    .right(px(6.0))
-                    .top(px(4.0))
-                    .bottom(px(4.0))
-                    .pl(px(10.0))
-                    .pr(px(2.0))
-                    .rounded(px(8.0))
-                    .bg(theme.surface_hover)
+                    .right(px(8.0))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
                     .flex_row()
                     .items_center()
                     .child(fold_btn)
