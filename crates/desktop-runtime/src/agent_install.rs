@@ -7151,7 +7151,7 @@ fn sha256_file(path: &Path) -> VibexResult<String> {
         )
     })?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
     loop {
         let read = file.read(&mut buffer).map_err(|error| {
             storage_error(

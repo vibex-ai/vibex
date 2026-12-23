@@ -2751,7 +2751,9 @@ impl AgentManager {
         self: &Arc<Self>,
         request: CreateAgentDelegationRequest,
     ) -> VibexResult<AgentDelegation> {
-        Ok(self.create_task_delegation(request).await?.delegation)
+        Ok(Box::pin(self.create_task_delegation(request))
+            .await?
+            .delegation)
     }
 
     /// Rebuilds the durable identity of a task whose child already exists.
@@ -2884,7 +2886,7 @@ impl AgentManager {
             {
                 let manager = self.clone();
                 tokio::spawn(async move {
-                    let _ = manager.create_task_delegation(request).await;
+                    let _ = Box::pin(manager.create_task_delegation(request)).await;
                 });
             }
         }

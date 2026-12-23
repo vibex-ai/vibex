@@ -23,9 +23,12 @@ impl AgentManager {
                 )
             })?,
         )?;
-        let result = self
-            .start_delegation_operation(request.clone(), fingerprint, operation_id.clone())
-            .await;
+        let result = Box::pin(self.start_delegation_operation(
+            request.clone(),
+            fingerprint,
+            operation_id.clone(),
+        ))
+        .await;
         if let Err(error) = &result {
             // A cancellation fence wins over a concurrent creation failure.
             // Settle it only after creation released its lifecycle lock.

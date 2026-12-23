@@ -3188,8 +3188,192 @@ async fn dispatch_provider_request(
             "remote Provider settings APIs are not available on this service",
         )
     })?;
-    let service = runtime.service();
 
+    match request {
+        request @ (RemoteProviderRequest::ListAgentSummaries(..)
+        | RemoteProviderRequest::ListProfiles(..)
+        | RemoteProviderRequest::PreviewInjection(..)
+        | RemoteProviderRequest::ProjectionCapability(..)
+        | RemoteProviderRequest::ProjectionPreview(..)
+        | RemoteProviderRequest::StartRuntimeProbe(..)
+        | RemoteProviderRequest::GetRuntimeProbe(..)
+        | RemoteProviderRequest::ListRuntimeProbes(..)
+        | RemoteProviderRequest::CancelRuntimeProbe(..)
+        | RemoteProviderRequest::ListHealthSummaries(..)
+        | RemoteProviderRequest::RunHealthProbes(..)
+        | RemoteProviderRequest::ListUsageSummaries(..)
+        | RemoteProviderRequest::ListFailoverRecommendations(..)
+        | RemoteProviderRequest::ListAgents(..)
+        | RemoteProviderRequest::CreateCustomAgent(..)
+        | RemoteProviderRequest::DeleteCustomAgent(..)
+        | RemoteProviderRequest::ListModelProviderProfiles(..)
+        | RemoteProviderRequest::CreateModelProviderProfile(..)
+        | RemoteProviderRequest::UpdateModelProviderProfile(..)
+        | RemoteProviderRequest::ListAgentRuntimeProfiles(..)
+        | RemoteProviderRequest::CreateAgentRuntimeProfile(..)
+        | RemoteProviderRequest::UpdateAgentRuntimeProfile(..)
+        | RemoteProviderRequest::ListAgentModelProviderBindings(..)
+        | RemoteProviderRequest::CreateAgentModelProviderBinding(..)
+        | RemoteProviderRequest::UpdateAgentModelProviderBinding(..)
+        | RemoteProviderRequest::BindAgentModelProvider(..)) => {
+            Box::pin(dispatch_provider_request_part_1(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteProviderRequest::DeleteAgentModelProviderProfile(..)
+        | RemoteProviderRequest::GetAgentModelProviderDisplayOrder(..)
+        | RemoteProviderRequest::SetAgentModelProviderDisplayOrder(..)
+        | RemoteProviderRequest::TestAgentModelProviderProfile(..)
+        | RemoteProviderRequest::FetchAgentModelProviderProfileModels(..)
+        | RemoteProviderRequest::FetchAgentModelProviderDraftModels(..)
+        | RemoteProviderRequest::ListCapabilitySummaries(..)
+        | RemoteProviderRequest::RunCapabilityProbes(..)
+        | RemoteProviderRequest::ListMcpServers(..)
+        | RemoteProviderRequest::CreateMcpServer(..)
+        | RemoteProviderRequest::UpdateMcpServer(..)
+        | RemoteProviderRequest::DeleteMcpServer(..)
+        | RemoteProviderRequest::SetMcpServerAgentMatrix(..)
+        | RemoteProviderRequest::ListMcpServerAgentMatrix(..)
+        | RemoteProviderRequest::DiscoverMcpSources(..)
+        | RemoteProviderRequest::ImportMcpServers(..)
+        | RemoteProviderRequest::ValidateMcpServer(..)
+        | RemoteProviderRequest::SkillList(..)
+        | RemoteProviderRequest::SkillCreate(..)
+        | RemoteProviderRequest::SkillUpdate(..)
+        | RemoteProviderRequest::SkillDelete(..)
+        | RemoteProviderRequest::SkillAgentMatrixSet(..)
+        | RemoteProviderRequest::SkillAgentMatrixList(..)
+        | RemoteProviderRequest::SkillDiscover(..)
+        | RemoteProviderRequest::SkillImport(..)
+        | RemoteProviderRequest::SkillValidate(..)) => {
+            Box::pin(dispatch_provider_request_part_2(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteProviderRequest::McpMarketSearch(..)
+        | RemoteProviderRequest::McpMarketIcon(..)
+        | RemoteProviderRequest::McpMarketInstall(..)
+        | RemoteProviderRequest::SkillMarketSearch(..)
+        | RemoteProviderRequest::MarketAsset(..)
+        | RemoteProviderRequest::SkillMarketSummary(..)
+        | RemoteProviderRequest::SkillMarketDocument(..)
+        | RemoteProviderRequest::SkillMarketInstall(..)
+        | RemoteProviderRequest::PromptList(..)
+        | RemoteProviderRequest::PromptCreate(..)
+        | RemoteProviderRequest::PromptUpdate(..)
+        | RemoteProviderRequest::PromptDelete(..)
+        | RemoteProviderRequest::PromptValidate(..)
+        | RemoteProviderRequest::PromptRecordUsage(..)
+        | RemoteProviderRequest::HookList(..)
+        | RemoteProviderRequest::HookCreate(..)
+        | RemoteProviderRequest::HookUpdate(..)
+        | RemoteProviderRequest::HookDelete(..)
+        | RemoteProviderRequest::HookPreviewInstall(..)
+        | RemoteProviderRequest::RefreshDetectedAgentVersions(..)
+        | RemoteProviderRequest::ListAgentCatalog(..)
+        | RemoteProviderRequest::ListAcpCatalogPresets(..)
+        | RemoteProviderRequest::GetAcpProfileConfig(..)
+        | RemoteProviderRequest::UpdateAcpProfileConfig(..)
+        | RemoteProviderRequest::PreviewNativeImport(..)
+        | RemoteProviderRequest::CreateProfileFromImport(..)) => {
+            Box::pin(dispatch_provider_request_part_3(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteProviderRequest::PreviewNativeExport(..)
+        | RemoteProviderRequest::ApplyNativeExport(..)
+        | RemoteProviderRequest::RollbackNativeExport(..)
+        | RemoteProviderRequest::ListNativeExports(..)
+        | RemoteProviderRequest::CreateAgentModelProviderProfile(..)
+        | RemoteProviderRequest::UpdateAgentModelProviderProfile(..)
+        | RemoteProviderRequest::MutateAgentModelProviderProfileSecret(..)
+        | RemoteProviderRequest::GetAgentModelProviderProfileSecret(..)
+        | RemoteProviderRequest::UpdateAgentConfig(..)
+        | RemoteProviderRequest::RefreshAgentSnapshot(..)
+        | RemoteProviderRequest::ProbeAgentRuntimeOptions(..)
+        | RemoteProviderRequest::DiscoverOwnedModelCatalog(..)
+        | RemoteProviderRequest::InstallManagedAgent(..)
+        | RemoteProviderRequest::RollbackManagedAgent(..)
+        | RemoteProviderRequest::CheckManagedAgentUpdate(..)
+        | RemoteProviderRequest::UninstallManagedAgent(..)
+        | RemoteProviderRequest::DeleteAgentAuthCatalog(..)
+        | RemoteProviderRequest::ManagementSnapshot(..)
+        | RemoteProviderRequest::ModelCapabilitySuggestion(..)
+        | RemoteProviderRequest::CatalogOfferedModels(..)
+        | RemoteProviderRequest::ModelCanonicalIds(..)
+        | RemoteProviderRequest::ModelGatewaySnapshot(..)
+        | RemoteProviderRequest::UpdateModelGatewaySettings(..)
+        | RemoteProviderRequest::AddModelProviderCredential(..)
+        | RemoteProviderRequest::RemoveModelProviderCredential(..)
+        | RemoteProviderRequest::SetModelGatewayEnabled(..)) => {
+            Box::pin(dispatch_provider_request_part_4(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteProviderRequest::SetModelGatewayAgent(..)
+        | RemoteProviderRequest::ListModelGatewayRequests(..)
+        | RemoteProviderRequest::AnswerModelGatewayFailover(..)
+        | RemoteProviderRequest::ClearModelGatewayRequests(..)
+        | RemoteProviderRequest::OperatorStatus(..)
+        | RemoteProviderRequest::UpdateOperatorConfig(..)
+        | RemoteProviderRequest::ListOperatorPrincipals(..)
+        | RemoteProviderRequest::IssueOperatorToken(..)
+        | RemoteProviderRequest::RotateOperatorToken(..)
+        | RemoteProviderRequest::UpdateOperatorPrincipal(..)
+        | RemoteProviderRequest::RevokeOperatorPrincipal(..)
+        | RemoteProviderRequest::DeleteOperatorPrincipal(..)
+        | RemoteProviderRequest::RevealOperatorTokenSecret(..)
+        | RemoteProviderRequest::ListOperatorAudit(..)
+        | RemoteProviderRequest::MutateProviderCredentialSecret(..)
+        | RemoteProviderRequest::GetProviderCredentialSecret(..)
+        | RemoteProviderRequest::SetAgentModelProviderDefault(..)
+        | RemoteProviderRequest::GetAgentModelSourceDefault(..)
+        | RemoteProviderRequest::SetAgentModelSourceDefault(..)
+        | RemoteProviderRequest::ClearAgentModelSourceDefault(..)
+        | RemoteProviderRequest::FetchModelProviderProfileModels(..)
+        | RemoteProviderRequest::TestModelProviderProfile(..)
+        | RemoteProviderRequest::TestModelProviderCredential(..)) => {
+            Box::pin(dispatch_provider_request_part_5(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+    }
+}
+
+#[inline(never)]
+async fn dispatch_provider_request_part_1(
+    state: &RemoteRouterState,
+    runtime: &RemoteProviderRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteProviderRequest,
+) -> VibexResult<serde_json::Value> {
+    let service = runtime.service();
     match request {
         RemoteProviderRequest::ListAgentSummaries(request) => {
             authorize_provider_action(
@@ -3678,6 +3862,20 @@ async fn dispatch_provider_request(
             serde_json::to_value(vibex_core::RemoteAgentModelProviderBindResponse { profile })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_provider_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_provider_request_part_2(
+    _state: &RemoteRouterState,
+    runtime: &RemoteProviderRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteProviderRequest,
+) -> VibexResult<serde_json::Value> {
+    let service = runtime.service();
+    match request {
         RemoteProviderRequest::DeleteAgentModelProviderProfile(request) => {
             let auth = authorize_provider_action(
                 runtime,
@@ -4153,6 +4351,20 @@ async fn dispatch_provider_request(
             serde_json::to_value(vibex_core::RemoteProviderSkillValidateResponse { result: value })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_provider_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_provider_request_part_3(
+    _state: &RemoteRouterState,
+    runtime: &RemoteProviderRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteProviderRequest,
+) -> VibexResult<serde_json::Value> {
+    let service = runtime.service();
+    match request {
         RemoteProviderRequest::McpMarketSearch(request) => {
             authorize_provider_action(
                 runtime,
@@ -4607,6 +4819,20 @@ async fn dispatch_provider_request(
             })
             .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_provider_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_provider_request_part_4(
+    state: &RemoteRouterState,
+    runtime: &RemoteProviderRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteProviderRequest,
+) -> VibexResult<serde_json::Value> {
+    let service = runtime.service();
+    match request {
         RemoteProviderRequest::PreviewNativeExport(request) => {
             authorize_provider_action(
                 runtime,
@@ -5144,6 +5370,20 @@ async fn dispatch_provider_request(
             serde_json::to_value(vibex_core::RemoteModelGatewaySnapshotResponse { snapshot })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_provider_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_provider_request_part_5(
+    state: &RemoteRouterState,
+    runtime: &RemoteProviderRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteProviderRequest,
+) -> VibexResult<serde_json::Value> {
+    let service = runtime.service();
+    match request {
         RemoteProviderRequest::SetModelGatewayAgent(request) => {
             authorize_provider_action(
                 runtime,
@@ -5655,6 +5895,7 @@ async fn dispatch_provider_request(
             serde_json::to_value(vibex_core::RemoteModelProviderKeyTestResponse { result })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_provider_request routed an unexpected variant"),
     }
 }
 
@@ -5742,6 +5983,136 @@ async fn dispatch_agent_request(
         )
     })?;
 
+    match request {
+        request @ (RemoteAgentRequest::GetTeamSnapshot(..)
+        | RemoteAgentRequest::GetSessionTree(..)
+        | RemoteAgentRequest::SendMessageWithMentions(..)
+        | RemoteAgentRequest::SetSessionAccess(..)
+        | RemoteAgentRequest::ControlGoal(..)
+        | RemoteAgentRequest::DelegateSession(..)
+        | RemoteAgentRequest::ControlTeamTask(..)
+        | RemoteAgentRequest::PresentTeam(..)
+        | RemoteAgentRequest::AcknowledgeTeamEvents(..)
+        | RemoteAgentRequest::BotRpc(..)
+        | RemoteAgentRequest::ForgeRpc(..)
+        | RemoteAgentRequest::ListSessions(..)
+        | RemoteAgentRequest::ListSessionsSince(..)
+        | RemoteAgentRequest::ListArchivedSessions(..)
+        | RemoteAgentRequest::GetSession(..)
+        | RemoteAgentRequest::CreateSession(..)
+        | RemoteAgentRequest::CreateTerminalSession(..)
+        | RemoteAgentRequest::ForkSession(..)
+        | RemoteAgentRequest::ExportSessionCloneBundle(..)
+        | RemoteAgentRequest::ImportSessionCloneBundle(..)
+        | RemoteAgentRequest::UploadSessionCloneArtifactChunk(..)) => {
+            Box::pin(dispatch_agent_request_part_1(
+                state,
+                manager,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteAgentRequest::DownloadSessionCloneArtifactChunk(..)
+        | RemoteAgentRequest::RenameSession(..)
+        | RemoteAgentRequest::UnarchiveSession(..)
+        | RemoteAgentRequest::RestartTerminalSession(..)
+        | RemoteAgentRequest::ArchiveSession(..)
+        | RemoteAgentRequest::DeleteSession(..)
+        | RemoteAgentRequest::FetchTimeline(..)
+        | RemoteAgentRequest::FetchTimelineItem(..)
+        | RemoteAgentRequest::FetchTurnIndex(..)
+        | RemoteAgentRequest::GetTimelineDisplaySettings(..)
+        | RemoteAgentRequest::GetComposerDraft(..)
+        | RemoteAgentRequest::ResolveOpaqueLocator(..)
+        | RemoteAgentRequest::ListRuntimeOptions(..)
+        | RemoteAgentRequest::ListAuthContexts(..)
+        | RemoteAgentRequest::EnsureDefaultAuthContext(..)
+        | RemoteAgentRequest::RefreshAuthMethods(..)
+        | RemoteAgentRequest::AuthenticateAgent(..)
+        | RemoteAgentRequest::CancelAuthentication(..)
+        | RemoteAgentRequest::LogoutAgent(..)
+        | RemoteAgentRequest::DiscoverCommands(..)
+        | RemoteAgentRequest::ExecuteCommand(..)) => {
+            Box::pin(dispatch_agent_request_part_2(
+                state,
+                manager,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteAgentRequest::UpdateAuthEnvironment(..)
+        | RemoteAgentRequest::ListAuthMethods(..)
+        | RemoteAgentRequest::AuthenticateContext(..)
+        | RemoteAgentRequest::GetAuthenticationOperation(..)
+        | RemoteAgentRequest::ForwardAuthCallback(..)
+        | RemoteAgentRequest::CancelContextAuthentication(..)
+        | RemoteAgentRequest::VerifyAuthContext(..)
+        | RemoteAgentRequest::RefreshAuthModels(..)
+        | RemoteAgentRequest::PreviewAuthLogout(..)
+        | RemoteAgentRequest::LogoutAuthContext(..)
+        | RemoteAgentRequest::GetRuntimeSelection(..)
+        | RemoteAgentRequest::SetDesiredRuntime(..)
+        | RemoteAgentRequest::CancelRuntimeSwitch(..)
+        | RemoteAgentRequest::GetRuntimeSnapshot(..)
+        | RemoteAgentRequest::GetSessionTokenUsage(..)
+        | RemoteAgentRequest::UsageStatistics(..)
+        | RemoteAgentRequest::GetSubscriptionQuota(..)
+        | RemoteAgentRequest::ListSubscriptionQuotas(..)
+        | RemoteAgentRequest::GetRuntimeProcessSnapshot(..)
+        | RemoteAgentRequest::GetRuntimeEvents(..)
+        | RemoteAgentRequest::AttachRuntime(..)) => {
+            Box::pin(dispatch_agent_request_part_3(
+                state,
+                manager,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteAgentRequest::DetachRuntime(..)
+        | RemoteAgentRequest::GetSidebarOrganization(..)
+        | RemoteAgentRequest::MutateSidebarOrganization(..)
+        | RemoteAgentRequest::GetMessageSubmission(..)
+        | RemoteAgentRequest::ReplaceUserMessage(..)
+        | RemoteAgentRequest::SendMessage(..)
+        | RemoteAgentRequest::NativeSteeringSupported(..)
+        | RemoteAgentRequest::SteerMessage(..)
+        | RemoteAgentRequest::ContinueTurn(..)
+        | RemoteAgentRequest::Interrupt(..)
+        | RemoteAgentRequest::ResolvePermission(..)
+        | RemoteAgentRequest::ResolveElicitation(..)
+        | RemoteAgentRequest::SubmitUiSurface(..)
+        | RemoteAgentRequest::DismissUiSurface(..)
+        | RemoteAgentRequest::ReadUiSurfaceHtml(..)
+        | RemoteAgentRequest::ReadUiSurfaceSnapshot(..)
+        | RemoteAgentRequest::SetUiSurfacePinned(..)
+        | RemoteAgentRequest::ProxyMcpAppBridge(..)
+        | RemoteAgentRequest::CatchUp(..)) => {
+            Box::pin(dispatch_agent_request_part_4(
+                state,
+                manager,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+    }
+}
+
+#[inline(never)]
+async fn dispatch_agent_request_part_1(
+    state: &RemoteRouterState,
+    manager: Arc<AgentManager>,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteAgentRequest,
+) -> VibexResult<serde_json::Value> {
     match request {
         RemoteAgentRequest::GetTeamSnapshot(request) => {
             authorize_agent_action(
@@ -6316,6 +6687,19 @@ async fn dispatch_agent_request(
             serde_json::to_value(RemoteAgentUploadSessionCloneArtifactChunkResponse { response })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_agent_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_agent_request_part_2(
+    state: &RemoteRouterState,
+    manager: Arc<AgentManager>,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteAgentRequest,
+) -> VibexResult<serde_json::Value> {
+    match request {
         RemoteAgentRequest::DownloadSessionCloneArtifactChunk(request) => {
             authorize_agent_action(
                 &manager,
@@ -6754,6 +7138,19 @@ async fn dispatch_agent_request(
             serde_json::to_value(RemoteAgentExecuteCommandResponse { result })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_agent_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_agent_request_part_3(
+    state: &RemoteRouterState,
+    manager: Arc<AgentManager>,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteAgentRequest,
+) -> VibexResult<serde_json::Value> {
+    match request {
         RemoteAgentRequest::UpdateAuthEnvironment(request) => {
             let agent_id = request.agent_id.clone();
             let auth = authorize_agent_action(
@@ -7207,6 +7604,19 @@ async fn dispatch_agent_request(
             serde_json::to_value(RemoteAgentAttachRuntimeResponse { response })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_agent_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_agent_request_part_4(
+    state: &RemoteRouterState,
+    manager: Arc<AgentManager>,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteAgentRequest,
+) -> VibexResult<serde_json::Value> {
+    match request {
         RemoteAgentRequest::DetachRuntime(request) => {
             let auth = authorize_agent_action(
                 &manager,
@@ -7638,6 +8048,7 @@ async fn dispatch_agent_request(
             let response = catch_up_agent_timeline(&manager, request).await?;
             serde_json::to_value(response).map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_agent_request routed an unexpected variant"),
     }
 }
 
@@ -8051,6 +8462,105 @@ async fn dispatch_workbench_request(
     })?;
 
     match request {
+        request @ (RemoteWorkbenchRequest::ListWorkspaces(..)
+        | RemoteWorkbenchRequest::OpenWorkspace(..)
+        | RemoteWorkbenchRequest::EnsureTemporarySessionRoot(..)
+        | RemoteWorkbenchRequest::BrowseDirectories(..)
+        | RemoteWorkbenchRequest::DeleteWorkspace(..)
+        | RemoteWorkbenchRequest::DeleteProject(..)
+        | RemoteWorkbenchRequest::RenameProject(..)
+        | RemoteWorkbenchRequest::FileListTree(..)
+        | RemoteWorkbenchRequest::FileRead(..)
+        | RemoteWorkbenchRequest::FileSearch(..)
+        | RemoteWorkbenchRequest::FileWrite(..)
+        | RemoteWorkbenchRequest::FileDelete(..)
+        | RemoteWorkbenchRequest::FileRename(..)
+        | RemoteWorkbenchRequest::FileCreateDirectory(..)
+        | RemoteWorkbenchRequest::FileCopy(..)
+        | RemoteWorkbenchRequest::GitStatus(..)
+        | RemoteWorkbenchRequest::GitDiff(..)
+        | RemoteWorkbenchRequest::GitStage(..)
+        | RemoteWorkbenchRequest::GitUnstage(..)
+        | RemoteWorkbenchRequest::GitRevert(..)) => {
+            Box::pin(dispatch_workbench_request_part_1(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteWorkbenchRequest::GitCommit(..)
+        | RemoteWorkbenchRequest::GitHistory(..)
+        | RemoteWorkbenchRequest::GitCommitDetail(..)
+        | RemoteWorkbenchRequest::GitBlame(..)
+        | RemoteWorkbenchRequest::GitBranchList(..)
+        | RemoteWorkbenchRequest::GitBranchCreate(..)
+        | RemoteWorkbenchRequest::GitBranchCheckout(..)
+        | RemoteWorkbenchRequest::GitMerge(..)
+        | RemoteWorkbenchRequest::GitRebase(..)
+        | RemoteWorkbenchRequest::GitStash(..)
+        | RemoteWorkbenchRequest::GitStashDetail(..)
+        | RemoteWorkbenchRequest::GitRemoteAction(..)
+        | RemoteWorkbenchRequest::GitWorktreeEligibility(..)
+        | RemoteWorkbenchRequest::GitWorktreeCreate(..)
+        | RemoteWorkbenchRequest::GitWorktreeSetReadiness(..)
+        | RemoteWorkbenchRequest::GitWorktreeMergePlan(..)
+        | RemoteWorkbenchRequest::GitWorktreeMerge(..)
+        | RemoteWorkbenchRequest::GitWorktreeResolveConflict(..)
+        | RemoteWorkbenchRequest::GitWorktreeStageConflicts(..)
+        | RemoteWorkbenchRequest::GitWorktreeBindAssistanceSession(..)) => {
+            Box::pin(dispatch_workbench_request_part_2(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteWorkbenchRequest::GitWorktreeContinueMerge(..)
+        | RemoteWorkbenchRequest::GitWorktreeAbortMerge(..)
+        | RemoteWorkbenchRequest::GitWorktreeArchivePreflight(..)
+        | RemoteWorkbenchRequest::GitWorktreeArchive(..)
+        | RemoteWorkbenchRequest::GitWorktreeRestorePreflight(..)
+        | RemoteWorkbenchRequest::GitWorktreeRestore(..)
+        | RemoteWorkbenchRequest::GitWorktreeDiscardPreflight(..)
+        | RemoteWorkbenchRequest::GitWorktreeDiscard(..)
+        | RemoteWorkbenchRequest::GitWorktreeRenameBranch(..)
+        | RemoteWorkbenchRequest::GitWorktreeSnapshot(..)
+        | RemoteWorkbenchRequest::TerminalList(..)
+        | RemoteWorkbenchRequest::TerminalCreate(..)
+        | RemoteWorkbenchRequest::TerminalSnapshot(..)
+        | RemoteWorkbenchRequest::TerminalWrite(..)
+        | RemoteWorkbenchRequest::TerminalResize(..)
+        | RemoteWorkbenchRequest::ProjectPortExportStart(..)
+        | RemoteWorkbenchRequest::ProjectPortExportStatus(..)
+        | RemoteWorkbenchRequest::ProjectPortDownloadChunk(..)
+        | RemoteWorkbenchRequest::ProjectPortRelease(..)
+        | RemoteWorkbenchRequest::TerminalKill(..)) => {
+            Box::pin(dispatch_workbench_request_part_3(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+    }
+}
+
+#[inline(never)]
+async fn dispatch_workbench_request_part_1(
+    state: &RemoteRouterState,
+    runtime: &RemoteWorkbenchRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteWorkbenchRequest,
+) -> VibexResult<serde_json::Value> {
+    match request {
         RemoteWorkbenchRequest::ListWorkspaces(request) => {
             authorize_workbench_action(
                 runtime,
@@ -8449,6 +8959,19 @@ async fn dispatch_workbench_request(
             correlation_id,
             |root| vibex_git::revert(request.request.workspace_id.clone(), root, &request.request),
         ),
+        _ => unreachable!("dispatch_workbench_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_workbench_request_part_2(
+    state: &RemoteRouterState,
+    runtime: &RemoteWorkbenchRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteWorkbenchRequest,
+) -> VibexResult<serde_json::Value> {
+    match request {
         RemoteWorkbenchRequest::GitCommit(request) => {
             let auth = authorize_workbench_action(
                 runtime,
@@ -8835,6 +9358,19 @@ async fn dispatch_workbench_request(
             serde_json::to_value(RemoteGitWorktreeOperationResponse { record })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_workbench_request routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+async fn dispatch_workbench_request_part_3(
+    state: &RemoteRouterState,
+    runtime: &RemoteWorkbenchRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteWorkbenchRequest,
+) -> VibexResult<serde_json::Value> {
+    match request {
         RemoteWorkbenchRequest::GitWorktreeContinueMerge(request) => {
             authorize_workbench_action(
                 runtime,
@@ -9141,6 +9677,7 @@ async fn dispatch_workbench_request(
             serde_json::to_value(RemoteTerminalKillResponse { terminal })
                 .map_err(remote_payload_encode_error)
         }
+        _ => unreachable!("dispatch_workbench_request routed an unexpected variant"),
     }
 }
 

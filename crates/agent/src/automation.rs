@@ -60,7 +60,7 @@ impl<'a> AutomationGraphRunner<'a> {
         )?;
         drop(conn);
 
-        self.execute_ready_nodes(graph, run, now_ms).await
+        Box::pin(self.execute_ready_nodes(graph, run, now_ms)).await
     }
 
     pub async fn resume_run(
@@ -185,7 +185,7 @@ impl<'a> AutomationGraphRunner<'a> {
         )?;
         drop(conn);
 
-        self.execute_ready_nodes(graph, running, now_ms).await
+        Box::pin(self.execute_ready_nodes(graph, running, now_ms)).await
     }
 
     pub fn cancel_run(&self, request: AutomationRunCancelRequest) -> VibexResult<AutomationRun> {

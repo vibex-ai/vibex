@@ -1350,7 +1350,7 @@ fn read_file_observation(path: &Path, max_bytes: u64) -> VibexResult<FileReadObs
     let prefix_limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let mut prefix = Vec::with_capacity(prefix_limit.min(FILE_READ_CHUNK_BYTES));
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; FILE_READ_CHUNK_BYTES];
+    let mut buffer = vec![0_u8; FILE_READ_CHUNK_BYTES].into_boxed_slice();
     let mut lf = 0_u64;
     let mut crlf = 0_u64;
     let mut lone_cr = 0_u64;

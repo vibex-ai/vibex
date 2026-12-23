@@ -6685,37 +6685,49 @@ impl VibexUseToolHost for VibexUseService {
             self.authorize_actor(&actor)?;
             let _operation_guard = self.lock_operation(&actor, tool, &arguments).await?;
             let result = match tool {
-                VibexUseTool::Discover => self.discover(&actor, &arguments).await,
+                VibexUseTool::Discover => Box::pin(self.discover(&actor, &arguments)).await,
                 VibexUseTool::ListSessions => self.list_sessions(&actor, &arguments),
-                VibexUseTool::GetSession => self.get_session(&actor, &arguments).await,
-                VibexUseTool::ReadSession => self.read_session(&actor, &arguments).await,
+                VibexUseTool::GetSession => Box::pin(self.get_session(&actor, &arguments)).await,
+                VibexUseTool::ReadSession => Box::pin(self.read_session(&actor, &arguments)).await,
                 VibexUseTool::SearchSession => self.search_session(&actor, &arguments),
-                VibexUseTool::CreateSession => self.create_session(&actor, &arguments).await,
-                VibexUseTool::ArchiveSession => self.archive_session(&actor, &arguments).await,
-                VibexUseTool::UnarchiveSession => self.unarchive_session(&actor, &arguments).await,
-                VibexUseTool::Delegate => self.delegate(&actor, &arguments).await,
-                VibexUseTool::SendMessage => self.send_message(&actor, &arguments).await,
+                VibexUseTool::CreateSession => {
+                    Box::pin(self.create_session(&actor, &arguments)).await
+                }
+                VibexUseTool::ArchiveSession => {
+                    Box::pin(self.archive_session(&actor, &arguments)).await
+                }
+                VibexUseTool::UnarchiveSession => {
+                    Box::pin(self.unarchive_session(&actor, &arguments)).await
+                }
+                VibexUseTool::Delegate => Box::pin(self.delegate(&actor, &arguments)).await,
+                VibexUseTool::SendMessage => Box::pin(self.send_message(&actor, &arguments)).await,
                 VibexUseTool::GetOperation => self.get_operation(&actor, &arguments),
                 VibexUseTool::GetTasks => self.get_tasks(&actor, &arguments),
-                VibexUseTool::Wait => self.wait(&actor, &arguments).await,
+                VibexUseTool::Wait => Box::pin(self.wait(&actor, &arguments)).await,
                 VibexUseTool::FinishTask => self.finish_task(&actor, &arguments),
-                VibexUseTool::Interrupt => self.interrupt(&actor, &arguments).await,
-                VibexUseTool::CancelTask => self.cancel_task(&actor, &arguments).await,
-                VibexUseTool::DecideApproval => self.decide_approval(&actor, &arguments).await,
+                VibexUseTool::Interrupt => Box::pin(self.interrupt(&actor, &arguments)).await,
+                VibexUseTool::CancelTask => Box::pin(self.cancel_task(&actor, &arguments)).await,
+                VibexUseTool::DecideApproval => {
+                    Box::pin(self.decide_approval(&actor, &arguments)).await
+                }
                 VibexUseTool::ReadApprovals => self.read_approvals(&actor, &arguments),
                 VibexUseTool::GetEvents => self.get_events(&actor, &arguments),
                 VibexUseTool::AckEvents => self.ack_events(&actor, &arguments),
                 VibexUseTool::ListGroups => self.list_groups(&actor, &arguments),
-                VibexUseTool::CreateGroup => self.create_group(&actor, &arguments).await,
-                VibexUseTool::UpdateGroup => self.update_group(&actor, &arguments).await,
-                VibexUseTool::PresentGroup => self.present_group(&actor, &arguments).await,
-                VibexUseTool::DissolveGroup => self.dissolve_group(&actor, &arguments).await,
+                VibexUseTool::CreateGroup => Box::pin(self.create_group(&actor, &arguments)).await,
+                VibexUseTool::UpdateGroup => Box::pin(self.update_group(&actor, &arguments)).await,
+                VibexUseTool::PresentGroup => {
+                    Box::pin(self.present_group(&actor, &arguments)).await
+                }
+                VibexUseTool::DissolveGroup => {
+                    Box::pin(self.dissolve_group(&actor, &arguments)).await
+                }
                 VibexUseTool::React => self.react(&actor, &arguments),
                 VibexUseTool::SetSessionTitle => self.set_session_title(&actor, &arguments),
                 VibexUseTool::PredictInput => self.predict_input(&actor, &arguments),
-                VibexUseTool::RenderUi => self.render_ui(&actor, &arguments).await,
-                VibexUseTool::RenderHtml => self.render_html(&actor, &arguments).await,
-                VibexUseTool::UpdateUi => self.update_ui(&actor, &arguments).await,
+                VibexUseTool::RenderUi => Box::pin(self.render_ui(&actor, &arguments)).await,
+                VibexUseTool::RenderHtml => Box::pin(self.render_html(&actor, &arguments)).await,
+                VibexUseTool::UpdateUi => Box::pin(self.update_ui(&actor, &arguments)).await,
                 VibexUseTool::BotMemorySave => self.bot_memory_save(&actor, &arguments),
                 VibexUseTool::BotMemoryForget => self.bot_memory_forget(&actor, &arguments),
                 VibexUseTool::BotItemList => self.bot_item_list(&actor, &arguments),
@@ -6725,15 +6737,19 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotWatchPr => self.bot_watch_pr(&actor, &arguments),
                 VibexUseTool::BotNoop => self.bot_noop(&actor, &arguments),
                 VibexUseTool::BotOffer => self.bot_offer(&actor, &arguments),
-                VibexUseTool::BotCreate => self.bot_create(&actor, &arguments).await,
-                VibexUseTool::BotMessagePeer => self.bot_message_peer(&actor, &arguments).await,
+                VibexUseTool::BotCreate => Box::pin(self.bot_create(&actor, &arguments)).await,
+                VibexUseTool::BotMessagePeer => {
+                    Box::pin(self.bot_message_peer(&actor, &arguments)).await
+                }
                 VibexUseTool::BotRoutineList => self.bot_routine_list(&actor, &arguments),
                 VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
                 VibexUseTool::BotRoutineUpdate => self.bot_routine_update(&actor, &arguments),
                 VibexUseTool::BotRoutineDelete => self.bot_routine_delete(&actor, &arguments),
                 VibexUseTool::BotUpdateAvatar => self.bot_update_avatar(&actor, &arguments),
                 VibexUseTool::BotTopicList => self.bot_topic_list(&actor, &arguments),
-                VibexUseTool::BotTopicCreate => self.bot_topic_create(&actor, &arguments).await,
+                VibexUseTool::BotTopicCreate => {
+                    Box::pin(self.bot_topic_create(&actor, &arguments)).await
+                }
                 VibexUseTool::BotTopicRename => self.bot_topic_rename(&actor, &arguments),
                 VibexUseTool::BotTopicArchive => self.bot_topic_archive(&actor, &arguments),
                 VibexUseTool::ForgeGetStatus
@@ -6763,11 +6779,13 @@ impl VibexUseToolHost for VibexUseService {
                 | VibexUseTool::ForgeListCheckAnnotations
                 | VibexUseTool::ForgeTriageCiRun
                 | VibexUseTool::ForgeCreateReleaseDraft => {
-                    self.dispatch_forge_tool(&actor, tool, &arguments).await
+                    Box::pin(self.dispatch_forge_tool(&actor, tool, &arguments)).await
                 }
-                VibexUseTool::RemoteExec => self.remote_exec(&actor, &arguments).await,
-                VibexUseTool::RemoteJob => self.remote_job(&actor, &arguments).await,
-                VibexUseTool::RemoteJobCancel => self.remote_job_cancel(&actor, &arguments).await,
+                VibexUseTool::RemoteExec => Box::pin(self.remote_exec(&actor, &arguments)).await,
+                VibexUseTool::RemoteJob => Box::pin(self.remote_job(&actor, &arguments)).await,
+                VibexUseTool::RemoteJobCancel => {
+                    Box::pin(self.remote_job_cancel(&actor, &arguments)).await
+                }
             };
             if result.is_ok()
                 && !matches!(tool, VibexUseTool::BotNoop)

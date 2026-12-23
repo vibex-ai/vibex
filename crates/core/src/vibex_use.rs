@@ -1886,6 +1886,93 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
 }
 
 fn tool_input_schema(tool: VibexUseTool) -> Value {
+    match tool {
+        VibexUseTool::Discover
+        | VibexUseTool::ListSessions
+        | VibexUseTool::GetSession
+        | VibexUseTool::ReadSession
+        | VibexUseTool::SearchSession
+        | VibexUseTool::CreateSession
+        | VibexUseTool::ArchiveSession
+        | VibexUseTool::UnarchiveSession
+        | VibexUseTool::Delegate
+        | VibexUseTool::SendMessage
+        | VibexUseTool::GetOperation
+        | VibexUseTool::GetTasks
+        | VibexUseTool::Wait
+        | VibexUseTool::FinishTask => tool_input_schema_part_1(tool),
+        VibexUseTool::Interrupt
+        | VibexUseTool::CancelTask
+        | VibexUseTool::ReadApprovals
+        | VibexUseTool::DecideApproval
+        | VibexUseTool::GetEvents
+        | VibexUseTool::AckEvents
+        | VibexUseTool::ListGroups
+        | VibexUseTool::CreateGroup
+        | VibexUseTool::UpdateGroup
+        | VibexUseTool::PresentGroup
+        | VibexUseTool::DissolveGroup
+        | VibexUseTool::React
+        | VibexUseTool::SetSessionTitle
+        | VibexUseTool::PredictInput => tool_input_schema_part_2(tool),
+        VibexUseTool::RenderUi
+        | VibexUseTool::UpdateUi
+        | VibexUseTool::RenderHtml
+        | VibexUseTool::BotMemorySave
+        | VibexUseTool::BotMemoryForget
+        | VibexUseTool::BotItemList
+        | VibexUseTool::BotItemGet
+        | VibexUseTool::BotItemUpsert
+        | VibexUseTool::BotCheckBack
+        | VibexUseTool::BotWatchPr
+        | VibexUseTool::BotNoop
+        | VibexUseTool::BotOffer
+        | VibexUseTool::BotCreate
+        | VibexUseTool::BotMessagePeer => tool_input_schema_part_3(tool),
+        VibexUseTool::BotRoutineList
+        | VibexUseTool::BotRoutineCreate
+        | VibexUseTool::BotRoutineUpdate
+        | VibexUseTool::BotRoutineDelete
+        | VibexUseTool::BotUpdateAvatar
+        | VibexUseTool::BotTopicList
+        | VibexUseTool::BotTopicCreate
+        | VibexUseTool::BotTopicRename
+        | VibexUseTool::BotTopicArchive
+        | VibexUseTool::ForgeGetStatus
+        | VibexUseTool::ForgeListPrs
+        | VibexUseTool::ForgeGetPr
+        | VibexUseTool::ForgeGetPrDiff
+        | VibexUseTool::ForgeListIssues => tool_input_schema_part_4(tool),
+        VibexUseTool::ForgeGetIssue
+        | VibexUseTool::ForgeListCiRuns
+        | VibexUseTool::ForgeGetFailedCiLog
+        | VibexUseTool::ForgeListLabels
+        | VibexUseTool::ForgeStageReviewDraft
+        | VibexUseTool::ForgeLinkSession
+        | VibexUseTool::ForgeAddReaction
+        | VibexUseTool::ForgeUpdateLabels
+        | VibexUseTool::ForgePostComment
+        | VibexUseTool::ForgeReplyReviewThread
+        | VibexUseTool::ForgeResolveThread
+        | VibexUseTool::ForgeSubmitReview
+        | VibexUseTool::ForgeCreatePr
+        | VibexUseTool::ForgeRerunCi => tool_input_schema_part_5(tool),
+        VibexUseTool::ForgeRunAiReview
+        | VibexUseTool::ForgeDraftPrDescription
+        | VibexUseTool::ForgeListWorkflows
+        | VibexUseTool::ForgeDispatchWorkflow
+        | VibexUseTool::ForgeCancelCiRun
+        | VibexUseTool::ForgeListCheckAnnotations
+        | VibexUseTool::ForgeTriageCiRun
+        | VibexUseTool::ForgeCreateReleaseDraft
+        | VibexUseTool::RemoteExec
+        | VibexUseTool::RemoteJob
+        | VibexUseTool::RemoteJobCancel => tool_input_schema_part_6(tool),
+    }
+}
+
+#[inline(never)]
+fn tool_input_schema_part_1(tool: VibexUseTool) -> Value {
     use serde_json::json;
 
     let string = |description: &str| json!({ "type": "string", "description": description });
@@ -2132,6 +2219,16 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             },
             "required": ["taskRef"]
         }),
+        _ => unreachable!("tool_input_schema routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+fn tool_input_schema_part_2(tool: VibexUseTool) -> Value {
+    use serde_json::json;
+
+    let string = |description: &str| json!({ "type": "string", "description": description });
+    match tool {
         VibexUseTool::Interrupt => json!({
             "type": "object",
             "properties": {
@@ -2308,6 +2405,16 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             },
             "required": ["text"]
         }),
+        _ => unreachable!("tool_input_schema routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+fn tool_input_schema_part_3(tool: VibexUseTool) -> Value {
+    use serde_json::json;
+
+    let string = |description: &str| json!({ "type": "string", "description": description });
+    match tool {
         VibexUseTool::RenderUi => json!({
             "type": "object",
             "properties": {
@@ -2598,6 +2705,16 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             },
             "required": ["targetBot", "message"]
         }),
+        _ => unreachable!("tool_input_schema routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+fn tool_input_schema_part_4(tool: VibexUseTool) -> Value {
+    use serde_json::json;
+
+    let string = |description: &str| json!({ "type": "string", "description": description });
+    match tool {
         VibexUseTool::BotRoutineList => json!({
             "type": "object",
             "properties": {
@@ -2790,6 +2907,16 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             },
             "required": ["repo"]
         }),
+        _ => unreachable!("tool_input_schema routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+fn tool_input_schema_part_5(tool: VibexUseTool) -> Value {
+    use serde_json::json;
+
+    let string = |description: &str| json!({ "type": "string", "description": description });
+    match tool {
         VibexUseTool::ForgeGetIssue => json!({
             "type": "object",
             "properties": {
@@ -2939,6 +3066,16 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             },
             "required": ["repo", "runId"]
         }),
+        _ => unreachable!("tool_input_schema routed an unexpected variant"),
+    }
+}
+
+#[inline(never)]
+fn tool_input_schema_part_6(tool: VibexUseTool) -> Value {
+    use serde_json::json;
+
+    let string = |description: &str| json!({ "type": "string", "description": description });
+    match tool {
         VibexUseTool::ForgeRunAiReview => json!({
             "type": "object",
             "properties": {
@@ -3058,6 +3195,7 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "reason": { "type": "string", "maxLength": 200, "description": "Why the job is cancelled; recorded in the audit log." }
             }
         }),
+        _ => unreachable!("tool_input_schema routed an unexpected variant"),
     }
 }
 

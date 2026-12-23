@@ -1638,6 +1638,124 @@ impl BotHandle {
         sender_label: String,
     ) -> VibexResult<serde_json::Value> {
         use vibex_core::RemoteBotAction;
+
+        match action {
+            action @ (RemoteBotAction::ListBots { .. }
+            | RemoteBotAction::GetBot { .. }
+            | RemoteBotAction::CreateBot(..)
+            | RemoteBotAction::UpdateBot { .. }
+            | RemoteBotAction::DeleteBot { .. }
+            | RemoteBotAction::PauseBot { .. }
+            | RemoteBotAction::ResumeBot { .. }
+            | RemoteBotAction::PauseAllBots
+            | RemoteBotAction::ResumeAllBots
+            | RemoteBotAction::StartFreshHomeChat { .. }
+            | RemoteBotAction::SwitchHomeSession { .. }
+            | RemoteBotAction::CreateDirectTopic { .. }
+            | RemoteBotAction::PrepareStandbyTopic { .. }
+            | RemoteBotAction::RenameDirectTopic { .. }
+            | RemoteBotAction::ArchiveDirectTopic { .. }
+            | RemoteBotAction::ForkBtwToTopic { .. }
+            | RemoteBotAction::RequestDirectContextReset { .. }
+            | RemoteBotAction::CancelDirectContextReset { .. }
+            | RemoteBotAction::ListHomeSessions { .. }
+            | RemoteBotAction::ListBotSessions { .. }) => {
+                Box::pin(self.execute_remote_action_part_1(action, sender_label)).await
+            }
+            action @ (RemoteBotAction::SendBotMessage(..)
+            | RemoteBotAction::GetBotStatus { .. }
+            | RemoteBotAction::ListBotStatuses
+            | RemoteBotAction::ListNeedsYou { .. }
+            | RemoteBotAction::MarkInboxState { .. }
+            | RemoteBotAction::MemorySnapshot { .. }
+            | RemoteBotAction::SaveMemory(..)
+            | RemoteBotAction::ForgetMemory(..)
+            | RemoteBotAction::UndoMemory { .. }
+            | RemoteBotAction::ResolveSoulDrift { .. }
+            | RemoteBotAction::ListItems { .. }
+            | RemoteBotAction::UpdateItemStatus { .. }
+            | RemoteBotAction::SnoozeItem { .. }
+            | RemoteBotAction::DismissItem { .. }
+            | RemoteBotAction::AcceptOffer { .. }
+            | RemoteBotAction::DismissOffer { .. }
+            | RemoteBotAction::ListWaits { .. }
+            | RemoteBotAction::CancelWait { .. }
+            | RemoteBotAction::HandOverWorkspace(..)
+            | RemoteBotAction::HandOverSession(..)) => {
+                Box::pin(self.execute_remote_action_part_2(action, sender_label)).await
+            }
+            action @ (RemoteBotAction::ReleaseManagedSession { .. }
+            | RemoteBotAction::ResumeManagedSession { .. }
+            | RemoteBotAction::ListManagedSessions { .. }
+            | RemoteBotAction::GetTodayDigest { .. }
+            | RemoteBotAction::RunTidyUp { .. }
+            | RemoteBotAction::ListSuggestions { .. }
+            | RemoteBotAction::UpdateSuggestion { .. }
+            | RemoteBotAction::AskBtw(..)
+            | RemoteBotAction::ExportBundle { .. }
+            | RemoteBotAction::ImportBundle { .. }
+            | RemoteBotAction::CollaborateBetweenBots(..)
+            | RemoteBotAction::CreateBotRoom(..)
+            | RemoteBotAction::UpdateBotRoom(..)
+            | RemoteBotAction::DeleteBotRoom { .. }
+            | RemoteBotAction::ListBotRooms
+            | RemoteBotAction::ListBotRoomMessages { .. }
+            | RemoteBotAction::RouteBotRoomMessage { .. }
+            | RemoteBotAction::ListBotRoutines { .. }
+            | RemoteBotAction::CreateBotRoutine(..)
+            | RemoteBotAction::SetBotRoutinePaused { .. }) => {
+                Box::pin(self.execute_remote_action_part_3(action, sender_label)).await
+            }
+            action @ (RemoteBotAction::DeleteBotRoutine { .. }
+            | RemoteBotAction::RunDreamDistillation { .. }
+            | RemoteBotAction::ListPeerInstances
+            | RemoteBotAction::UpsertPeerInstance(..)
+            | RemoteBotAction::RemovePeerInstance { .. }
+            | RemoteBotAction::ListRemoteGrants { .. }
+            | RemoteBotAction::SetRemoteGrant(..)
+            | RemoteBotAction::RemoveRemoteGrant { .. }
+            | RemoteBotAction::ListRemoteDelegations { .. }
+            | RemoteBotAction::ResolveRemoteApproval { .. }
+            | RemoteBotAction::ReadRemoteDelegationTimeline { .. }
+            | RemoteBotAction::ListDiscoverablePeerBots
+            | RemoteBotAction::ReceivePeerCollaboration { .. }
+            | RemoteBotAction::ReceivePeerCollaborationResult { .. }
+            | RemoteBotAction::ExecuteRemoteRoomTurn { .. }
+            | RemoteBotAction::ListPeerWorkspaces { .. }
+            | RemoteBotAction::GetPeerCollaborationStatus { .. }) => {
+                Box::pin(self.execute_remote_action_part_4(action, sender_label)).await
+            }
+            RemoteBotAction::LiveCoPilotProbeCapabilities
+            | RemoteBotAction::LiveCoPilotGetSnapshot
+            | RemoteBotAction::LiveCoPilotStart(_)
+            | RemoteBotAction::LiveCoPilotStop { .. }
+            | RemoteBotAction::LiveCoPilotSendText { .. }
+            | RemoteBotAction::LiveCoPilotSetMode { .. }
+            | RemoteBotAction::LiveCoPilotSetCaptureScope { .. }
+            | RemoteBotAction::LiveCoPilotSetMuted { .. }
+            | RemoteBotAction::LiveCoPilotPause
+            | RemoteBotAction::LiveCoPilotResume
+            | RemoteBotAction::LiveCoPilotHardStop { .. }
+            | RemoteBotAction::LiveCoPilotResolveConfirm { .. }
+            | RemoteBotAction::LiveCoPilotSetConfirmHover { .. }
+            | RemoteBotAction::LiveCoPilotIngestPointerClick { .. }
+            | RemoteBotAction::LiveCoPilotIngestCircleRegion { .. }
+            | RemoteBotAction::LiveCoPilotReplayDemo
+            | RemoteBotAction::LiveCoPilotSaveDemo { .. }
+            | RemoteBotAction::LiveCoPilotClearDemo => Err(VibexError::capability(
+                vibex_core::bot_live_codes::NOT_ACTIVE,
+                "Bot Live Co-Pilot actions must be routed through DesktopRuntime",
+            )),
+        }
+    }
+
+    #[inline(never)]
+    async fn execute_remote_action_part_1(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        _sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
         let encode = |v: Result<serde_json::Value, serde_json::Error>| {
             v.map_err(|err| {
                 VibexError::storage(
@@ -1740,6 +1858,26 @@ impl BotHandle {
                 self.run_blocking(move |bots| bots.list_bot_sessions(&bot_id))
                     .await?,
             )),
+            _ => unreachable!("execute_remote_action routed an unexpected variant"),
+        }
+    }
+
+    #[inline(never)]
+    async fn execute_remote_action_part_2(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
+        let encode = |v: Result<serde_json::Value, serde_json::Error>| {
+            v.map_err(|err| {
+                VibexError::storage(
+                    "bot_rpc_encode_failed",
+                    format!("failed to encode bot RPC response: {err}"),
+                )
+            })
+        };
+        match action {
             RemoteBotAction::SendBotMessage(request) => encode(serde_json::to_value(
                 self.send_bot_message_request_until_dispatched(
                     *request,
@@ -1834,6 +1972,26 @@ impl BotHandle {
             RemoteBotAction::HandOverSession(request) => encode(serde_json::to_value(
                 self.hand_over_session(*request).await?,
             )),
+            _ => unreachable!("execute_remote_action routed an unexpected variant"),
+        }
+    }
+
+    #[inline(never)]
+    async fn execute_remote_action_part_3(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
+        let encode = |v: Result<serde_json::Value, serde_json::Error>| {
+            v.map_err(|err| {
+                VibexError::storage(
+                    "bot_rpc_encode_failed",
+                    format!("failed to encode bot RPC response: {err}"),
+                )
+            })
+        };
+        match action {
             RemoteBotAction::ReleaseManagedSession { bot_id, session_id } => encode(
                 serde_json::to_value(self.release_managed_session(&bot_id, &session_id)?),
             ),
@@ -1936,6 +2094,26 @@ impl BotHandle {
             RemoteBotAction::SetBotRoutinePaused { task_id, paused } => encode(
                 serde_json::to_value(self.set_bot_routine_paused(&task_id, paused)?),
             ),
+            _ => unreachable!("execute_remote_action routed an unexpected variant"),
+        }
+    }
+
+    #[inline(never)]
+    async fn execute_remote_action_part_4(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
+        let encode = |v: Result<serde_json::Value, serde_json::Error>| {
+            v.map_err(|err| {
+                VibexError::storage(
+                    "bot_rpc_encode_failed",
+                    format!("failed to encode bot RPC response: {err}"),
+                )
+            })
+        };
+        match action {
             RemoteBotAction::DeleteBotRoutine { task_id } => {
                 encode(serde_json::to_value(self.delete_bot_routine(&task_id)?))
             }
@@ -2056,27 +2234,7 @@ impl BotHandle {
             } => encode(serde_json::to_value(
                 self.get_peer_collaboration_status(&trace_id, &idempotency_key),
             )),
-            RemoteBotAction::LiveCoPilotProbeCapabilities
-            | RemoteBotAction::LiveCoPilotGetSnapshot
-            | RemoteBotAction::LiveCoPilotStart(_)
-            | RemoteBotAction::LiveCoPilotStop { .. }
-            | RemoteBotAction::LiveCoPilotSendText { .. }
-            | RemoteBotAction::LiveCoPilotSetMode { .. }
-            | RemoteBotAction::LiveCoPilotSetCaptureScope { .. }
-            | RemoteBotAction::LiveCoPilotSetMuted { .. }
-            | RemoteBotAction::LiveCoPilotPause
-            | RemoteBotAction::LiveCoPilotResume
-            | RemoteBotAction::LiveCoPilotHardStop { .. }
-            | RemoteBotAction::LiveCoPilotResolveConfirm { .. }
-            | RemoteBotAction::LiveCoPilotSetConfirmHover { .. }
-            | RemoteBotAction::LiveCoPilotIngestPointerClick { .. }
-            | RemoteBotAction::LiveCoPilotIngestCircleRegion { .. }
-            | RemoteBotAction::LiveCoPilotReplayDemo
-            | RemoteBotAction::LiveCoPilotSaveDemo { .. }
-            | RemoteBotAction::LiveCoPilotClearDemo => Err(VibexError::capability(
-                vibex_core::bot_live_codes::NOT_ACTIVE,
-                "Bot Live Co-Pilot actions must be routed through DesktopRuntime",
-            )),
+            _ => unreachable!("execute_remote_action routed an unexpected variant"),
         }
     }
 }

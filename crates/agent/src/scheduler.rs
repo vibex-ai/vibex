@@ -150,7 +150,7 @@ impl<'a> ScheduledTaskRunner<'a> {
             result.claimed += 1;
             drop(conn);
 
-            let outcome = self.execute_claimed_task(claimed_task, run, now_ms).await?;
+            let outcome = Box::pin(self.execute_claimed_task(claimed_task, run, now_ms)).await?;
             result.push_outcome(outcome);
         }
 
@@ -207,7 +207,7 @@ impl<'a> ScheduledTaskRunner<'a> {
             },
         )?;
         drop(conn);
-        self.execute_claimed_task(task, run, now_ms).await
+        Box::pin(self.execute_claimed_task(task, run, now_ms)).await
     }
 
     pub fn recover_stale_runs(&self, now_ms: i64) -> VibexResult<Vec<ScheduledTaskRun>> {
