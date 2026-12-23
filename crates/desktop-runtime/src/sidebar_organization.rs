@@ -70,6 +70,7 @@ impl SidebarOrganizationRequest {
 pub struct SidebarOrganizationBridge {
     sender: Mutex<Option<mpsc::UnboundedSender<SidebarOrganizationRequest>>>,
     ui_state_path: Option<PathBuf>,
+    db_path: Option<PathBuf>,
 }
 
 fn shell_unavailable() -> VibexError {
@@ -1221,6 +1222,15 @@ impl SidebarOrganizationBridge {
         Arc::new(Self {
             sender: Mutex::new(None),
             ui_state_path: Some(ui_state_path),
+            db_path: None,
+        })
+    }
+
+    pub fn with_paths(ui_state_path: PathBuf, db_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            sender: Mutex::new(None),
+            ui_state_path: Some(ui_state_path),
+            db_path: Some(db_path),
         })
     }
 
@@ -1256,6 +1266,28 @@ impl SidebarOrganizationBridge {
         {
             snapshot.vibex_bot_enabled = loaded.state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+        }
+        if let Some(db_path) = self.db_path.clone()
+            && let Ok(Some(db_links)) = tokio::task::spawn_blocking(move || {
+                if !db_path.exists() {
+                    return None;
+                }
+                let conn = vibex_db::open_database(&db_path).ok()?;
+                vibex_db::SessionSideChatRepository::list_all(&conn).ok()
+            })
+            .await
+            && !db_links.is_empty()
+        {
+            for (side_id, parent_id) in db_links {
+                snapshot.side_chat_parents.insert(side_id, parent_id);
+            }
+            snapshot.side_chat_session_ids = snapshot
+                .side_chat_session_ids
+                .into_iter()
+                .chain(snapshot.side_chat_parents.keys().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
         }
         Ok(snapshot)
     }
@@ -2264,5 +2296,85 @@ mod materialization_tests {
             unreachable!();
         };
         assert_eq!(edit_attachments[0].uri.as_deref(), Some(uri));
+    }
+
+    #[tokio::test]
+    async fn headless_bridge_publishes_database_side_chat_links_without_ui_state() {
+        use crate::DesktopRuntimeFacade as _;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let repo = temp_dir.path().join("repo-side-chat");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+
+        let mut config = crate::DesktopRuntimeConfig::isolated_test(temp_dir.path().join("home"));
+        config.remote_gateway.service.enabled = false;
+        let runtime = crate::DesktopRuntime::start(config)
+            .await
+            .expect("test runtime should start");
+        let (project, workspace) = runtime
+            .workspace()
+            .open(&vibex_core::OpenWorkspaceRequest {
+                root_path: repo.to_string_lossy().to_string(),
+                mode: None,
+            })
+            .expect("open repo");
+
+        let parent_id = VibexSessionId::new();
+        let side_chat_id = VibexSessionId::new();
+        {
+            let conn = vibex_db::open_database(runtime.agent().manager().database_path())
+                .expect("open db");
+            let now = unix_timestamp_ms();
+            let make_session = |id: &VibexSessionId, title: &str| vibex_core::AgentSession {
+                id: id.clone(),
+                title: title.to_string(),
+                project_id: project.id.clone(),
+                workspace_id: workspace.id.clone(),
+                workspace_root: workspace.root_path.clone(),
+                workspace_mode: workspace.mode,
+                agent_id: vibex_core::AgentId::parse("claude").expect("agent id"),
+                state: AgentSessionState::Idle,
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            };
+            vibex_db::SessionRepository::insert(&conn, &make_session(&parent_id, "Main chat"))
+                .expect("insert parent");
+            vibex_db::SessionRepository::insert(&conn, &make_session(&side_chat_id, "侧聊"))
+                .expect("insert side chat");
+            vibex_db::SessionSideChatRepository::link(&conn, &side_chat_id, &parent_id)
+                .expect("link side chat");
+        }
+
+        runtime.start_headless_sidebar_organization_bridge();
+
+        let snapshot = runtime
+            .sidebar_organization_bridge()
+            .sidebar_organization()
+            .await
+            .expect("headless bridge should answer snapshot");
+        assert!(
+            snapshot
+                .side_chat_session_ids
+                .iter()
+                .any(|id| id == side_chat_id.as_str()),
+            "headless snapshot must advertise SQLite side-chat ids even when desktop-ui-state.json has none"
+        );
+        assert_eq!(
+            snapshot
+                .side_chat_parents
+                .get(side_chat_id.as_str())
+                .map(String::as_str),
+            Some(parent_id.as_str()),
+            "headless snapshot must advertise SQLite side-chat parent mappings"
+        );
+
+        runtime.shutdown().await.expect("shutdown");
     }
 }

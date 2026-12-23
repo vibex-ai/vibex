@@ -607,6 +607,14 @@ impl RuntimeSidebarMirror {
         removed
     }
 
+    pub fn sanitize_side_chats(&mut self) -> bool {
+        let Some(org) = self.organization.as_ref() else {
+            return false;
+        };
+        let side_chat_ids = snapshot_side_chat_ids(org);
+        self.strip_sessions(&side_chat_ids)
+    }
+
     pub fn remove_project_optimistic(&mut self, project_id: &ProjectId) -> bool {
         let before_projects = self.projects.len();
         self.projects.retain(|p| &p.id != project_id);
@@ -757,15 +765,9 @@ pub async fn fetch_runtime_sidebar_mirror(
         });
     }
 
-    let side_chat_session_ids: BTreeSet<&str> = org_snapshot
+    let side_chat_session_ids: BTreeSet<String> = org_snapshot
         .as_ref()
-        .map(|snapshot| {
-            snapshot
-                .side_chat_session_ids
-                .iter()
-                .map(String::as_str)
-                .collect()
-        })
+        .map(snapshot_side_chat_ids)
         .unwrap_or_default();
 
     let mut sessions = Vec::with_capacity(raw_sessions.len());
@@ -985,6 +987,7 @@ impl SidebarMirrorRegistry {
             mirror.organization = prev.organization.clone();
             mirror.session_groups = prev.session_groups.clone();
         }
+        mirror.sanitize_side_chats();
         let (visual_changed, cache_changed) = match self.mirrors.get(&mirror.runtime_id) {
             Some(prev) => (
                 !prev.visually_equivalent_to(&mirror),
@@ -1028,8 +1031,7 @@ impl SidebarMirrorRegistry {
                     .collect(),
             })
             .collect();
-        let side_chat_ids: BTreeSet<String> =
-            organization.side_chat_session_ids.iter().cloned().collect();
+        let side_chat_ids = snapshot_side_chat_ids(&organization);
         let stripped = mirror.strip_sessions(&side_chat_ids);
         if !stripped
             && mirror.organization.as_ref() == Some(&organization)
@@ -1201,10 +1203,20 @@ impl SidebarMirrorRegistry {
             .map(|(id, mirror)| {
                 let mut cleaned = mirror.strip_transient_for_cache();
                 cleaned.sanitize_bot_homes();
+                cleaned.sanitize_side_chats();
                 (id, cleaned)
             })
             .collect();
     }
+}
+
+fn snapshot_side_chat_ids(snapshot: &RemoteSidebarOrganizationSnapshot) -> BTreeSet<String> {
+    snapshot
+        .side_chat_session_ids
+        .iter()
+        .chain(snapshot.side_chat_parents.keys())
+        .cloned()
+        .collect()
 }
 
 /// Atomically writes `bytes` to `path` using a sibling `.tmp` file + rename.

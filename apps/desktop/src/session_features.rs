@@ -124,6 +124,13 @@ impl VibexWorkbench {
             .side_chat_sessions
             .get(parent_session_id)
             .cloned()
+            .or_else(|| {
+                self.discovered_side_chat_parents
+                    .iter()
+                    .find_map(|(side_id, (parent_id, _))| {
+                        (parent_id == parent_session_id).then(|| side_id.clone())
+                    })
+            })
     }
 
     /// Returns the attached side-chat session id for the currently selected main
@@ -159,6 +166,7 @@ impl VibexWorkbench {
     pub(super) fn is_side_chat_session_id(&self, session_id: &str) -> bool {
         self.side_chat_sessions_by_id.contains_key(session_id)
             || self.discovered_side_chat_parents.contains_key(session_id)
+            || self.remote_side_chat_session_ids.contains(session_id)
             || self
                 .ui_state
                 .session
@@ -175,8 +183,46 @@ impl VibexWorkbench {
             .values()
             .chain(self.side_chat_sessions_by_id.keys())
             .chain(self.discovered_side_chat_parents.keys())
+            .chain(self.remote_side_chat_session_ids.iter())
             .cloned()
             .collect()
+    }
+
+    /// Ingests side-chat membership and parent links advertised by the active
+    /// remote authority without polluting the local shell's persisted
+    /// `desktop-ui-state.json`, then evicts any matching rows from the sidebar.
+    pub(super) fn ingest_remote_side_chat_metadata(
+        &mut self,
+        side_chat_session_ids: &BTreeSet<String>,
+        side_chat_parents: &BTreeMap<String, String>,
+    ) -> bool {
+        let next_remote_ids: BTreeSet<String> = side_chat_session_ids
+            .iter()
+            .chain(side_chat_parents.keys())
+            .cloned()
+            .collect();
+        let mut changed = self.remote_side_chat_session_ids != next_remote_ids;
+        self.remote_side_chat_session_ids = next_remote_ids;
+
+        for (side_id, parent_id) in side_chat_parents {
+            if side_id == parent_id {
+                continue;
+            }
+            let existing_title = self
+                .discovered_side_chat_parents
+                .get(side_id)
+                .filter(|(existing_parent, _)| existing_parent == parent_id)
+                .and_then(|(_, title)| title.clone());
+            let next_entry = (parent_id.clone(), existing_title);
+            if self.discovered_side_chat_parents.get(side_id) != Some(&next_entry) {
+                self.discovered_side_chat_parents
+                    .insert(side_id.clone(), next_entry);
+                changed = true;
+            }
+        }
+
+        let evicted = self.evict_side_chat_sessions_from_sidebar();
+        changed || evicted
     }
 
     /// Returns a `side_chat_session_id -> parent_session_id` map across local UI
@@ -516,9 +562,21 @@ impl VibexWorkbench {
             .collect();
         let pinned: BTreeSet<String> = self.pinned_side_chat_session_ids().into_iter().collect();
         let mut to_refresh = Vec::new();
+        let mut seen_side_ids = BTreeSet::new();
         let mut unhydrated_budget = 8usize;
-        for (parent_id, side_id) in &self.ui_state.session.side_chat_sessions {
-            if !visible_parents.contains(parent_id.as_str()) {
+        let tracked_pairs = self
+            .ui_state
+            .session
+            .side_chat_sessions
+            .iter()
+            .map(|(parent_id, side_id)| (parent_id.as_str(), side_id.as_str()))
+            .chain(
+                self.discovered_side_chat_parents
+                    .iter()
+                    .map(|(side_id, (parent_id, _))| (parent_id.as_str(), side_id.as_str())),
+            );
+        for (parent_id, side_id) in tracked_pairs {
+            if !visible_parents.contains(parent_id) || !seen_side_ids.insert(side_id) {
                 continue;
             }
             let cached = self.side_chat_sessions_by_id.get(side_id);
@@ -533,7 +591,7 @@ impl VibexWorkbench {
                 });
             let needs_hydrate = cached.is_none() && unhydrated_budget > 0;
             let should_refresh = active || pinned.contains(side_id) || needs_hydrate;
-            if should_refresh && let Ok(parsed) = VibexSessionId::parse(side_id.clone()) {
+            if should_refresh && let Ok(parsed) = VibexSessionId::parse(side_id) {
                 if needs_hydrate {
                     unhydrated_budget = unhydrated_budget.saturating_sub(1);
                 }

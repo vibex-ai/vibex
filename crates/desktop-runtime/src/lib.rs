@@ -3721,8 +3721,9 @@ impl DesktopRuntime {
         let recovery_cell;
         let lan_pairing_cell;
         let pairing_route_cell;
-        let sidebar_organization = SidebarOrganizationBridge::with_ui_state_path(
+        let sidebar_organization = SidebarOrganizationBridge::with_paths(
             config.home_dir.join(DESKTOP_UI_STATE_FILE),
+            db_path.clone(),
         );
         let timeline_display_settings = TimelineDisplaySettingsBridge::new();
         let composer_drafts = ComposerDraftsBridge::new();
@@ -7475,43 +7476,45 @@ fn collect_eligible_background_quota_agents(
         .collect()
 }
 
-/// Backfills `session_side_chats` from any legacy `parent -> side_chat` links
-/// persisted in `desktop-ui-state.json` before side-chat ownership became
-/// authoritative in SQLite. Best-effort so a corrupt UI state file never blocks
-/// runtime boot.
+/// Backfills `session_side_chats` from any legacy grants and persisted
+/// `desktop-ui-state.json` links before side-chat ownership became
+/// authoritative in SQLite (or when an older remote client created a side chat
+/// against an upgraded host). Best-effort so a corrupt UI state file never
+/// blocks runtime boot.
 fn reconcile_legacy_side_chats_from_ui_state(db_path: &Path, ui_state_path: &Path) {
-    if !ui_state_path.exists() {
-        return;
-    }
-    let loaded = match vibex_desktop_model::UiStateStore::new(ui_state_path).load_read_only() {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            tracing::warn!(
-                target: "vibex_desktop",
-                %error,
-                "failed to read desktop UI state for legacy side-chat reconciliation"
-            );
-            return;
+    let pairs: Vec<(VibexSessionId, VibexSessionId)> = if ui_state_path.exists() {
+        match vibex_desktop_model::UiStateStore::new(ui_state_path).load_read_only() {
+            Ok(loaded) => loaded
+                .state
+                .session
+                .side_chat_sessions
+                .iter()
+                .filter_map(|(parent_id, side_chat_id)| {
+                    let parent = VibexSessionId::parse(parent_id.clone()).ok()?;
+                    let side_chat = VibexSessionId::parse(side_chat_id.clone()).ok()?;
+                    (parent != side_chat).then_some((parent, side_chat))
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    %error,
+                    "failed to read desktop UI state for legacy side-chat reconciliation"
+                );
+                Vec::new()
+            }
         }
+    } else {
+        Vec::new()
     };
-    let pairs: Vec<(VibexSessionId, VibexSessionId)> = loaded
-        .state
-        .session
-        .side_chat_sessions
-        .iter()
-        .filter_map(|(parent_id, side_chat_id)| {
-            let parent = VibexSessionId::parse(parent_id.clone()).ok()?;
-            let side_chat = VibexSessionId::parse(side_chat_id.clone()).ok()?;
-            (parent != side_chat).then_some((parent, side_chat))
-        })
-        .collect();
-    if pairs.is_empty() {
-        return;
-    }
     match open_database(db_path) {
         Ok(mut conn) => {
             if let Err(error) = apply_migrations(&mut conn).and_then(|_| {
-                vibex_db::SessionSideChatRepository::reconcile_from_pairs(&conn, &pairs)
+                vibex_db::SessionSideChatRepository::reconcile_from_grants(&conn)?;
+                if !pairs.is_empty() {
+                    vibex_db::SessionSideChatRepository::reconcile_from_pairs(&conn, &pairs)?;
+                }
+                Ok(())
             }) {
                 tracing::warn!(
                     target: "vibex_desktop",

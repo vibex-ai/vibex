@@ -16823,9 +16823,13 @@ pub struct VibexWorkbench {
     /// project sidebar list, addressable like delegated sessions).
     side_chat_sessions_by_id: BTreeMap<String, AgentSession>,
     /// Side-chat `side_chat_id -> (parent_session_id, Option<parent_title>)`
-    /// links discovered via `@` mention discovery for sessions not yet recorded
-    /// in local UI state.
+    /// links discovered via `@` mention discovery or remote sidebar snapshots
+    /// for sessions not yet recorded in local UI state.
     discovered_side_chat_parents: BTreeMap<String, (String, Option<String>)>,
+    /// Side-chat session ids advertised by the active remote authority's
+    /// sidebar organization snapshot (including hosts that publish ids without
+    /// a parent map). Cleared on authority switches.
+    remote_side_chat_session_ids: BTreeSet<String>,
     /// Retained render boundaries for open Side Chat tabs in [`CodeWorkbench`].
     side_chat_pane_views: BTreeMap<String, Entity<SideChatPaneView>>,
     /// Floating selection toolbar controller (Copy / Quote / Translate / Side Chat).
@@ -19233,6 +19237,7 @@ impl VibexWorkbench {
             child_agent_rail_view: None,
             side_chat_sessions_by_id: BTreeMap::new(),
             discovered_side_chat_parents: BTreeMap::new(),
+            remote_side_chat_session_ids: BTreeSet::new(),
             side_chat_pane_views: BTreeMap::new(),
             selection_menu: crate::selection_menu::SelectionMenuController::default(),
             selection_menu_settle_task: None,
@@ -21483,6 +21488,21 @@ impl VibexWorkbench {
             .get(authority)
             .map(|parked_unread| parked_unread.session_ids.clone())
             .unwrap_or_default();
+        view.side_chat_session_ids = self
+            .ui_state
+            .session
+            .side_chat_sessions
+            .values()
+            .cloned()
+            .collect();
+        view.side_chat_parents = self
+            .ui_state
+            .session
+            .side_chat_sessions
+            .iter()
+            .filter(|(parent, side)| parent != side)
+            .map(|(parent, side)| (side.clone(), parent.clone()))
+            .collect();
         sidebar_organization_revision(&mut view);
         view
     }
@@ -22245,6 +22265,7 @@ impl VibexWorkbench {
         snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
     ) {
         let view = SidebarOrganizationView::from_remote(snapshot);
+        self.ingest_remote_side_chat_metadata(&view.side_chat_session_ids, &view.side_chat_parents);
         // Hydrate the remote pre-send queue even when the remote sidebar has no
         // custom folders or ordering yet, so switching away and back always
         // restores queued messages from the remote authority.
@@ -32534,6 +32555,7 @@ impl VibexWorkbench {
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
         self.discovered_side_chat_parents.clear();
+        self.remote_side_chat_session_ids.clear();
         self.side_chat_pane_views.clear();
         self.secondary_session_companions.clear();
         self.composer_runtime_menu_open = false;
@@ -39818,7 +39840,6 @@ impl VibexWorkbench {
                             {
                                 sessions.insert(0, pending_session);
                             }
-                            let sessions_empty = sessions.is_empty();
                             let mut scoped_focus_record_history = false;
                             let mut scoped_focus_locate = false;
                             if let Some((target_rt, reveal_sid)) =
@@ -39892,7 +39913,7 @@ impl VibexWorkbench {
                                 this.ui_state.workbench.active_tab = "agent".to_string();
                                 this.queue_ui_state();
                             }
-                            let preferred = this
+                            let mut preferred = this
                                 .selected_session_id
                                 .as_ref()
                                 .filter(|selected| {
@@ -40057,6 +40078,7 @@ impl VibexWorkbench {
                                     .has_in_flight_mutations(&overview_runtime_id)
                             {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
+                                this.refresh_active_side_chat_snapshots(cx);
                                 this.acknowledge_remote_actively_viewed_unread(snapshot, cx);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
                                 this.sidebar_store
@@ -40085,6 +40107,13 @@ impl VibexWorkbench {
                             // were read at is now this shell's.
                             if let Some(token) = catalog_commit.filter(|_| sidebar_installed) {
                                 this.commit_session_catalog(token);
+                            }
+                            let sessions_empty = this.sessions.is_empty();
+                            if preferred
+                                .as_ref()
+                                .is_some_and(|sid| this.is_side_chat_session_id(sid.as_str()))
+                            {
+                                preferred = this.sessions.first().map(|session| session.id.clone());
                             }
                             this.reconcile_sidebar_state();
                             let valid_cached_project =

@@ -3628,6 +3628,42 @@ impl SessionSideChatRepository {
         raw.map(VibexSessionId::parse).transpose()
     }
 
+    /// Lists all active `(side_chat_session_id -> parent_session_id)` links
+    /// whose side-chat session has not been deleted.
+    pub fn list_all(conn: &Connection) -> VibexResult<BTreeMap<String, String>> {
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT sc.side_chat_session_id, sc.parent_session_id
+                FROM session_side_chats sc
+                JOIN agent_sessions s ON s.session_id = sc.side_chat_session_id
+                WHERE s.deleted_at_ms IS NULL
+                  AND sc.side_chat_session_id != sc.parent_session_id
+                ",
+            )
+            .map_err(storage_err(
+                "session_side_chat_list_failed",
+                "failed to prepare side-chat link listing",
+            ))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage_err(
+                "session_side_chat_list_failed",
+                "failed to list side-chat links",
+            ))?;
+        let mut links = BTreeMap::new();
+        for row in rows {
+            let (side_chat_id, parent_id) = row.map_err(storage_err(
+                "session_side_chat_list_decode_failed",
+                "failed to decode side-chat link row",
+            ))?;
+            links.insert(side_chat_id, parent_id);
+        }
+        Ok(links)
+    }
+
     pub fn side_chat_ids_for_parents(
         conn: &Connection,
         parent_session_ids: &[VibexSessionId],
@@ -3700,6 +3736,53 @@ impl SessionSideChatRepository {
             inserted = inserted.saturating_add(changed);
         }
         Ok(inserted)
+    }
+
+    /// Backfills `session_side_chats` from existing side-chat or locked legacy
+    /// side-chat grants so databases that already applied migration 107 still
+    /// self-heal rows created later by older remote clients.
+    pub fn reconcile_from_grants(conn: &Connection) -> VibexResult<usize> {
+        let from_side_chat = conn
+            .execute(
+                "
+                INSERT OR IGNORE INTO session_side_chats (
+                    side_chat_session_id, parent_session_id, created_at_ms
+                )
+                SELECT g.grantee_session_id, g.target_session_id, g.created_at_ms
+                FROM vibex_use_session_grants g
+                JOIN agent_sessions child ON child.session_id = g.grantee_session_id
+                WHERE g.scope = 'side_chat'
+                  AND g.grantee_session_id != g.target_session_id
+                ORDER BY g.updated_at_ms DESC, g.rowid DESC
+                ",
+                [],
+            )
+            .map_err(storage_err(
+                "session_side_chat_reconcile_grants_failed",
+                "failed to reconcile side-chat grants into session_side_chats",
+            ))?;
+        let from_legacy_referenced = conn
+            .execute(
+                "
+                INSERT OR IGNORE INTO session_side_chats (
+                    side_chat_session_id, parent_session_id, created_at_ms
+                )
+                SELECT g.grantee_session_id, g.target_session_id, g.created_at_ms
+                FROM vibex_use_session_grants g
+                JOIN agent_sessions child ON child.session_id = g.grantee_session_id
+                WHERE g.scope = 'referenced'
+                  AND child.title_locked = 1
+                  AND child.title IN ('Side Chat', '侧聊', '側聊')
+                  AND g.grantee_session_id != g.target_session_id
+                ORDER BY g.updated_at_ms DESC, g.rowid DESC
+                ",
+                [],
+            )
+            .map_err(storage_err(
+                "session_side_chat_reconcile_grants_failed",
+                "failed to reconcile legacy referenced side-chat grants into session_side_chats",
+            ))?;
+        Ok(from_side_chat.saturating_add(from_legacy_referenced))
     }
 }
 
@@ -31179,6 +31262,45 @@ mod migration_regression_tests {
         .unwrap();
         assert_eq!(inserted, 1);
         assert!(SessionSideChatRepository::is_side_chat(&conn, &ui_state_only.id).unwrap());
+        let all_links = SessionSideChatRepository::list_all(&conn).unwrap();
+        assert_eq!(
+            all_links
+                .get(legacy_messaged.id.as_str())
+                .map(String::as_str),
+            Some(parent.id.as_str())
+        );
+        assert_eq!(
+            all_links.get(legacy_empty.id.as_str()).map(String::as_str),
+            Some(parent.id.as_str())
+        );
+        assert_eq!(
+            all_links.get(ui_state_only.id.as_str()).map(String::as_str),
+            Some(parent.id.as_str())
+        );
+        assert!(!all_links.contains_key(normal_ref.id.as_str()));
+
+        // A side chat created by an older remote client after migration 107
+        // already ran only has a locked "侧聊" title + referenced grant until
+        // boot-time grant reconciliation runs.
+        let post_migration_legacy = make_session("侧聊");
+        SessionRepository::insert(&conn, &post_migration_legacy).unwrap();
+        SessionRepository::lock_title(&conn, &post_migration_legacy.id).unwrap();
+        SessionGrantRepository::grant(
+            &conn,
+            &post_migration_legacy.id,
+            &parent.id,
+            "referenced",
+            "human:remote",
+        )
+        .unwrap();
+        assert!(
+            !SessionSideChatRepository::is_side_chat(&conn, &post_migration_legacy.id).unwrap()
+        );
+        assert_eq!(
+            SessionSideChatRepository::reconcile_from_grants(&conn).unwrap(),
+            1
+        );
+        assert!(SessionSideChatRepository::is_side_chat(&conn, &post_migration_legacy.id).unwrap());
 
         let root_ids: BTreeSet<VibexSessionId> =
             SessionRepository::list_root_sessions(&conn, false)
