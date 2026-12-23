@@ -15,7 +15,7 @@
 use std::rc::Rc;
 
 use nsh_base::button;
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{TouchEvent, TouchPhase, element::ImageSrc, prelude::*};
 
 use crate::screens::session::{
     self, AttachmentItem, BrowseDirs, CommandEntry, CommandQuery, MentionQuery, PaletteStatus,
@@ -23,6 +23,75 @@ use crate::screens::session::{
 };
 
 type Action = Rc<dyn Fn()>;
+
+/// Which creation flow is active on the mobile creation page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewSessionMode {
+    #[default]
+    Session,
+    Bot,
+}
+
+/// One curated Bot silhouette preset offered in the mobile New Bot creator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewBotPresetView {
+    pub id: String,
+    pub name: String,
+    pub traits: String,
+    pub default_color_id: String,
+    pub preview_svg: String,
+}
+
+/// One Bot accent palette swatch offered in the mobile New Bot creator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewBotColorChoice {
+    pub id: String,
+    pub label: String,
+    /// 24-bit `0xRRGGBB` color swatch value.
+    pub hex: u32,
+}
+
+/// Bot conversational reply style choice mirrored from `vibex_core::BotReplyStyle`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewBotReplyStyle {
+    Concise,
+    #[default]
+    WarmDetailed,
+    BulletPoints,
+    ChattyBurst,
+}
+
+/// Bot execution autonomy level mirrored from `vibex_core::BotAutonomyPreset`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewBotAutonomy {
+    Cautious,
+    #[default]
+    StandardEngineering,
+    HighAutonomy,
+}
+
+/// Renders live SVG avatar markup for `(preset_id, color_id)` in New Bot mode.
+pub type NewBotPreviewRenderer = Rc<dyn Fn(&str, &str) -> String>;
+
+/// Host bindings for the mobile-native **New Bot** creation mode.
+#[derive(Clone)]
+pub struct NewBotHost {
+    pub enabled: Signal<bool>,
+    pub presets: Vec<NewBotPresetView>,
+    pub colors: Vec<NewBotColorChoice>,
+    pub selected_preset_id: Signal<String>,
+    pub selected_color_id: Signal<String>,
+    /// Renders live preview SVG markup for `(preset_id, color_id)`.
+    pub render_preview_svg: NewBotPreviewRenderer,
+    pub name: Signal<String>,
+    pub description: Signal<String>,
+    pub reply_style: Signal<NewBotReplyStyle>,
+    pub autonomy: Signal<NewBotAutonomy>,
+    pub allowed_project_ids: Signal<Vec<String>>,
+    pub busy: Signal<bool>,
+    pub error: Signal<Option<SharedString>>,
+    pub on_create: Action,
+}
 
 /// One directory inside the authority's browse roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +147,11 @@ pub struct NewSessionFilingChoice {
 /// What the page may do, and the state it shows.
 #[derive(Clone)]
 pub struct NewSessionHost {
+    /// Active creation mode (`Session` or `Bot`).
+    pub mode: Signal<NewSessionMode>,
+    /// Optional Bot creation host bindings. When `Some` and `enabled`, the
+    /// creation page offers a segmented `[New session | New Bot]` switcher.
+    pub bot: Option<NewBotHost>,
     pub workspaces: Signal<Vec<WorkspaceChoice>>,
     /// The chosen workspace's id.
     pub workspace: Signal<Option<String>>,
@@ -294,305 +368,482 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         }
     };
     let on_remove_attachment = host.on_remove_attachment.clone();
-    let location_pill = selector_pill(
-        copy::text("Choose workspace", "选择工作区", "選擇工作區"),
-        None,
-        location_icon,
-        location_label,
-        move || {
-            dismiss_keyboard();
-            picker.set(Some(Picker::Location));
-        },
-    );
-    let filing_pill = when(
-        move || !eligible_filing_choices.with(Vec::is_empty),
-        move || {
-            selector_pill(
-                copy::text(
-                    "Folder or group this session is filed under",
-                    "会话所属文件夹或会话组",
-                    "會話所屬資料夾或會話組",
-                ),
-                Some("new-session-filing-trigger"),
-                filing_icon,
-                filing_label,
-                move || {
-                    dismiss_keyboard();
-                    picker.set(Some(Picker::Filing));
-                },
-            )
-        },
-    );
+    let mode = host.mode;
+    let bot_host = host.bot.clone();
+    let bot_enabled_sig = bot_host.as_ref().map(|b| b.enabled);
+    let bot_available = move || bot_enabled_sig.is_some_and(|enabled| enabled.get());
+    let effective_mode = move || {
+        if bot_available() {
+            mode.get()
+        } else {
+            NewSessionMode::Session
+        }
+    };
+    let runtime_for_bot_summary = runtime_summary;
+    let on_open_runtime_bot = runtime.on_open.clone();
+
     view()
         .flex_1()
         .min_h(px(0.0))
         .flex_col()
         .pb_keyboard()
-        .child(canvas(
-            runtime_summary,
-            move || busy.get() || runtime_busy.get(),
-            move || {
-                dismiss_keyboard();
-                runtime_panel.set(RuntimePanel::Model);
-                on_open_runtime_hero();
-            },
-            location_pill,
-            filing_pill,
-        ))
-        .child(session::composer_palettes(
-            prompt,
-            commands,
-            commands_status,
-            mentions,
-            mentions_status,
-            skills,
-            skills_status,
-            on_command_query.clone(),
-            on_mention_query.clone(),
-            on_skill_query.clone(),
-            on_arm_entry,
-        ))
-        .child(
+        // Centered segmented switcher [New session | New Bot] below floating header
+        .child(when(bot_available, move || {
             view()
                 .w_full()
                 .flex_shrink_0()
-                .gap(px(theme::SPACING_SM))
+                .pt(move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM))
+                .pb(px(theme::SPACING_XS))
                 .px(px(theme::SPACING_MD))
-                .pb(px(theme::SPACING_SM))
-                .child(when(
-                    move || error.with(Option::is_some),
-                    move || {
-                        text(move || error.get().unwrap_or_default())
-                            .px(px(theme::SPACING_SM))
-                            .text_size(px(theme::font_caption()))
-                            .text_color(theme::accent_red)
-                    },
-                ))
-                .child(when(
-                    move || location.get() == Location::Worktree,
-                    move || {
-                        // A new worktree is a branch of the chosen project:
-                        // its name is asked for where the message is written.
-                        surface::card()
-                            .p(px(theme::SPACING_SM))
-                            .gap(px(theme::SPACING_SM))
-                            .child(field::text_field_well(
-                                branch,
-                                copy::text("Branch name", "分支名", "分支名稱"),
-                            ))
-                            .child(field::text_field_well(
-                                host.base_ref,
-                                copy::text(
-                                    "Base ref (optional)",
-                                    "基准引用（可选）",
-                                    "基準參照（選填）",
-                                ),
-                            ))
-                    },
-                ))
+                .items_center()
                 .child(
-                    compose::card()
-                        .child({
-                            let prompt_tokens = computed(move || {
-                                let text = prompt.get();
-                                crate::ui::inline_token::scan_inline_tokens(&text, &[], true, false)
-                                    .into_iter()
-                                    .enumerate()
-                                    .collect::<Vec<_>>()
-                            });
-                            when(
+                    view()
+                        .test_id("new-creation-mode-switcher")
+                        .h(px(36.0))
+                        .p(px(3.0))
+                        .rounded_full()
+                        .bg(theme::fill)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(mode_segment(
+                            "new-creation-mode-session",
+                            icon!("message-square"),
+                            copy::text("New session", "新建会话", "新增工作階段"),
+                            move || effective_mode() == NewSessionMode::Session,
+                            move || {
+                                dismiss_keyboard();
+                                crate::motion::tick();
+                                mode.set(NewSessionMode::Session);
+                            },
+                        ))
+                        .child(mode_segment(
+                            "new-creation-mode-bot",
+                            icon!("bot"),
+                            copy::text("New Bot", "新建 Bot", "新增 Bot"),
+                            move || effective_mode() == NewSessionMode::Bot,
+                            move || {
+                                dismiss_keyboard();
+                                crate::motion::tick();
+                                mode.set(NewSessionMode::Bot);
+                            },
+                        )),
+                )
+        }))
+        .child(when(
+            move || effective_mode() == NewSessionMode::Session,
+            {
+                let host = host.clone();
+                let on_open_runtime = on_open_runtime.clone();
+                let on_open_runtime_hero = on_open_runtime_hero.clone();
+                let on_command_query = on_command_query.clone();
+                let on_mention_query = on_mention_query.clone();
+                let on_skill_query = on_skill_query.clone();
+                let on_arm_entry = on_arm_entry.clone();
+                let on_remove_attachment = on_remove_attachment.clone();
+                let create = create.clone();
+                move || {
+                    let host = host.clone();
+                    let on_open_runtime = on_open_runtime.clone();
+                    let on_open_runtime_hero = on_open_runtime_hero.clone();
+                    let on_command_query = on_command_query.clone();
+                    let on_mention_query = on_mention_query.clone();
+                    let on_skill_query = on_skill_query.clone();
+                    let on_arm_entry = on_arm_entry.clone();
+                    let on_remove_attachment = on_remove_attachment.clone();
+                    let create = create.clone();
+                    let location_pill = selector_pill(
+                        copy::text("Choose workspace", "选择工作区", "選擇工作區"),
+                        None,
+                        location_icon,
+                        location_label,
+                        move || {
+                            dismiss_keyboard();
+                            picker.set(Some(Picker::Location));
+                        },
+                    );
+                    let filing_pill = when(
+                        move || !eligible_filing_choices.with(Vec::is_empty),
+                        move || {
+                            selector_pill(
+                                copy::text(
+                                    "Folder or group this session is filed under",
+                                    "会话所属文件夹或会话组",
+                                    "會話所屬資料夾或會話組",
+                                ),
+                                Some("new-session-filing-trigger"),
+                                filing_icon,
+                                filing_label,
                                 move || {
-                                    !attachments.with(Vec::is_empty)
-                                        || !prompt_tokens.with(Vec::is_empty)
-                                },
-                                move || {
-                                    let on_remove = on_remove_attachment.clone();
-                                    compose::chips()
-                                        .child(each(
-                                            move || attachments.get(),
-                                            |attachment| attachment.id.clone(),
-                                            move |attachment, _| {
-                                                let on_remove = on_remove.clone();
-                                                let (kind, file_icon_kind) =
-                                                    attachment.with_untracked(|item| {
-                                                        let kind = crate::ui::inline_token::classify_attachment_item(
-                                                            &item.mime_type,
-                                                            &item.label,
-                                                            &item.uri,
-                                                        );
-                                                        let file_icon_kind = (kind
-                                                            == crate::ui::inline_token::InlineTokenKind::File)
-                                                            .then(|| {
-                                                                crate::ui::inline_token::resolve_file_icon_kind(
-                                                                    Some(&item.uri),
-                                                                    Some(&item.label),
-                                                                )
-                                                            })
-                                                            .flatten();
-                                                        (kind, file_icon_kind)
-                                                    });
-                                                compose::typed_chip(
-                                                    kind,
-                                                    None,
-                                                    None,
-                                                    file_icon_kind,
-                                                    move || {
-                                                        SharedString::from(
-                                                            attachment
-                                                                .with(|item| item.label.clone()),
-                                                        )
-                                                    },
-                                                    None,
-                                                    move || {
-                                                        on_remove(
-                                                            &attachment.with_untracked(|item| {
-                                                                item.id.clone()
-                                                            }),
-                                                        )
-                                                    },
-                                                )
-                                            },
-                                        ))
-                                        .child(each(
-                                            move || prompt_tokens.get(),
-                                            |(idx, span)| {
-                                                format!(
-                                                    "{}:{}:{}:{}",
-                                                    idx,
-                                                    span.range.start,
-                                                    span.range.end,
-                                                    span.token.raw
-                                                )
-                                            },
-                                            move |entry, _| {
-                                                let (kind, agent_identity, file_icon_kind) =
-                                                    entry.with_untracked(|(_, s)| {
-                                                        let file_icon_kind = (s.token.kind
-                                                            == crate::ui::inline_token::InlineTokenKind::File)
-                                                            .then(|| {
-                                                                crate::ui::inline_token::resolve_file_icon_kind(
-                                                                    Some(&s.token.target),
-                                                                    Some(&s.token.label),
-                                                                )
-                                                            })
-                                                            .flatten();
-                                                        (
-                                                            s.token.kind,
-                                                            s.token.agent_identity.clone(),
-                                                            file_icon_kind,
-                                                        )
-                                                    });
-                                                compose::typed_chip(
-                                                    kind,
-                                                    agent_identity,
-                                                    None,
-                                                    file_icon_kind,
-                                                    move || {
-                                                        SharedString::from(
-                                                            entry.with(|(_, s)| {
-                                                                s.token.label.clone()
-                                                            }),
-                                                        )
-                                                    },
-                                                    None,
-                                                    move || {
-                                                        let (range, raw) =
-                                                            entry.with_untracked(|(_, s)| {
-                                                                (
-                                                                    s.range.clone(),
-                                                                    s.token.raw.clone(),
-                                                                )
-                                                            });
-                                                        prompt.update(|text| {
-                                                            let remove_range = if range.end
-                                                                <= text.len()
-                                                                && text
-                                                                    .is_char_boundary(range.start)
-                                                                && text.is_char_boundary(range.end)
-                                                                && text[range.clone()] == raw
-                                                            {
-                                                                Some(range)
-                                                            } else {
-                                                                text.find(&raw)
-                                                                    .map(|s| s..s + raw.len())
-                                                            };
-                                                            if let Some(mut span) = remove_range {
-                                                                if span.end < text.len()
-                                                                    && text.as_bytes()[span.end]
-                                                                        == b' '
-                                                                {
-                                                                    span.end += 1;
-                                                                } else if span.start > 0
-                                                                    && text.as_bytes()
-                                                                        [span.start - 1]
-                                                                        == b' '
-                                                                {
-                                                                    span.start -= 1;
-                                                                }
-                                                                text.replace_range(span, "");
-                                                            }
-                                                        });
-                                                    },
-                                                )
-                                            },
-                                        ))
+                                    dismiss_keyboard();
+                                    picker.set(Some(Picker::Filing));
                                 },
                             )
-                        })
-                        .child({
-                            let on_command_query = on_command_query.clone();
-                            let on_mention_query = on_mention_query.clone();
-                            let on_skill_query = on_skill_query.clone();
-                            compose::field(prompt, compose::placeholder(), move |text: &str| {
-                                session::trigger_composer_palettes(
-                                    text,
-                                    commands,
-                                    commands_status,
-                                    mentions,
-                                    mentions_status,
-                                    skills,
-                                    skills_status,
-                                    &on_command_query,
-                                    &on_mention_query,
-                                    &on_skill_query,
-                                );
-                            })
-                        })
+                        },
+                    );
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex_col()
+                        .child(canvas(
+                            runtime_summary,
+                            move || busy.get() || runtime_busy.get(),
+                            move || {
+                                dismiss_keyboard();
+                                runtime_panel.set(RuntimePanel::Model);
+                                on_open_runtime_hero();
+                            },
+                            location_pill,
+                            filing_pill,
+                        ))
+                        .child(session::composer_palettes(
+                            prompt,
+                            commands,
+                            commands_status,
+                            mentions,
+                            mentions_status,
+                            skills,
+                            skills_status,
+                            on_command_query.clone(),
+                            on_mention_query.clone(),
+                            on_skill_query.clone(),
+                            on_arm_entry,
+                        ))
                         .child(
-                            compose::controls()
-                                .child(compose::add_button(
-                                    copy::text("Attach a file", "添加附件", "新增附件"),
+                            view()
+                                .w_full()
+                                .flex_shrink_0()
+                                .gap(px(theme::SPACING_SM))
+                                .px(px(theme::SPACING_MD))
+                                .pb(px(theme::SPACING_SM))
+                                .child(when(
+                                    move || error.with(Option::is_some),
                                     move || {
-                                        dismiss_keyboard();
-                                        picker.set(Some(Picker::Attachment));
+                                        text(move || error.get().unwrap_or_default())
+                                            .px(px(theme::SPACING_SM))
+                                            .text_size(px(theme::font_caption()))
+                                            .text_color(theme::accent_red)
+                                    },
+                                ))
+                                .child(when(
+                                    move || location.get() == Location::Worktree,
+                                    move || {
+                                        // A new worktree is a branch of the chosen project:
+                                        // its name is asked for where the message is written.
+                                        surface::card()
+                                            .p(px(theme::SPACING_SM))
+                                            .gap(px(theme::SPACING_SM))
+                                            .child(field::text_field_well(
+                                                branch,
+                                                copy::text("Branch name", "分支名", "分支名稱"),
+                                            ))
+                                            .child(field::text_field_well(
+                                                host.base_ref,
+                                                copy::text(
+                                                    "Base ref (optional)",
+                                                    "基准引用（可选）",
+                                                    "基準參照（選填）",
+                                                ),
+                                            ))
                                     },
                                 ))
                                 .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .child(session::runtime_trigger(
-                                            runtime_summary,
-                                            move || busy.get() || runtime_busy.get(),
-                                            move || {
-                                                dismiss_keyboard();
-                                                runtime_panel.set(RuntimePanel::Model);
-                                                on_open_runtime();
-                                            },
-                                        )),
-                                )
-                                .child(compose::send_button(
-                                    icon!("send"),
-                                    copy::text("Create", "创建", "建立"),
-                                    can_create,
-                                    create,
-                                )),
-                        ),
-                ),
-        )
+                                    compose::card()
+                                        .child({
+                                            let prompt_tokens = computed(move || {
+                                                let text = prompt.get();
+                                                crate::ui::inline_token::scan_inline_tokens(
+                                                    &text,
+                                                    &[],
+                                                    true,
+                                                    false,
+                                                )
+                                                .into_iter()
+                                                .enumerate()
+                                                .collect::<Vec<_>>()
+                                            });
+                                            when(
+                                                move || {
+                                                    !attachments.with(Vec::is_empty)
+                                                        || !prompt_tokens.with(Vec::is_empty)
+                                                },
+                                                move || {
+                                                    let on_remove = on_remove_attachment.clone();
+                                                    compose::chips()
+                                                        .child(each(
+                                                            move || attachments.get(),
+                                                            |attachment| attachment.id.clone(),
+                                                            move |attachment, _| {
+                                                                let on_remove = on_remove.clone();
+                                                                let (kind, file_icon_kind) =
+                                                                    attachment.with_untracked(
+                                                                        |item| {
+                                                                            let kind = crate::ui::inline_token::classify_attachment_item(
+                                                                                &item.mime_type,
+                                                                                &item.label,
+                                                                                &item.uri,
+                                                                            );
+                                                                            let file_icon_kind = (kind
+                                                                                == crate::ui::inline_token::InlineTokenKind::File)
+                                                                                .then(|| {
+                                                                                    crate::ui::inline_token::resolve_file_icon_kind(
+                                                                                        Some(&item.uri),
+                                                                                        Some(&item.label),
+                                                                                    )
+                                                                                })
+                                                                                .flatten();
+                                                                            (kind, file_icon_kind)
+                                                                        },
+                                                                    );
+                                                                compose::typed_chip(
+                                                                    kind,
+                                                                    None,
+                                                                    None,
+                                                                    file_icon_kind,
+                                                                    move || {
+                                                                        SharedString::from(
+                                                                            attachment.with(
+                                                                                |item| {
+                                                                                    item.label
+                                                                                        .clone()
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                    },
+                                                                    None,
+                                                                    move || {
+                                                                        on_remove(
+                                                                            &attachment
+                                                                                .with_untracked(
+                                                                                    |item| {
+                                                                                        item.id
+                                                                                            .clone()
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                )
+                                                            },
+                                                        ))
+                                                        .child(each(
+                                                            move || prompt_tokens.get(),
+                                                            |(idx, span)| {
+                                                                format!(
+                                                                    "{}:{}:{}:{}",
+                                                                    idx,
+                                                                    span.range.start,
+                                                                    span.range.end,
+                                                                    span.token.raw
+                                                                )
+                                                            },
+                                                            move |entry, _| {
+                                                                let (
+                                                                    kind,
+                                                                    agent_identity,
+                                                                    file_icon_kind,
+                                                                ) = entry.with_untracked(
+                                                                    |(_, s)| {
+                                                                        let file_icon_kind = (s
+                                                                            .token
+                                                                            .kind
+                                                                            == crate::ui::inline_token::InlineTokenKind::File)
+                                                                            .then(|| {
+                                                                                crate::ui::inline_token::resolve_file_icon_kind(
+                                                                                    Some(&s.token.target),
+                                                                                    Some(&s.token.label),
+                                                                                )
+                                                                            })
+                                                                            .flatten();
+                                                                        (
+                                                                            s.token.kind,
+                                                                            s.token
+                                                                                .agent_identity
+                                                                                .clone(),
+                                                                            file_icon_kind,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                compose::typed_chip(
+                                                                    kind,
+                                                                    agent_identity,
+                                                                    None,
+                                                                    file_icon_kind,
+                                                                    move || {
+                                                                        SharedString::from(
+                                                                            entry.with(|(_, s)| {
+                                                                                s.token
+                                                                                    .label
+                                                                                    .clone()
+                                                                            }),
+                                                                        )
+                                                                    },
+                                                                    None,
+                                                                    move || {
+                                                                        let (range, raw) = entry
+                                                                            .with_untracked(
+                                                                                |(_, s)| {
+                                                                                    (
+                                                                                        s.range
+                                                                                            .clone(),
+                                                                                        s.token
+                                                                                            .raw
+                                                                                            .clone(),
+                                                                                    )
+                                                                                },
+                                                                            );
+                                                                        prompt.update(|text| {
+                                                                            let remove_range = if range
+                                                                                .end
+                                                                                <= text.len()
+                                                                                && text
+                                                                                    .is_char_boundary(
+                                                                                        range.start,
+                                                                                    )
+                                                                                && text
+                                                                                    .is_char_boundary(
+                                                                                        range.end,
+                                                                                    )
+                                                                                && text
+                                                                                    [range.clone()]
+                                                                                    == raw
+                                                                            {
+                                                                                Some(range)
+                                                                            } else {
+                                                                                text.find(&raw).map(
+                                                                                    |s| {
+                                                                                        s..s
+                                                                                            + raw
+                                                                                                .len()
+                                                                                    },
+                                                                                )
+                                                                            };
+                                                                            if let Some(mut span) =
+                                                                                remove_range
+                                                                            {
+                                                                                if span.end
+                                                                                    < text.len()
+                                                                                    && text
+                                                                                        .as_bytes()
+                                                                                        [span.end]
+                                                                                        == b' '
+                                                                                {
+                                                                                    span.end += 1;
+                                                                                } else if span.start
+                                                                                    > 0
+                                                                                    && text
+                                                                                        .as_bytes()
+                                                                                        [span.start
+                                                                                            - 1]
+                                                                                        == b' '
+                                                                                {
+                                                                                    span.start -= 1;
+                                                                                }
+                                                                                text.replace_range(
+                                                                                    span, "",
+                                                                                );
+                                                                            }
+                                                                        });
+                                                                    },
+                                                                )
+                                                            },
+                                                        ))
+                                                },
+                                            )
+                                        })
+                                        .child({
+                                            let on_command_query = on_command_query.clone();
+                                            let on_mention_query = on_mention_query.clone();
+                                            let on_skill_query = on_skill_query.clone();
+                                            compose::field(
+                                                prompt,
+                                                compose::placeholder(),
+                                                move |text: &str| {
+                                                    session::trigger_composer_palettes(
+                                                        text,
+                                                        commands,
+                                                        commands_status,
+                                                        mentions,
+                                                        mentions_status,
+                                                        skills,
+                                                        skills_status,
+                                                        &on_command_query,
+                                                        &on_mention_query,
+                                                        &on_skill_query,
+                                                    );
+                                                },
+                                            )
+                                        })
+                                        .child(
+                                            compose::controls()
+                                                .child(compose::add_button(
+                                                    copy::text(
+                                                        "Attach a file",
+                                                        "添加附件",
+                                                        "新增附件",
+                                                    ),
+                                                    move || {
+                                                        dismiss_keyboard();
+                                                        picker.set(Some(Picker::Attachment));
+                                                    },
+                                                ))
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .overflow_hidden()
+                                                        .child(session::runtime_trigger(
+                                                            runtime_summary,
+                                                            move || {
+                                                                busy.get() || runtime_busy.get()
+                                                            },
+                                                            move || {
+                                                                dismiss_keyboard();
+                                                                runtime_panel
+                                                                    .set(RuntimePanel::Model);
+                                                                on_open_runtime();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(compose::send_button(
+                                                    icon!("send"),
+                                                    copy::text("Create", "创建", "建立"),
+                                                    can_create,
+                                                    create,
+                                                )),
+                                        ),
+                                ),
+                        )
+                }
+            },
+        ))
+        .child(when(
+            move || effective_mode() == NewSessionMode::Bot,
+            {
+                let bot_host = bot_host.clone();
+                let on_open_runtime_bot = on_open_runtime_bot.clone();
+                move || {
+                    let on_open_runtime_bot = on_open_runtime_bot.clone();
+                    if let Some(bot) = bot_host.clone() {
+                        new_bot_form(
+                            bot,
+                            workspaces,
+                            runtime_for_bot_summary,
+                            runtime_busy,
+                            move || {
+                                dismiss_keyboard();
+                                runtime_panel.set(RuntimePanel::Model);
+                                on_open_runtime_bot();
+                            },
+                        )
+                        .into_element()
+                    } else {
+                        view().into_element()
+                    }
+                }
+            },
+        ))
         .child(when(
             move || keyboard_height().0 == 0.0,
             || view().h(safe_area().bottom),
@@ -822,6 +1073,719 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                     },
                 )),
         ))
+}
+
+/// One segment pill in the `[New session | New Bot]` switcher.
+fn mode_segment(
+    test_id_str: &'static str,
+    row_icon: ImageSrc,
+    label: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(test_id_str)
+        .accessibility_label(label)
+        .h(px(30.0))
+        .px(px(14.0))
+        .rounded_full()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .bg(move || {
+            if active() {
+                theme::background_card()
+            } else {
+                transparent_black()
+            }
+        })
+        .active(|style| style.opacity(0.72))
+        .on_press(on_press)
+        .child(svg(row_icon).size(px(13.0)).text_color(move || {
+            if active() {
+                theme::foreground()
+            } else {
+                theme::text_secondary()
+            }
+        }))
+        .child(
+            text(label)
+                .text_size(px(theme::font_caption()))
+                .style_when(active, |style| style.font_weight(FontWeight::SEMIBOLD))
+                .text_color(move || {
+                    if active() {
+                        theme::foreground()
+                    } else {
+                        theme::text_secondary()
+                    }
+                }),
+        )
+}
+
+/// Compact selectable chip used in the New Bot form for reply style, autonomy,
+/// and optional project access.
+fn bot_option_chip(
+    test_id_str: String,
+    label: String,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(&test_id_str)
+        .h(px(32.0))
+        .px(px(12.0))
+        .rounded_full()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .bg(move || {
+            if active() {
+                theme::tint(theme::primary())
+            } else {
+                theme::fill()
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if active() {
+                theme::primary().opacity(0.45)
+            } else {
+                transparent_black()
+            }
+        })
+        .active(|style| style.opacity(0.72))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(theme::font_caption()))
+                .style_when(active, |style| style.font_weight(FontWeight::MEDIUM))
+                .text_color(move || {
+                    if active() {
+                        theme::primary()
+                    } else {
+                        theme::text_secondary()
+                    }
+                }),
+        )
+}
+
+/// Mobile-native Create Bot form rendered inside the unified creation screen
+/// when `NewSessionMode::Bot` is selected.
+fn new_bot_form(
+    bot: NewBotHost,
+    workspaces: Signal<Vec<WorkspaceChoice>>,
+    runtime_summary: Signal<Option<RuntimeSummaryView>>,
+    runtime_busy: Signal<bool>,
+    on_open_runtime: impl Fn() + 'static,
+) -> impl IntoElement {
+    let presets = Rc::new(bot.presets.clone());
+    let colors = Rc::new(bot.colors.clone());
+    let selected_preset = bot.selected_preset_id;
+    let selected_color = bot.selected_color_id;
+    let render_preview = bot.render_preview_svg.clone();
+    let name = bot.name;
+    let description = bot.description;
+    let reply_style = bot.reply_style;
+    let autonomy = bot.autonomy;
+    let allowed_projects = bot.allowed_project_ids;
+    let busy = bot.busy;
+    let error = bot.error;
+    let on_create = bot.on_create.clone();
+
+    let touch_lock = crate::screens::session::pager::track_horizontal_scroll();
+    let scroll_lock = crate::screens::session::pager::track_horizontal_scroll();
+
+    // Deduplicated project list derived from workspaces for optional project grants.
+    let unique_projects = computed(move || {
+        workspaces.with(|list| {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut out = Vec::new();
+            for ws in list {
+                if seen.insert(ws.project_id.clone()) {
+                    out.push((ws.project_id.clone(), ws.name.clone()));
+                }
+            }
+            out
+        })
+    });
+
+    let can_submit = move || {
+        !busy.get()
+            && name.with(|n| !n.trim().is_empty())
+            && runtime_summary.with(|s| s.as_ref().is_some_and(|summary| summary.available))
+    };
+
+    let presets_for_caption = presets.clone();
+    let presets_for_strip = presets.clone();
+    let colors_for_strip = colors.clone();
+
+    view()
+        .test_id("new-bot-form")
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .flex_col()
+        .child(
+            scroll().flex_1().min_h(px(0.0)).w_full().child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .px(px(theme::SPACING_MD))
+                    .pt(px(theme::SPACING_SM))
+                    .pb(px(theme::SPACING_XL))
+                    .gap(px(theme::SPACING_MD))
+                    // 1. Live Bot Avatar Preview + Silhouette Strip + Color Swatches
+                    .child(
+                        surface::card()
+                            .p(px(theme::SPACING_MD))
+                            .gap(px(theme::SPACING_MD))
+                            .items_center()
+                            .child(
+                                view()
+                                    .size(px(96.0))
+                                    .rounded(px(26.0))
+                                    .bg(theme::block_surface)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(dynamic(move || {
+                                        let preset = selected_preset.get();
+                                        let color = selected_color.get();
+                                        let markup = render_preview(&preset, &color);
+                                        if markup.is_empty() {
+                                            svg(icon!("bot"))
+                                                .size(px(48.0))
+                                                .text_color(theme::text_secondary)
+                                                .into_element()
+                                        } else {
+                                            image(ImageSrc::svg_markup(&markup))
+                                                .size(px(78.0))
+                                                .rounded(px(18.0))
+                                                .into_element()
+                                        }
+                                    })),
+                            )
+                            .child(
+                                text(move || {
+                                    let pid = selected_preset.get();
+                                    presets_for_caption
+                                        .iter()
+                                        .find(|p| p.id == pid)
+                                        .map(|p| {
+                                            if p.traits.is_empty() {
+                                                p.name.clone()
+                                            } else {
+                                                format!("{} · {}", p.name, p.traits)
+                                            }
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .text_center()
+                                .text_size(px(theme::font_caption()))
+                                .text_color(theme::text_secondary),
+                            )
+                            .child(when(
+                                {
+                                    let presets = presets_for_strip.clone();
+                                    move || !presets.is_empty()
+                                },
+                                move || {
+                                    let presets = presets_for_strip.clone();
+                                    scroll()
+                                        .horizontal()
+                                        .scrollbar(false)
+                                        .w_full()
+                                        .on_touch(move |event: &TouchEvent| match event.phase {
+                                            TouchPhase::Start => touch_lock.set_active(true),
+                                            TouchPhase::End | TouchPhase::Cancel => {
+                                                touch_lock.set_active(false)
+                                            }
+                                            TouchPhase::Move => {}
+                                        })
+                                        .on_scroll_drag_start(move |_: &Point<Points>| {
+                                            scroll_lock.set_active(true)
+                                        })
+                                        .on_scroll_drag_end(move |_: &Point<Points>| {
+                                            scroll_lock.set_active(false)
+                                        })
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .py(px(2.0))
+                                                .children(presets.iter().map(|preset| {
+                                                    let pid = preset.id.clone();
+                                                    let pid_check = pid.clone();
+                                                    let pid_border = pid.clone();
+                                                    let default_color =
+                                                        preset.default_color_id.clone();
+                                                    let svg_markup = preset.preview_svg.clone();
+                                                    let label = preset.name.clone();
+                                                    let test_id_str =
+                                                        format!("new-bot-preset-{pid}");
+                                                    button()
+                                                        .test_id(&test_id_str)
+                                                        .accessibility_label(label)
+                                                        .size(px(50.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(15.0))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(move || {
+                                                            if selected_preset
+                                                                .with(|cur| cur == &pid_check)
+                                                            {
+                                                                theme::tint(theme::primary())
+                                                            } else {
+                                                                theme::block_surface()
+                                                            }
+                                                        })
+                                                        .border(px(1.5))
+                                                        .border_color(move || {
+                                                            if selected_preset
+                                                                .with(|cur| cur == &pid_border)
+                                                            {
+                                                                theme::primary()
+                                                            } else {
+                                                                theme::border_subtle()
+                                                            }
+                                                        })
+                                                        .active(|style| style.opacity(0.7))
+                                                        .on_press(move || {
+                                                            crate::motion::tick();
+                                                            selected_preset.set(pid.clone());
+                                                            if !default_color.is_empty() {
+                                                                selected_color
+                                                                    .set(default_color.clone());
+                                                            }
+                                                        })
+                                                        .child(
+                                                            image(ImageSrc::svg_markup(
+                                                                &svg_markup,
+                                                            ))
+                                                            .size(px(38.0))
+                                                            .rounded(px(10.0)),
+                                                        )
+                                                })),
+                                        )
+                                },
+                            ))
+                            .child(when(
+                                {
+                                    let colors = colors_for_strip.clone();
+                                    move || !colors.is_empty()
+                                },
+                                move || {
+                                    let colors = colors_for_strip.clone();
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(10.0))
+                                        .children(colors.iter().map(|color| {
+                                            let cid = color.id.clone();
+                                            let cid_check = cid.clone();
+                                            let hex = color.hex;
+                                            let label = color.label.clone();
+                                            let test_id_str = format!("new-bot-color-{cid}");
+                                            button()
+                                                .test_id(&test_id_str)
+                                                .accessibility_label(label)
+                                                .size(px(26.0))
+                                                .rounded_full()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(nsh_core::color::rgb(hex))
+                                                .border(px(2.0))
+                                                .border_color(move || {
+                                                    if selected_color.with(|cur| cur == &cid_check)
+                                                    {
+                                                        theme::foreground()
+                                                    } else {
+                                                        transparent_black()
+                                                    }
+                                                })
+                                                .active(|style| style.opacity(0.75))
+                                                .on_press(move || {
+                                                    crate::motion::tick();
+                                                    selected_color.set(cid.clone());
+                                                })
+                                        }))
+                                },
+                            )),
+                    )
+                    // 2. Identity: Name & Role/Description
+                    .child(
+                        surface::card()
+                            .p(px(theme::SPACING_MD))
+                            .gap(px(theme::SPACING_SM))
+                            .child(surface::group_label(copy::text(
+                                "Identity",
+                                "基础信息",
+                                "基本資訊",
+                            )))
+                            .child(
+                                field::text_field_well(
+                                    name,
+                                    copy::text("Bot name", "Bot 名称", "Bot 名稱"),
+                                )
+                                .test_id("new-bot-name-input"),
+                            )
+                            .child(
+                                field::text_field_well(
+                                    description,
+                                    copy::text(
+                                        "Role or focus (optional)",
+                                        "职责或定位（可选）",
+                                        "職責或定位（選填）",
+                                    ),
+                                )
+                                .test_id("new-bot-description-input"),
+                            ),
+                    )
+                    // 3. Runtime, Reply Style & Autonomy
+                    .child(
+                        surface::card()
+                            .p(px(theme::SPACING_MD))
+                            .gap(px(theme::SPACING_MD))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(theme::SPACING_XS))
+                                    .child(surface::group_label(copy::text(
+                                        "Runtime",
+                                        "运行引擎",
+                                        "執行引擎",
+                                    )))
+                                    .child(
+                                        button()
+                                            .test_id("new-bot-runtime-trigger")
+                                            .w_full()
+                                            .min_h(px(42.0))
+                                            .px(px(theme::SPACING_SM))
+                                            .rounded(px(theme::RADIUS_CARD))
+                                            .bg(theme::block_surface)
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(theme::SPACING_SM))
+                                            .disabled(move || busy.get() || runtime_busy.get())
+                                            .active(|style| style.opacity(0.7))
+                                            .on_press(on_open_runtime)
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(dynamic(move || {
+                                                        let mark = runtime_summary.with(|s| {
+                                                            s.as_ref().map_or_else(
+                                                                || icon!("sparkles"),
+                                                                |summary| {
+                                                                    session::agent_mark_svg(
+                                                                        &summary.agent_id,
+                                                                        &summary.agent,
+                                                                        &summary.model_id,
+                                                                    )
+                                                                },
+                                                            )
+                                                        });
+                                                        svg(mark)
+                                                            .size(px(16.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme::foreground)
+                                                    }))
+                                                    .child(
+                                                        text(move || {
+                                                            runtime_summary.with(|s| {
+                                                                s.as_ref().map_or_else(
+                                                                    || {
+                                                                        copy::text(
+                                                                            "Choose runtime",
+                                                                            "选择运行引擎",
+                                                                            "選擇執行引擎",
+                                                                        )
+                                                                        .to_owned()
+                                                                    },
+                                                                    |summary| {
+                                                                        if summary
+                                                                            .model
+                                                                            .trim()
+                                                                            .is_empty()
+                                                                        {
+                                                                            summary.agent.clone()
+                                                                        } else {
+                                                                            format!(
+                                                                                "{} · {}",
+                                                                                summary.agent,
+                                                                                summary.model
+                                                                            )
+                                                                        }
+                                                                    },
+                                                                )
+                                                            })
+                                                        })
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .truncate()
+                                                        .text_size(px(theme::font_detail()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::foreground),
+                                                    ),
+                                            )
+                                            .child(
+                                                svg(icon!("chevron-down"))
+                                                    .size(px(13.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme::text_muted),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(theme::SPACING_XS))
+                                    .child(surface::group_label(copy::text(
+                                        "Reply style",
+                                        "回复风格",
+                                        "回覆風格",
+                                    )))
+                                    .child(
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(bot_option_chip(
+                                                "new-bot-style-concise".to_owned(),
+                                                copy::text("Concise", "简明直接", "簡明直接")
+                                                    .to_owned(),
+                                                move || {
+                                                    reply_style.get() == NewBotReplyStyle::Concise
+                                                },
+                                                move || {
+                                                    crate::motion::tick();
+                                                    reply_style.set(NewBotReplyStyle::Concise);
+                                                },
+                                            ))
+                                            .child(bot_option_chip(
+                                                "new-bot-style-warm".to_owned(),
+                                                copy::text("Warm", "温和细致", "溫和細緻")
+                                                    .to_owned(),
+                                                move || {
+                                                    reply_style.get()
+                                                        == NewBotReplyStyle::WarmDetailed
+                                                },
+                                                move || {
+                                                    crate::motion::tick();
+                                                    reply_style.set(NewBotReplyStyle::WarmDetailed);
+                                                },
+                                            ))
+                                            .child(bot_option_chip(
+                                                "new-bot-style-bullets".to_owned(),
+                                                copy::text("Bullets", "要点分条", "要點分條")
+                                                    .to_owned(),
+                                                move || {
+                                                    reply_style.get()
+                                                        == NewBotReplyStyle::BulletPoints
+                                                },
+                                                move || {
+                                                    crate::motion::tick();
+                                                    reply_style.set(NewBotReplyStyle::BulletPoints);
+                                                },
+                                            ))
+                                            .child(bot_option_chip(
+                                                "new-bot-style-chatty".to_owned(),
+                                                copy::text("Chatty", "轻快分段", "輕快分段")
+                                                    .to_owned(),
+                                                move || {
+                                                    reply_style.get()
+                                                        == NewBotReplyStyle::ChattyBurst
+                                                },
+                                                move || {
+                                                    crate::motion::tick();
+                                                    reply_style.set(NewBotReplyStyle::ChattyBurst);
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(theme::SPACING_XS))
+                                    .child(surface::group_label(copy::text(
+                                        "Autonomy",
+                                        "自主权限",
+                                        "自主權限",
+                                    )))
+                                    .child(
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(bot_option_chip(
+                                                "new-bot-autonomy-cautious".to_owned(),
+                                                copy::text("Cautious", "谨慎确认", "謹慎確認")
+                                                    .to_owned(),
+                                                move || autonomy.get() == NewBotAutonomy::Cautious,
+                                                move || {
+                                                    crate::motion::tick();
+                                                    autonomy.set(NewBotAutonomy::Cautious);
+                                                },
+                                            ))
+                                            .child(bot_option_chip(
+                                                "new-bot-autonomy-standard".to_owned(),
+                                                copy::text("Standard", "标准工程", "標準工程")
+                                                    .to_owned(),
+                                                move || {
+                                                    autonomy.get()
+                                                        == NewBotAutonomy::StandardEngineering
+                                                },
+                                                move || {
+                                                    crate::motion::tick();
+                                                    autonomy
+                                                        .set(NewBotAutonomy::StandardEngineering);
+                                                },
+                                            ))
+                                            .child(bot_option_chip(
+                                                "new-bot-autonomy-high".to_owned(),
+                                                copy::text("High", "高度自主", "高度自主")
+                                                    .to_owned(),
+                                                move || {
+                                                    autonomy.get() == NewBotAutonomy::HighAutonomy
+                                                },
+                                                move || {
+                                                    crate::motion::tick();
+                                                    autonomy.set(NewBotAutonomy::HighAutonomy);
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    // 4. Optional Project Access Grants
+                    .child(when(
+                        move || !unique_projects.with(Vec::is_empty),
+                        move || {
+                            surface::card()
+                                .p(px(theme::SPACING_MD))
+                                .gap(px(theme::SPACING_SM))
+                                .child(surface::group_label(copy::text(
+                                    "Project access (optional)",
+                                    "授权访问项目（可选）",
+                                    "授權存取專案（選填）",
+                                )))
+                                .child(view().w_full().flex_row().flex_wrap().gap(px(6.0)).child(
+                                    each(
+                                        move || unique_projects.get(),
+                                        |(id, _)| id.clone(),
+                                        move |entry, _| {
+                                            let (pid, pname) = entry.get_untracked();
+                                            let pid_check = pid.clone();
+                                            let pid_border = pid.clone();
+                                            let pid_text = pid.clone();
+                                            let pid_toggle = pid.clone();
+                                            let test_id_str = format!("new-bot-project-{pid}");
+                                            button()
+                                                .test_id(&test_id_str)
+                                                .h(px(32.0))
+                                                .px(px(12.0))
+                                                .rounded_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .bg(move || {
+                                                    if allowed_projects
+                                                        .with(|ids| ids.contains(&pid_check))
+                                                    {
+                                                        theme::tint(theme::primary())
+                                                    } else {
+                                                        theme::fill()
+                                                    }
+                                                })
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if allowed_projects
+                                                        .with(|ids| ids.contains(&pid_border))
+                                                    {
+                                                        theme::primary().opacity(0.45)
+                                                    } else {
+                                                        transparent_black()
+                                                    }
+                                                })
+                                                .active(|style| style.opacity(0.72))
+                                                .on_press(move || {
+                                                    crate::motion::tick();
+                                                    allowed_projects.update(|ids| {
+                                                        if let Some(pos) = ids
+                                                            .iter()
+                                                            .position(|id| id == &pid_toggle)
+                                                        {
+                                                            ids.remove(pos);
+                                                        } else {
+                                                            ids.push(pid_toggle.clone());
+                                                        }
+                                                    });
+                                                })
+                                                .child(
+                                                    text(pname)
+                                                        .text_size(px(theme::font_caption()))
+                                                        .text_color(move || {
+                                                            if allowed_projects
+                                                                .with(|ids| ids.contains(&pid_text))
+                                                            {
+                                                                theme::primary()
+                                                            } else {
+                                                                theme::text_secondary()
+                                                            }
+                                                        }),
+                                                )
+                                        },
+                                    ),
+                                ))
+                        },
+                    )),
+            ),
+        )
+        // Sticky Create Bot CTA Footer
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(theme::SPACING_MD))
+                .pt(px(theme::SPACING_XS))
+                .pb(px(theme::SPACING_SM))
+                .gap(px(theme::SPACING_XS))
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        text(move || error.get().unwrap_or_default())
+                            .px(px(theme::SPACING_SM))
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::accent_red)
+                    },
+                ))
+                .child(
+                    action::solid(
+                        copy::text("Create Bot", "创建 Bot", "建立 Bot"),
+                        move || {
+                            dismiss_keyboard();
+                            on_create();
+                        },
+                    )
+                    .test_id("new-bot-submit")
+                    .w_full()
+                    .disabled(move || !can_submit()),
+                ),
+        )
 }
 
 /// A compact pill trigger on the new-session hero answering where the session

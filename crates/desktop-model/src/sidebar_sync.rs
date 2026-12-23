@@ -77,6 +77,9 @@ pub struct SidebarOrganizationView {
     pub side_chat_session_ids: BTreeSet<String>,
     /// Mapping from side-chat session id to its parent main session id.
     pub side_chat_parents: BTreeMap<String, String>,
+    /// Active built-in control tools (browser / computer / phone) currently
+    /// driven by each session on the authoritative host.
+    pub active_control_tools: BTreeMap<String, Vec<vibex_core::AgentBuiltinTool>>,
 }
 
 /// Moves one entry inside its session's block of `queue`.
@@ -491,6 +494,7 @@ impl SidebarOrganizationView {
                 .into_iter()
                 .collect(),
             side_chat_parents: self.side_chat_parents.clone(),
+            active_control_tools: self.active_control_tools.clone(),
         }
     }
 
@@ -649,6 +653,7 @@ impl SidebarOrganizationView {
                 .cloned()
                 .collect(),
             side_chat_parents: snapshot.side_chat_parents.clone(),
+            active_control_tools: snapshot.active_control_tools.clone(),
         }
     }
 
@@ -763,6 +768,7 @@ impl SidebarOrganizationView {
                 .filter(|(parent, side)| parent != side)
                 .map(|(parent, side)| (side.clone(), parent.clone()))
                 .collect(),
+            active_control_tools: BTreeMap::new(),
         };
         view.refresh_revision();
         view

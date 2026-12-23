@@ -4,7 +4,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     rc::Rc,
     sync::Arc,
 };
@@ -19,14 +19,15 @@ use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BotBackend, MutationRequest, WorkspaceSummary,
 };
 use vibex_core::{
-    AgentSession, AgentSessionState, ApprovalResponder, BotAutonomyPreset, BotAvatar, BotEvent,
-    BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary, BotId, BotInboxMarkState,
-    BotItemId, BotItemStatus, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope,
-    BotMemorySnapshot, BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomRecord,
-    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait,
-    BotWaitId, FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution,
-    PermissionResponseKind, ProjectId, RequestId, ResolvePermissionRequest, ScheduledTask,
-    ScheduledTaskSchedule, ScheduledTaskStatus, SendBotMessageRequest, UpdateBotRequest,
+    AgentSession, AgentSessionState, ApprovalResponder, BotAutonomyPreset, BotAvatar,
+    BotAvatarColor, BotAvatarKind, BotEvent, BotExecutionPolicy, BotExpressionState,
+    BotHomeSessionSummary, BotId, BotInboxMarkState, BotItemId, BotItemStatus,
+    BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot,
+    BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomRecord, BotStatusSnapshot,
+    BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest,
+    FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind,
+    ProjectId, RequestId, ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule,
+    ScheduledTaskStatus, SendBotMessageRequest, SessionRuntimeSelection, UpdateBotRequest,
     VibexSessionId,
 };
 
@@ -45,7 +46,10 @@ use vibex_mobile_ui::{
             BotSecondLineTone, BotSidebarRowView,
         },
         needs_you_inbox::{NeedsYouCardView, NeedsYouInboxHost, SnoozePresetView},
-        session::BotSessionHost,
+        new_session::{
+            NewBotAutonomy, NewBotColorChoice, NewBotHost, NewBotPresetView, NewBotReplyStyle,
+        },
+        session::{BotSessionHost, SidebarBotBadge},
     },
 };
 use vibex_ui::{
@@ -62,6 +66,9 @@ const BOT_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.bot_sidebar_collapsed.v1";
 /// Persistent storage key for whether the mobile sidebar Projects section is
 /// collapsed to the bottom dock so Bots expand to full height.
 const PROJECTS_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.projects_sidebar_collapsed.v1";
+/// Persistent storage key for Bot IDs whose topic sub-trees are expanded in
+/// Full Bot Mode (defaults to empty so every Bot starts collapsed).
+const BOT_SIDEBAR_EXPANDED_BOTS_KEY: &str = "vibex.mobile.bot_sidebar_expanded_bots.v1";
 
 /// Set of Bot-owned workspace and session ids excluded from the regular
 /// Projects/Sessions sidebar tree so Bot internals never leak into Projects.
@@ -162,7 +169,19 @@ pub(crate) struct BotController {
     sidebar_bots: Signal<Vec<BotSidebarRowView>>,
     sidebar_collapsed: Signal<bool>,
     projects_collapsed: Signal<bool>,
+    expanded_bot_ids: Signal<BTreeSet<String>>,
+    managed_session_badges: Signal<BTreeMap<String, SidebarBotBadge>>,
     needs_you_count: Signal<usize>,
+    // Mobile New Bot creator signals
+    create_preset_id: Signal<String>,
+    create_color_id: Signal<String>,
+    create_name: Signal<String>,
+    create_description: Signal<String>,
+    create_reply_style: Signal<NewBotReplyStyle>,
+    create_autonomy: Signal<NewBotAutonomy>,
+    create_allowed_project_ids: Signal<Vec<String>>,
+    create_busy: Signal<bool>,
+    create_error: Signal<Option<SharedString>>,
     // Active Bot chat banner signals
     chat_banner: Signal<Option<BotChatBannerView>>,
     chat_busy: Signal<bool>,
@@ -213,6 +232,16 @@ impl BotController {
         unread_sessions: Signal<Vec<String>>,
     ) -> Self {
         let avatar_clock = MobileAvatarClock::new(alive.clone());
+        let presets = vibex_ui::bot_avatar::gallery_presets();
+        let (default_preset_id, default_color_id) = presets
+            .first()
+            .map(|p| {
+                (
+                    p.spec.id.clone(),
+                    bot_avatar_color_id(p.default_color).to_owned(),
+                )
+            })
+            .unwrap_or_else(|| ("preset-orb".to_owned(), "coral".to_owned()));
         Self {
             bot_backend,
             agent_backend,
@@ -241,7 +270,18 @@ impl BotController {
             sidebar_bots: signal(Vec::new()),
             sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
             projects_collapsed: signal(load_projects_sidebar_collapsed()),
+            expanded_bot_ids: signal(load_expanded_bot_ids()),
+            managed_session_badges: signal(BTreeMap::new()),
             needs_you_count: signal(0),
+            create_preset_id: signal(default_preset_id),
+            create_color_id: signal(default_color_id),
+            create_name: signal(String::new()),
+            create_description: signal(String::new()),
+            create_reply_style: signal(NewBotReplyStyle::default()),
+            create_autonomy: signal(NewBotAutonomy::default()),
+            create_allowed_project_ids: signal(Vec::new()),
+            create_busy: signal(false),
+            create_error: signal(None),
             chat_banner: signal(None),
             chat_busy: signal(false),
             topics_error: signal(None),
@@ -290,6 +330,21 @@ impl BotController {
         self.excluded_ids
     }
 
+    /// Reactive map from managed project session id -> owning Bot badge view,
+    /// consumed by the Projects sidebar tree to mirror Desktop's Bot avatar pill.
+    pub(crate) fn managed_session_badges(&self) -> Signal<BTreeMap<String, SidebarBotBadge>> {
+        self.managed_session_badges
+    }
+
+    /// Resets transient input fields on the New Bot creation form when opening
+    /// the creation page fresh.
+    pub(crate) fn reset_new_bot_form(&self) {
+        self.create_name.set(String::new());
+        self.create_description.set(String::new());
+        self.create_allowed_project_ids.set(Vec::new());
+        self.create_error.set(None);
+    }
+
     /// Reactive banner for the currently active Bot chat, if any.
     pub(crate) fn chat_banner(&self) -> Signal<Option<BotChatBannerView>> {
         self.chat_banner
@@ -315,6 +370,7 @@ impl BotController {
             self.topics_refresh_seq.borrow_mut().clear();
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
+            self.managed_session_badges.set(BTreeMap::new());
             self.needs_you_count.set(0);
             self.chat_banner.set(None);
             self.chat_busy.set(false);
@@ -412,7 +468,10 @@ impl BotController {
         *self.cache.borrow_mut() = BotCache::default();
         self.avatar_clock.set_active(false);
         self.sidebar_bots.set(Vec::new());
+        self.managed_session_badges.set(BTreeMap::new());
         self.needs_you_count.set(0);
+        self.create_busy.set(false);
+        self.create_error.set(None);
         self.chat_banner.set(None);
         self.chat_busy.set(false);
         self.topics_error.set(None);
@@ -1123,6 +1182,7 @@ impl BotController {
         if !self.feature_enabled.get_untracked() {
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
+            self.managed_session_badges.set(BTreeMap::new());
             self.needs_you_count.set(0);
             self.chat_banner.set(None);
             return;
@@ -1181,12 +1241,16 @@ impl BotController {
                     )
                 })
         });
+        let managed_badges = project_managed_session_badges(&ordered_statuses);
         let total_needs_you = cache.needs_you.len();
         let has_bots = !cache.statuses.is_empty();
         drop(cache);
 
         self.avatar_clock.set_active(has_bots);
         self.sidebar_bots.set(sidebar_rows);
+        if self.managed_session_badges.get_untracked() != managed_badges {
+            self.managed_session_badges.set(managed_badges);
+        }
         self.needs_you_count.set(total_needs_you);
         self.chat_banner.set(banner);
         if self.activity_open.get_untracked() {
@@ -2167,10 +2231,197 @@ impl BotController {
         });
     }
 
+    /// Builds the mobile-native `NewBotHost` wired into the unified creation page.
+    pub(crate) fn new_bot_host(
+        &self,
+        get_runtime: Rc<dyn Fn() -> Option<SessionRuntimeSelection>>,
+        on_created_open_session: Rc<dyn Fn(Option<String>)>,
+    ) -> NewBotHost {
+        let locale = copy::language().locale();
+        let presets: Vec<NewBotPresetView> = vibex_ui::bot_avatar::gallery_presets()
+            .into_iter()
+            .map(|preset| {
+                let color_id = bot_avatar_color_id(preset.default_color).to_owned();
+                let avatar = BotAvatar {
+                    kind: BotAvatarKind::Silhouette {
+                        spec: preset.spec.clone(),
+                    },
+                    tile_color: preset.default_color,
+                    ..BotAvatar::default()
+                };
+                let preview_svg = bot_avatar_svg(&avatar, BotExpressionState::Idle);
+                let name = locale
+                    .text(preset.label_en, preset.label_zh_cn, preset.label_zh_tw)
+                    .to_owned();
+                let traits = locale
+                    .text(preset.trait_en, preset.trait_zh_cn, preset.trait_zh_tw)
+                    .to_owned();
+                NewBotPresetView {
+                    id: preset.spec.id,
+                    name,
+                    traits,
+                    default_color_id: color_id,
+                    preview_svg,
+                }
+            })
+            .collect();
+        let colors: Vec<NewBotColorChoice> = BotAvatarColor::ALL
+            .iter()
+            .copied()
+            .map(|color| {
+                let (r, g, b) = color.rgb();
+                NewBotColorChoice {
+                    id: bot_avatar_color_id(color).to_owned(),
+                    label: bot_avatar_color_label(color, locale).to_owned(),
+                    hex: (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+                }
+            })
+            .collect();
+        NewBotHost {
+            enabled: self.feature_enabled,
+            presets,
+            colors,
+            selected_preset_id: self.create_preset_id,
+            selected_color_id: self.create_color_id,
+            render_preview_svg: Rc::new(|preset_id: &str, color_id: &str| {
+                let avatar = resolve_bot_avatar(preset_id, color_id);
+                bot_avatar_svg(&avatar, BotExpressionState::Idle)
+            }),
+            name: self.create_name,
+            description: self.create_description,
+            reply_style: self.create_reply_style,
+            autonomy: self.create_autonomy,
+            allowed_project_ids: self.create_allowed_project_ids,
+            busy: self.create_busy,
+            error: self.create_error,
+            on_create: {
+                let controller = self.clone();
+                Rc::new(move || {
+                    controller.submit_create_bot(get_runtime(), on_created_open_session.clone());
+                })
+            },
+        }
+    }
+
+    fn submit_create_bot(
+        &self,
+        default_runtime: Option<SessionRuntimeSelection>,
+        on_created_open_session: Rc<dyn Fn(Option<String>)>,
+    ) {
+        if !self.feature_enabled.get_untracked() || self.create_busy.get_untracked() {
+            return;
+        }
+        let name = self.create_name.get_untracked().trim().to_owned();
+        if name.is_empty() {
+            self.create_error.set(Some(
+                copy::text(
+                    "Please enter a Bot name",
+                    "请输入 Bot 名称",
+                    "請輸入 Bot 名稱",
+                )
+                .into(),
+            ));
+            return;
+        }
+        let description = {
+            let trimmed = self.create_description.get_untracked().trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        let avatar = resolve_bot_avatar(
+            &self.create_preset_id.get_untracked(),
+            &self.create_color_id.get_untracked(),
+        );
+        let reply_style = match self.create_reply_style.get_untracked() {
+            NewBotReplyStyle::Concise => BotReplyStyle::Concise,
+            NewBotReplyStyle::WarmDetailed => BotReplyStyle::WarmDetailed,
+            NewBotReplyStyle::BulletPoints => BotReplyStyle::BulletPoints,
+            NewBotReplyStyle::ChattyBurst => BotReplyStyle::ChattyBurst,
+        };
+        let autonomy_preset = match self.create_autonomy.get_untracked() {
+            NewBotAutonomy::Cautious => BotAutonomyPreset::Cautious,
+            NewBotAutonomy::StandardEngineering => BotAutonomyPreset::StandardEngineering,
+            NewBotAutonomy::HighAutonomy => BotAutonomyPreset::HighAutonomy,
+        };
+        let allowed_project_ids: Vec<ProjectId> = self
+            .create_allowed_project_ids
+            .get_untracked()
+            .into_iter()
+            .filter_map(|raw| ProjectId::parse(raw).ok())
+            .collect();
+        let request = CreateBotRequest {
+            name,
+            description,
+            template_id: None,
+            avatar: Some(avatar),
+            reply_style: Some(reply_style),
+            soul: None,
+            default_runtime,
+            autonomy_preset: Some(autonomy_preset),
+            execution_policy: None,
+            allowed_project_ids,
+            skill_project_ids: Vec::new(),
+            memory_config: None,
+            look_around: None,
+        };
+
+        self.create_busy.set(true);
+        self.create_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    let bot = backend.create_bot(request).await?;
+                    let home_id = if let Some(sid) = bot.home_session_id.clone() {
+                        Some(sid.as_str().to_owned())
+                    } else {
+                        backend
+                            .start_fresh_home_chat(bot.id.clone())
+                            .await
+                            .ok()
+                            .map(|session| session.id.as_str().to_owned())
+                    };
+                    Ok::<(BotRecord, Option<String>), BackendError>((bot, home_id))
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.create_busy.set(false);
+            match result {
+                Ok(Ok((bot, home_id))) => {
+                    controller.reset_new_bot_form();
+                    if let Some(ref sid) = home_id {
+                        let excluded = {
+                            let mut cache = controller.cache.borrow_mut();
+                            cache.session_to_bot.insert(sid.clone(), bot.id.clone());
+                            cache
+                                .selected_session_by_bot
+                                .insert(bot.id.clone(), sid.clone());
+                            build_excluded_ids(&cache.statuses, &cache.session_to_bot)
+                        };
+                        if controller.excluded_ids.get_untracked() != excluded {
+                            controller.excluded_ids.set(excluded);
+                        }
+                    }
+                    controller.refresh_overview(home_id.clone());
+                    on_created_open_session(home_id);
+                }
+                Ok(Err(err)) => {
+                    controller.create_error.set(Some(err.to_string().into()));
+                }
+                Err(err) => {
+                    controller.create_error.set(Some(err.to_string().into()));
+                }
+            }
+        });
+    }
+
     /// Builds the `BotSessionHost` consumed by `vibex_mobile_ui::screens::session`.
     pub(crate) fn host(&self, nav: BotNavigationCallbacks) -> BotSessionHost {
         let avatar_renderer = self.avatar_renderer();
         BotSessionHost {
+            feature_enabled: self.feature_enabled,
             sidebar_bots: self.sidebar_bots,
             needs_you_count: self.needs_you_count,
             sidebar_collapsed: self.sidebar_collapsed,
@@ -2193,6 +2444,22 @@ impl BotController {
                     if next && bot_collapsed.get_untracked() {
                         bot_collapsed.set(false);
                         save_bot_sidebar_collapsed(false);
+                    }
+                })
+            },
+            expanded_bot_ids: self.expanded_bot_ids,
+            on_set_bot_topics_expanded: {
+                let expanded_bot_ids = self.expanded_bot_ids;
+                Rc::new(move |bot_id: &str, expanded: bool| {
+                    let mut updated = expanded_bot_ids.get_untracked();
+                    let changed = if expanded {
+                        updated.insert(bot_id.to_owned())
+                    } else {
+                        updated.remove(bot_id)
+                    };
+                    if changed {
+                        save_expanded_bot_ids(&updated);
+                        expanded_bot_ids.set(updated);
                     }
                 })
             },
@@ -2953,6 +3220,109 @@ fn save_projects_sidebar_collapsed(collapsed: bool) {
         PROJECTS_SIDEBAR_COLLAPSED_KEY,
         if collapsed { "1" } else { "0" },
     );
+}
+
+fn load_expanded_bot_ids() -> BTreeSet<String> {
+    Storage::get_item(BOT_SIDEBAR_EXPANDED_BOTS_KEY)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|ids| ids.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn save_expanded_bot_ids(ids: &BTreeSet<String>) {
+    let vec: Vec<&String> = ids.iter().collect();
+    if let Ok(serialized) = serde_json::to_string(&vec) {
+        let _ = Storage::set_item(BOT_SIDEBAR_EXPANDED_BOTS_KEY, serialized);
+    }
+}
+
+fn project_managed_session_badges(
+    statuses: &[BotStatusSnapshot],
+) -> BTreeMap<String, SidebarBotBadge> {
+    let mut badges = BTreeMap::new();
+    for status in statuses {
+        let avatar_svg = Some(bot_avatar_svg(&status.bot.avatar, status.expression));
+        for managed in &status.managed_sessions {
+            if !managed.custody_state.is_active() {
+                continue;
+            }
+            badges
+                .entry(managed.session_id.as_str().to_owned())
+                .or_insert_with(|| SidebarBotBadge {
+                    bot_id: status.bot.id.as_str().to_owned(),
+                    bot_name: status.bot.name.clone(),
+                    avatar_svg: avatar_svg.clone(),
+                    paused_by_human: managed.custody_state == BotManagedSessionState::PausedByHuman,
+                });
+        }
+    }
+    badges
+}
+
+fn bot_avatar_color_id(color: BotAvatarColor) -> &'static str {
+    match color {
+        BotAvatarColor::Slate => "slate",
+        BotAvatarColor::Indigo => "indigo",
+        BotAvatarColor::Sky => "sky",
+        BotAvatarColor::Teal => "teal",
+        BotAvatarColor::Emerald => "emerald",
+        BotAvatarColor::Amber => "amber",
+        BotAvatarColor::Coral => "coral",
+        BotAvatarColor::Rose => "rose",
+        BotAvatarColor::Plum => "plum",
+        BotAvatarColor::Obsidian => "obsidian",
+        BotAvatarColor::Monochrome => "monochrome",
+        BotAvatarColor::Custom { .. } => "indigo",
+    }
+}
+
+fn bot_avatar_color_from_id(id: &str) -> BotAvatarColor {
+    match id {
+        "slate" => BotAvatarColor::Slate,
+        "indigo" => BotAvatarColor::Indigo,
+        "sky" => BotAvatarColor::Sky,
+        "teal" => BotAvatarColor::Teal,
+        "emerald" => BotAvatarColor::Emerald,
+        "amber" => BotAvatarColor::Amber,
+        "coral" => BotAvatarColor::Coral,
+        "rose" => BotAvatarColor::Rose,
+        "plum" => BotAvatarColor::Plum,
+        "obsidian" => BotAvatarColor::Obsidian,
+        "monochrome" => BotAvatarColor::Monochrome,
+        _ => BotAvatarColor::Coral,
+    }
+}
+
+fn bot_avatar_color_label(color: BotAvatarColor, locale: vibex_ui::locale::Locale) -> &'static str {
+    match color {
+        BotAvatarColor::Slate => locale.text("Slate", "石板灰", "石板灰"),
+        BotAvatarColor::Indigo => locale.text("Indigo", "靛蓝", "靛藍"),
+        BotAvatarColor::Sky => locale.text("Sky", "天蓝", "天藍"),
+        BotAvatarColor::Teal => locale.text("Teal", "青碧", "青碧"),
+        BotAvatarColor::Emerald => locale.text("Emerald", "翠绿", "翠綠"),
+        BotAvatarColor::Amber => locale.text("Amber", "琥珀", "琥珀"),
+        BotAvatarColor::Coral => locale.text("Coral", "珊瑚橙", "珊瑚橘"),
+        BotAvatarColor::Rose => locale.text("Rose", "玫瑰红", "玫瑰紅"),
+        BotAvatarColor::Plum => locale.text("Plum", "暮紫", "暮紫"),
+        BotAvatarColor::Obsidian => locale.text("Obsidian", "曜石黑", "曜石黑"),
+        BotAvatarColor::Monochrome => locale.text("Mono", "极简黑白", "極簡黑白"),
+        BotAvatarColor::Custom { .. } => locale.text("Custom", "自定义", "自訂"),
+    }
+}
+
+fn resolve_bot_avatar(preset_id: &str, color_id: &str) -> BotAvatar {
+    let presets = vibex_ui::bot_avatar::gallery_presets();
+    let spec = presets
+        .iter()
+        .find(|p| p.spec.id == preset_id)
+        .or_else(|| presets.first())
+        .map(|p| p.spec.clone())
+        .unwrap_or_default();
+    BotAvatar {
+        kind: BotAvatarKind::Silhouette { spec },
+        tile_color: bot_avatar_color_from_id(color_id),
+        ..BotAvatar::default()
+    }
 }
 
 /// Applies the user's locally persisted horizontal ordering to `statuses`,

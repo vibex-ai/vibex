@@ -6304,6 +6304,10 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// standalone session.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub side_chat_parents: std::collections::BTreeMap<String, String>,
+    /// Active built-in control tools (embedded browser, computer use, phone
+    /// control) currently being driven by each session on the host.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub active_control_tools: std::collections::BTreeMap<String, Vec<crate::AgentBuiltinTool>>,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.

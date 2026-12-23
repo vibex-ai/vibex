@@ -1,7 +1,10 @@
 //! Mobile Bot sidebar strip, dedicated Bot chat floating header, and compact
 //! inline notice/offer cards rendered inside the mobile session screen.
 
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    rc::Rc,
+};
 
 use nsh_base::button;
 use nsh_core::{
@@ -14,7 +17,7 @@ use nsh_core::{
 
 use crate::{
     copy,
-    screens::session::pager,
+    screens::session::{self, SidebarRowKind, SidebarRowView, pager},
     theme,
     ui::{
         action,
@@ -67,6 +70,8 @@ pub type BotArchiveTopicCallback = Rc<dyn Fn(&str, &str, bool)>;
 pub type BotDeleteTopicCallback = Rc<dyn Fn(&str, &str)>;
 /// Callback invoked when a Bot topic row in the sidebar is long-pressed (`topic, anchor_y`).
 pub type BotTopicLongPressCallback = Rc<dyn Fn(&BotDirectTopicView, f32)>;
+/// Callback invoked when toggling a Bot's persisted expanded topics state (`bot_id, expanded`).
+pub type BotTopicsExpandCallback = Rc<dyn Fn(&str, bool)>;
 /// Callback invoked when the topics sheet requests renaming a topic (`bot_id, session_id, current_title`).
 pub type BotTopicRenameRequestCallback = Rc<dyn Fn(&str, &str, &str)>;
 
@@ -379,59 +384,309 @@ pub(crate) fn split_recent_and_older_topics(
     (recent, older)
 }
 
-/// Resolves whether a Bot's topic sub-tree should be expanded in Full Bot Mode.
-/// Explicit user toggles win; otherwise defaults open when the Bot is active or
-/// has active non-home subtopics.
-pub(crate) fn is_full_bot_topics_expanded(
-    row: &BotSidebarRowView,
-    expanded_set: &HashSet<String>,
-    collapsed_set: &HashSet<String>,
-) -> bool {
-    if !row.topics_supported {
-        return false;
-    }
-    if expanded_set.contains(&row.bot_id) {
-        return true;
-    }
-    if collapsed_set.contains(&row.bot_id) {
-        return false;
-    }
-    row.active || row.topics.iter().any(|t| !t.is_home && !t.is_archived)
+/// Sort order for the Full Bot Mode vertical sidebar list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BotSidebarSort {
+    /// Respect the user's configured / smart Bot order.
+    #[default]
+    Smart,
+    /// Most recently active Bots first.
+    Recent,
+    /// Alphabetical by Bot name.
+    Name,
 }
 
-/// Filters Bots in Full Bot Mode by the shared sidebar search query and the
-/// optional active/needs-attention funnel filter.
-pub(crate) fn filter_full_sidebar_bots(
+/// Status filter applied to the Full Bot Mode vertical sidebar list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BotSidebarStatusFilter {
+    #[default]
+    All,
+    Running,
+    NeedsYou,
+    Unread,
+}
+
+/// Combined filter and sort settings for Full Bot Mode, edited via
+/// [`bot_sidebar_filter_sheet`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BotSidebarFilters {
+    pub status: BotSidebarStatusFilter,
+    pub hide_paused: bool,
+    pub sort: BotSidebarSort,
+}
+
+impl BotSidebarFilters {
+    pub fn has_active_filters(&self) -> bool {
+        self.status != BotSidebarStatusFilter::All
+            || self.hide_paused
+            || self.sort != BotSidebarSort::Smart
+    }
+
+    pub fn active_count(&self) -> usize {
+        usize::from(self.status != BotSidebarStatusFilter::All)
+            + usize::from(self.hide_paused)
+            + usize::from(self.sort != BotSidebarSort::Smart)
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Resolves whether a Bot's topic sub-tree should be expanded in Full Bot Mode.
+/// Defaults to collapsed (`false`) so every Bot starts compact; only Bots
+/// present in the persisted `expanded_set` render expanded.
+pub(crate) fn is_full_bot_topics_expanded(
+    row: &BotSidebarRowView,
+    expanded_set: &BTreeSet<String>,
+) -> bool {
+    row.topics_supported && expanded_set.contains(&row.bot_id)
+}
+
+/// Returns `true` when a Bot direct topic matches a lowercased sidebar search needle.
+pub(crate) fn bot_topic_matches_needle(topic: &BotDirectTopicView, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    bot_topic_display_title(topic)
+        .to_lowercase()
+        .contains(needle)
+        || topic
+            .preview
+            .as_deref()
+            .is_some_and(|preview| preview.to_lowercase().contains(needle))
+}
+
+/// Returns `true` when a Bot row matches a lowercased sidebar search needle by
+/// its name, status summary, or any of its direct topics.
+pub(crate) fn bot_row_matches_needle(row: &BotSidebarRowView, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    row.name.to_lowercase().contains(needle)
+        || row.second_line.to_lowercase().contains(needle)
+        || row
+            .topics
+            .iter()
+            .any(|topic| bot_topic_matches_needle(topic, needle))
+}
+
+/// Filters and sorts Bots in the sidebar by the shared search query and the
+/// structured Full Bot filter sheet settings.
+pub(crate) fn filter_and_sort_full_sidebar_bots(
     bots: &[BotSidebarRowView],
     query: &str,
-    attention_only: bool,
+    filters: &BotSidebarFilters,
 ) -> Vec<BotSidebarRowView> {
     let needle = query.trim().to_lowercase();
-    bots.iter()
+    let mut out: Vec<BotSidebarRowView> = bots
+        .iter()
         .filter(|row| {
-            if attention_only {
-                let busy_or_attention = row.needs_you_count > 0
-                    || row.unread_count > 0
-                    || row.is_running
-                    || row.active_workers > 0
-                    || row.managed_session_count > 0;
-                if !busy_or_attention {
-                    return false;
-                }
+            if filters.hide_paused && row.is_paused {
+                return false;
             }
-            if needle.is_empty() {
-                return true;
+            let status_ok = match filters.status {
+                BotSidebarStatusFilter::All => true,
+                BotSidebarStatusFilter::Running => row.is_running || row.active_workers > 0,
+                BotSidebarStatusFilter::NeedsYou => row.needs_you_count > 0 || row.is_quota_limited,
+                BotSidebarStatusFilter::Unread => row.unread_count > 0,
+            };
+            if !status_ok {
+                return false;
             }
-            row.name.to_lowercase().contains(&needle)
-                || row.second_line.to_lowercase().contains(&needle)
-                || row.topics.iter().any(|topic| {
-                    bot_topic_display_title(topic)
-                        .to_lowercase()
-                        .contains(&needle)
-                })
+            bot_row_matches_needle(row, &needle)
         })
         .cloned()
-        .collect()
+        .collect();
+    match filters.sort {
+        BotSidebarSort::Smart => {}
+        BotSidebarSort::Recent => {
+            out.sort_by(|a, b| {
+                b.activity_ts_ms
+                    .cmp(&a.activity_ts_ms)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        BotSidebarSort::Name => {
+            out.sort_by_key(|a| a.name.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Native bottom sheet presenting status filters, pause hiding, and sort order
+/// for Full Bot Mode.
+pub fn bot_sidebar_filter_sheet(
+    open: Signal<bool>,
+    filters: Signal<BotSidebarFilters>,
+) -> impl IntoElement {
+    let status_row = move |test_id_str: &'static str,
+                           target: BotSidebarStatusFilter,
+                           row_icon: ImageSrc,
+                           label: &'static str| {
+        let on_tap = move || {
+            crate::motion::tick();
+            filters.update(|f| f.status = target);
+            open.set(false);
+        };
+        surface::row(row_icon, label, on_tap)
+            .test_id(test_id_str)
+            .child(when(
+                move || filters.with(|f| f.status == target),
+                || {
+                    svg(icon!("check"))
+                        .size(px(16.0))
+                        .flex_shrink_0()
+                        .text_color(theme::primary)
+                },
+            ))
+    };
+
+    let sort_row = move |test_id_str: &'static str,
+                         target: BotSidebarSort,
+                         row_icon: ImageSrc,
+                         label: &'static str| {
+        let on_tap = move || {
+            crate::motion::tick();
+            filters.update(|f| f.sort = target);
+            open.set(false);
+        };
+        surface::row(row_icon, label, on_tap)
+            .test_id(test_id_str)
+            .child(when(
+                move || filters.with(|f| f.sort == target),
+                || {
+                    svg(icon!("check"))
+                        .size(px(16.0))
+                        .flex_shrink_0()
+                        .text_color(theme::primary)
+                },
+            ))
+    };
+
+    bottom_sheet(
+        move || open.get(),
+        move || open.set(false),
+        view()
+            .test_id("mobile-sidebar-bots-filter-sheet")
+            .w_full()
+            .flex_col()
+            .child(sheet_header(
+                copy::text("Filter & sort Bots", "筛选与排序 Bot", "篩選與排序 Bot"),
+                move || open.set(false),
+            ))
+            .child(
+                sheet_body()
+                    .gap(px(theme::SPACING_MD))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(theme::SPACING_XS))
+                            .child(surface::group_label(copy::text("Status", "状态", "狀態")))
+                            .child(
+                                sheet_card()
+                                    .child(status_row(
+                                        "mobile-bot-filter-status-all",
+                                        BotSidebarStatusFilter::All,
+                                        icon!("bot"),
+                                        copy::text("All Bots", "全部 Bot", "全部 Bot"),
+                                    ))
+                                    .child(surface::row_divider())
+                                    .child(status_row(
+                                        "mobile-bot-filter-status-running",
+                                        BotSidebarStatusFilter::Running,
+                                        icon!("activity"),
+                                        copy::text("Running", "运行中", "執行中"),
+                                    ))
+                                    .child(surface::row_divider())
+                                    .child(status_row(
+                                        "mobile-bot-filter-status-needs-you",
+                                        BotSidebarStatusFilter::NeedsYou,
+                                        icon!("circle-question-mark"),
+                                        copy::text("Needs you", "待你确认", "待你確認"),
+                                    ))
+                                    .child(surface::row_divider())
+                                    .child(status_row(
+                                        "mobile-bot-filter-status-unread",
+                                        BotSidebarStatusFilter::Unread,
+                                        icon!("message-square"),
+                                        copy::text("Unread", "未读", "未讀"),
+                                    ))
+                                    .child(surface::row_divider())
+                                    .child(
+                                        surface::row(
+                                            icon!("pause"),
+                                            copy::text(
+                                                "Hide paused Bots",
+                                                "隐藏已暂停 Bot",
+                                                "隱藏已暫停 Bot",
+                                            ),
+                                            move || {
+                                                crate::motion::tick();
+                                                filters.update(|f| f.hide_paused = !f.hide_paused);
+                                            },
+                                        )
+                                        .test_id("mobile-bot-filter-hide-paused")
+                                        .child(when(
+                                            move || filters.with(|f| f.hide_paused),
+                                            || {
+                                                svg(icon!("check"))
+                                                    .size(px(16.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme::primary)
+                                            },
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(theme::SPACING_XS))
+                            .child(surface::group_label(copy::text("Sort by", "排序", "排序")))
+                            .child(
+                                sheet_card()
+                                    .child(sort_row(
+                                        "mobile-bot-sort-smart",
+                                        BotSidebarSort::Smart,
+                                        icon!("sparkles"),
+                                        copy::text("Smart order", "智能排序", "智慧排序"),
+                                    ))
+                                    .child(surface::row_divider())
+                                    .child(sort_row(
+                                        "mobile-bot-sort-recent",
+                                        BotSidebarSort::Recent,
+                                        icon!("clock"),
+                                        copy::text("Last updated", "最近更新", "最近更新"),
+                                    ))
+                                    .child(surface::row_divider())
+                                    .child(sort_row(
+                                        "mobile-bot-sort-name",
+                                        BotSidebarSort::Name,
+                                        icon!("file-text"),
+                                        copy::text("Name", "名称", "名稱"),
+                                    )),
+                            ),
+                    )
+                    .child(when(
+                        move || filters.with(BotSidebarFilters::has_active_filters),
+                        move || {
+                            action::tonal(
+                                copy::text("Reset filters", "重置筛选", "重設篩選"),
+                                move || {
+                                    crate::motion::tick();
+                                    filters.update(BotSidebarFilters::reset);
+                                    open.set(false);
+                                },
+                            )
+                            .test_id("mobile-bot-filter-reset")
+                            .w_full()
+                        },
+                    )),
+            ),
+    )
 }
 
 /// Returns `true` when an actionable notice strip occupies space above the Bot
@@ -516,11 +771,10 @@ pub(crate) fn compute_bot_sidebar_morph_to_horizontal(index: usize) -> BotMorphS
 }
 
 /// Estimates each Bot row's vertical Y offset in Full Bot Mode before layout
-/// measurement, accounting for auto-expanded direct topics on active Bots.
+/// measurement, accounting for persisted expanded direct topics.
 pub(crate) fn estimate_full_bot_y_offsets(
     rows: &[BotSidebarRowView],
-    expanded_bots: &HashSet<String>,
-    collapsed_bots: &HashSet<String>,
+    expanded_bots: &BTreeSet<String>,
     now_ms: i64,
 ) -> Vec<f32> {
     let mut offsets = Vec::with_capacity(rows.len());
@@ -528,8 +782,7 @@ pub(crate) fn estimate_full_bot_y_offsets(
     for row in rows {
         offsets.push(y);
         y += BOT_FULL_ROW_PITCH;
-        if is_full_bot_topics_expanded(row, expanded_bots, collapsed_bots) && !row.topics.is_empty()
-        {
+        if is_full_bot_topics_expanded(row, expanded_bots) && !row.topics.is_empty() {
             let (active, archived) = partition_direct_topics(&row.topics);
             let mut has_main = false;
             let mut side = Vec::new();
@@ -2451,17 +2704,19 @@ fn collapsed_bot_avatars(
 
 /// Horizontal animated `Bots` strip rendered above `Projects` inside the mobile
 /// sidebar drawer (Split Mode). Hidden completely when the user has not created
-/// any Bots yet.
+/// any Bots yet, or when an active sidebar search matches zero Bots/topics.
 ///
 /// Keeps Split Mode compact by showing ONLY the single horizontal avatar strip
 /// (no per-Bot topic sub-list squeezing Projects): tap a Bot to enter its chat
 /// and switch topics there, or collapse Projects to morph smoothly into the
-/// full-height vertical Bots sidebar. Supports long-press menus, horizontal
-/// drag-to-reorder, and collapsing into mini avatars in the header row.
+/// full-height vertical Bots sidebar. When a search query is active, filters
+/// the strip and surfaces matching Bot direct topics inline so unified sidebar
+/// search covers both Project sessions and Bot sessions seamlessly.
 #[allow(clippy::too_many_arguments)]
 pub fn bot_sidebar_section(
     bots: Signal<Vec<BotSidebarRowView>>,
     needs_you_count: Signal<usize>,
+    query: Signal<String>,
     collapsed: Signal<bool>,
     on_toggle_collapsed: Rc<dyn Fn()>,
     layout_morph: Signal<BotSidebarMorph>,
@@ -2469,11 +2724,40 @@ pub fn bot_sidebar_section(
     armed_menu_key: Rc<dyn Fn() -> Option<String>>,
     on_dismiss_menu: Rc<dyn Fn()>,
     on_select_bot: Rc<dyn Fn(&str)>,
+    on_select_topic: BotSelectTopicCallback,
     on_long_press_bot: BotSidebarLongPressCallback,
     on_reorder_bot: BotReorderCallback,
     on_open_needs_you: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let drag: Signal<Option<BotStripDrag>> = signal(None);
+    let is_searching = computed(move || !query.with(|q| q.trim().is_empty()));
+    let visible_bots = computed(move || {
+        let q = query.get();
+        if q.trim().is_empty() {
+            bots.get()
+        } else {
+            bots.with(|items| {
+                filter_and_sort_full_sidebar_bots(items, &q, &BotSidebarFilters::default())
+            })
+        }
+    });
+    let matching_topics = computed(move || {
+        let needle = query.with(|q| q.trim().to_lowercase());
+        if needle.is_empty() {
+            return Vec::<(String, String, BotDirectTopicView)>::new();
+        }
+        bots.with(|items| {
+            let mut out = Vec::new();
+            for row in items {
+                for topic in &row.topics {
+                    if bot_topic_matches_needle(topic, &needle) {
+                        out.push((row.bot_id.clone(), row.name.clone(), topic.clone()));
+                    }
+                }
+            }
+            out
+        })
+    });
     let entry_morph = if crate::motion::reduce_motion() {
         BotSidebarMorph::None
     } else {
@@ -2493,7 +2777,7 @@ pub fn bot_sidebar_section(
     }
 
     when(
-        move || bots.with(|items| !items.is_empty()),
+        move || visible_bots.with(|items| !items.is_empty()),
         move || {
             let render_avatar_collapsed = render_avatar.clone();
             let render_avatar_expanded = render_avatar.clone();
@@ -2501,6 +2785,7 @@ pub fn bot_sidebar_section(
             let on_dismiss_menu = on_dismiss_menu.clone();
             let on_select_bot_collapsed = on_select_bot.clone();
             let on_select_bot_expanded = on_select_bot.clone();
+            let on_select_topic_search = on_select_topic.clone();
             let on_long_press_bot = on_long_press_bot.clone();
             let on_reorder_bot = on_reorder_bot.clone();
             let on_open_needs_you = on_open_needs_you.clone();
@@ -2539,7 +2824,7 @@ pub fn bot_sidebar_section(
                                 .flex_shrink_0()
                                 .gap(px(6.0))
                                 .child(when(
-                                    move || collapsed.get(),
+                                    move || collapsed.get() && !is_searching.get(),
                                     move || {
                                         collapsed_bot_avatars(
                                             bots,
@@ -2570,7 +2855,7 @@ pub fn bot_sidebar_section(
                                             .child(
                                                 text(move || {
                                                     let count = needs_you_count.get().to_string();
-                                                    if collapsed.get() {
+                                                    if collapsed.get() && !is_searching.get() {
                                                         count
                                                     } else {
                                                         copy::fill(
@@ -2587,54 +2872,60 @@ pub fn bot_sidebar_section(
                                             )
                                     }
                                 }))
-                                .child(
-                                    button()
-                                        .test_id("mobile-sidebar-bots-toggle")
-                                        .accessibility_label(move || {
-                                            SharedString::from(if collapsed.get() {
-                                                copy::text(
-                                                    "Expand Bots",
-                                                    "展开 Bots",
-                                                    "展開 Bots",
-                                                )
-                                            } else {
-                                                copy::text(
-                                                    "Collapse Bots",
-                                                    "折叠 Bots",
-                                                    "摺疊 Bots",
-                                                )
+                                .child(when(
+                                    move || !is_searching.get(),
+                                    move || {
+                                        let on_toggle_collapsed_btn =
+                                            on_toggle_collapsed_btn.clone();
+                                        button()
+                                            .test_id("mobile-sidebar-bots-toggle")
+                                            .accessibility_label(move || {
+                                                SharedString::from(if collapsed.get() {
+                                                    copy::text(
+                                                        "Expand Bots",
+                                                        "展开 Bots",
+                                                        "展開 Bots",
+                                                    )
+                                                } else {
+                                                    copy::text(
+                                                        "Collapse Bots",
+                                                        "折叠 Bots",
+                                                        "摺疊 Bots",
+                                                    )
+                                                })
                                             })
-                                        })
-                                        .h(px(30.0))
-                                        .min_w(px(30.0))
-                                        .px(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                        .items_center()
-                                        .justify_center()
-                                        .active(|style| style.bg(theme::row_pressed_bg()))
-                                        .on_press(move || {
-                                            crate::motion::tick();
-                                            on_toggle_collapsed_btn();
-                                        })
-                                        .child(dynamic(move || {
-                                            svg(if collapsed.get() {
-                                                icon!("chevron-down")
-                                            } else {
-                                                icon!("chevron-up")
+                                            .h(px(30.0))
+                                            .min_w(px(30.0))
+                                            .px(px(6.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|style| style.bg(theme::row_pressed_bg()))
+                                            .on_press(move || {
+                                                crate::motion::tick();
+                                                on_toggle_collapsed_btn();
                                             })
-                                            .w(px(14.0))
-                                            .h(px(14.0))
-                                            .text_color(theme::text_secondary)
-                                        })),
-                                ),
+                                            .child(dynamic(move || {
+                                                svg(if collapsed.get() {
+                                                    icon!("chevron-down")
+                                                } else {
+                                                    icon!("chevron-up")
+                                                })
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .text_color(theme::text_secondary)
+                                            }))
+                                    },
+                                )),
                         ),
                 )
-                .child(when(move || !collapsed.get(), move || {
+                .child(when(move || !collapsed.get() || is_searching.get(), move || {
                     let render_avatar = render_avatar_expanded.clone();
                     let armed_menu_key = armed_menu_key.clone();
                     let on_dismiss_menu = on_dismiss_menu.clone();
                     let on_select_bot = on_select_bot_expanded.clone();
+                    let on_select_topic_search = on_select_topic_search.clone();
                     let on_long_press_bot = on_long_press_bot.clone();
                     let on_reorder_bot = on_reorder_bot.clone();
                     let play_morph = play_morph.clone();
@@ -2671,7 +2962,7 @@ pub fn bot_sidebar_section(
                                         .px(px(theme::SPACING_XL))
                                         .py(px(theme::SPACING_XS))
                                         .child(each(
-                                            move || bots.get(),
+                                            move || visible_bots.get(),
                                             |row| row.bot_id.clone(),
                                             move |row, index| {
                                                 let bot_id =
@@ -3074,6 +3365,80 @@ pub fn bot_sidebar_section(
                                         )),
                                 ),
                         )
+                        // When searching in Split Mode, also surface matching Bot direct topics inline.
+                        .child(when(
+                            move || is_searching.get() && !matching_topics.with(Vec::is_empty),
+                            move || {
+                                let on_select_topic_search = on_select_topic_search.clone();
+                                view()
+                                    .test_id("mobile-sidebar-search-bot-topics")
+                                    .w_full()
+                                    .px(px(theme::SIDEBAR_LIST_PADDING))
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(each(
+                                        move || matching_topics.get(),
+                                        |(_, _, topic)| topic.session_id.clone(),
+                                        move |entry, _| {
+                                            let on_select = on_select_topic_search.clone();
+                                            let (bot_id, bot_name, session_id, title, is_home) =
+                                                entry.with_untracked(|(bid, bname, topic)| {
+                                                    (
+                                                        bid.clone(),
+                                                        bname.clone(),
+                                                        topic.session_id.clone(),
+                                                        bot_topic_display_title(topic),
+                                                        topic.is_home,
+                                                    )
+                                                });
+                                            let test_id_str = format!(
+                                                "mobile-sidebar-search-bot-topic-{session_id}"
+                                            );
+                                            let tap_bot_id = bot_id.clone();
+                                            let tap_session_id = session_id.clone();
+                                            button()
+                                                .test_id(&test_id_str)
+                                                .w_full()
+                                                .min_h(px(36.0))
+                                                .px(px(theme::SIDEBAR_ROW_INSET))
+                                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                                .on_press(move || {
+                                                    crate::motion::tick();
+                                                    on_select(&tap_bot_id, &tap_session_id);
+                                                })
+                                                .child(
+                                                    svg(if is_home {
+                                                        icon!("message-square")
+                                                    } else {
+                                                        icon!("hash")
+                                                    })
+                                                    .size(px(13.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme::sidebar_text_muted),
+                                                )
+                                                .child(
+                                                    text(title)
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .truncate()
+                                                        .text_size(px(theme::font_caption()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::foreground),
+                                                )
+                                                .child(
+                                                    text(bot_name)
+                                                        .flex_shrink_0()
+                                                        .text_size(px(theme::font_micro()))
+                                                        .text_color(theme::text_muted),
+                                                )
+                                        },
+                                    ))
+                            },
+                        ))
                 }))
         },
     )
@@ -3087,14 +3452,22 @@ pub fn bot_sidebar_section(
 ///   5-tier second-line status summary, leading pause mark, working dot, and
 ///   strict attention-only avatar badge
 /// - Inline `+` quick new-topic trigger and right-edge fold chevron with
-///   collapsed subtopic status indicator
+///   collapsed subtopic status indicator; every Bot defaults collapsed and
+///   persists its user-toggled expansion state
 /// - Indented direct-topic sub-trees with smart folding of older (> 24h) and
-///   archived subtopics, plus integrated search and active/attention filtering
+///   archived subtopics, structured filter/sort sheet, and unified search
+///   covering both Bot topics and Project sessions
 #[allow(clippy::too_many_arguments)]
 pub fn bot_sidebar_full_section(
     bots: Signal<Vec<BotSidebarRowView>>,
     needs_you_count: Signal<usize>,
     query: Signal<String>,
+    expanded_bots: Signal<BTreeSet<String>>,
+    on_set_bot_topics_expanded: BotTopicsExpandCallback,
+    filters: Signal<BotSidebarFilters>,
+    filter_open: Signal<bool>,
+    project_rows: Memo<Vec<SidebarRowView>>,
+    on_open_project_session: Rc<dyn Fn(&str)>,
     layout_morph: Signal<BotSidebarMorph>,
     render_avatar: Option<BotAvatarRenderer>,
     on_select_bot: Rc<dyn Fn(&str)>,
@@ -3104,9 +3477,6 @@ pub fn bot_sidebar_full_section(
     on_create_topic: BotCreateTopicCallback,
     on_long_press_topic: BotTopicLongPressCallback,
 ) -> impl IntoElement {
-    let attention_only = signal(false);
-    let expanded_bots: Signal<HashSet<String>> = signal(HashSet::new());
-    let collapsed_bots: Signal<HashSet<String>> = signal(HashSet::new());
     let expanded_older_bots: Signal<HashSet<String>> = signal(HashSet::new());
     let expanded_archived_bots: Signal<HashSet<String>> = signal(HashSet::new());
     let clock_ms = signal(current_unix_ms());
@@ -3142,18 +3512,37 @@ pub fn bot_sidebar_full_section(
         }
     });
 
+    let is_searching = computed(move || !query.with(|q| q.trim().is_empty()));
     let filtered_bots = computed(move || {
         let q = query.get();
-        let attn = attention_only.get();
-        bots.with(|items| filter_full_sidebar_bots(items, &q, attn))
+        let active_filters = filters.get();
+        bots.with(|items| filter_and_sort_full_sidebar_bots(items, &q, &active_filters))
+    });
+    let matching_project_sessions = computed(move || {
+        if !is_searching.get() {
+            return Vec::<(String, SidebarRowView)>::new();
+        }
+        project_rows.with(|rows| {
+            let mut current_project = String::new();
+            let mut out = Vec::new();
+            for row in rows {
+                match row.kind {
+                    SidebarRowKind::Project => {
+                        current_project = row.title.clone();
+                    }
+                    SidebarRowKind::Session => {
+                        out.push((current_project.clone(), row.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            out
+        })
     });
     let initial_y_offsets = Rc::new(if play_morph.get() {
         let now = clock_ms.get_untracked();
         filtered_bots.with_untracked(|rows| {
-            expanded_bots.with_untracked(|exp| {
-                collapsed_bots
-                    .with_untracked(|col| estimate_full_bot_y_offsets(rows, exp, col, now))
-            })
+            expanded_bots.with_untracked(|exp| estimate_full_bot_y_offsets(rows, exp, now))
         })
     } else {
         Vec::new()
@@ -3165,7 +3554,7 @@ pub fn bot_sidebar_full_section(
         .min_h(px(0.0))
         .w_full()
         .flex_col()
-        // Section header: Bots title + Needs-you pill + filter toggle
+        // Section header: Bots title + Needs-you pill + filter bottom sheet trigger
         .child(
             view()
                 .w_full()
@@ -3245,19 +3634,21 @@ pub fn bot_sidebar_full_section(
                             button()
                                 .test_id("mobile-sidebar-bots-filter")
                                 .accessibility_label(copy::text(
-                                    "Filter active or needs-attention Bots",
-                                    "筛选进行中或待确认 Bot",
-                                    "篩選進行中或待確認 Bot",
+                                    "Filter and sort Bots",
+                                    "筛选与排序 Bot",
+                                    "篩選與排序 Bot",
                                 ))
                                 .h(px(30.0))
                                 .min_w(px(30.0))
                                 .px(px(7.0))
                                 .flex_shrink_0()
                                 .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(4.0))
                                 .bg(move || {
-                                    if attention_only.get() {
+                                    if filters.with(BotSidebarFilters::has_active_filters) {
                                         theme::tint(theme::primary())
                                     } else {
                                         transparent_black()
@@ -3266,19 +3657,143 @@ pub fn bot_sidebar_full_section(
                                 .active(|style| style.bg(theme::row_pressed_bg()))
                                 .on_press(move || {
                                     crate::motion::tick();
-                                    attention_only.update(|v| *v = !*v);
+                                    filter_open.set(true);
                                 })
                                 .child(svg(icon!("funnel")).size(px(14.0)).text_color(move || {
-                                    if attention_only.get() {
+                                    if filters.with(BotSidebarFilters::has_active_filters) {
                                         theme::primary()
                                     } else {
                                         theme::text_secondary()
                                     }
-                                })),
+                                }))
+                                .child(when(
+                                    move || filters.with(BotSidebarFilters::active_count) > 0,
+                                    move || {
+                                        text(move || {
+                                            filters
+                                                .with(BotSidebarFilters::active_count)
+                                                .to_string()
+                                        })
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::primary)
+                                    },
+                                )),
                         ),
                 ),
         )
-        // Full-height scrollable vertical Bot list
+        // Active filter summary chips (1-tap removal)
+        .child(when(
+            move || filters.with(BotSidebarFilters::has_active_filters),
+            move || {
+                view()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(theme::SPACING_XL))
+                    .pb(px(6.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(when(
+                        move || filters.with(|f| f.status != BotSidebarStatusFilter::All),
+                        move || {
+                            button()
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded_full()
+                                .bg(theme::tint(theme::primary()))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .active(|style| style.opacity(0.7))
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    filters.update(|f| f.status = BotSidebarStatusFilter::All);
+                                })
+                                .child(
+                                    text(move || match filters.with(|f| f.status) {
+                                        BotSidebarStatusFilter::Running => {
+                                            copy::text("Running", "运行中", "執行中")
+                                        }
+                                        BotSidebarStatusFilter::NeedsYou => {
+                                            copy::text("Needs you", "待你确认", "待你確認")
+                                        }
+                                        BotSidebarStatusFilter::Unread => {
+                                            copy::text("Unread", "未读", "未讀")
+                                        }
+                                        BotSidebarStatusFilter::All => "",
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::primary),
+                                )
+                                .child(svg(icon!("x")).size(px(10.0)).text_color(theme::primary))
+                        },
+                    ))
+                    .child(when(
+                        move || filters.with(|f| f.hide_paused),
+                        move || {
+                            button()
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded_full()
+                                .bg(theme::tint(theme::primary()))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .active(|style| style.opacity(0.7))
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    filters.update(|f| f.hide_paused = false);
+                                })
+                                .child(
+                                    text(copy::text("Hide paused", "隐藏暂停", "隱藏暫停"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::primary),
+                                )
+                                .child(svg(icon!("x")).size(px(10.0)).text_color(theme::primary))
+                        },
+                    ))
+                    .child(when(
+                        move || filters.with(|f| f.sort != BotSidebarSort::Smart),
+                        move || {
+                            button()
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded_full()
+                                .bg(theme::fill)
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .active(|style| style.opacity(0.7))
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    filters.update(|f| f.sort = BotSidebarSort::Smart);
+                                })
+                                .child(
+                                    text(move || match filters.with(|f| f.sort) {
+                                        BotSidebarSort::Recent => {
+                                            copy::text("Last updated", "最近更新", "最近更新")
+                                        }
+                                        BotSidebarSort::Name => copy::text("Name", "名称", "名稱"),
+                                        BotSidebarSort::Smart => "",
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary),
+                                )
+                                .child(
+                                    svg(icon!("x"))
+                                        .size(px(10.0))
+                                        .text_color(theme::text_secondary),
+                                )
+                        },
+                    ))
+            },
+        ))
+        // Full-height scrollable vertical Bot list (+ unified Project search hits)
         .child(
             scroll().flex_1().min_h(px(0.0)).w_full().child(
                 view()
@@ -3289,7 +3804,10 @@ pub fn bot_sidebar_full_section(
                     .pb(px(theme::SPACING_LG))
                     .gap(px(4.0))
                     .child(when(
-                        move || filtered_bots.with(Vec::is_empty),
+                        move || {
+                            filtered_bots.with(Vec::is_empty)
+                                && matching_project_sessions.with(Vec::is_empty)
+                        },
                         move || {
                             view()
                                 .w_full()
@@ -3299,23 +3817,34 @@ pub fn bot_sidebar_full_section(
                                 .items_center()
                                 .gap(px(theme::SPACING_SM))
                                 .child(
-                                    text(copy::text(
-                                        "No matching Bots",
-                                        "没有匹配的 Bot",
-                                        "沒有符合的 Bot",
-                                    ))
+                                    text(move || {
+                                        if is_searching.get() {
+                                            copy::text(
+                                                "No matching sessions or Bots",
+                                                "没有匹配的会话或 Bot",
+                                                "沒有符合的工作階段或 Bot",
+                                            )
+                                        } else {
+                                            copy::text(
+                                                "No matching Bots",
+                                                "没有匹配的 Bot",
+                                                "沒有符合的 Bot",
+                                            )
+                                        }
+                                    })
                                     .text_size(px(theme::font_caption()))
                                     .text_color(theme::text_muted),
                                 )
                                 .child(when(
                                     move || {
-                                        attention_only.get() || !query.with(|q| q.trim().is_empty())
+                                        filters.with(BotSidebarFilters::has_active_filters)
+                                            || is_searching.get()
                                     },
                                     move || {
                                         action::tonal(
                                             copy::text("Show all", "显示全部", "顯示全部"),
                                             move || {
-                                                attention_only.set(false);
+                                                filters.update(BotSidebarFilters::reset);
                                                 query.set(String::new());
                                             },
                                         )
@@ -3330,6 +3859,7 @@ pub fn bot_sidebar_full_section(
                         {
                             let play_morph = play_morph.clone();
                             let initial_y_offsets = initial_y_offsets.clone();
+                            let on_set_bot_topics_expanded = on_set_bot_topics_expanded.clone();
                             move |row, index| {
                                 let morph_spec = if play_morph.get() {
                                     let idx = index.get_untracked();
@@ -3348,9 +3878,10 @@ pub fn bot_sidebar_full_section(
                                 full_sidebar_bot_entry(
                                     row,
                                     clock_ms,
+                                    query,
                                     morph_spec,
                                     expanded_bots,
-                                    collapsed_bots,
+                                    on_set_bot_topics_expanded.clone(),
                                     expanded_older_bots,
                                     expanded_archived_bots,
                                     render_avatar.clone(),
@@ -3362,6 +3893,121 @@ pub fn bot_sidebar_full_section(
                                 )
                             }
                         },
+                    ))
+                    // Unified search: when searching in Full Bot Mode, show matching Project sessions too
+                    .child(when(
+                        move || !matching_project_sessions.with(Vec::is_empty),
+                        {
+                            let on_open_project_session = on_open_project_session.clone();
+                            move || {
+                                let on_open_project_session = on_open_project_session.clone();
+                                view()
+                                    .test_id("mobile-sidebar-full-search-projects")
+                                    .w_full()
+                                    .pt(px(theme::SPACING_SM))
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(copy::text(
+                                            "Project sessions",
+                                            "项目会话",
+                                            "專案工作階段",
+                                        ))
+                                        .px(px(theme::SIDEBAR_ROW_INSET))
+                                        .py(px(4.0))
+                                        .text_size(px(theme::font_caption()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::sidebar_text_muted),
+                                    )
+                                    .child(each(
+                                        move || matching_project_sessions.get(),
+                                        |(_, row)| row.id.clone(),
+                                        move |entry, _| {
+                                            let on_open = on_open_project_session.clone();
+                                            let (project_name, row) = entry.get_untracked();
+                                            let session_id = row.id.clone();
+                                            let test_id_str = format!(
+                                                "mobile-sidebar-full-search-project-session-{session_id}"
+                                            );
+                                            let tap_id = session_id.clone();
+                                            let mark = session::agent_mark_svg(
+                                                &row.detail,
+                                                &row.detail,
+                                                "",
+                                            );
+                                            let has_project = !project_name.is_empty();
+                                            let has_meta = !row.metadata.is_empty();
+                                            let meta_text = row.metadata.clone();
+                                            button()
+                                                .test_id(&test_id_str)
+                                                .w_full()
+                                                .min_h(px(42.0))
+                                                .px(px(theme::SIDEBAR_ROW_INSET))
+                                                .py(px(6.0))
+                                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .bg(if row.active {
+                                                    theme::sidebar_selected_bg()
+                                                } else {
+                                                    transparent_black()
+                                                })
+                                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                                .on_press(move || {
+                                                    crate::motion::tick();
+                                                    on_open(&tap_id);
+                                                })
+                                                .child(
+                                                    svg(mark)
+                                                        .size(px(15.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme::sidebar_text_secondary),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex_col()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            text(row.title)
+                                                                .truncate()
+                                                                .text_size(px(theme::font_detail()))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::foreground),
+                                                        )
+                                                        .child(when(
+                                                            move || has_project,
+                                                            {
+                                                                let project_name =
+                                                                    project_name.clone();
+                                                                move || {
+                                                                    text(project_name.clone())
+                                                                        .truncate()
+                                                                        .text_size(px(
+                                                                            theme::font_micro(),
+                                                                        ))
+                                                                        .text_color(
+                                                                            theme::text_muted,
+                                                                        )
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(when(
+                                                    move || has_meta,
+                                                    move || {
+                                                        text(meta_text.clone())
+                                                            .flex_shrink_0()
+                                                            .text_size(px(theme::font_micro()))
+                                                            .text_color(theme::text_muted)
+                                                    },
+                                                ))
+                                        },
+                                    ))
+                            }
+                        },
                     )),
             ),
         )
@@ -3371,9 +4017,10 @@ pub fn bot_sidebar_full_section(
 fn full_sidebar_bot_entry(
     row: ReadSignal<BotSidebarRowView>,
     clock_ms: Signal<i64>,
+    query: Signal<String>,
     morph_spec: Option<BotMorphSpec>,
-    expanded_bots: Signal<HashSet<String>>,
-    collapsed_bots: Signal<HashSet<String>>,
+    expanded_bots: Signal<BTreeSet<String>>,
+    on_set_bot_topics_expanded: BotTopicsExpandCallback,
     expanded_older_bots: Signal<HashSet<String>>,
     expanded_archived_bots: Signal<HashSet<String>>,
     render_avatar: Option<BotAvatarRenderer>,
@@ -3405,10 +4052,20 @@ fn full_sidebar_bot_entry(
     let unread_test_id = format!("mobile-sidebar-bot-unread-{bot_id}");
     let row_label = row.with_untracked(|r| r.name.clone());
 
-    let topics_expanded = computed(move || {
-        expanded_bots.with(|exp| {
-            collapsed_bots.with(|col| row.with(|r| is_full_bot_topics_expanded(r, exp, col)))
+    let search_matches_topic = computed(move || {
+        let needle = query.with(|q| q.trim().to_lowercase());
+        if needle.is_empty() {
+            return false;
+        }
+        row.with(|r| {
+            r.topics
+                .iter()
+                .any(|topic| bot_topic_matches_needle(topic, &needle))
         })
+    });
+    let topics_expanded = computed(move || {
+        expanded_bots.with(|exp| row.with(|r| is_full_bot_topics_expanded(r, exp)))
+            || (row.with(|r| r.topics_supported) && search_matches_topic.get())
     });
     // Show the expand/collapse chevron uniformly on every Bot row by default
     // (mobile has no hover), and reveal the `+` create action only when selected.
@@ -3724,10 +4381,12 @@ fn full_sidebar_bot_entry(
                             move || row.with(|r| r.topics_supported && r.active),
                             {
                                 let on_create_topic = on_create_topic.clone();
+                                let on_set_expanded = on_set_bot_topics_expanded.clone();
                                 let create_id = create_id.clone();
                                 let new_topic_test_id = new_topic_test_id.clone();
                                 move || {
                                     let on_create_topic = on_create_topic.clone();
+                                    let on_set_expanded = on_set_expanded.clone();
                                     let create_id = create_id.clone();
                                     button()
                                         .test_id(&new_topic_test_id)
@@ -3743,12 +4402,7 @@ fn full_sidebar_bot_entry(
                                         .active(|style| style.bg(theme::row_pressed_bg()))
                                         .on_press(move || {
                                             crate::motion::tick();
-                                            collapsed_bots.update(|s| {
-                                                s.remove(&create_id);
-                                            });
-                                            expanded_bots.update(|s| {
-                                                s.insert(create_id.clone());
-                                            });
+                                            on_set_expanded(&create_id, true);
                                             on_create_topic(&create_id, None);
                                         })
                                         .child(
@@ -3761,9 +4415,11 @@ fn full_sidebar_bot_entry(
                         ))
                         .child(when(move || show_fold_toggle.get(), {
                             let toggle_id = toggle_id.clone();
+                            let on_set_expanded = on_set_bot_topics_expanded.clone();
                             let topics_toggle_test_id = topics_toggle_test_id.clone();
                             move || {
                                 let toggle_id = toggle_id.clone();
+                                let on_set_expanded = on_set_expanded.clone();
                                 button()
                                     .test_id(&topics_toggle_test_id)
                                     .accessibility_label(copy::text(
@@ -3782,22 +4438,9 @@ fn full_sidebar_bot_entry(
                                     .active(|style| style.bg(theme::row_pressed_bg()))
                                     .on_press(move || {
                                         crate::motion::tick();
-                                        let currently_open = topics_expanded.get_untracked();
-                                        if currently_open {
-                                            expanded_bots.update(|s| {
-                                                s.remove(&toggle_id);
-                                            });
-                                            collapsed_bots.update(|s| {
-                                                s.insert(toggle_id.clone());
-                                            });
-                                        } else {
-                                            collapsed_bots.update(|s| {
-                                                s.remove(&toggle_id);
-                                            });
-                                            expanded_bots.update(|s| {
-                                                s.insert(toggle_id.clone());
-                                            });
-                                        }
+                                        let currently_open = expanded_bots
+                                            .with_untracked(|s| s.contains(&toggle_id));
+                                        on_set_expanded(&toggle_id, !currently_open);
                                     })
                                     .child(when(
                                         move || {
@@ -3849,8 +4492,20 @@ fn full_sidebar_bot_entry(
                 let archived_toggle_id = archived_toggle_id.clone();
                 let partitioned = computed(move || {
                     let now = clock_ms.get();
+                    let needle = query.with(|q| q.trim().to_lowercase());
                     row.with(|r| {
                         let (active, archived) = partition_direct_topics(&r.topics);
+                        if !needle.is_empty() {
+                            let matched: Vec<BotDirectTopicView> = active
+                                .iter()
+                                .chain(archived.iter())
+                                .filter(|topic| bot_topic_matches_needle(topic, &needle))
+                                .cloned()
+                                .collect();
+                            if !matched.is_empty() {
+                                return (None, matched, Vec::new(), Vec::new());
+                            }
+                        }
                         let mut main = None;
                         let mut side = Vec::new();
                         for topic in active {
@@ -4759,7 +5414,7 @@ mod tests {
         assert!(from_mini.dy < 0.0);
         assert!(from_mini.start_scale < 1.0);
 
-        // Y-offset estimator accounts for auto-expanded active Bot topics.
+        // Y-offset estimator defaults collapsed unless explicitly expanded.
         let active_bot = BotSidebarRowView {
             bot_id: "bot-1".to_string(),
             name: "Nova".to_string(),
@@ -4788,27 +5443,25 @@ mod tests {
             topics: Vec::new(),
             ..active_bot.clone()
         };
-        let offsets = estimate_full_bot_y_offsets(
+        let collapsed_offsets = estimate_full_bot_y_offsets(
             &[active_bot.clone(), second_bot.clone()],
-            &HashSet::new(),
-            &HashSet::new(),
+            &BTreeSet::new(),
             1_000,
         );
-        assert_eq!(offsets[0], 0.0);
-        assert!(
-            offsets[1] > BOT_FULL_ROW_PITCH,
-            "second Bot y-offset must shift down below active Bot's expanded topics"
+        assert_eq!(collapsed_offsets[0], 0.0);
+        assert_eq!(
+            collapsed_offsets[1], BOT_FULL_ROW_PITCH,
+            "Bots default to collapsed in Full Bot Mode"
         );
 
-        let mut collapsed = HashSet::new();
-        collapsed.insert("bot-1".to_string());
-        let collapsed_offsets = estimate_full_bot_y_offsets(
-            &[active_bot, second_bot],
-            &HashSet::new(),
-            &collapsed,
-            1_000,
+        let mut expanded = BTreeSet::new();
+        expanded.insert("bot-1".to_string());
+        let expanded_offsets =
+            estimate_full_bot_y_offsets(&[active_bot, second_bot], &expanded, 1_000);
+        assert!(
+            expanded_offsets[1] > BOT_FULL_ROW_PITCH,
+            "second Bot y-offset must shift down when first Bot is persisted expanded"
         );
-        assert_eq!(collapsed_offsets[1], BOT_FULL_ROW_PITCH);
     }
 
     #[test]
@@ -4993,21 +5646,37 @@ mod tests {
             topics: vec![sample_topic("h2", "Main chat", true, false, false)],
         };
         let all = vec![bot_a.clone(), bot_b.clone()];
-        assert_eq!(filter_full_sidebar_bots(&all, "", true).len(), 1);
+        let running_only = BotSidebarFilters {
+            status: BotSidebarStatusFilter::Running,
+            ..Default::default()
+        };
         assert_eq!(
-            filter_full_sidebar_bots(&all, "engineering", false).len(),
+            filter_and_sort_full_sidebar_bots(&all, "", &running_only).len(),
             1
         );
-        assert_eq!(filter_full_sidebar_bots(&all, "fang", false).len(), 1);
+        assert_eq!(
+            filter_and_sort_full_sidebar_bots(&all, "engineering", &BotSidebarFilters::default())
+                .len(),
+            1
+        );
+        assert_eq!(
+            filter_and_sort_full_sidebar_bots(&all, "fang", &BotSidebarFilters::default()).len(),
+            1
+        );
+        let sort_by_name = BotSidebarFilters {
+            sort: BotSidebarSort::Name,
+            ..Default::default()
+        };
+        let sorted = filter_and_sort_full_sidebar_bots(&all, "", &sort_by_name);
+        assert_eq!(sorted[0].bot_id, "bot-a");
+        assert_eq!(sorted[1].bot_id, "bot-b");
 
-        let mut exp = HashSet::new();
-        let mut col = HashSet::new();
-        assert!(is_full_bot_topics_expanded(&bot_a, &exp, &col));
-        assert!(!is_full_bot_topics_expanded(&bot_b, &exp, &col));
-        col.insert("bot-a".to_owned());
+        let mut exp = BTreeSet::new();
+        assert!(!is_full_bot_topics_expanded(&bot_a, &exp));
+        assert!(!is_full_bot_topics_expanded(&bot_b, &exp));
         exp.insert("bot-b".to_owned());
-        assert!(!is_full_bot_topics_expanded(&bot_a, &exp, &col));
-        assert!(is_full_bot_topics_expanded(&bot_b, &exp, &col));
+        assert!(!is_full_bot_topics_expanded(&bot_a, &exp));
+        assert!(is_full_bot_topics_expanded(&bot_b, &exp));
         copy::set_preference(previous);
     }
 }

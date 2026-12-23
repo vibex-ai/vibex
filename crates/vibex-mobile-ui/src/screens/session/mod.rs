@@ -47,8 +47,8 @@ mod workbench;
 pub(crate) use pager::track_text_selection;
 use pager::{Pager, ShellPage};
 pub use tree::{
-    SidebarCardSlice, SidebarRowKind, SidebarRowView, SidebarSessionFilter, SidebarSessionFilters,
-    SidebarSessionSortMode, SidebarTree,
+    SidebarBotBadge, SidebarCardSlice, SidebarRowKind, SidebarRowView, SidebarSessionFilter,
+    SidebarSessionFilters, SidebarSessionSortMode, SidebarSideChatBadgeState, SidebarTree,
 };
 use workbench::WorkbenchTab;
 
@@ -609,8 +609,9 @@ type OpenDiff = CollapseAction;
 type SessionMenu = FolderNameAction;
 
 use crate::screens::new_session::{
-    NewSessionFilingChoice, NewSessionFilingTarget, NewSessionHost, ProjectBrowserHost,
-    WorkspaceChoice, new_session as new_session_page, project_browser_sheet as project_browser,
+    NewBotHost, NewSessionFilingChoice, NewSessionFilingTarget, NewSessionHost, NewSessionMode,
+    ProjectBrowserHost, WorkspaceChoice, new_session as new_session_page,
+    project_browser_sheet as project_browser,
 };
 
 /// A callback with no arguments.
@@ -915,6 +916,10 @@ pub struct SessionHost {
     /// Whether a new session is being written on the conversation page, and
     /// what it can be started with.
     pub new_session_open: Signal<bool>,
+    /// Active mode of the unified creation screen (`Session` vs `Bot`).
+    pub new_creation_mode: Signal<NewSessionMode>,
+    /// Optional mobile-native New Bot creator bindings.
+    pub new_bot: Option<NewBotHost>,
     pub new_workspaces: Signal<Vec<WorkspaceChoice>>,
     pub new_workspace: Signal<Option<String>>,
     pub new_filing_choices: Signal<Vec<NewSessionFilingChoice>>,
@@ -1076,12 +1081,15 @@ pub struct VoiceComposerHost {
 /// and global `Needs you` inbox sheet.
 #[derive(Clone)]
 pub struct BotSessionHost {
+    pub feature_enabled: Signal<bool>,
     pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
     pub needs_you_count: Signal<usize>,
     pub sidebar_collapsed: Signal<bool>,
     pub on_toggle_sidebar_collapsed: Action,
     pub projects_collapsed: Signal<bool>,
     pub on_toggle_projects_collapsed: Action,
+    pub expanded_bot_ids: Signal<std::collections::BTreeSet<String>>,
+    pub on_set_bot_topics_expanded: crate::screens::bot_chat::BotTopicsExpandCallback,
     pub render_avatar: Option<crate::screens::bot_chat::BotAvatarRenderer>,
     pub on_select_bot: Rc<dyn Fn(&str)>,
     pub on_reorder_bot: crate::screens::bot_chat::BotReorderCallback,
@@ -1108,7 +1116,9 @@ impl BotSessionHost {
         let noop_reorder: crate::screens::bot_chat::BotReorderCallback = Rc::new(|_, _| {});
         let sidebar_collapsed = signal(false);
         let projects_collapsed = signal(false);
+        let expanded_bot_ids = signal(std::collections::BTreeSet::new());
         Self {
+            feature_enabled: signal(false),
             sidebar_bots: signal(Vec::new()),
             needs_you_count: signal(0),
             sidebar_collapsed,
@@ -1122,6 +1132,16 @@ impl BotSessionHost {
                 if next {
                     sidebar_collapsed.set(false);
                 }
+            }),
+            expanded_bot_ids,
+            on_set_bot_topics_expanded: Rc::new(move |bot_id: &str, expanded: bool| {
+                expanded_bot_ids.update(|set| {
+                    if expanded {
+                        set.insert(bot_id.to_owned());
+                    } else {
+                        set.remove(bot_id);
+                    }
+                });
             }),
             render_avatar: None,
             on_select_bot: noop_str.clone(),
@@ -1754,6 +1774,8 @@ fn shell(
     let terminal_strip_above =
         computed(move || strip_above_bot_banner.get() || bot_notices_visible.get());
     let create_host = NewSessionHost {
+        mode: host.new_creation_mode,
+        bot: host.new_bot.clone(),
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
         filing_choices: host.new_filing_choices,
@@ -2366,9 +2388,17 @@ fn standard_header(
     let auto_continue = host.auto_continue_sessions;
     let on_stop_creating = host.on_close_new_session.clone();
     let has_menu = move || !creating.get() && session.with(Option::is_some);
+    let new_creation_mode = host.new_creation_mode;
+    let new_bot_enabled = host.new_bot.as_ref().map(|b| b.enabled);
     let title = computed(move || {
         if creating.get() {
-            copy::text("New session", "新建会话", "新增工作階段").to_owned()
+            if new_creation_mode.get() == NewSessionMode::Bot
+                && new_bot_enabled.is_some_and(|enabled| enabled.get())
+            {
+                copy::text("New Bot", "新建 Bot", "新增 Bot").to_owned()
+            } else {
+                copy::text("New session", "新建会话", "新增工作階段").to_owned()
+            }
         } else {
             session.with(|session| {
                 session
@@ -12097,11 +12127,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
     let session_filters = host.sidebar.session_filters;
     let session_sort = host.sidebar.session_sort;
     let filter_open = signal(false);
+    let bot_filter_open = signal(false);
+    let bot_filters = signal(crate::screens::bot_chat::BotSidebarFilters::default());
     let query = signal(String::new());
     let select_mode = signal(false);
     let selected = signal(Vec::<String>::new());
     pager.on_sessions_back(move || {
-        if filter_open.get_untracked() {
+        if bot_filter_open.get_untracked() {
+            bot_filter_open.set(false);
+        } else if filter_open.get_untracked() {
             filter_open.set(false);
         } else if !query.with_untracked(String::is_empty) {
             query.set(String::new());
@@ -12143,9 +12177,11 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             to_writing();
         })
     };
+    let new_creation_mode = host.new_creation_mode;
     let on_new_session_in: Rc<dyn Fn(&SidebarRowView)> = {
         let open = host.sidebar.on_new_session.clone();
         Rc::new(move |row| {
+            new_creation_mode.set(NewSessionMode::Session);
             open(row);
             to_writing();
         })
@@ -12641,16 +12677,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     let close_management = host.management.on_close.clone();
                     let usage_open = host.usage.open;
                     let close_usage = host.usage.on_close.clone();
-                    // A speech bubble taking a plus, not a bare plus: the
-                    // button makes a conversation, and the drawer's other plus
-                    // makes a project — two marks that said the same thing sat
-                    // three rows apart. The mark is the button: drawn at the
-                    // size of the round controls beside it, with no disc behind
-                    // it and in a softer ink so the bubble and plus sit gently
-                    // next to the search pill. The ink is the duotone one: the
-                    // bubble carries its own quarter-opacity wash, which the
-                    // light page shows as a grey plate under a glyph that is
-                    // meant to be quiet.
+                    let projects_collapsed_sig = host.bot.projects_collapsed;
+                    let sidebar_bots_for_create = host.bot.sidebar_bots;
+                    let bot_feature_enabled = host.bot.feature_enabled;
+                    let new_bot_enabled = host.new_bot.as_ref().map(|b| b.enabled);
+                    // A speech bubble taking a plus, not a bare plus: defaults
+                    // to New Bot when Projects are collapsed into Full Bot Mode
+                    // (and Bots are enabled), or New Session when Projects are
+                    // expanded. Both modes remain freely switchable inside the
+                    // creation screen.
                     surface::bare_icon_button(
                         icon!("chat-alt-add"),
                         copy::text("New session", "新建会话", "新增工作階段"),
@@ -12664,11 +12699,22 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             if usage_open.get_untracked() {
                                 close_usage();
                             }
+                            let in_full_bot_mode = projects_collapsed_sig.get_untracked()
+                                && sidebar_bots_for_create.with_untracked(|list| !list.is_empty());
+                            let can_create_bot = bot_feature_enabled.get_untracked()
+                                && new_bot_enabled
+                                    .is_some_and(|enabled| enabled.get_untracked());
+                            new_creation_mode.set(if in_full_bot_mode && can_create_bot {
+                                NewSessionMode::Bot
+                            } else {
+                                NewSessionMode::Session
+                            });
                             on_new_session();
                         },
                         theme::ROUND_CONTROL,
                         theme::sidebar_duotone_ink,
                     )
+                    .test_id("mobile-sidebar-new-creation")
                 }),
         )
         // Persistent Vibex Bots + Projects area:
@@ -13004,8 +13050,24 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let bot_needs_you = host.bot.needs_you_count;
             let bot_collapsed = host.bot.sidebar_collapsed;
             let bot_toggle_collapsed = host.bot.on_toggle_sidebar_collapsed.clone();
+            let bot_expanded_ids = host.bot.expanded_bot_ids;
+            let bot_set_topics_expanded = host.bot.on_set_bot_topics_expanded.clone();
             let bot_reorder = host.bot.on_reorder_bot.clone();
             let bot_open_needs_you = host.bot.on_open_needs_you.clone();
+            let select_project_session_and_close: Rc<dyn Fn(&str)> = {
+                let select = host.on_select.clone();
+                let creating = host.new_session_open;
+                let stop_creating = host.on_close_new_session.clone();
+                let close_aux = close_aux_pages.clone();
+                Rc::new(move |session_id: &str| {
+                    if creating.get_untracked() {
+                        stop_creating();
+                    }
+                    close_aux();
+                    select(session_id);
+                    pager.close();
+                })
+            };
             let projects_sessions_sig = host.sessions;
             let reveal_active_fn = host.sidebar.on_reveal_active.clone();
             let new_project_split = host.on_new_project.clone();
@@ -13038,6 +13100,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 .child(
                     when(move || projects_collapsed.get(), {
                         let bot_render_avatar = bot_render_avatar.clone();
+                        let bot_set_topics_expanded = bot_set_topics_expanded.clone();
+                        let select_project_session_and_close =
+                            select_project_session_and_close.clone();
                         let select_and_close = select_and_close.clone();
                         let on_long_press_bot = on_long_press_bot.clone();
                         let bot_open_needs_you = bot_open_needs_you.clone();
@@ -13048,6 +13113,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let new_project_dock = new_project_dock.clone();
                         move || {
                             let bot_render_avatar = bot_render_avatar.clone();
+                            let bot_set_topics_expanded = bot_set_topics_expanded.clone();
+                            let select_project_session_and_close =
+                                select_project_session_and_close.clone();
                             let select_and_close = select_and_close.clone();
                             let on_long_press_bot = on_long_press_bot.clone();
                             let bot_open_needs_you = bot_open_needs_you.clone();
@@ -13221,6 +13289,12 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             sidebar_bots_sig,
                                             bot_needs_you,
                                             query,
+                                            bot_expanded_ids,
+                                            bot_set_topics_expanded,
+                                            bot_filters,
+                                            bot_filter_open,
+                                            rows,
+                                            select_project_session_and_close,
                                             bot_layout_transition,
                                             bot_render_avatar,
                                             select_and_close,
@@ -13246,6 +13320,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let armed_menu_key = armed_menu_key.clone();
                         let on_dismiss_menu = on_dismiss_menu.clone();
                         let select_and_close = select_and_close.clone();
+                        let select_topic_and_close = select_topic_and_close.clone();
                         let on_long_press_bot = on_long_press_bot.clone();
                         let bot_reorder = bot_reorder.clone();
                         let bot_open_needs_you = bot_open_needs_you.clone();
@@ -13315,6 +13390,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 .child(crate::screens::bot_chat::bot_sidebar_section(
                                     sidebar_bots_sig,
                                     bot_needs_you,
+                                    query,
                                     bot_collapsed,
                                     bot_toggle_collapsed.clone(),
                                     bot_layout_transition,
@@ -13322,6 +13398,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     armed_menu_key.clone(),
                                     on_dismiss_menu.clone(),
                                     select_and_close.clone(),
+                                    select_topic_and_close.clone(),
                                     on_long_press_bot.clone(),
                                     bot_reorder.clone(),
                                     bot_open_needs_you.clone(),
@@ -13911,6 +13988,10 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             host.sidebar.on_toggle_filter.clone(),
             host.sidebar.on_clear_filters.clone(),
             host.sidebar.on_set_sort.clone(),
+        ))
+        .child(crate::screens::bot_chat::bot_sidebar_filter_sheet(
+            bot_filter_open,
+            bot_filters,
         ))
 }
 

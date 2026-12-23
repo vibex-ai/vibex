@@ -21566,6 +21566,14 @@ impl VibexWorkbench {
             scheduled_sends: self.published_scheduled_sends(),
             side_chat_session_ids: self.known_side_chat_session_ids(),
             side_chat_parents: self.known_side_chat_parents(),
+            active_control_tools: self
+                .session_active_controls
+                .iter()
+                .filter_map(|(session_id, controls)| {
+                    let tools = controls.active_tools();
+                    (!tools.is_empty()).then(|| (session_id.clone(), tools))
+                })
+                .collect(),
         };
         // Keep the remote order complete even when a newly-created Worktree has
         // not been written to the persisted preference list yet. This lets a

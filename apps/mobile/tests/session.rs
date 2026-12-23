@@ -1790,6 +1790,8 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_delete_sessions: Rc::new(|_| {}),
         on_delete_session,
         new_session_open,
+        new_creation_mode: signal(vibex_mobile_ui::screens::new_session::NewSessionMode::Session),
+        new_bot: None,
         new_workspaces,
         new_workspace,
         new_filing_choices,
@@ -5857,6 +5859,14 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     );
     app.press("id:mobile-sidebar-projects-toggle").unwrap();
     app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    // Every Bot starts collapsed by default in Full Bot Mode; tapping its fold
+    // chevron expands its direct topics.
+    assert!(
+        !app.screen().shows("id:mobile-sidebar-bot-topic-sess-home"),
+        "Bots in Full Bot Mode must start collapsed by default"
+    );
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
     app.wait_for("id:mobile-sidebar-bot-topic-sess-home")
         .unwrap();
     app.wait_for("id:mobile-sidebar-bot-topic-sess-new-1")
@@ -7396,7 +7406,8 @@ fn collapsing_projects_docks_projects_to_bottom_and_expands_desktop_style_bot_si
     app.wait_for("Running 1 background task").unwrap();
     app.wait_for("Persistent engineering Bot").unwrap();
 
-    // 3. Every Bot row exposes the fold chevron by default, while `+` new-topic appears only on the selected Bot.
+    // 3. Every Bot starts collapsed by default in Full Bot Mode; every Bot row
+    //    exposes the fold chevron, while `+` new-topic appears only on the selected Bot.
     app.wait_for("id:mobile-sidebar-bot-topics-toggle-bot-nova")
         .unwrap();
     app.wait_for("id:mobile-sidebar-bot-new-topic-bot-nova")
@@ -7406,6 +7417,11 @@ fn collapsing_projects_docks_projects_to_bottom_and_expands_desktop_style_bot_si
     assert!(
         !app.screen()
             .shows("id:mobile-sidebar-bot-new-topic-bot-echo")
+    );
+    assert!(
+        !app.screen()
+            .shows("id:mobile-sidebar-bot-topic-sess-nova-home"),
+        "Full Bot Mode must start every Bot collapsed by default"
     );
 
     // Expanding an unselected Bot still keeps its `+` button hidden until selected.
@@ -7418,9 +7434,23 @@ fn collapsing_projects_docks_projects_to_bottom_and_expands_desktop_style_bot_si
     app.press("id:mobile-sidebar-bot-topics-toggle-bot-echo")
         .unwrap();
 
-    // Per-Bot topic fold toggle collapses and re-expands Nova's direct topic sub-list.
+    // Expanding Nova persists across leaving and re-entering Full Bot Mode.
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
     app.wait_for("id:mobile-sidebar-bot-topic-sess-nova-home")
         .unwrap();
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-projects-dock",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-nova-home")
+        .unwrap();
+
+    // Toggling Nova back collapses its topic sub-list cleanly.
     app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
         .unwrap();
     app.wait_for_gone(
@@ -7428,15 +7458,31 @@ fn collapsing_projects_docks_projects_to_bottom_and_expands_desktop_style_bot_si
         std::time::Duration::from_secs(3),
     )
     .unwrap();
-    app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
-        .unwrap();
-    app.wait_for("id:mobile-sidebar-bot-topic-sess-nova-home")
-        .unwrap();
 
-    // 4. Filter toggle narrows Full Bot list to active/attention Bots only, then clears back.
+    // 4. Filter button opens the native Filter & sort sheet instead of blindly
+    //    toggling into an empty state; picking Running keeps Nova and hides Echo,
+    //    then resetting restores both Bots.
     app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-filter-sheet").unwrap();
+    app.press("id:mobile-bot-filter-status-running").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bots-filter-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.wait_for("id:mobile-sidebar-full-bot-bot-nova").unwrap();
+    assert!(
+        !app.screen().shows("id:mobile-sidebar-full-bot-bot-echo"),
+        "Running filter must hide idle Bot Echo"
+    );
     app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-filter-sheet").unwrap();
+    app.press("id:mobile-bot-filter-reset").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bots-filter-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.wait_for("id:mobile-sidebar-full-bot-bot-echo").unwrap();
 
     // 5. Expanding from the bottom-docked Projects bar restores the normal split mode.
@@ -7556,4 +7602,200 @@ fn user_message_renders_image_thumbnails_above_bubble_and_opens_preview() {
         .unwrap();
     app.wait_for("Attachment").unwrap();
     app.wait_for("pasted-image.png").unwrap();
+}
+
+#[component]
+fn SidebarBadgesAndCreationShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotDirectTopicView, BotSecondLineTone, BotSidebarRowView},
+        new_session::{
+            NewBotAutonomy, NewBotColorChoice, NewBotHost, NewBotPresetView, NewBotReplyStyle,
+        },
+        session::{BotSessionHost, SidebarBotBadge, SidebarRowKind, SidebarSideChatBadgeState},
+    };
+
+    let mut host = host_with(None, None);
+    let bot = BotSessionHost::inert();
+    bot.feature_enabled.set(true);
+    bot.sidebar_bots.set(vec![BotSidebarRowView {
+        bot_id: "bot-nova".to_owned(),
+        name: "Nova".to_owned(),
+        avatar_svg: None,
+        expression_label: "Online".to_owned(),
+        second_line: "Release coordinator".to_owned(),
+        second_line_tone: BotSecondLineTone::Muted,
+        activity_ts_ms: 0,
+        active_workers: 0,
+        managed_session_count: 1,
+        needs_you_count: 0,
+        unread_count: 0,
+        is_running: false,
+        is_paused: false,
+        is_quota_limited: false,
+        active: false,
+        topics_supported: true,
+        topics: vec![
+            BotDirectTopicView {
+                bot_id: "bot-nova".to_owned(),
+                session_id: "sess-nova-home".to_owned(),
+                title: "Main chat".to_owned(),
+                is_home: true,
+                is_archived: false,
+                is_active: false,
+                is_running: false,
+                unread_count: 0,
+                pending_attention_count: 0,
+                preview: None,
+                updated_at_ms: 0,
+            },
+            BotDirectTopicView {
+                bot_id: "bot-nova".to_owned(),
+                session_id: "sess-nova-release".to_owned(),
+                title: "Canary rollout plan".to_owned(),
+                is_home: false,
+                is_archived: false,
+                is_active: false,
+                is_running: false,
+                unread_count: 0,
+                pending_attention_count: 0,
+                preview: None,
+                updated_at_ms: 0,
+            },
+        ],
+    }]);
+    host.bot = bot;
+
+    // Provide a project session carrying all 5 desktop-parity badges.
+    let base_rows = host.sidebar.rows.clone();
+    host.sidebar.rows = Rc::new(move |query: &str| {
+        let mut rows = base_rows(query);
+        for row in &mut rows {
+            if row.kind == SidebarRowKind::Session && row.id == "s1" {
+                row.bot_badge = Some(SidebarBotBadge {
+                    bot_id: "bot-nova".to_owned(),
+                    bot_name: "Nova".to_owned(),
+                    avatar_svg: None,
+                    paused_by_human: false,
+                });
+                row.side_chat_badge = Some(SidebarSideChatBadgeState::Running);
+                row.browser_control = true;
+                row.computer_control = true;
+                row.phone_control = true;
+            }
+        }
+        rows
+    });
+    host.new_runtime.summary.set(Some(
+        vibex_mobile_ui::screens::session::RuntimeSummaryView {
+            agent_id: "claude".to_owned(),
+            agent: "Claude".to_owned(),
+            model_id: "claude-sonnet-4".to_owned(),
+            model: "Sonnet 4".to_owned(),
+            reasoning: String::new(),
+            mode: String::new(),
+            reasoning_set: false,
+            mode_set: false,
+            options_set: false,
+            available: true,
+        },
+    ));
+
+    let created_bots = signal(0usize);
+    let new_bot_name = signal(String::new());
+    let new_session_open = host.new_session_open;
+    host.new_bot = Some(NewBotHost {
+        enabled: signal(true),
+        presets: vec![NewBotPresetView {
+            id: "preset-orb".to_owned(),
+            name: "Orb".to_owned(),
+            traits: "Warm and steady".to_owned(),
+            default_color_id: "coral".to_owned(),
+            preview_svg: String::new(),
+        }],
+        colors: vec![NewBotColorChoice {
+            id: "coral".to_owned(),
+            label: "Coral".to_owned(),
+            hex: 0xF97316,
+        }],
+        selected_preset_id: signal("preset-orb".to_owned()),
+        selected_color_id: signal("coral".to_owned()),
+        render_preview_svg: Rc::new(|_, _| String::new()),
+        name: new_bot_name,
+        description: signal(String::new()),
+        reply_style: signal(NewBotReplyStyle::WarmDetailed),
+        autonomy: signal(NewBotAutonomy::StandardEngineering),
+        allowed_project_ids: signal(Vec::new()),
+        busy: signal(false),
+        error: signal(None),
+        on_create: Rc::new(move || {
+            created_bots.update(|n| *n += 1);
+            new_session_open.set(false);
+        }),
+    });
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            text(move || format!("created_bots={}", created_bots.get()))
+                .test_id("created-bots-counter"),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn sidebar_row_badges_unified_search_and_dual_mode_creation_work() {
+    let mut config = EngineConfig::new(Root::of::<SidebarBadgesAndCreationShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Open left drawer: verify all 5 desktop-parity project session row badges render.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:sidebar-session-bot-badge-s1").unwrap();
+    app.wait_for("id:sidebar-session-side-chat-s1").unwrap();
+    app.wait_for("id:sidebar-session-control-browser-s1")
+        .unwrap();
+    app.wait_for("id:sidebar-session-control-computer-s1")
+        .unwrap();
+    app.wait_for("id:sidebar-session-control-phone-s1").unwrap();
+
+    // 2. Unified search in Split Mode matches Bot direct topics inline.
+    app.type_text("text:Search sessions", "Canary").unwrap();
+    app.wait_for("id:mobile-sidebar-search-bot-topic-sess-nova-release")
+        .unwrap();
+    app.press("role:button[Clear search]").unwrap();
+
+    // 3. Top `+` with Projects expanded defaults to New Session mode, and switcher
+    //    allows jumping into New Bot mode freely.
+    app.press("id:mobile-sidebar-new-creation").unwrap();
+    app.wait_for("id:new-creation-mode-switcher").unwrap();
+    assert!(
+        !app.screen().shows("id:new-bot-form"),
+        "Projects expanded must default `+` to New session mode"
+    );
+    app.press("id:new-creation-mode-bot").unwrap();
+    app.wait_for("id:new-bot-form").unwrap();
+    app.press("id:new-creation-mode-session").unwrap();
+    app.wait_for_gone("id:new-bot-form", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // 4. Collapse Projects -> Full Bot Mode: unified search finds Project sessions too,
+    //    and top `+` now defaults straight into New Bot mode.
+    app.press("role:button[Sessions]").unwrap();
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.type_text("text:Search sessions", "Fix the tests")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-full-search-projects")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-full-search-project-session-s2")
+        .unwrap();
+    app.press("role:button[Clear search]").unwrap();
+
+    app.press("id:mobile-sidebar-new-creation").unwrap();
+    app.wait_for("id:new-bot-form").unwrap();
+    app.type_text("id:new-bot-name-input", "Spark").unwrap();
+    app.press("id:new-bot-submit").unwrap();
+    app.wait_for("created_bots=1").unwrap();
 }

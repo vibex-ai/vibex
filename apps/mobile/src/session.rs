@@ -31,7 +31,7 @@ use vibex_backend::{
     WorkspaceSummary,
 };
 use vibex_core::{
-    AgentCommandDiscoverRequest, AgentCommandEntry, AgentCommandExecuteRequest,
+    AgentBuiltinTool, AgentCommandDiscoverRequest, AgentCommandEntry, AgentCommandExecuteRequest,
     AgentCommandExecuteStatus, AgentCommandExecutionBehavior, AgentCommandSourceKind,
     AgentCommandTrigger, AgentGoalControlRequest, AgentId, AgentNotificationKind, AgentSession,
     AgentSessionRuntimeSelectionState, AgentSessionState, AgentTokenUsage, ApprovalResponder,
@@ -84,8 +84,8 @@ use vibex_mobile_ui::{
         WorktreeConflictRow, WorktreeOperationRow, WorktreeRow,
     },
     screens::new_session::{
-        DirectoryEntry, NewSessionFilingChoice, NewSessionFilingTarget, ProjectBrowserHost,
-        WorkspaceChoice,
+        DirectoryEntry, NewSessionFilingChoice, NewSessionFilingTarget, NewSessionMode,
+        ProjectBrowserHost, WorkspaceChoice,
     },
     screens::session::{
         ActivityDetail, ActivityGlyph, ActivityView, AgentReadinessView, AttachmentItem,
@@ -97,8 +97,8 @@ use vibex_mobile_ui::{
         RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView, ScheduledSendView, SessionHost,
         SessionState, SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView,
         SidebarSectionKind, SidebarSectionView, SidebarSessionFilter, SidebarSessionFilters,
-        SidebarSessionSortMode, SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
-        VoiceComposerHost, mention_query, skill_query, slash_query,
+        SidebarSessionSortMode, SidebarSideChatBadgeState, SidebarTree, TimelineEntry,
+        TokenUsageView, TurnFileChange, VoiceComposerHost, mention_query, skill_query, slash_query,
     },
     screens::team::TeamTaskView,
     screens::terminal::TerminalChoice,
@@ -854,6 +854,7 @@ pub struct SessionService {
     auto_continue_paused: Signal<Vec<String>>,
     scheduled_sends: Signal<Vec<ScheduledSendView>>,
     new_session_open: Signal<bool>,
+    new_creation_mode: Signal<NewSessionMode>,
     /// The turn a just-created session is waiting on, drawn before the runtime
     /// has answered.
     ///
@@ -1388,6 +1389,7 @@ impl SessionService {
             auto_continue_paused: signal(Vec::new()),
             scheduled_sends: signal(Vec::new()),
             new_session_open: signal(false),
+            new_creation_mode: signal(NewSessionMode::Session),
             pending_turn: signal(None),
             pending_turn_seq: Rc::new(Cell::new(0)),
             pending_created_session: Rc::new(RefCell::new(None)),
@@ -2038,6 +2040,28 @@ impl SessionService {
                 Rc::new(move |id: &str| service.remove_project(id))
             },
             new_session_open: self.new_session_open,
+            new_creation_mode: self.new_creation_mode,
+            new_bot: Some(self.bots.new_bot_host(
+                {
+                    let service = self.clone();
+                    Rc::new(move || service.new_runtime_selection.borrow().clone())
+                },
+                {
+                    let service = self.clone();
+                    Rc::new(move |home_session_id: Option<String>| {
+                        service.new_session_open.set(false);
+                        let service = service.clone();
+                        detach(async move {
+                            let _ = service.reload_sessions_with_options(false).await;
+                            if service.alive.get()
+                                && let Some(id) = home_session_id
+                            {
+                                service.open(&id);
+                            }
+                        });
+                    })
+                },
+            )),
             new_workspaces: self.new_workspaces,
             new_workspace: self.new_workspace,
             new_filing_choices: self.new_filing_choices,
@@ -11934,6 +11958,17 @@ impl SessionService {
     }
 
     fn sidebar_rows(&self, query: &str) -> Vec<SidebarRowView> {
+        let managed_bot_badges = self.bots.managed_session_badges().get();
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+        let local_phone_session_id = {
+            let snap = crate::phone_control::snapshot();
+            (snap.display_active && snap.control_state == "ai_active")
+                .then_some(snap.active_session_id)
+                .flatten()
+        };
+        #[cfg(not(all(feature = "phone-control", not(target_os = "ios"))))]
+        let local_phone_session_id: Option<String> = None;
+
         self.sidebar_view.with(|view| {
             let rows = self.projected_sidebar(view, query);
             let cards = sidebar::workspace_cards(&rows);
@@ -11954,6 +11989,19 @@ impl SessionService {
                     })
                     .collect::<BTreeMap<_, _>>()
             });
+            let mut side_chats_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (side_chat_id, parent_id) in &view.side_chat_parents {
+                side_chats_by_parent
+                    .entry(parent_id.clone())
+                    .or_default()
+                    .push(side_chat_id.clone());
+            }
+            for (side_chat_id, parent_id) in self.discovered_side_chat_parents.borrow().iter() {
+                let entry = side_chats_by_parent.entry(parent_id.clone()).or_default();
+                if !entry.iter().any(|existing| existing == side_chat_id) {
+                    entry.push(side_chat_id.clone());
+                }
+            }
             self.session_records.with(|sessions| {
                 let by_id = sessions
                     .iter()
@@ -11967,6 +12015,30 @@ impl SessionService {
                         let session = (kind == SidebarRowKind::Session)
                             .then(|| by_id.get(id))
                             .flatten();
+                        let (
+                            bot_badge,
+                            side_chat_badge,
+                            browser_control,
+                            computer_control,
+                            phone_control,
+                        ) = if kind == SidebarRowKind::Session {
+                            let bot_badge = managed_bot_badges.get(id).cloned();
+                            let side_chat_badge = side_chats_by_parent.get(id).map(|children| {
+                                side_chat_badge_state(children, &by_id, &view.unread_session_ids)
+                            });
+                            let tools = view
+                                .active_control_tools
+                                .get(id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let browser = tools.contains(&AgentBuiltinTool::Browser);
+                            let computer = tools.contains(&AgentBuiltinTool::Computer);
+                            let phone = tools.contains(&AgentBuiltinTool::Phone)
+                                || local_phone_session_id.as_deref() == Some(id);
+                            (bot_badge, side_chat_badge, browser, computer, phone)
+                        } else {
+                            (None, None, false, false, false)
+                        };
                         SidebarRowView {
                             id: id.to_owned(),
                             kind,
@@ -12027,6 +12099,11 @@ impl SessionService {
                                 && view.project_location_preferences.get(id).is_some_and(
                                     |location| *location == NewSessionLocation::NewWorktree,
                                 ),
+                            bot_badge,
+                            side_chat_badge,
+                            browser_control,
+                            computer_control,
+                            phone_control,
                         }
                     })
                     .collect()
@@ -12740,6 +12817,7 @@ impl SessionService {
             self.new_base_ref.set(String::new());
             self.new_armed_command.borrow_mut().take();
             self.new_armed_mentions.borrow_mut().clear();
+            self.bots.reset_new_bot_form();
         }
         self.new_workspaces.set(Vec::new());
         self.new_workspace.set(None);
@@ -18362,6 +18440,42 @@ fn display_state(state: AgentSessionState) -> SessionState {
         AgentSessionState::Error => SessionState::Failed,
         _ => SessionState::Idle,
     }
+}
+
+/// Resolves the highest-priority side-chat badge status across all side-chat
+/// sessions attached to one parent project session, matching Desktop priority:
+/// `Running > NeedsInput > Error > Unread > Idle`.
+fn side_chat_badge_state(
+    side_chat_ids: &[String],
+    sessions_by_id: &BTreeMap<&str, &AgentSession>,
+    unread_session_ids: &BTreeSet<String>,
+) -> SidebarSideChatBadgeState {
+    let mut best = SidebarSideChatBadgeState::Idle;
+    for child_id in side_chat_ids {
+        let candidate = match sessions_by_id
+            .get(child_id.as_str())
+            .map(|session| session.state)
+        {
+            Some(AgentSessionState::Running | AgentSessionState::Initializing) => {
+                SidebarSideChatBadgeState::Running
+            }
+            Some(AgentSessionState::NeedsInput) => SidebarSideChatBadgeState::NeedsInput,
+            Some(AgentSessionState::Error) => SidebarSideChatBadgeState::Error,
+            _ if unread_session_ids.contains(child_id) => SidebarSideChatBadgeState::Unread,
+            _ => SidebarSideChatBadgeState::Idle,
+        };
+        let rank = |s: SidebarSideChatBadgeState| match s {
+            SidebarSideChatBadgeState::Running => 4,
+            SidebarSideChatBadgeState::NeedsInput => 3,
+            SidebarSideChatBadgeState::Error => 2,
+            SidebarSideChatBadgeState::Unread => 1,
+            SidebarSideChatBadgeState::Idle => 0,
+        };
+        if rank(candidate) > rank(best) {
+            best = candidate;
+        }
+    }
+    best
 }
 
 fn is_authoritative_turn_item(item: &vibex_core::TimelineItem) -> bool {

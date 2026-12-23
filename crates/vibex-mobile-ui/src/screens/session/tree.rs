@@ -42,6 +42,27 @@ pub struct SidebarCardSlice {
     pub bottom: bool,
 }
 
+/// Compact Bot custody indicator drawn next to a managed project session's title,
+/// mirroring Desktop's `render_mirrored_sidebar_bot_session_badge`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SidebarBotBadge {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub avatar_svg: Option<String>,
+    pub paused_by_human: bool,
+}
+
+/// Status of an attached side chat drawn on its parent session row,
+/// mirroring Desktop's `render_sidebar_side_chat_badge`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarSideChatBadgeState {
+    Running,
+    NeedsInput,
+    Error,
+    Unread,
+    Idle,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SidebarRowView {
     pub id: String,
@@ -66,6 +87,14 @@ pub struct SidebarRowView {
     /// Whether a project's new sessions start in a fresh worktree. The row
     /// menu flips the same preference the desktop keeps per project.
     pub project_starts_in_worktree: bool,
+    /// Owning Bot avatar pill when this project session is actively managed by a Bot.
+    pub bot_badge: Option<SidebarBotBadge>,
+    /// Attached side-chat status pill when this session owns a side chat.
+    pub side_chat_badge: Option<SidebarSideChatBadgeState>,
+    /// Active built-in control marks currently driven by this session.
+    pub browser_control: bool,
+    pub computer_control: bool,
+    pub phone_control: bool,
 }
 
 impl SidebarRowView {
@@ -1030,6 +1059,159 @@ fn row_item(
                                                     theme::text_secondary
                                                 }),
                                         )
+                                        .when(
+                                            is_session
+                                                && (row.browser_control
+                                                    || row.computer_control
+                                                    || row.phone_control),
+                                            |title| {
+                                                let sid = row.id.clone();
+                                                title.child(
+                                                    view()
+                                                        .flex_shrink_0()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .when(row.browser_control, |marks| {
+                                                            marks.child(
+                                                                view()
+                                                                    .test_id(&format!(
+                                                                        "sidebar-session-control-browser-{sid}"
+                                                                    ))
+                                                                    .flex_shrink_0()
+                                                                    .child(
+                                                                        svg(icon!("globe"))
+                                                                            .size(px(12.0))
+                                                                            .text_color(
+                                                                                theme::accent_green,
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when(row.computer_control, |marks| {
+                                                            marks.child(
+                                                                view()
+                                                                    .test_id(&format!(
+                                                                        "sidebar-session-control-computer-{sid}"
+                                                                    ))
+                                                                    .flex_shrink_0()
+                                                                    .child(
+                                                                        svg(icon!("monitor"))
+                                                                            .size(px(12.0))
+                                                                            .text_color(
+                                                                                theme::accent_green,
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when(row.phone_control, |marks| {
+                                                            marks.child(
+                                                                view()
+                                                                    .test_id(&format!(
+                                                                        "sidebar-session-control-phone-{sid}"
+                                                                    ))
+                                                                    .flex_shrink_0()
+                                                                    .child(
+                                                                        svg(icon!("smartphone"))
+                                                                            .size(px(12.0))
+                                                                            .text_color(
+                                                                                theme::accent_green,
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                )
+                                            },
+                                        )
+                                        .children((is_session).then(|| {
+                                            row.bot_badge.as_ref().map(|badge| {
+                                                let dot_color = if badge.paused_by_human {
+                                                    theme::accent_yellow
+                                                } else {
+                                                    theme::accent_green
+                                                };
+                                                let avatar = match badge.avatar_svg.as_deref() {
+                                                    Some(markup) if !markup.trim().is_empty() => {
+                                                        image(ImageSrc::svg_markup(markup))
+                                                            .size(px(14.0))
+                                                            .rounded(px(4.0))
+                                                            .object_fit(
+                                                                nsh_core::ResizeMode::Contain,
+                                                            )
+                                                            .into_element()
+                                                    }
+                                                    _ => svg(icon!("bot"))
+                                                        .size(px(12.0))
+                                                        .text_color(theme::primary)
+                                                        .into_element(),
+                                                };
+                                                view()
+                                                    .test_id(&format!(
+                                                        "sidebar-session-bot-badge-{}",
+                                                        row.id
+                                                    ))
+                                                    .flex_shrink_0()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .px(px(4.0))
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(theme::fill)
+                                                    .child(avatar)
+                                                    .child(
+                                                        view()
+                                                            .size(px(5.0))
+                                                            .rounded_full()
+                                                            .bg(dot_color),
+                                                    )
+                                            })
+                                        }).flatten())
+                                        .children((is_session).then(|| {
+                                            row.side_chat_badge.map(|state| {
+                                                let (accent, show_dot) = match state {
+                                                    SidebarSideChatBadgeState::Running
+                                                    | SidebarSideChatBadgeState::Unread => {
+                                                        (theme::primary(), true)
+                                                    }
+                                                    SidebarSideChatBadgeState::NeedsInput => {
+                                                        (theme::accent_yellow(), true)
+                                                    }
+                                                    SidebarSideChatBadgeState::Error => {
+                                                        (theme::accent_red(), true)
+                                                    }
+                                                    SidebarSideChatBadgeState::Idle => {
+                                                        (theme::sidebar_text_muted(), false)
+                                                    }
+                                                };
+                                                view()
+                                                    .test_id(&format!(
+                                                        "sidebar-session-side-chat-{}",
+                                                        row.id
+                                                    ))
+                                                    .flex_shrink_0()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .px(px(4.5))
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(accent.opacity(0.12))
+                                                    .child(
+                                                        svg(icon!("message-square"))
+                                                            .size(px(11.0))
+                                                            .text_color(accent),
+                                                    )
+                                                    .when(show_dot, |pill| {
+                                                        pill.child(
+                                                            view()
+                                                                .size(px(5.0))
+                                                                .rounded_full()
+                                                                .bg(accent),
+                                                        )
+                                                    })
+                                            })
+                                        }).flatten())
                                         .when(
                                             matches!(
                                                 row.kind,
