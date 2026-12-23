@@ -139,7 +139,7 @@ const WORDMARK_GLITCH: [&str; 6] = [
 /// legacy console font — it is the same statement made smaller. Both styles
 /// share it: what a legacy font loses is the texture, and the tear is drawn in
 /// characters it can already print.
-const WORDMARK_ASCII: [&str; 2] = ["V  V  i  b  e  x", " VV   vibex.dev"];
+const WORDMARK_ASCII: [&str; 2] = ["V  V  i  b  e  x", " VV   vibex-ai.dev"];
 
 // ---------------------------------------------------------------------------
 // The light

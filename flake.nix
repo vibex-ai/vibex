@@ -203,7 +203,7 @@
 
           meta = {
             description = "Local-first AI coding workbench: Agent sessions, Git, terminals, and previews";
-            homepage = "https://github.com/vibex-ai/vibex";
+            homepage = "https://vibex-ai.dev";
             downloadPage = "https://github.com/vibex-ai/vibex/releases";
             changelog = "https://github.com/vibex-ai/vibex/releases/tag/v${version}";
             mainProgram = "vibex-desktop";

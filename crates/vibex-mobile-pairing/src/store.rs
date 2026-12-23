@@ -70,7 +70,17 @@ impl PairingStore {
                 "the pairing store was written by an incompatible build",
             ));
         }
-        Ok(file.runtimes)
+        let mut runtimes = file.runtimes;
+        let mut migrated = false;
+        for runtime in &mut runtimes {
+            migrated |= runtime.migrate_official_relay_origin();
+        }
+        if migrated {
+            // Persist migrated official relay origins on a best-effort basis;
+            // callers still receive the canonicalized origins immediately.
+            let _ = self.save(&runtimes);
+        }
+        Ok(runtimes)
     }
 
     /// Replaces the stored runtimes.
@@ -122,6 +132,7 @@ impl PairingStore {
         if let Some(existing) = runtimes.iter().find(|runtime| runtime.host_id() == host_id) {
             bundle.merge_from_existing(existing);
         }
+        bundle.migrate_official_relay_origin();
         runtimes.retain(|runtime| runtime.host_id() != host_id);
         runtimes.insert(0, bundle);
         self.save(&runtimes)?;
@@ -348,6 +359,66 @@ mod tests {
         fs::write(store.path(), b"not json").unwrap();
         let error = store.load().unwrap_err();
         assert_eq!(error.code, "mobile_pairing_store_invalid");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn load_migrates_legacy_official_relay_origins_and_keeps_self_hosted_intact() {
+        let (store, directory) = store();
+        let mut legacy = bundle("legacy-official");
+        legacy.record.server_url = "https://relay.peatboy.com".to_owned();
+        legacy.route = Some(MobileRemoteRouteBundle {
+            local_network: None,
+            direct_candidates: Vec::new(),
+            relay: Some(MobileRelayCandidate {
+                url: "https://relay.peatboy.com/".to_owned(),
+                room_id: RelayRoomId::new(),
+                local_peer_id: RelayPeerId::new(),
+                pc_peer_id: RelayPeerId::new(),
+                pc_public_key: "pub".to_owned(),
+            }),
+        });
+        let mut self_hosted = bundle("self-hosted");
+        self_hosted.record.server_url = "https://relay.example.com".to_owned();
+        self_hosted.route = Some(MobileRemoteRouteBundle {
+            local_network: None,
+            direct_candidates: Vec::new(),
+            relay: Some(MobileRelayCandidate {
+                url: "https://relay.example.com".to_owned(),
+                room_id: RelayRoomId::new(),
+                local_peer_id: RelayPeerId::new(),
+                pc_peer_id: RelayPeerId::new(),
+                pc_public_key: "pub".to_owned(),
+            }),
+        });
+        store.save(&[legacy, self_hosted]).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded[0].record.server_url,
+            vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN
+        );
+        assert_eq!(
+            loaded[0]
+                .route
+                .as_ref()
+                .and_then(|route| route.relay.as_ref())
+                .map(|relay| relay.url.as_str()),
+            Some(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN)
+        );
+        assert_eq!(loaded[1].record.server_url, "https://relay.example.com");
+        assert_eq!(
+            loaded[1]
+                .route
+                .as_ref()
+                .and_then(|route| route.relay.as_ref())
+                .map(|relay| relay.url.as_str()),
+            Some("https://relay.example.com")
+        );
+
+        let persisted = fs::read_to_string(store.path()).unwrap();
+        assert!(persisted.contains(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN));
+        assert!(!persisted.contains("https://relay.peatboy.com"));
         let _ = fs::remove_dir_all(directory);
     }
 

@@ -1,4 +1,4 @@
-# Maintainer: Vibex <maintainers@vibex.dev>
+# Maintainer: Vibex <maintainers@vibex-ai.dev>
 #
 # Prebuilt package: this PKGBUILD installs the reviewed Linux .deb that the
 # tagged GitHub Release publishes. It never builds Vibex from source, so the
@@ -16,7 +16,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Local-first AI coding workbench: Agent sessions, Git, terminals, and previews'
 arch=('x86_64' 'aarch64')
-url='https://github.com/vibex-ai/vibex'
+url='https://vibex-ai.dev'
 license=('AGPL-3.0-or-later')
 depends=(
   'alsa-lib'

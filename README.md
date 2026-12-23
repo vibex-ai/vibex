@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="https://vibex.peatboy.com/"><img src="logo-wordmark-white.svg" alt="Vibex" width="168" valign="middle" /></a>
+  <a href="https://vibex-ai.dev/"><img src="logo-wordmark-white.svg" alt="Vibex" width="168" valign="middle" /></a>
 </h1>
 
 <p align="center">
@@ -23,8 +23,8 @@
 </p>
 
 <p align="center">
-  <a href="https://vibex.peatboy.com/">Website</a> &nbsp;&bull;&nbsp;
-  <a href="https://vibex.peatboy.com/docs">Docs</a> &nbsp;&bull;&nbsp;
+  <a href="https://vibex-ai.dev/">Website</a> &nbsp;&bull;&nbsp;
+  <a href="https://vibex-ai.dev/docs">Docs</a> &nbsp;&bull;&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;&bull;&nbsp;
   <a href="#features">Features</a> &nbsp;&bull;&nbsp;
   <a href="#supported-agents">Supported agents</a> &nbsp;&bull;&nbsp;
@@ -50,7 +50,7 @@ No Vibex-hosted workspace is required. Your repository, credentials, and durable
 
 Run Claude Code, Codex, ZCode, OpenCode, and any ACP-compatible Agent side by side. Vibex installs, updates, authenticates, and scopes each runtime, then keeps every session in the same timeline. You can create Agent sessions in Vibex in GUI or TUI mode, whichever you prefer.
 
-[Docs →](https://vibex.peatboy.com/docs/agents-and-providers)
+[Docs →](https://vibex-ai.dev/docs/agents-and-providers)
 
 </td>
 <td width="50%">
@@ -65,7 +65,7 @@ Run Claude Code, Codex, ZCode, OpenCode, and any ACP-compatible Agent side by si
 
 The main Agent can delegate work to child Agents on its own, or hand a task to a specific child Agent at the right moment under your guidance. Any Agent Harness that Vibex supports can be a delegation target, which makes cross-Agent delegation possible.
 
-[Docs →](https://vibex.peatboy.com/docs/sessions)
+[Docs →](https://vibex-ai.dev/docs/sessions)
 
 </td>
 <td width="50%">
@@ -79,7 +79,7 @@ The main Agent can delegate work to child Agents on its own, or hand a task to a
 
 Pair an Android or iOS client (neither is on the app stores yet) with the desktop or a remote instance. Read the same timeline, answer approvals and questions, send follow-ups, browse files and diffs, and use the terminal — vibe coding from anywhere.
 
-[Docs →](https://vibex.peatboy.com/docs/remote-mobile)
+[Docs →](https://vibex-ai.dev/docs/remote-mobile)
 
 </td>
 <td width="50%">
@@ -94,7 +94,7 @@ Pair an Android or iOS client (neither is on the app stores yet) with the deskto
 
 Every session can have its own worktree, so concurrent Agents never get in each other's way. Vibex also ships the everyday Changes and Commits workflow, so you can see what an Agent changed in real time at a glance.
 
-[Docs →](https://vibex.peatboy.com/docs/git)
+[Docs →](https://vibex-ai.dev/docs/git)
 
 </td>
 <td width="50%">
@@ -108,7 +108,7 @@ Every session can have its own worktree, so concurrent Agents never get in each 
 
 Configure a model Provider once and share it across Agents. A route group can hold several model Providers at once, fail over between Providers or models, and translate between OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini — so an Agent that only speaks its own protocol can still reach models from other protocols.
 
-[Docs →](https://vibex.peatboy.com/docs/providers-and-gateway)
+[Docs →](https://vibex-ai.dev/docs/providers-and-gateway)
 
 </td>
 <td width="50%">
@@ -123,7 +123,7 @@ Configure a model Provider once and share it across Agents. A route group can ho
 
 The Vibex editor can hold files, the terminal, and the browser at once for reading and editing. Agents can also drive the Vibex browser to browse the web, and computer use lets them control the machine — while you watch, approve, and stop them from a dedicated panel.
 
-[Docs →](https://vibex.peatboy.com/docs/browser)
+[Docs →](https://vibex-ai.dev/docs/browser)
 
 </td>
 <td width="50%">
@@ -137,7 +137,7 @@ The Vibex editor can hold files, the terminal, and the browser at once for readi
 
 The whole workbench in a terminal: sessions, streaming Markdown, approvals, the queue, settings, and pairing. It ships inside every desktop package, works over SSH and tmux, and can attach to the desktop runtime already running on your machine.
 
-[Docs →](https://vibex.peatboy.com/docs/tui)
+[Docs →](https://vibex-ai.dev/docs/tui)
 
 </td>
 <td width="50%">
@@ -152,7 +152,7 @@ The whole workbench in a terminal: sessions, streaming Markdown, approvals, the 
 
 Connect one workbench across multiple machines: provision and drive Linux or macOS hosts over SSH, attach to local WSL2 distros, or pair with another desktop or self-hosted `vibex-server` via a pairing link, HTTPS, Tailnet, or your own Relay. Switch between local and remote instances from the title bar, and clone sessions across them — desktop, phone, and TUI stay clients while each runtime serves its own machine.
 
-[Docs →](https://vibex.peatboy.com/docs/ssh-runtime)
+[Docs →](https://vibex-ai.dev/docs/ssh-runtime)
 
 </td>
 <td width="50%">
@@ -166,7 +166,7 @@ Connect one workbench across multiple machines: provision and drive Linux or mac
 
 Install MCP servers and Skills from in-app markets, write reusable Prompts, and scope each resource per Agent. Read Markdown, PDFs, Office documents, and images in the workbench, with split panes, full-screen previews, and a workbench background that is yours.
 
-[Docs →](https://vibex.peatboy.com/docs/mcp-and-skills)
+[Docs →](https://vibex-ai.dev/docs/mcp-and-skills)
 
 </td>
 <td width="50%">
@@ -177,13 +177,13 @@ Install MCP servers and Skills from in-app markets, write reusable Prompts, and 
 
 **Also in the box:**
 
-- **[Session cloning](https://vibex.peatboy.com/docs/sessions)** — clone a session, batch selection, session group, folder, or entire project across connected instances, preserving full timeline history and native Agent context (reusing prompt cache) with optional missing Provider and model sync.
-- **[Global search and command palette](https://vibex.peatboy.com/docs/reference/shortcuts#search-entry-points)** — one search across sessions, settings, and quick actions.
-- **[Usage statistics](https://vibex.peatboy.com/docs/usage)** — tokens and cost by Agent, project, provider, model, and time range.
-- **[Notifications and unread state](https://vibex.peatboy.com/docs/sessions#notifications-and-unread-state)** — know when an Agent finishes, fails, or needs input.
-- **[Session archive](https://vibex.peatboy.com/docs/sessions)** — keep finished work out of the sidebar without losing its timeline.
-- **[Auto-updates](https://vibex.peatboy.com/docs/install#upgrade)** — on by default, verified against a signed release manifest.
-- **[Themes and workbench backgrounds](https://vibex.peatboy.com/docs/settings#appearance)** — twenty built-in themes, custom JSON themes, and still or animated backgrounds.
+- **[Session cloning](https://vibex-ai.dev/docs/sessions)** — clone a session, batch selection, session group, folder, or entire project across connected instances, preserving full timeline history and native Agent context (reusing prompt cache) with optional missing Provider and model sync.
+- **[Global search and command palette](https://vibex-ai.dev/docs/reference/shortcuts#search-entry-points)** — one search across sessions, settings, and quick actions.
+- **[Usage statistics](https://vibex-ai.dev/docs/usage)** — tokens and cost by Agent, project, provider, model, and time range.
+- **[Notifications and unread state](https://vibex-ai.dev/docs/sessions#notifications-and-unread-state)** — know when an Agent finishes, fails, or needs input.
+- **[Session archive](https://vibex-ai.dev/docs/sessions)** — keep finished work out of the sidebar without losing its timeline.
+- **[Auto-updates](https://vibex-ai.dev/docs/install#upgrade)** — on by default, verified against a signed release manifest.
+- **[Themes and workbench backgrounds](https://vibex-ai.dev/docs/settings#appearance)** — twenty built-in themes, custom JSON themes, and still or animated backgrounds.
 - **And more shipping every week** — the [changelog](https://github.com/vibex-ai/vibex/releases).
 
 ---
@@ -626,7 +626,7 @@ It installs the desktop entry and icon too, so Vibex appears in the application
 menu. NixOS and home-manager configurations can add the flake as an input and
 take `packages.${system}.vibex` from it.
 
-macOS and Windows packages are currently unsigned, so the first launch needs Gatekeeper or SmartScreen approval. See [Install](https://vibex.peatboy.com/docs/install) for the exact steps.
+macOS and Windows packages are currently unsigned, so the first launch needs Gatekeeper or SmartScreen approval. See [Install](https://vibex-ai.dev/docs/install) for the exact steps.
 
 ### First session
 
@@ -650,7 +650,7 @@ the stable package `desktop-stable` — so nothing has to be exported first. Use
 `vibex --channel stable` to serve another channel for one run. It attaches to
 the runtime for that home, starting one if needed. Run `vibex status` to see
 which runtime it would use, or `vibex connect vibex://…` to pair with a remote
-runtime. See [Vibex TUI](https://vibex.peatboy.com/docs/tui).
+runtime. See [Vibex TUI](https://vibex-ai.dev/docs/tui).
 
 ### Build from source
 
@@ -717,7 +717,7 @@ pnpm release:build-smoke   # desktop, mobile, and Relay build graph
 pnpm check:mobile-native   # mobile crate and native project contract
 ```
 
-Use the smallest relevant gate while iterating. Packaging, mobile, Relay, and release instructions live in the [developer guide](https://vibex.peatboy.com/docs/developer) and [docs/operations/release.md](docs/operations/release.md).
+Use the smallest relevant gate while iterating. Packaging, mobile, Relay, and release instructions live in the [developer guide](https://vibex-ai.dev/docs/developer) and [docs/operations/release.md](docs/operations/release.md).
 
 ---
 

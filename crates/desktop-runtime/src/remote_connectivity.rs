@@ -435,7 +435,7 @@ impl RemoteConnectivityStore {
         File::open(&self.path)
             .and_then(|mut file| file.read_to_string(&mut encoded))
             .map_err(|error| store_io_error("remote_connectivity_settings_read_failed", error))?;
-        let settings: RemoteConnectivitySettingsV1 =
+        let mut settings: RemoteConnectivitySettingsV1 =
             serde_json::from_str(&encoded).map_err(|_| {
                 VibexError::storage(
                     "remote_connectivity_settings_invalid",
@@ -452,6 +452,14 @@ impl RemoteConnectivityStore {
                 )
             }
         })?;
+        if let Some(origin) = settings.relay.origin.as_mut()
+            && vibex_core::migrate_official_relay_origin(origin)
+        {
+            // Persist the migrated origin on a best-effort basis; even when
+            // the file cannot be rewritten right now, callers immediately see
+            // the current official relay origin.
+            let _ = self.save(&settings);
+        }
         Ok(Some(settings))
     }
 
@@ -5668,13 +5676,13 @@ mod tests {
             test_controller(directory.path(), tailscale, direct, relay).await;
 
         let probed = controller
-            .probe_relay_info("https://relay.peatboy.com")
+            .probe_relay_info(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN)
             .await
             .unwrap();
         assert!(probed.traffic_quota.exceeded);
 
         let err = controller
-            .enable_relay("https://relay.peatboy.com")
+            .enable_relay(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN)
             .await
             .unwrap_err();
         assert_eq!(err.code, RelayErrorCode::TrafficLimitExceeded.as_str());
@@ -6020,6 +6028,38 @@ mod tests {
             fs::read_to_string(&settings_path).unwrap(),
             future_json,
             "headless startup must not quarantine or modify desktop remote-access.json"
+        );
+    }
+
+    #[test]
+    fn remote_connectivity_store_migrates_legacy_official_relay_origin() {
+        let directory = tempdir().unwrap();
+        let store = RemoteConnectivityStore::for_home(directory.path());
+        let mut settings = RemoteConnectivitySettingsV1::default();
+        settings.desired_enabled = true;
+        settings.relay.desired_enabled = true;
+        settings.relay.origin = Some("https://relay.peatboy.com".to_string());
+        store.save(&settings).unwrap();
+
+        let loaded = store.load().unwrap().expect("settings should load");
+        assert_eq!(
+            loaded.relay.origin.as_deref(),
+            Some(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN)
+        );
+
+        let persisted = fs::read_to_string(store.path()).unwrap();
+        assert!(persisted.contains(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN));
+        assert!(!persisted.contains("https://relay.peatboy.com"));
+
+        let mut custom = RemoteConnectivitySettingsV1::default();
+        custom.desired_enabled = true;
+        custom.relay.desired_enabled = true;
+        custom.relay.origin = Some("https://relay.example.com".to_string());
+        store.save(&custom).unwrap();
+        let loaded_custom = store.load().unwrap().expect("custom settings should load");
+        assert_eq!(
+            loaded_custom.relay.origin.as_deref(),
+            Some("https://relay.example.com")
         );
     }
 }

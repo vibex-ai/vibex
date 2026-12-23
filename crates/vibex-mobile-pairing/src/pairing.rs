@@ -203,6 +203,17 @@ impl MobileCredentialBundle {
         &self.expected_server_id
     }
 
+    /// Rewrites any retired built-in official Relay origin stored in this
+    /// bundle to [`vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN`]. Returns `true`
+    /// when any field changed.
+    pub fn migrate_official_relay_origin(&mut self) -> bool {
+        let mut changed = vibex_core::migrate_official_relay_origin(&mut self.record.server_url);
+        if let Some(relay) = self.route.as_mut().and_then(|route| route.relay.as_mut()) {
+            changed |= vibex_core::migrate_official_relay_origin(&mut relay.url);
+        }
+        changed
+    }
+
     /// Merges previously known routes and display name from `existing` into
     /// `self` so re-pairing the same machine over a different transport (LAN,
     /// Tailscale, direct HTTPS, or relay) retains all previously learned routes
@@ -693,8 +704,11 @@ pub async fn claim_pairing_link(
             .await
         }
         PairingClaimRoute::Relay(relay) => {
+            let relay_url = vibex_core::canonicalize_official_relay_origin(&relay.url)
+                .unwrap_or(&relay.url)
+                .to_string();
             claim_pairing_offer_via_relay(
-                relay.url.clone(),
+                relay_url,
                 relay.relay_room_id.clone().ok_or_else(invalid_relay)?,
                 RelayPeerId::new(),
                 relay.relay_pc_peer_id.clone().ok_or_else(invalid_relay)?,
@@ -728,7 +742,11 @@ pub async fn claim_pairing_link(
         record: RemoteCredentialRecord {
             server_url: match &route {
                 PairingClaimRoute::Direct { claim_base_url, .. } => claim_base_url.clone(),
-                PairingClaimRoute::Relay(relay) => relay.url.clone(),
+                PairingClaimRoute::Relay(relay) => {
+                    vibex_core::canonicalize_official_relay_origin(&relay.url)
+                        .unwrap_or(&relay.url)
+                        .to_string()
+                }
             },
             auth: RemoteAuthProof {
                 device_id: response.device.device_id,
@@ -886,7 +904,9 @@ fn route_bundle(offer: &RemotePairingOffer) -> MobileRemoteRouteBundle {
         .as_ref()
         .and_then(|candidate| {
             Some(MobileRelayCandidate {
-                url: candidate.url.clone(),
+                url: vibex_core::canonicalize_official_relay_origin(&candidate.url)
+                    .unwrap_or(&candidate.url)
+                    .to_string(),
                 room_id: candidate.relay_room_id.clone()?,
                 local_peer_id: RelayPeerId::new(),
                 pc_peer_id: candidate.relay_pc_peer_id.clone()?,

@@ -84,25 +84,31 @@ pub(crate) struct HeadlessPeerRelayConfig {
 
 impl HeadlessPeerEndpointConfig {
     fn from_record(home_dir: &Path, record: &PeerInstanceRecord) -> Option<Self> {
-        if let Ok(cfg) = serde_json::from_value::<Self>(record.endpoint_json.clone())
+        let mut cfg = if let Ok(cfg) = serde_json::from_value::<Self>(record.endpoint_json.clone())
             && !cfg.url.trim().is_empty()
             && !cfg.auth.auth_token.trim().is_empty()
         {
-            return Some(cfg);
-        }
-        let cred_ref = record.credential_ref.trim();
-        if cred_ref.is_empty()
-            || cred_ref.contains('/')
-            || cred_ref.contains('\\')
-            || cred_ref.contains("..")
-        {
-            return None;
-        }
-        let path = home_dir.join("peers").join(format!("{cred_ref}.json"));
-        let raw = std::fs::read_to_string(path).ok()?;
-        let cfg = serde_json::from_str::<Self>(&raw).ok()?;
-        if cfg.url.trim().is_empty() || cfg.auth.auth_token.trim().is_empty() {
-            return None;
+            cfg
+        } else {
+            let cred_ref = record.credential_ref.trim();
+            if cred_ref.is_empty()
+                || cred_ref.contains('/')
+                || cred_ref.contains('\\')
+                || cred_ref.contains("..")
+            {
+                return None;
+            }
+            let path = home_dir.join("peers").join(format!("{cred_ref}.json"));
+            let raw = std::fs::read_to_string(path).ok()?;
+            let cfg = serde_json::from_str::<Self>(&raw).ok()?;
+            if cfg.url.trim().is_empty() || cfg.auth.auth_token.trim().is_empty() {
+                return None;
+            }
+            cfg
+        };
+        vibex_core::migrate_official_relay_origin(&mut cfg.url);
+        if let Some(relay) = cfg.relay.as_mut() {
+            vibex_core::migrate_official_relay_origin(&mut relay.url);
         }
         Some(cfg)
     }

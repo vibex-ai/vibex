@@ -204,12 +204,15 @@ fn read_hosts(path: &Path) -> Vec<ImportedHost> {
         return file
             .hosts
             .into_iter()
-            .map(|host| ImportedHost {
-                bundle: host.bundle,
-                name_override: host.name_override,
-                added_at_ms: host.added_at_ms,
-                last_connected_at_ms: host.last_connected_at_ms,
-                server_kind: host.server_kind,
+            .map(|mut host| {
+                host.bundle.migrate_official_relay_origin();
+                ImportedHost {
+                    bundle: host.bundle,
+                    name_override: host.name_override,
+                    added_at_ms: host.added_at_ms,
+                    last_connected_at_ms: host.last_connected_at_ms,
+                    server_kind: host.server_kind,
+                }
             })
             .collect();
     }
@@ -217,12 +220,15 @@ fn read_hosts(path: &Path) -> Vec<ImportedHost> {
         return file
             .hosts
             .into_iter()
-            .map(|bundle| ImportedHost {
-                bundle,
-                name_override: None,
-                added_at_ms: 0,
-                last_connected_at_ms: None,
-                server_kind: RemoteServerKind::Unknown,
+            .map(|mut bundle| {
+                bundle.migrate_official_relay_origin();
+                ImportedHost {
+                    bundle,
+                    name_override: None,
+                    added_at_ms: 0,
+                    last_connected_at_ms: None,
+                    server_kind: RemoteServerKind::Unknown,
+                }
             })
             .collect();
     }
@@ -230,7 +236,10 @@ fn read_hosts(path: &Path) -> Vec<ImportedHost> {
 }
 
 fn read_single_credential(path: &Path) -> Option<MobileCredentialBundle> {
-    serde_json::from_str::<MobileCredentialBundle>(&fs::read_to_string(path).ok()?).ok()
+    let mut bundle =
+        serde_json::from_str::<MobileCredentialBundle>(&fs::read_to_string(path).ok()?).ok()?;
+    bundle.migrate_official_relay_origin();
+    Some(bundle)
 }
 
 /// The old app's appearance and language preferences.

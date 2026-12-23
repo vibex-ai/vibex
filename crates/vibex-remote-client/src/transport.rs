@@ -8306,7 +8306,7 @@ mod tests {
     /// generic rate limit.
     #[test]
     fn relay_limit_errors_name_the_relay_and_recognise_bans() {
-        let official = "https://relay.peatboy.com";
+        let official = vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN;
         let banned = map_relay_error_for_url(
             official,
             RelayError::new(

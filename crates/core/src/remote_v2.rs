@@ -108,17 +108,51 @@ pub const REMOTE_LOCAL_LAN_TLS_HOSTNAME: &str = "vibex-lan.local";
 /// is one built-in option, treated like the rest of the transport defaults: a
 /// user who wants to point somewhere else uses the self-hosted Relay entry
 /// instead of editing this one.
-pub const REMOTE_OFFICIAL_RELAY_ORIGIN: &str = "https://relay.peatboy.com";
+pub const REMOTE_OFFICIAL_RELAY_ORIGIN: &str = "https://relay.vibex-ai.dev";
 
-/// Whether a relay origin is the built-in one.
+/// Retired origins of the built-in official relay kept recognized during
+/// domain migration so stored host settings and paired client credentials
+/// migrate cleanly to [`REMOTE_OFFICIAL_RELAY_ORIGIN`] without breaking
+/// existing pairings or exposing a built-in origin as a self-hosted Relay.
+pub const REMOTE_LEGACY_OFFICIAL_RELAY_ORIGINS: &[&str] = &["https://relay.peatboy.com"];
+
+/// Whether a relay origin is the built-in one (either current or a retired
+/// official origin awaiting migration).
 ///
 /// Every surface compares against this instead of the constant so a stored
-/// origin with a trailing slash, or one differing only in case, still reads as
-/// the official relay rather than as somebody's self-hosted endpoint.
+/// origin with a trailing slash, one differing only in case, or a legacy
+/// official origin still reads as the official relay rather than as somebody's
+/// self-hosted endpoint.
 pub fn is_official_relay_origin(value: &str) -> bool {
     let trimmed = value.trim();
     let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
     trimmed.eq_ignore_ascii_case(REMOTE_OFFICIAL_RELAY_ORIGIN)
+        || REMOTE_LEGACY_OFFICIAL_RELAY_ORIGINS
+            .iter()
+            .any(|legacy| trimmed.eq_ignore_ascii_case(legacy))
+}
+
+/// Maps any recognized official relay origin (current or retired) to the
+/// canonical [`REMOTE_OFFICIAL_RELAY_ORIGIN`].
+///
+/// Returns `None` for self-hosted or non-official origins so caller-owned
+/// relay addresses are never rewritten.
+pub fn canonicalize_official_relay_origin(value: &str) -> Option<&'static str> {
+    is_official_relay_origin(value).then_some(REMOTE_OFFICIAL_RELAY_ORIGIN)
+}
+
+/// Rewrites `origin` in place to [`REMOTE_OFFICIAL_RELAY_ORIGIN`] when it
+/// matches a retired official relay origin or a non-canonical spelling of the
+/// current one. Returns `true` when `origin` was updated.
+pub fn migrate_official_relay_origin(origin: &mut String) -> bool {
+    let Some(canonical) = canonicalize_official_relay_origin(origin) else {
+        return false;
+    };
+    if origin == canonical {
+        return false;
+    }
+    *origin = canonical.to_string();
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3971,9 +4005,32 @@ mod tests {
         assert!(!is_official_relay_origin("https://relay.example.com"));
         assert!(!is_official_relay_origin(""));
         assert!(
-            !is_official_relay_origin("https://relay.peatboy.com.evil.example"),
+            !is_official_relay_origin("https://relay.vibex-ai.dev.evil.example"),
             "a suffix that merely starts with the official host is a different origin"
         );
+        assert!(
+            !is_official_relay_origin("https://relay.peatboy.com.evil.example"),
+            "a suffix that merely starts with a legacy official host is a different origin"
+        );
+        for legacy in REMOTE_LEGACY_OFFICIAL_RELAY_ORIGINS {
+            assert!(is_official_relay_origin(legacy));
+            assert!(is_official_relay_origin(&format!("{legacy}/")));
+            assert!(is_official_relay_origin(&format!(
+                "  {}  ",
+                legacy.to_uppercase()
+            )));
+            assert_eq!(
+                canonicalize_official_relay_origin(legacy),
+                Some(REMOTE_OFFICIAL_RELAY_ORIGIN)
+            );
+            let mut migrated = (*legacy).to_string();
+            assert!(migrate_official_relay_origin(&mut migrated));
+            assert_eq!(migrated, REMOTE_OFFICIAL_RELAY_ORIGIN);
+            assert!(!migrate_official_relay_origin(&mut migrated));
+        }
+        let mut custom = "https://relay.example.com".to_string();
+        assert!(!migrate_official_relay_origin(&mut custom));
+        assert_eq!(custom, "https://relay.example.com");
     }
 
     #[test]

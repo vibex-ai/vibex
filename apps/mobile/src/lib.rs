@@ -951,7 +951,7 @@ mod tests {
         MobileCredentialBundle {
             schema_version: "1".to_owned(),
             record: RemoteCredentialRecord {
-                server_url: "https://relay.peatboy.com".to_owned(),
+                server_url: vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_owned(),
                 auth: RemoteAuthProof {
                     device_id: DeviceId::new(),
                     auth_token: auth_token.to_owned(),
@@ -968,7 +968,7 @@ mod tests {
                 local_network: None,
                 direct_candidates: Vec::new(),
                 relay: Some(MobileRelayCandidate {
-                    url: "https://relay.peatboy.com".to_owned(),
+                    url: vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_owned(),
                     room_id: RelayRoomId::new(),
                     local_peer_id: RelayPeerId::new(),
                     pc_peer_id: RelayPeerId::new(),

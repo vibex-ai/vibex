@@ -1,4 +1,4 @@
-# Maintainer: Vibex <maintainers@vibex.dev>
+# Maintainer: Vibex <maintainers@vibex-ai.dev>
 #
 # Prebuilt Nightly package: this PKGBUILD installs the daily Linux .deb that
 # https://github.com/vibex-ai/vibex-nightly publishes. It never builds Vibex
@@ -14,7 +14,7 @@ pkgver=0.1.15.nightly.1.20261213
 pkgrel=1
 pkgdesc='Local-first AI coding workbench (Nightly): Agent sessions, Git, terminals, and previews'
 arch=('x86_64' 'aarch64')
-url='https://github.com/vibex-ai/vibex'
+url='https://vibex-ai.dev'
 license=('AGPL-3.0-or-later')
 depends=(
   'alsa-lib'

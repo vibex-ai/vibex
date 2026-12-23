@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="https://vibex.peatboy.com/"><img src="logo-wordmark-white.svg" alt="Vibex" width="168" valign="middle" /></a>
+  <a href="https://vibex-ai.dev/"><img src="logo-wordmark-white.svg" alt="Vibex" width="168" valign="middle" /></a>
 </h1>
 
 <p align="center">
@@ -23,8 +23,8 @@
 </p>
 
 <p align="center">
-  <a href="https://vibex.peatboy.com/">网站</a> &nbsp;&bull;&nbsp;
-  <a href="https://vibex.peatboy.com/docs">文档</a> &nbsp;&bull;&nbsp;
+  <a href="https://vibex-ai.dev/">网站</a> &nbsp;&bull;&nbsp;
+  <a href="https://vibex-ai.dev/docs">文档</a> &nbsp;&bull;&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;&bull;&nbsp;
   <a href="#功能">功能</a> &nbsp;&bull;&nbsp;
   <a href="#支持的-agent">支持的 Agent</a> &nbsp;&bull;&nbsp;
@@ -50,7 +50,7 @@ Vibex 将 Agent 会话、源代码、Git、终端、内嵌浏览器、电脑操�
 
 并排运行 Claude Code、Codex、ZCode、OpenCode，以及任何兼容 ACP 的 Agent。Vibex 负责安装、升级、登录和按 Agent 隔离运行时，再把所有会话收进同一条时间线。你可以在 Vibex 中自由使用 GUI 或 TUI 模式创建 Agent 会话。 
 
-[文档 →](https://vibex.peatboy.com/docs/agents-and-providers)
+[文档 →](https://vibex-ai.dev/docs/agents-and-providers)
 
 </td>
 <td width="50%">
@@ -65,7 +65,7 @@ Vibex 将 Agent 会话、源代码、Git、终端、内嵌浏览器、电脑操�
 
 主 Agent 可以自主将任务委派给子 Agent，或在你的引导下在必要时刻委派指定的子 Agent。Vibex 中支持的所有类型的 Agent Harness 都是可选对象，实现跨 Agent 委派。
 
-[文档 →](https://vibex.peatboy.com/docs/sessions)
+[文档 →](https://vibex-ai.dev/docs/sessions)
 
 </td>
 <td width="50%">
@@ -79,7 +79,7 @@ Vibex 将 Agent 会话、源代码、Git、终端、内嵌浏览器、电脑操�
 
 将 Android 或 iOS 客户端（未上架商店）与桌面或远程实例配对。查看同一条时间线、处理审批与提问、发送后续消息、浏览文件和差异，并使用终端——随时随地 Vibe coding。
 
-[文档 →](https://vibex.peatboy.com/docs/remote-mobile)
+[文档 →](https://vibex-ai.dev/docs/remote-mobile)
 
 </td>
 <td width="50%">
@@ -94,7 +94,7 @@ Vibex 将 Agent 会话、源代码、Git、终端、内嵌浏览器、电脑操�
 
 每一个会话都能拥有自己的 Worktree，并发 Agent 开发时互不影响，Vibex 同时提供常用的 变更 与 提交 管理功能，可以清晰明了的看见实时的 Agent 变更。
 
-[文档 →](https://vibex.peatboy.com/docs/git)
+[文档 →](https://vibex-ai.dev/docs/git)
 
 </td>
 <td width="50%">
@@ -108,7 +108,7 @@ Vibex 将 Agent 会话、源代码、Git、终端、内嵌浏览器、电脑操�
 
 模型供应商只需配置一次，就能供多个 Agent 使用。路由组能同时配置多个模型供应商，并在供应商或模型之间故障转移，在 OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Gemini 之间转换协议，实现只支持自有协议的 Agent 也能同时接入其他协议的模型。
 
-[文档 →](https://vibex.peatboy.com/docs/providers-and-gateway)
+[文档 →](https://vibex-ai.dev/docs/providers-and-gateway)
 
 </td>
 <td width="50%">
@@ -123,7 +123,7 @@ Vibex 将 Agent 会话、源代码、Git、终端、内嵌浏览器、电脑操�
 
 Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅读与编辑，Agent 也可以操作 Vibex 中的浏览器浏览网页，同时也支持通过电脑操作控制电脑——你可以从专用面板观看、批准并随时停止。
 
-[文档 →](https://vibex.peatboy.com/docs/browser)
+[文档 →](https://vibex-ai.dev/docs/browser)
 
 </td>
 <td width="50%">
@@ -137,7 +137,7 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 
 把整个工作台装进终端：会话、流式 Markdown、审批、队列、设置与配对。它随每个桌面安装包一起发布，支持 SSH 和 tmux，也能附着到本机正在运行的桌面运行时。
 
-[文档 →](https://vibex.peatboy.com/docs/tui)
+[文档 →](https://vibex-ai.dev/docs/tui)
 
 </td>
 <td width="50%">
@@ -152,7 +152,7 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 
 在一个工作台里连接多台开发机：通过 SSH 自动部署并驱动 Linux 或 macOS 主机、接入本机 WSL2，或通过配对链接、HTTPS、Tailnet 与自托管 Relay 连接另一台桌面端或 `vibex-server`。从标题栏即可在本地与多个远程实例之间随时切换，并支持跨实例克隆会话——桌面端、手机和 TUI 始终是客户端，由对应机器上的运行时服务一切。
 
-[文档 →](https://vibex.peatboy.com/docs/ssh-runtime)
+[文档 →](https://vibex-ai.dev/docs/ssh-runtime)
 
 </td>
 <td width="50%">
@@ -166,7 +166,7 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 
 从应用内市场安装 MCP 服务器和 Skill，编写可复用 Prompt，并按 Agent 限定每项资源。在工作台里阅读 Markdown、PDF、Office 文档和图片，支持分栏、全屏预览，以及属于你的工作台背景。
 
-[文档 →](https://vibex.peatboy.com/docs/mcp-and-skills)
+[文档 →](https://vibex-ai.dev/docs/mcp-and-skills)
 
 </td>
 <td width="50%">
@@ -177,13 +177,13 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 
 **另外还内置了：**
 
-- **[会话克隆](https://vibex.peatboy.com/docs/sessions)** —— 支持将单个会话、批量会话、会话组、文件夹或整个项目跨实例克隆到目标机器，完整保留会话历史与原生上下文（复用 Prompt 缓存），并可按需同步缺失的供应商与模型配置。
-- **[全局搜索与命令面板](https://vibex.peatboy.com/docs/reference/shortcuts#搜索入口一览)** —— 一次搜索会话、设置和快捷操作。
-- **[用量统计](https://vibex.peatboy.com/docs/usage)** —— 按 Agent、项目、供应商、模型和时间范围查看 token 与成本。
-- **[通知与未读状态](https://vibex.peatboy.com/docs/sessions#通知与未读)** —— Agent 完成、失败或需要输入时及时知道。
-- **[会话归档](https://vibex.peatboy.com/docs/sessions)** —— 把完成的工作移出侧栏，同时保留完整时间线。
-- **[自动更新](https://vibex.peatboy.com/docs/install#升级)** —— 默认开启，更新清单经过签名校验。
-- **[主题与工作台背景](https://vibex.peatboy.com/docs/settings#外观)** —— 二十套内置主题、自定义 JSON 主题，以及静态或动态背景。
+- **[会话克隆](https://vibex-ai.dev/docs/sessions)** —— 支持将单个会话、批量会话、会话组、文件夹或整个项目跨实例克隆到目标机器，完整保留会话历史与原生上下文（复用 Prompt 缓存），并可按需同步缺失的供应商与模型配置。
+- **[全局搜索与命令面板](https://vibex-ai.dev/docs/reference/shortcuts#搜索入口一览)** —— 一次搜索会话、设置和快捷操作。
+- **[用量统计](https://vibex-ai.dev/docs/usage)** —— 按 Agent、项目、供应商、模型和时间范围查看 token 与成本。
+- **[通知与未读状态](https://vibex-ai.dev/docs/sessions#通知与未读)** —— Agent 完成、失败或需要输入时及时知道。
+- **[会话归档](https://vibex-ai.dev/docs/sessions)** —— 把完成的工作移出侧栏，同时保留完整时间线。
+- **[自动更新](https://vibex-ai.dev/docs/install#升级)** —— 默认开启，更新清单经过签名校验。
+- **[主题与工作台背景](https://vibex-ai.dev/docs/settings#外观)** —— 二十套内置主题、自定义 JSON 主题，以及静态或动态背景。
 - **还有更多，每周都在发布** —— [更新日志](https://github.com/vibex-ai/vibex/releases)。
 
 ---
@@ -622,7 +622,7 @@ nix profile install github:vibex-ai/vibex#vibex
 
 它还会安装 `.desktop` 文件与图标，因此 Vibex 会出现在应用菜单里。NixOS 与 home-manager 配置可以把该 flake 作为 input，并取用其中的 `packages.${system}.vibex`。
 
-macOS 和 Windows 安装包目前没有代码签名，首次打开需要 Gatekeeper 或 SmartScreen 放行。具体步骤见[安装](https://vibex.peatboy.com/docs/install)。
+macOS 和 Windows 安装包目前没有代码签名，首次打开需要 Gatekeeper 或 SmartScreen 放行。具体步骤见[安装](https://vibex-ai.dev/docs/install)。
 
 ### 第一次会话
 
@@ -640,7 +640,7 @@ cd /path/to/your/project
 vibex          # 或 vibex-tui，两个名字是同一个客户端
 ```
 
-它服务于所安装的那个 channel（RC 包打开 `desktop-rc`，正式版打开 `desktop-stable`），无需设置任何环境变量；要临时换一个 channel，用 `vibex --channel stable`。它会附着到该 home 对应的运行时，必要时自己启动一个。运行 `vibex status` 可以查看它会使用哪个运行时；运行 `vibex connect vibex://…` 可以配对远程运行时。详见 [Vibex TUI](https://vibex.peatboy.com/docs/tui)。
+它服务于所安装的那个 channel（RC 包打开 `desktop-rc`，正式版打开 `desktop-stable`），无需设置任何环境变量；要临时换一个 channel，用 `vibex --channel stable`。它会附着到该 home 对应的运行时，必要时自己启动一个。运行 `vibex status` 可以查看它会使用哪个运行时；运行 `vibex connect vibex://…` 可以配对远程运行时。详见 [Vibex TUI](https://vibex-ai.dev/docs/tui)。
 
 ### 从源码构建
 
@@ -707,7 +707,7 @@ pnpm release:build-smoke   # 桌面端、移动端和 Relay 构建图
 pnpm check:mobile-native   # 移动端 crate 与原生项目契约
 ```
 
-迭代时运行与改动相关的最小检查集。打包、移动端、Relay 和发布说明见[开发者指南](https://vibex.peatboy.com/docs/developer)与 [docs/operations/release.md](docs/operations/release.md)。
+迭代时运行与改动相关的最小检查集。打包、移动端、Relay 和发布说明见[开发者指南](https://vibex-ai.dev/docs/developer)与 [docs/operations/release.md](docs/operations/release.md)。
 
 ---
 

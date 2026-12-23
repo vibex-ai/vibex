@@ -90,7 +90,9 @@ impl DesktopRemoteRelay {
             return None;
         }
         Some(Self {
-            url: candidate.url.clone(),
+            url: vibex_core::canonicalize_official_relay_origin(&candidate.url)
+                .unwrap_or(&candidate.url)
+                .to_string(),
             room_id: candidate.relay_room_id.clone()?,
             local_peer_id: vibex_core::RelayPeerId::new(),
             pc_peer_id: candidate.relay_pc_peer_id.clone()?,
@@ -178,6 +180,17 @@ impl DesktopRemoteCredential {
         }
         self.transport_config()?;
         Ok(())
+    }
+
+    /// Rewrites any retired built-in official Relay origin stored in this
+    /// credential to [`vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN`]. Returns
+    /// `true` when any field changed.
+    pub fn migrate_official_relay_origin(&mut self) -> bool {
+        let mut changed = vibex_core::migrate_official_relay_origin(&mut self.record.server_url);
+        if let Some(relay) = self.relay.as_mut() {
+            changed |= vibex_core::migrate_official_relay_origin(&mut relay.url);
+        }
+        changed
     }
 
     /// True when the runtime is reachable only through its Relay: the saved
@@ -795,7 +808,14 @@ impl DesktopRemoteCredentialStore {
     pub fn load(&self) -> Option<DesktopRemoteCredential> {
         let bytes = std::fs::read(&self.path).ok()?;
         match serde_json::from_slice::<DesktopRemoteCredential>(&bytes) {
-            Ok(credential) => credential.validate().ok().map(|()| credential),
+            Ok(mut credential) => {
+                let migrated = credential.migrate_official_relay_origin();
+                credential.validate().ok()?;
+                if migrated {
+                    let _ = self.save(&credential);
+                }
+                Some(credential)
+            }
             Err(_) => None,
         }
     }
@@ -873,8 +893,16 @@ impl DesktopRuntimeRegistryStore {
 
     fn load(&self) -> Option<DesktopRuntimeRegistry> {
         let bytes = std::fs::read(&self.path).ok()?;
-        let registry = serde_json::from_slice::<DesktopRuntimeRegistry>(&bytes).ok()?;
-        registry.validate().ok().map(|()| registry)
+        let mut registry = serde_json::from_slice::<DesktopRuntimeRegistry>(&bytes).ok()?;
+        let mut migrated = false;
+        for runtime in &mut registry.runtimes {
+            migrated |= runtime.credential.migrate_official_relay_origin();
+        }
+        registry.validate().ok()?;
+        if migrated {
+            let _ = self.save(&registry);
+        }
+        Some(registry)
     }
 
     /// Wraps the version 1 credential into a one-entry registry and makes it
@@ -1603,6 +1631,36 @@ mod tests {
             Some("https://relay.example.test"),
             "a self-hosted Relay is the user's own server and stays visible"
         );
+    }
+
+    #[test]
+    fn runtime_registry_migrates_legacy_official_relay_origin_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = DesktopRuntimeRegistryStore::new(dir.path());
+        let (mut credential, _) = sample_record();
+        credential.record.server_url = "https://relay.peatboy.com".to_string();
+        let credential = with_relay(credential, "https://relay.peatboy.com");
+        let mut registry = DesktopRuntimeRegistry::default();
+        let id = registry.upsert(credential, 100);
+        store.save(&registry).expect("save registry");
+
+        let loaded = store.load_or_migrate();
+        let migrated = loaded.remote(&id).expect("migrated runtime");
+        assert_eq!(
+            migrated.credential.record.server_url,
+            vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN
+        );
+        assert_eq!(
+            migrated
+                .credential
+                .relay
+                .as_ref()
+                .map(|relay| relay.url.as_str()),
+            Some(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN)
+        );
+        let persisted = std::fs::read_to_string(store.path()).expect("read registry");
+        assert!(persisted.contains(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN));
+        assert!(!persisted.contains("https://relay.peatboy.com"));
     }
 
     #[test]

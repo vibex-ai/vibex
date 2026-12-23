@@ -872,8 +872,8 @@ pub fn tab_strip_drop_cue(color: Hsla) -> AnyElement {
 }
 
 /// Documentation pages a surface inside the product links to.
-pub const DOCS_SELF_HOSTED_SERVER_URL: &str = "https://vibex.peatboy.com/docs/self-hosted-server";
-pub const DOCS_REMOTE_MOBILE_URL: &str = "https://vibex.peatboy.com/docs/remote-mobile";
+pub const DOCS_SELF_HOSTED_SERVER_URL: &str = "https://vibex-ai.dev/docs/self-hosted-server";
+pub const DOCS_REMOTE_MOBILE_URL: &str = "https://vibex-ai.dev/docs/remote-mobile";
 
 /// The help affordance every surface header shares: one glyph, one hit target.
 /// The glyph is a child rather than `Button::icon`, so the frame owns the size
