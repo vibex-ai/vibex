@@ -141992,8 +141992,8 @@ fn markdown_text_view(
     })
 }
 
-/// A session Markdown view that claims workspace image embeds and inline
-/// reference tokens.
+/// A session Markdown view that claims workspace image embeds, inline
+/// reference tokens, GitHub alerts, LaTeX math, and Mermaid/PlantUML diagrams.
 fn session_markdown_text_view(
     state: &Entity<TextViewState>,
     presentation: MarkdownPresentation,
@@ -142007,12 +142007,12 @@ fn session_markdown_text_view(
     // message's links are attachment keys rather than destinations and keep
     // their own view, which is built by `markdown_text_view`.
     let view = markdown_text_view(state, presentation, cx, on_link_click)
-        .link_tooltip(crate::markdown::link_tooltip);
-    if image_plugin.is_none() && token_plugin.is_none() {
-        return view;
-    }
-    let mut extensions = MarkdownExtensions::default();
-    let mut parser_revision: u64 = 0;
+        .link_tooltip(crate::markdown::link_tooltip)
+        .code_block_actions(crate::markdown::code_block_actions)
+        .table_actions(crate::markdown::table_actions);
+    let mut extensions =
+        crate::markdown::apply_rich_markdown_extensions(MarkdownExtensions::default());
+    let mut parser_revision: u64 = crate::markdown::RICH_MARKDOWN_BASE_PARSER_REVISION;
     if let Some(plugin) = image_plugin {
         parser_revision ^= plugin.parser_revision().rotate_left(17);
         extensions = extensions.plugin(plugin);

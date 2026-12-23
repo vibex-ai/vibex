@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::markdown::{
-    MarkdownLinkKind, MarkdownPresentation, RangeHighlight, RenderedText, TextView, TextViewState,
-    base_path_for_file, data_url_image, is_file_url, is_windows_drive_path, local_file_path,
-    markdown_link_kind, resolve_workspace_path, resources as markdown_resources, text_view_style,
+    MarkdownLinkKind, MarkdownPresentation, MarkdownSourceEdit, RangeHighlight, RenderedText,
+    TaskToggleEvent, TextView, TextViewState, base_path_for_file, data_url_image, is_file_url,
+    is_windows_drive_path, local_file_path, map_prepared_source_range, markdown_link_kind,
+    resolve_workspace_path, resources as markdown_resources, text_view_style,
 };
 use crate::terminal_transport::{
     LocalTerminalTransport, RemoteTerminalTransport, TerminalTransport,
@@ -188,8 +189,8 @@ const DIFF_PREVIEW_LOADING_ROWS: usize = 14;
 const DIFF_PREVIEW_LOADING_WIDTHS: [f32; 6] = [0.70, 0.42, 0.84, 0.58, 0.36, 0.76];
 const FILE_PREVIEW_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const IMAGE_SOURCE_MAX_BYTES: usize = 8 * 1024 * 1024;
-const MARKDOWN_LOCAL_IMAGE_LIMIT: usize = 32;
-const MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MARKDOWN_LOCAL_IMAGE_LIMIT: usize = 256;
+const MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const GIT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const HIDDEN_WORKSPACE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const EDITOR_RECOVERY_PERSIST_DELAY: Duration = Duration::from_millis(200);
@@ -827,6 +828,9 @@ struct MarkdownPreviewState {
     /// The prepared Markdown handed to the text view (shares `source` when no
     /// CJK emphasis normalization was needed).
     rendered_source: Arc<str>,
+    /// Byte-offset edits applied while normalizing CJK emphasis so interactive
+    /// preview actions (such as task list toggles) map back to raw Markdown.
+    source_edits: Vec<MarkdownSourceEdit>,
     /// How many bytes of `rendered_source` the view has been handed so far.
     fed_bytes: usize,
     /// The block count the view reported when the last chunk was pushed, so the
@@ -10365,6 +10369,53 @@ impl CodeWorkbench {
         }
     }
 
+    /// Toggle a Markdown task list checkbox (`- [ ]` <-> `- [x]`) clicked in the
+    /// rendered preview and sync the edit back to the source editor buffer.
+    fn toggle_markdown_task(
+        &mut self,
+        path: &str,
+        event: &TaskToggleEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_local_external_path(path)
+            || !self
+                .editors
+                .buffers
+                .get(path)
+                .is_some_and(|buffer| buffer.editable())
+        {
+            return;
+        }
+        let Some(binding) = self.editor_bindings.get(path).cloned() else {
+            return;
+        };
+        let edits = self
+            .markdown_previews
+            .get(path)
+            .map(|preview| preview.source_edits.clone())
+            .unwrap_or_default();
+        let current = binding.input.read(cx).value().to_string();
+        let raw_range = map_prepared_source_range(&edits, event.marker_range());
+        let Some(marker) = current.get(raw_range.clone()) else {
+            return;
+        };
+        if !matches!(marker, "[ ]" | "[x]" | "[X]") {
+            return;
+        }
+        let replacement = if event.checked() { "[x]" } else { "[ ]" };
+        if marker == replacement {
+            return;
+        }
+        let mut updated = String::with_capacity(current.len());
+        updated.push_str(&current[..raw_range.start]);
+        updated.push_str(replacement);
+        updated.push_str(&current[raw_range.end..]);
+        binding.input.update(cx, |input, cx| {
+            input.set_value(updated, window, cx);
+        });
+    }
+
     /// Show a Markdown file's source before its resource scan lands.
     ///
     /// The scan parses the file to find the images and links it references; the
@@ -10902,10 +10953,11 @@ impl CodeWorkbench {
     }
 
     fn load_markdown_assets(&mut self, path: String, cx: &mut Context<Self>) {
-        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
-        else {
-            return;
-        };
+        let external = is_local_external_path(&path);
+        let workspace_generation = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.generation);
         let assets = match self.presentations.get(&path) {
             Some(FilePresentation::Markdown { image_sources, .. }) => {
                 image_sources.as_ref().clone()
@@ -10915,56 +10967,116 @@ impl CodeWorkbench {
         if assets.is_empty() {
             return;
         }
-        let workspace_id = workspace.id.clone();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let mut resolved = Vec::new();
-            let mut total_bytes = 0_usize;
-            for (source, asset_path) in assets {
-                if resolved.len() >= MARKDOWN_LOCAL_IMAGE_LIMIT {
-                    break;
-                }
-                let Ok(bytes) = backend
-                    .file()
-                    .read_file_bytes(
-                        workspace_id.clone(),
-                        asset_path.clone(),
-                        IMAGE_SOURCE_MAX_BYTES,
-                    )
-                    .await
-                else {
-                    continue;
+        let runner = if external {
+            let parent_dir = Path::new(&path).parent().map(Path::to_path_buf);
+            gpui_tokio::Tokio::spawn(cx, async move {
+                let mut resolved = Vec::new();
+                let mut total_bytes = 0_usize;
+                let Some(parent_dir) = parent_dir else {
+                    return resolved;
                 };
-                if total_bytes.saturating_add(bytes.len()) > MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES {
-                    continue;
+                for (source, asset_path) in assets {
+                    if resolved.len() >= MARKDOWN_LOCAL_IMAGE_LIMIT {
+                        break;
+                    }
+                    let Some(mime) = image_mime_for_path(&asset_path) else {
+                        continue;
+                    };
+                    let candidate = if Path::new(&asset_path).is_absolute() {
+                        PathBuf::from(&asset_path)
+                    } else {
+                        parent_dir.join(&asset_path)
+                    };
+                    let Ok(metadata) = std::fs::metadata(&candidate) else {
+                        continue;
+                    };
+                    if metadata.len() as usize > IMAGE_SOURCE_MAX_BYTES {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&candidate) else {
+                        continue;
+                    };
+                    if bytes.len() > IMAGE_SOURCE_MAX_BYTES
+                        || total_bytes.saturating_add(bytes.len())
+                            > MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES
+                    {
+                        continue;
+                    }
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    resolved.push((source, asset_path, mime.to_string(), bytes));
                 }
-                let Some(mime) = image_mime_for_path(&asset_path) else {
-                    continue;
-                };
-                total_bytes = total_bytes.saturating_add(bytes.len());
-                resolved.push((source, mime.to_string(), bytes));
-            }
-            resolved
-        });
+                resolved
+            })
+        } else {
+            let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+            else {
+                return;
+            };
+            let workspace_id = workspace.id.clone();
+            gpui_tokio::Tokio::spawn(cx, async move {
+                let mut resolved = Vec::new();
+                let mut total_bytes = 0_usize;
+                for (source, asset_path) in assets {
+                    if resolved.len() >= MARKDOWN_LOCAL_IMAGE_LIMIT {
+                        break;
+                    }
+                    let Some(mime) = image_mime_for_path(&asset_path) else {
+                        continue;
+                    };
+                    let Ok(bytes) = backend
+                        .file()
+                        .read_file_bytes(
+                            workspace_id.clone(),
+                            asset_path.clone(),
+                            IMAGE_SOURCE_MAX_BYTES,
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    if total_bytes.saturating_add(bytes.len()) > MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES {
+                        continue;
+                    }
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    resolved.push((source, asset_path, mime.to_string(), bytes));
+                }
+                resolved
+            })
+        };
         let task_path = path.clone();
         let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
-                if this.workspace.as_ref().map(|current| current.generation)
-                    != Some(workspace.generation)
+                if !external
+                    && this.workspace.as_ref().map(|current| current.generation)
+                        != workspace_generation
                 {
                     return;
                 }
+                let mut inserted = 0usize;
                 if let Ok(assets) = outcome
                     && let Some(FilePresentation::Markdown { images, .. }) =
                         this.presentations.get_mut(&task_path)
                 {
                     let images = Arc::make_mut(images);
-                    for (source, mime, bytes) in assets {
+                    for (source, resolved_path, mime, bytes) in assets {
                         let Some(format) = ImageFormat::from_mime_type(&mime) else {
                             continue;
                         };
-                        images.insert(source, Arc::new(Image::from_bytes(format, bytes)));
+                        let image = Arc::new(Image::from_bytes(format, bytes));
+                        images.insert(source, image.clone());
+                        images.entry(resolved_path).or_insert(image);
+                        inserted += 1;
                     }
+                }
+                if inserted > 0
+                    && let Some(preview) = this.markdown_previews.get(&task_path)
+                {
+                    // Remeasure inline rows so loaded images replace any
+                    // broken-image fallback metrics cached on the first frame.
+                    preview
+                        .state
+                        .update(cx, |state, cx| state.invalidate_inline_layout(cx));
                 }
                 cx.notify();
             });
@@ -18526,11 +18638,13 @@ impl CodeWorkbench {
             let unchanged = entry.source.len() == source.len()
                 && (Arc::ptr_eq(&entry.source, source) || entry.source == *source);
             if !unchanged {
-                let (rendered_source, _) = crate::markdown::prepare_markdown_source(source);
+                let (rendered_source, source_edits) =
+                    crate::markdown::prepare_markdown_source(source);
                 let first_chunk =
                     markdown_preview_chunk_end(&rendered_source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
                 entry.source = source.clone();
                 entry.rendered_source = rendered_source.clone();
+                entry.source_edits = source_edits;
                 entry.fed_bytes = first_chunk;
                 entry.blocks_last_pushed = None;
                 entry.frames_waited = 0;
@@ -18541,7 +18655,7 @@ impl CodeWorkbench {
             return state;
         }
 
-        let (rendered_source, _) = crate::markdown::prepare_markdown_source(source);
+        let (rendered_source, source_edits) = crate::markdown::prepare_markdown_source(source);
         let first_chunk =
             markdown_preview_chunk_end(&rendered_source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
         let state = cx.new(|cx| TextViewState::markdown(&rendered_source[..first_chunk], cx));
@@ -18562,6 +18676,7 @@ impl CodeWorkbench {
                 state: state.clone(),
                 source: source.clone(),
                 rendered_source,
+                source_edits,
                 fed_bytes: first_chunk,
                 blocks_last_pushed: None,
                 frames_waited: 0,
@@ -19221,8 +19336,17 @@ impl CodeWorkbench {
             // the bar's hits over the part of the document it now holds.
             self.refresh_markdown_find(&path, &state, cx);
             let markdown_entity = cx.weak_entity();
+            let task_toggle_entity = cx.weak_entity();
+            let task_toggle_path = path.clone();
+            let task_toggle_editable = !is_local_external_path(&path)
+                && self
+                    .editors
+                    .buffers
+                    .get(&path)
+                    .is_some_and(|buffer| buffer.editable());
             let locate_path = path.clone();
             let base_path = base_path_for_file(&path);
+            let image_base_path = base_path.clone();
             let headings = if toc_open {
                 outline::extract_markdown_headings(&live_source)
             } else {
@@ -19236,11 +19360,29 @@ impl CodeWorkbench {
                     // document on every frame, which turns a large file into a
                     // slideshow.
                     .scrollable(true)
+                    .selectable(true)
                     .text_sm()
                     .line_height(px(22.0))
+                    .pl_4()
+                    .pr_5()
+                    .py_4()
+                    .link_tooltip(crate::markdown::link_tooltip)
+                    .code_block_actions(crate::markdown::code_block_actions)
+                    .table_actions(crate::markdown::table_actions)
+                    .markdown_extensions(crate::markdown::document_markdown_extensions())
                     .image_source(move |uri| {
                         let uri = uri.as_ref();
                         if let Some(image) = images.get(uri) {
+                            return ImageSource::Image(image.clone());
+                        }
+                        if let Some(stripped) = uri.strip_prefix("./")
+                            && let Some(image) = images.get(stripped)
+                        {
+                            return ImageSource::Image(image.clone());
+                        }
+                        if let Some(resolved) = resolve_workspace_path(&image_base_path, uri)
+                            && let Some(image) = images.get(&resolved)
+                        {
                             return ImageSource::Image(image.clone());
                         }
                         if uri.starts_with("data:") {
@@ -19255,6 +19397,13 @@ impl CodeWorkbench {
                             this.open_markdown_link(url, &base_path, window, cx)
                         });
                     });
+            if task_toggle_editable {
+                markdown_view = markdown_view.on_task_toggle(move |event, window, cx| {
+                    let _ = task_toggle_entity.update(cx, |this, cx| {
+                        this.toggle_markdown_task(&task_toggle_path, event, window, cx)
+                    });
+                });
+            }
             if let Some(style) = text_view_style(MarkdownPresentation::Document, cx) {
                 markdown_view = markdown_view.style(style);
             }
@@ -19342,11 +19491,13 @@ impl CodeWorkbench {
                 })
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
                         .flex_1()
                         .h_full()
                         .min_h_0()
                         .min_w_0()
-                        .p_4()
+                        .overflow_hidden()
                         .child(markdown_view),
                 );
 
@@ -33883,10 +34034,29 @@ struct MarkdownScan {
 /// outside the workspace (an external URL, a fragment, an embedded image) is
 /// left to the renderer.
 fn scan_markdown_resources(source: &str, path: &str) -> MarkdownScan {
+    let external = is_local_external_path(path);
     let base_path = base_path_for_file(path);
     let mut images = Vec::new();
     let mut links = Vec::new();
     for resource in markdown_resources(source) {
+        if external && resource.image {
+            if markdown_link_kind(&resource.url) == MarkdownLinkKind::Local {
+                let target = if is_file_url(&resource.url) || is_windows_drive_path(&resource.url) {
+                    local_file_path(&resource.url)
+                } else {
+                    resource
+                        .url
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or(&resource.url)
+                        .to_string()
+                };
+                if !target.is_empty() {
+                    images.push((resource.url, target));
+                }
+            }
+            continue;
+        }
         let Some(resolved) = resolve_workspace_path(&base_path, &resource.url) else {
             continue;
         };

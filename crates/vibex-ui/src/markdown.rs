@@ -1293,11 +1293,221 @@ fn collect_resources(
                 });
             }
         }
+        mdast::Node::Html(html) => collect_html_resources(&html.value, resources),
         _ => {}
     }
     for child in node.children().into_iter().flatten() {
         collect_resources(child, definitions, resources);
     }
+}
+
+/// Extract image and link destinations from raw HTML blocks and inline tags.
+///
+/// GitHub-style READMEs frequently embed `<img src="...">`, `<picture><source srcset="...">`,
+/// and `<a href="...">` inside HTML layout blocks. `mdast` surfaces those fragments as
+/// `Node::Html`, so the resource scanner inspects those attributes directly and decodes
+/// HTML character references to match the URIs `html5ever` passes to `TextView`.
+fn collect_html_resources(html: &str, resources: &mut Vec<MarkdownResource>) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let Some(rel_lt) = html[i..].find('<') else {
+            break;
+        };
+        i += rel_lt;
+        if html[i..].starts_with("<!--") {
+            i = match html[i + 4..].find("-->") {
+                Some(end) => i + 4 + end + 3,
+                None => break,
+            };
+            continue;
+        }
+        i += 1;
+        if i >= len || matches!(bytes[i], b'/' | b'!' | b'?') {
+            continue;
+        }
+
+        let name_start = i;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            i += 1;
+        }
+        let tag_name = &html[name_start..i];
+        let want_img = tag_name.eq_ignore_ascii_case("img");
+        let want_source = tag_name.eq_ignore_ascii_case("source");
+        let want_anchor = tag_name.eq_ignore_ascii_case("a");
+        let interested = want_img || want_source || want_anchor;
+
+        // Walk attributes until the closing `>`, honoring quotes so a `>` inside
+        // an attribute value cannot prematurely terminate the tag.
+        while i < len {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' {
+                i += 1;
+                continue;
+            }
+
+            let attr_start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'>' | b'/')
+            {
+                i += 1;
+            }
+            let attr_name = &html[attr_start..i];
+            if attr_name.is_empty() {
+                i += 1;
+                continue;
+            }
+
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len || bytes[i] != b'=' {
+                continue;
+            }
+            i += 1; // skip '='
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+
+            let raw_value = if matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != quote {
+                    i += 1;
+                }
+                let val = &html[val_start..i];
+                if i < len {
+                    i += 1;
+                }
+                val
+            } else {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                &html[val_start..i]
+            };
+
+            if !interested {
+                continue;
+            }
+            if (want_img || want_source) && attr_name.eq_ignore_ascii_case("src") {
+                let decoded = decode_html_attr_value(raw_value);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    resources.push(MarkdownResource {
+                        url: trimmed.to_string(),
+                        image: true,
+                    });
+                }
+            } else if (want_img || want_source) && attr_name.eq_ignore_ascii_case("srcset") {
+                let decoded = decode_html_attr_value(raw_value);
+                for candidate in parse_html_srcset_urls(&decoded) {
+                    resources.push(MarkdownResource {
+                        url: candidate,
+                        image: true,
+                    });
+                }
+            } else if want_anchor && attr_name.eq_ignore_ascii_case("href") {
+                let decoded = decode_html_attr_value(raw_value);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    resources.push(MarkdownResource {
+                        url: trimmed.to_string(),
+                        image: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn parse_html_srcset_urls(srcset: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = srcset.trim();
+    while !rest.is_empty() {
+        // A data: URI contains a comma inside `data:image/png;base64,...`; handle it whole.
+        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("data:") {
+            let end = rest
+                .find(|ch: char| ch.is_ascii_whitespace())
+                .unwrap_or(rest.len());
+            urls.push(rest[..end].to_string());
+            rest = match rest[end..].find(',') {
+                Some(comma) => rest[end + comma + 1..].trim_start(),
+                None => "",
+            };
+            continue;
+        }
+        let (candidate, next) = match rest.find(',') {
+            Some(comma) => (&rest[..comma], rest[comma + 1..].trim_start()),
+            None => (rest, ""),
+        };
+        if let Some(url) = candidate.split_whitespace().next()
+            && !url.is_empty()
+        {
+            urls.push(url.to_string());
+        }
+        rest = next;
+    }
+    urls
+}
+
+fn decode_html_attr_value(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        let Some(semi) = rest.find(';') else {
+            out.push('&');
+            out.push_str(rest);
+            return out;
+        };
+        let entity = &rest[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &rest[semi + 1..];
+        } else {
+            out.push('&');
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn collect_link_spans(
@@ -1831,6 +2041,51 @@ mod tests {
         assert_eq!(urls, vec!["a.png", "https://example.com", "docs/c.md"]);
         assert!(found[0].image);
         assert!(!found[2].image);
+    }
+
+    #[test]
+    fn resources_collect_html_img_source_and_anchor_targets() {
+        let md = concat!(
+            "<p align=\"center\">\n",
+            "  <a href=\"LICENSE\"><img src=\"docs/assets/badge.svg\" alt=\"License\" /></a>\n",
+            "  <img src='docs/assets/cover.webp' width=\"100%\" />\n",
+            "  <!-- <img src=\"docs/assets/ignored.png\" /> -->\n",
+            "</p>\n\n",
+            "<picture>\n",
+            "  <source media=\"(prefers-color-scheme: dark)\" srcset=\"docs/dark.png 1x, docs/dark@2x.png 2x\" />\n",
+            "  <img src=\"docs/light.png?v=1&amp;mode=light\" />\n",
+            "</picture>\n",
+        );
+        let found = resources(md);
+        assert_eq!(
+            found,
+            vec![
+                MarkdownResource {
+                    url: "LICENSE".to_string(),
+                    image: false,
+                },
+                MarkdownResource {
+                    url: "docs/assets/badge.svg".to_string(),
+                    image: true,
+                },
+                MarkdownResource {
+                    url: "docs/assets/cover.webp".to_string(),
+                    image: true,
+                },
+                MarkdownResource {
+                    url: "docs/dark.png".to_string(),
+                    image: true,
+                },
+                MarkdownResource {
+                    url: "docs/dark@2x.png".to_string(),
+                    image: true,
+                },
+                MarkdownResource {
+                    url: "docs/light.png?v=1&mode=light".to_string(),
+                    image: true,
+                },
+            ]
+        );
     }
 
     #[test]

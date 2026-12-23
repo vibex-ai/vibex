@@ -11,12 +11,28 @@
 //! highlighting, tables and images.
 
 use gpui::{
-    App, HighlightStyle, InteractiveElement as _, ParentElement as _, StyleRefinement, Styled as _,
+    App, Div, HighlightStyle, InteractiveElement as _, IntoElement, Overflow, ParentElement as _,
+    StyleRefinement, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_base::text::TextViewStyle;
-use gpui_component::ActiveTheme as _;
+use gpui_base::text::{CodeBlock, MarkdownExtensions, TableData, TextViewStyle};
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, clipboard::Clipboard, h_flex,
+    text::FrontmatterPlugin, v_flex,
+};
 
-pub use gpui_base::text::{RangeHighlight, RenderedText, TextView, TextViewState};
+use crate::{
+    locale,
+    markdown_diagrams::DiagramMarkdownPlugin,
+    markdown_math::{DisplayMathPlugin, InlineMathPlugin},
+};
+
+pub use gpui_base::text::{RangeHighlight, RenderedText, TaskToggleEvent, TextView, TextViewState};
+
+/// Stable base parser revision for Vibex's rich Markdown extensions (GitHub
+/// alerts, math formulas, diagrams, and optional frontmatter) so rebuilding
+/// extension handles across frames never triggers unnecessary document reparses.
+pub(crate) const RICH_MARKDOWN_BASE_PARSER_REVISION: u64 = 0x5649_4258_4d44_0001;
+const DOCUMENT_MARKDOWN_PARSER_REVISION: u64 = 0x5649_4258_4d44_0002;
 
 /// Preserve the measured prefix and selection while an answer grows. A full
 /// replacement is reserved for corrections, edits, or a different document.
@@ -143,21 +159,18 @@ pub enum MarkdownPresentation {
 
 /// The style a presentation renders with.
 ///
-/// `None` leaves the text view on the defaults the component theme installed,
-/// which is what the agent and document surfaces want: the kit's own body
-/// typography, tracked as the kit revises it. That is deliberate. The paragraph
-/// gap, heading scale, and table metrics are tuned as one set, so pinning a
-/// single value back would match neither the old design nor the new one.
-/// gpui-kit 0.7.2 tightened the gap from `rems(1.)` to `rems(0.75)`; restoring
-/// the old spacing is one `.with_paragraph_gap(rems(1.))` on a
-/// `TextViewStyle::default()` built here.
+/// Mirrors the component theme adapter while enabling `gpui-base`'s adaptive
+/// horizontal-scroll table layout (`overflow.x = Scroll`) so wide tables wrap
+/// down to their column floor and scroll horizontally rather than crushing cells.
 pub fn text_view_style(presentation: MarkdownPresentation, cx: &App) -> Option<TextViewStyle> {
+    let theme = cx.theme();
     match presentation {
         MarkdownPresentation::Thought => {
-            let theme = cx.theme();
             Some(themed_text_view_style(theme).with_foreground(theme.muted_foreground))
         }
-        MarkdownPresentation::Document | MarkdownPresentation::Agent => None,
+        MarkdownPresentation::Document | MarkdownPresentation::Agent => {
+            Some(themed_text_view_style(theme))
+        }
     }
 }
 
@@ -173,6 +186,7 @@ fn themed_text_view_style(theme: &gpui_component::Theme) -> TextViewStyle {
     table.corner_radii.top_right = Some(radius.into());
     table.corner_radii.bottom_left = Some(radius.into());
     table.corner_radii.bottom_right = Some(radius.into());
+    table.overflow.x = Some(Overflow::Scroll);
     let code_block = StyleRefinement {
         corner_radii: table.corner_radii.clone(),
         ..StyleRefinement::default()
@@ -185,6 +199,7 @@ fn themed_text_view_style(theme: &gpui_component::Theme) -> TextViewStyle {
         .with_foreground(theme.foreground)
         .with_muted_foreground(theme.muted_foreground)
         .with_link(theme.link)
+        .with_link_hover(theme.link_hover)
         .with_selection(theme.selection)
         .with_code_background(theme.muted)
         .with_border(theme.border)
@@ -200,6 +215,231 @@ fn themed_text_view_style(theme: &gpui_component::Theme) -> TextViewStyle {
             ..Default::default()
         })
         .with_dark(theme.is_dark())
+}
+
+/// Apply Vibex's shared rich Markdown extensions (GitHub Alert block surfaces,
+/// native LaTeX math, and Mermaid/PlantUML diagram rendering) onto a
+/// [`MarkdownExtensions`] registry.
+pub(crate) fn apply_rich_markdown_extensions(extensions: MarkdownExtensions) -> MarkdownExtensions {
+    extensions
+        .block_surface("note", |_, cx| {
+            github_alert_surface(GitHubAlertKind::Note, cx)
+        })
+        .block_surface("tip", |_, cx| {
+            github_alert_surface(GitHubAlertKind::Tip, cx)
+        })
+        .block_surface("important", |_, cx| {
+            github_alert_surface(GitHubAlertKind::Important, cx)
+        })
+        .block_surface("warning", |_, cx| {
+            github_alert_surface(GitHubAlertKind::Warning, cx)
+        })
+        .block_surface("caution", |_, cx| {
+            github_alert_surface(GitHubAlertKind::Caution, cx)
+        })
+        .plugin(DisplayMathPlugin::new())
+        .plugin(InlineMathPlugin::new())
+        .plugin(DiagramMarkdownPlugin::new())
+}
+
+/// Markdown extensions for workspace document previews in the editor:
+/// YAML frontmatter rendering (`FrontmatterPlugin`), GitHub alerts, LaTeX math,
+/// and Mermaid/PlantUML diagrams.
+pub(crate) fn document_markdown_extensions() -> MarkdownExtensions {
+    apply_rich_markdown_extensions(
+        MarkdownExtensions::default()
+            .frontmatter()
+            .plugin(FrontmatterPlugin::new()),
+    )
+    .parser_revision(DOCUMENT_MARKDOWN_PARSER_REVISION)
+}
+
+/// Quiet top-right action strip for fenced code blocks: displays the optional
+/// language tag alongside a one-click copy button.
+pub(crate) fn code_block_actions(
+    block: &CodeBlock,
+    _window: &mut Window,
+    cx: &mut App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let lang = block
+        .lang()
+        .map(|lang| lang.trim().to_string())
+        .filter(|lang| !lang.is_empty());
+    let code = block.code();
+    let ui_font = theme.font_family.clone();
+
+    h_flex()
+        .items_center()
+        .gap_1()
+        .px_1()
+        .when_some(lang, |this, lang| {
+            this.child(
+                div()
+                    .font_family(ui_font)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .px_1()
+                    .child(lang),
+            )
+        })
+        .child(
+            Clipboard::new("copy-code-block")
+                .xsmall()
+                .value(code)
+                .tooltip(locale::text("Copy code", "复制代码", "複製程式碼"))
+                .accessibility_label(locale::text("Copy code", "复制代码", "複製程式碼")),
+        )
+        .into_any_element()
+}
+
+/// Quiet action strip rendered below Markdown tables for copying the table as
+/// GFM Markdown or RFC-4180 CSV.
+pub(crate) fn table_actions(
+    table: &TableData,
+    _window: &mut Window,
+    _cx: &mut App,
+) -> gpui::AnyElement {
+    let markdown = table.markdown.clone();
+    let csv = table_data_to_csv(table);
+
+    h_flex()
+        .w_full()
+        .justify_end()
+        .items_center()
+        .gap_1()
+        .child(
+            Clipboard::new("copy-table-markdown")
+                .xsmall()
+                .label("Markdown")
+                .value(markdown)
+                .tooltip(locale::text(
+                    "Copy table as Markdown",
+                    "复制为 Markdown 表格",
+                    "複製為 Markdown 表格",
+                ))
+                .accessibility_label(locale::text(
+                    "Copy table as Markdown",
+                    "复制为 Markdown 表格",
+                    "複製為 Markdown 表格",
+                )),
+        )
+        .child(
+            Clipboard::new("copy-table-csv")
+                .xsmall()
+                .label("CSV")
+                .value(csv)
+                .tooltip(locale::text(
+                    "Copy table as CSV",
+                    "复制为 CSV",
+                    "複製為 CSV",
+                ))
+                .accessibility_label(locale::text(
+                    "Copy table as CSV",
+                    "复制为 CSV",
+                    "複製為 CSV",
+                )),
+        )
+        .into_any_element()
+}
+
+/// Serialize a [`TableData`] snapshot as RFC-4180 CSV.
+pub(crate) fn table_data_to_csv(table: &TableData) -> String {
+    fn push_csv_row(out: &mut String, cells: &[String]) {
+        for (ix, cell) in cells.iter().enumerate() {
+            if ix > 0 {
+                out.push(',');
+            }
+            if cell.contains([',', '"', '\n', '\r']) {
+                out.push('"');
+                for ch in cell.chars() {
+                    if ch == '"' {
+                        out.push_str("\"\"");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out.push('"');
+            } else {
+                out.push_str(cell);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if !table.headers.is_empty() {
+        push_csv_row(&mut out, &table.headers);
+    }
+    for row in &table.rows {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        push_csv_row(&mut out, row);
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum GitHubAlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+fn github_alert_surface(kind: GitHubAlertKind, cx: &App) -> Div {
+    let theme = cx.theme();
+    let radius = theme.semantic_tokens().radius.md;
+    let (accent, icon, title) = match kind {
+        GitHubAlertKind::Note => (
+            theme.info,
+            Icon::new(IconName::Info),
+            locale::text("Note", "说明", "說明"),
+        ),
+        GitHubAlertKind::Tip => (
+            theme.success,
+            Icon::default().path("icons/vibex/sparkles.svg"),
+            locale::text("Tip", "提示", "提示"),
+        ),
+        GitHubAlertKind::Important => (
+            theme.link,
+            Icon::new(IconName::Star),
+            locale::text("Important", "重要", "重要"),
+        ),
+        GitHubAlertKind::Warning => (
+            theme.warning,
+            Icon::new(IconName::TriangleAlert),
+            locale::text("Warning", "注意", "注意"),
+        ),
+        GitHubAlertKind::Caution => (
+            theme.danger,
+            Icon::default().path("icons/vibex/shield-alert.svg"),
+            locale::text("Caution", "警告", "警告"),
+        ),
+    };
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded(radius)
+        .border_1()
+        .border_color(accent.opacity(0.28))
+        .border_l(px(3.0))
+        .bg(accent.opacity(0.08))
+        .px_3()
+        .py_2p5()
+        .gap_1p5()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(icon.size(px(14.0)).text_color(accent))
+                .child(title),
+        )
 }
 
 #[cfg(test)]
@@ -221,6 +461,21 @@ mod tests {
         let theme = themed_component_theme();
         let style = themed_text_view_style(&theme);
         assert_eq!(style.table_row_hover(), Some(theme.table_hover));
+        assert_eq!(style.table().overflow.x, Some(Overflow::Scroll));
+    }
+
+    #[test]
+    fn table_data_csv_quotes_commas_quotes_and_newlines() {
+        let table = TableData {
+            headers: vec!["Name".into(), "Note".into()],
+            rows: vec![vec!["Vibex".into(), "Fast, \"native\"\nUI".into()]],
+            markdown: String::new(),
+            span: None,
+        };
+        assert_eq!(
+            table_data_to_csv(&table),
+            "Name,Note\nVibex,\"Fast, \"\"native\"\"\nUI\""
+        );
     }
 
     /// Timeline Markdown surfaces never enable `gpui-base`'s `StreamFadeTracker`
@@ -381,6 +636,75 @@ mod tests {
                 );
                 assert!(!slice.contains("<strong>"));
             }
+        });
+    }
+
+    struct RichDocumentHost {
+        state: gpui::Entity<TextViewState>,
+    }
+
+    impl Render for RichDocumentHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut view = TextView::new(&self.state)
+                .selectable(true)
+                .code_block_actions(code_block_actions)
+                .table_actions(table_actions)
+                .markdown_extensions(document_markdown_extensions());
+            if let Some(style) = text_view_style(MarkdownPresentation::Document, cx) {
+                view = view.style(style);
+            }
+            div().w(px(640.0)).child(view)
+        }
+    }
+
+    #[gpui::test]
+    fn document_extensions_render_frontmatter_alerts_math_diagrams_and_preserve_currency(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let source = concat!(
+            "---\n",
+            "title: Spec\n",
+            "owner: vibex\n",
+            "---\n\n",
+            "> [!NOTE]\n",
+            "> Alert body.\n\n",
+            "Spent $5 and $10 on coffee, while $E = mc^2$ holds.\n\n",
+            "$$\n",
+            "\\sum_{i=1}^{n} \\frac{1}{i}\n",
+            "$$\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "  A[Input] --> B[Output]\n",
+            "```\n\n",
+            "| Col |\n",
+            "| --- |\n",
+            "| Val |\n",
+        );
+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
+        let (_, cx) = cx.add_window_view(|_, _| RichDocumentHost {
+            state: state.clone(),
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            let rendered = state.rendered_text();
+            let text = rendered.as_str();
+            assert!(
+                text.contains("title: Spec"),
+                "frontmatter missing: {text:?}"
+            );
+            assert!(text.contains("Alert body."), "alert body missing: {text:?}");
+            assert!(
+                text.contains("$5 and $10"),
+                "currency prose must stay literal: {text:?}"
+            );
+            assert!(text.contains('∑'), "display math missing: {text:?}");
+            assert!(text.contains("Input"), "mermaid summary missing: {text:?}");
         });
     }
 }

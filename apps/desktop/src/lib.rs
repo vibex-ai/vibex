@@ -29,6 +29,8 @@ pub mod local_preview;
 pub mod locale;
 pub mod management;
 pub mod markdown;
+mod markdown_diagrams;
+mod markdown_math;
 pub mod motion;
 pub mod nsh_host;
 pub mod office_surface;
