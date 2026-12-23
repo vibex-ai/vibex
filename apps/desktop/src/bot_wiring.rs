@@ -418,6 +418,11 @@ pub(super) struct BotShellState {
     /// the direct topic's `VibexSessionId`.
     pub selected_btw_by_session: HashMap<VibexSessionId, BotBtwResponse>,
     pub selected_room_messages: Vec<BotRoomMessage>,
+    /// Per-room cached message history so switching between visited rooms
+    /// renders immediately without flashing the previous room's transcript.
+    pub room_messages_cache: HashMap<String, Vec<BotRoomMessage>>,
+    /// Room ID whose initial (uncached) message history fetch is in flight.
+    pub loading_room_messages_id: Option<String>,
     pub bot_previews: HashMap<BotId, String>,
     pub bot_last_activity_ms: HashMap<BotId, i64>,
     pub room_previews: HashMap<String, String>,
@@ -436,6 +441,10 @@ pub(super) struct BotShellState {
     /// Live in-flight streaming replies inside group rooms:
     /// `(room_id, bot_id) -> (sender_label, accumulated_text)`.
     pub room_streaming_replies: HashMap<(String, BotId), (String, String)>,
+    /// Completed streaming replies kept mounted while `refresh_bot_room_messages`
+    /// fetches the newly persisted `BotRoomMessage`, ensuring an atomic swap
+    /// with zero vanish-then-pop flash.
+    pub settling_room_streaming_replies: HashSet<(String, BotId)>,
     pub optimistic_bot_runtimes: HashMap<BotId, SessionRuntimeSelection>,
     pub session_to_bot: HashMap<VibexSessionId, BotId>,
     pub linked_sessions: Vec<BotSessionLink>,
@@ -707,6 +716,105 @@ impl BotShellState {
         self.pending_queue_steer_after_interrupt
             .retain(|key, _| !matches_bot(key));
         self.queue_steer_tasks.retain(|key, _| !matches_bot(key));
+    }
+
+    /// Returns true if any non-settling streaming reply is currently active for `room_id`.
+    pub fn has_active_room_streaming(&self, room_id: &str) -> bool {
+        self.room_streaming_replies
+            .keys()
+            .any(|key| key.0 == room_id && !self.settling_room_streaming_replies.contains(key))
+    }
+
+    /// Records a live streaming chunk for `(room_id, bot_id)` and clears any
+    /// prior settling marker so a fresh turn never gets cleared by an older refresh.
+    pub fn record_room_reply_streaming(
+        &mut self,
+        room_id: String,
+        bot_id: BotId,
+        sender_label: String,
+        text: String,
+    ) {
+        let key = (room_id, bot_id);
+        self.settling_room_streaming_replies.remove(&key);
+        self.room_streaming_replies
+            .insert(key, (sender_label, text));
+    }
+
+    /// Handles `BotEvent::RoomReplyCompleted`: while viewing the room, marks the
+    /// streaming reply as settling so it stays rendered until the triggered room
+    /// message refresh swaps in the persisted row atomically.
+    pub fn record_room_reply_completed(
+        &mut self,
+        room_id: &str,
+        bot_id: &BotId,
+        viewing_room: bool,
+    ) {
+        let key = (room_id.to_string(), bot_id.clone());
+        if viewing_room && self.room_streaming_replies.contains_key(&key) {
+            self.settling_room_streaming_replies.insert(key);
+        } else {
+            self.room_streaming_replies.remove(&key);
+            self.settling_room_streaming_replies.remove(&key);
+        }
+    }
+
+    /// Clears all live and settling streaming entries associated with `room_id`.
+    pub fn clear_room_streaming_for_room(&mut self, room_id: &str) {
+        self.room_streaming_replies
+            .retain(|(rid, _), _| rid != room_id);
+        self.settling_room_streaming_replies
+            .retain(|(rid, _)| rid != room_id);
+    }
+
+    /// Prepares room selection state immediately on switching rooms: clears
+    /// stale settling entries from other rooms, hydrates cached history if
+    /// available (never leaking another room's messages), and flags initial
+    /// loading when uncached.
+    pub fn prepare_room_selection(&mut self, room_id: &str) {
+        let stale_settling: Vec<(String, BotId)> = self
+            .settling_room_streaming_replies
+            .iter()
+            .filter(|(rid, _)| rid != room_id)
+            .cloned()
+            .collect();
+        for key in stale_settling {
+            self.settling_room_streaming_replies.remove(&key);
+            self.room_streaming_replies.remove(&key);
+        }
+        if let Some(cached) = self.room_messages_cache.get(room_id).cloned() {
+            self.selected_room_messages = cached;
+            self.loading_room_messages_id = None;
+        } else {
+            self.selected_room_messages.clear();
+            self.loading_room_messages_id = Some(room_id.to_string());
+        }
+    }
+
+    /// Commits a completed `refresh_bot_room_messages` fetch and atomically
+    /// removes the settling streaming entries that were already pending when
+    /// that fetch started.
+    pub fn finish_room_messages_refresh(
+        &mut self,
+        room_id: &str,
+        messages: Option<Vec<BotRoomMessage>>,
+        settling_snapshot: &[(String, BotId)],
+        viewing_room: bool,
+    ) {
+        for key in settling_snapshot {
+            if self.settling_room_streaming_replies.remove(key) {
+                self.room_streaming_replies.remove(key);
+            }
+        }
+        if self.loading_room_messages_id.as_deref() == Some(room_id) {
+            self.loading_room_messages_id = None;
+        }
+        if let Some(messages) = messages {
+            self.room_messages_cache
+                .insert(room_id.to_string(), messages.clone());
+            if viewing_room {
+                self.selected_room_messages = messages;
+            }
+        }
     }
 
     pub fn is_queue_steer_active(&self, scope_key: &str) -> bool {
@@ -1098,6 +1206,11 @@ impl BotShellState {
         self.home_sessions_by_bot.clear();
         self.selected_home_sessions.clear();
         self.selected_btw_by_session.clear();
+        self.selected_room_messages.clear();
+        self.room_messages_cache.clear();
+        self.loading_room_messages_id = None;
+        self.room_streaming_replies.clear();
+        self.settling_room_streaming_replies.clear();
         self.unread_session_counts.clear();
         self.unread_bot_counts.clear();
         self.session_to_bot.clear();
@@ -2166,18 +2279,20 @@ impl VibexWorkbench {
                         sender_label,
                         text,
                     } => {
-                        this.bot_shell
-                            .room_streaming_replies
-                            .insert((room_id, bot_id), (sender_label, text));
+                        this.bot_shell.record_room_reply_streaming(
+                            room_id,
+                            bot_id,
+                            sender_label,
+                            text,
+                        );
                         cx.notify();
                     }
                     BotEvent::RoomReplyCompleted { room_id, bot_id } => {
-                        this.bot_shell
-                            .room_streaming_replies
-                            .remove(&(room_id.clone(), bot_id));
                         let viewing_room = this.bot_shell.bot_mode
                             && this.bot_shell.space_target.as_ref()
                                 == Some(&BotSpaceTarget::Room(room_id.clone()));
+                        this.bot_shell
+                            .record_room_reply_completed(&room_id, &bot_id, viewing_room);
                         if !viewing_room {
                             *this
                                 .bot_shell
@@ -4869,6 +4984,7 @@ impl VibexWorkbench {
         self.bot_shell.action_error = None;
         self.bot_shell.unread_room_counts.remove(&room_id);
         self.bot_shell.space_target = Some(BotSpaceTarget::Room(room_id.clone()));
+        self.bot_shell.prepare_room_selection(&room_id);
         self.refresh_bot_room_messages(room_id, cx);
         self.notify_sidebar_surface(cx);
         cx.notify();
@@ -5050,7 +5166,16 @@ impl VibexWorkbench {
     }
 
     pub(super) fn refresh_bot_room_messages(&mut self, room_id: String, cx: &mut Context<Self>) {
+        let settling_snapshot: Vec<(String, BotId)> = self
+            .bot_shell
+            .settling_room_streaming_replies
+            .iter()
+            .filter(|(rid, _)| rid == &room_id)
+            .cloned()
+            .collect();
         let Some(backend) = self.backend.clone() else {
+            self.bot_shell
+                .finish_room_messages_refresh(&room_id, None, &settling_snapshot, false);
             return;
         };
         let requested_id = room_id.clone();
@@ -5061,33 +5186,51 @@ impl VibexWorkbench {
                 .await
         });
         self.bot_shell.room_detail_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(Ok(messages)) = runner.await else {
-                return;
-            };
+            let fetched = runner.await.ok().and_then(Result::ok);
             let _ = this.update(cx, |this, cx| {
-                let last_visible = messages.iter().rev().find_map(|msg| {
-                    if msg.sender_kind == BotRoomSenderKind::System {
-                        return None;
-                    }
-                    let clean = vibex_core::sanitize_bot_preview_text(&msg.text)?;
-                    let preview = if msg.sender_kind == BotRoomSenderKind::Bot {
-                        format!("{}: {}", msg.sender_label, clean)
+                let viewing_room = this.bot_shell.space_target.as_ref()
+                    == Some(&BotSpaceTarget::Room(requested_id.clone()));
+                if let Some(messages) = fetched {
+                    let last_visible = messages.iter().rev().find_map(|msg| {
+                        if msg.sender_kind == BotRoomSenderKind::System {
+                            return None;
+                        }
+                        let clean = vibex_core::sanitize_bot_preview_text(&msg.text)?;
+                        let preview = if msg.sender_kind == BotRoomSenderKind::Bot {
+                            format!("{}: {}", msg.sender_label, clean)
+                        } else {
+                            clean
+                        };
+                        Some(preview)
+                    });
+                    if let Some(preview) = last_visible {
+                        this.bot_shell
+                            .room_previews
+                            .insert(requested_id.clone(), preview);
                     } else {
-                        clean
-                    };
-                    Some(preview)
-                });
-                if let Some(preview) = last_visible {
-                    this.bot_shell
-                        .room_previews
-                        .insert(requested_id.clone(), preview);
+                        this.bot_shell.room_previews.remove(&requested_id);
+                    }
+                    this.bot_shell.finish_room_messages_refresh(
+                        &requested_id,
+                        Some(messages),
+                        &settling_snapshot,
+                        viewing_room,
+                    );
+                    if viewing_room || !settling_snapshot.is_empty() {
+                        cx.notify();
+                    }
                 } else {
-                    this.bot_shell.room_previews.remove(&requested_id);
-                }
-                if this.bot_shell.space_target.as_ref() == Some(&BotSpaceTarget::Room(requested_id))
-                {
-                    this.bot_shell.selected_room_messages = messages;
-                    cx.notify();
+                    let was_loading =
+                        this.bot_shell.loading_room_messages_id.as_deref() == Some(&requested_id);
+                    this.bot_shell.finish_room_messages_refresh(
+                        &requested_id,
+                        None,
+                        &settling_snapshot,
+                        viewing_room,
+                    );
+                    if was_loading || !settling_snapshot.is_empty() {
+                        cx.notify();
+                    }
                 }
             });
         }));
@@ -5263,6 +5406,13 @@ impl VibexWorkbench {
                 if let Ok(Err(err)) = result {
                     this.bot_shell.action_error = Some(err.message);
                 } else {
+                    this.bot_shell.room_messages_cache.remove(&deleted_id);
+                    this.bot_shell.clear_room_streaming_for_room(&deleted_id);
+                    if this.bot_shell.loading_room_messages_id.as_deref()
+                        == Some(deleted_id.as_str())
+                    {
+                        this.bot_shell.loading_room_messages_id = None;
+                    }
                     if this.bot_shell.space_target.as_ref()
                         == Some(&BotSpaceTarget::Room(deleted_id))
                     {
@@ -8054,5 +8204,90 @@ mod tests {
             shell.selected_home_sessions[0].title,
             "Investigate WAL stall"
         );
+    }
+
+    #[test]
+    fn room_streaming_completion_settles_atomically_and_room_cache_isolates_rooms() {
+        let mut shell = BotShellState::default();
+        let bot_a = BotId::parse("bot_room_settle_a").unwrap();
+        let bot_b = BotId::parse("bot_room_settle_b").unwrap();
+
+        let make_msg = |id: &str, room_id: &str, bot: &BotId, text: &str| BotRoomMessage {
+            id: id.into(),
+            room_id: room_id.into(),
+            sender_kind: BotRoomSenderKind::Bot,
+            sender_bot_id: Some(bot.clone()),
+            sender_instance_id: None,
+            sender_label: "Alpha".into(),
+            text: text.into(),
+            routed_bot_ids: Vec::new(),
+            created_at_ms: 1_000,
+        };
+
+        // Streaming starts in room-1.
+        shell.record_room_reply_streaming(
+            "room-1".into(),
+            bot_a.clone(),
+            "Alpha".into(),
+            "Hello team".into(),
+        );
+        assert!(shell.has_active_room_streaming("room-1"));
+
+        // RoomReplyCompleted while viewing room-1 keeps the last frame rendered
+        // in `room_streaming_replies` until the DB refresh completes, while
+        // immediately marking active streaming false so queues can drain.
+        shell.record_room_reply_completed("room-1", &bot_a, true);
+        assert!(
+            shell
+                .room_streaming_replies
+                .contains_key(&("room-1".into(), bot_a.clone())),
+            "completed reply must remain visible while refresh is in flight"
+        );
+        assert!(
+            !shell.has_active_room_streaming("room-1"),
+            "settling reply must not block queue draining or report active generation"
+        );
+
+        let settling_snapshot = vec![("room-1".to_string(), bot_a.clone())];
+        // A concurrent new streaming reply from bot_b must not be touched by room-1's refresh.
+        shell.record_room_reply_streaming(
+            "room-1".into(),
+            bot_b.clone(),
+            "Beta".into(),
+            "Follow-up".into(),
+        );
+
+        // Atomic refresh commits persisted history & clears ONLY the snapshotted settling entry.
+        let room1_msgs = vec![make_msg("m1", "room-1", &bot_a, "Hello team")];
+        shell.finish_room_messages_refresh(
+            "room-1",
+            Some(room1_msgs.clone()),
+            &settling_snapshot,
+            true,
+        );
+        assert!(
+            !shell
+                .room_streaming_replies
+                .contains_key(&("room-1".into(), bot_a.clone()))
+        );
+        assert!(
+            shell
+                .room_streaming_replies
+                .contains_key(&("room-1".into(), bot_b.clone()))
+        );
+        assert_eq!(shell.selected_room_messages.len(), 1);
+        assert_eq!(shell.selected_room_messages[0].id, "m1");
+        assert_eq!(shell.loading_room_messages_id, None);
+
+        // Switching to uncached room-2 clears room-1's messages immediately and marks loading.
+        shell.prepare_room_selection("room-2");
+        assert!(shell.selected_room_messages.is_empty());
+        assert_eq!(shell.loading_room_messages_id.as_deref(), Some("room-2"));
+
+        // Switching back to cached room-1 restores cached messages immediately without loading flash.
+        shell.prepare_room_selection("room-1");
+        assert_eq!(shell.selected_room_messages.len(), 1);
+        assert_eq!(shell.selected_room_messages[0].id, "m1");
+        assert_eq!(shell.loading_room_messages_id, None);
     }
 }

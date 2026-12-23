@@ -13,19 +13,19 @@ use std::{
 use futures_util::StreamExt as _;
 use nsh_core::{
     canvas::{CanvasGradient, FillRule, LineCap, LineJoin},
-    element::{ClaimRequest, ImageSrc, PointerEvents, ResponderEvent, TouchClaim},
+    element::{ClaimRequest, PointerEvents, ResponderEvent, TouchClaim},
     prelude::*,
 };
-use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
+use vibex_core::{BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState};
 use vibex_ui::bot_avatar::{
     AvatarFrame, AvatarMood, AvatarMotionState, AvatarPose, AvatarRenderPalette, AvatarRgba,
     BotIdlePersonality, CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, GazeTarget, ProjectedEye,
-    ProjectedRibbon, SliceFillRule, blend_poses, compute_pose_with_personality, gallery_presets,
-    get_or_build_volume, hash_seed, project_frame, render_bot_avatar_svg,
-    render_bot_avatar_svg_outlined, resolve_bot_silhouette,
+    ProjectedRibbon, SliceFillRule, blend_poses, compute_pose_with_personality,
+    compute_static_pose, gallery_presets, get_or_build_volume, hash_seed, project_frame,
+    render_bot_avatar_svg, resolve_bot_silhouette,
 };
 
-use crate::theme::bot_palette;
+use crate::theme::{bot_palette, with_alpha};
 
 static NEXT_AVATAR_CLOCK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -425,8 +425,33 @@ pub fn paint_avatar_frame_into(
     size_px: f32,
     include_badge: bool,
 ) -> Painter {
-    let scale = (size_px / 100.0).max(0.1);
-    let mut p = p.save().translate(x, y).scale(scale, scale);
+    paint_avatar_frame_with_outline_into(p, frame, x, y, size_px, include_badge, None)
+}
+
+/// Paints a projected [`AvatarFrame`] into an existing [`Painter`] at `(x, y)`
+/// scaled to `size_px × size_px`, optionally surrounded by a shape-hugging
+/// cutout outline for overlapping group avatar clusters.
+fn paint_avatar_frame_with_outline_into(
+    p: Painter,
+    frame: &AvatarFrame,
+    x: f32,
+    y: f32,
+    size_px: f32,
+    include_badge: bool,
+    outline: Option<(Hsla, f32)>,
+) -> Painter {
+    let (pad, span) = match outline {
+        Some((_, w)) if w > 0.1 => {
+            let pad = (w * 0.75).clamp(4.0, 18.0);
+            (pad, 100.0 + pad * 2.0)
+        }
+        _ => (0.0, 100.0),
+    };
+    let scale = (size_px / span).max(0.05);
+    let mut p = p
+        .save()
+        .translate(x + pad * scale, y + pad * scale)
+        .scale(scale, scale);
 
     if include_badge {
         p = p
@@ -442,6 +467,33 @@ pub fn paint_avatar_frame_into(
 
     for ribbon in &frame.back_ribbons {
         p = paint_ribbon(p, ribbon);
+    }
+
+    if let Some((outline_color, outline_width)) = outline.filter(|(_, w)| *w > 0.1) {
+        for slice in &frame.slices {
+            if slice.loops.is_empty() {
+                continue;
+            }
+            p = p.begin_path();
+            for poly in &slice.loops {
+                if poly.len() < 3 {
+                    continue;
+                }
+                p = p.move_to(poly[0][0], poly[0][1]);
+                for pt in &poly[1..] {
+                    p = p.line_to(pt[0], pt[1]);
+                }
+                p = p.close_path();
+            }
+            p = p
+                .fill_color(outline_color)
+                .fill()
+                .stroke_color(outline_color)
+                .line_width(outline_width)
+                .line_cap(LineCap::Round)
+                .line_join(LineJoin::Round)
+                .stroke();
+        }
     }
 
     for slice in &frame.slices {
@@ -654,6 +706,168 @@ pub fn bot_avatar_live_passive_motion(
     )
 }
 
+/// Renders a live 30fps passive volumetric Bot avatar whose [`AvatarMotionState`]
+/// updates reactively in place (e.g. `Thinking` -> `Working`) without remounting
+/// the canvas or restarting its smooth breathing aura.
+#[allow(clippy::too_many_arguments)]
+pub fn bot_avatar_live_passive_reactive_motion(
+    seed_key: &str,
+    avatar: &BotAvatar,
+    motion_state: impl Fn() -> AvatarMotionState + 'static,
+    base_mood: AvatarMood,
+    gaze: Option<GazeTarget>,
+    size_px: f32,
+    dark: bool,
+    show_working_halo: bool,
+    clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let motion_state = std::rc::Rc::new(motion_state);
+    let pal = bot_palette(avatar.tile_color, dark);
+    let mut root = view()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .pointer_events(PointerEvents::None);
+
+    if show_working_halo {
+        let state_halo = motion_state.clone();
+        let halo_pad = 4.0_f32;
+        let halo_size = size_px + halo_pad * 2.0;
+        let accent = pal.accent;
+        root = root.child(
+            view()
+                .absolute()
+                .inset(px(-halo_pad))
+                .size(px(halo_size))
+                .pointer_events(PointerEvents::None)
+                .child(
+                    canvas(move || {
+                        let target_state = state_halo();
+                        let active = matches!(
+                            target_state,
+                            AvatarMotionState::Working | AvatarMotionState::Thinking
+                        );
+                        let mut p = Painter::new();
+                        if !active {
+                            return p;
+                        }
+                        let reduced = crate::effective_reduce_motion();
+                        let t = clock.time_secs.get();
+                        let center = halo_size * 0.5;
+                        let base_r = size_px * 0.5 + 1.0;
+                        let wave = if reduced {
+                            0.5
+                        } else {
+                            let speed = if target_state == AvatarMotionState::Working {
+                                3.1
+                            } else {
+                                2.1
+                            };
+                            0.5 + 0.5 * (t * speed).sin()
+                        };
+                        let outer_r = base_r + 1.2 + wave * 1.6;
+                        let glow_alpha = 0.10 + wave * 0.14;
+                        let ring_alpha = 0.24 + wave * 0.28;
+                        p = p
+                            .begin_path()
+                            .arc(center, center, outer_r, 0.0, std::f32::consts::TAU)
+                            .close_path()
+                            .stroke_color(with_alpha(accent, glow_alpha))
+                            .line_width(2.4)
+                            .stroke()
+                            .begin_path()
+                            .arc(center, center, base_r + 0.6, 0.0, std::f32::consts::TAU)
+                            .close_path()
+                            .stroke_color(with_alpha(accent, ring_alpha))
+                            .line_width(1.25)
+                            .stroke();
+                        p
+                    })
+                    .size(px(halo_size)),
+                ),
+        );
+    }
+
+    if let BotAvatarKind::Emoji { emoji } = &avatar.kind {
+        return root.child(render_emoji_avatar_badge(
+            emoji,
+            avatar.tile_color,
+            size_px,
+            dark,
+            None,
+        ));
+    }
+
+    let spec = resolve_bot_silhouette(avatar);
+    let personality = resolve_idle_personality(&spec.id);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+    let seed = hash_seed(seed_key);
+    let transition_key = format!(
+        "c{}:reactive:{}:{seed_key}:{}",
+        clock.clock_id,
+        size_px.to_bits(),
+        spec.id
+    );
+
+    root.child(
+        canvas(move || {
+            let reduced = crate::effective_reduce_motion();
+            let t = clock.time_secs.get();
+            clock.observe_repaint();
+            let target_state = motion_state();
+            let mood = if !reduced && t < clock.cheering_until.get() {
+                AvatarMood::Cheering
+            } else if !reduced && t < clock.happy_until.get() {
+                AvatarMood::Happy
+            } else {
+                base_mood
+            };
+            let (pose_t, pose_seed) = if mood == AvatarMood::Cheering {
+                (
+                    (t - clock.cheering_started_at.get()).max(0.0),
+                    clock.cheering_seed.get(),
+                )
+            } else {
+                (t, seed)
+            };
+            let (prev_state, progress) = if reduced {
+                (None, 1.0)
+            } else {
+                evaluate_blended_transition(&transition_key, target_state, t)
+            };
+            let curr_pose = compute_pose_with_personality(
+                target_state,
+                pose_t,
+                pose_seed,
+                mood,
+                gaze,
+                personality,
+                reduced,
+            );
+            let pose = if let Some(prev) = prev_state {
+                let prev_pose = compute_pose_with_personality(
+                    prev,
+                    pose_t,
+                    pose_seed,
+                    mood,
+                    gaze,
+                    personality,
+                    reduced,
+                );
+                blend_poses(&prev_pose, &curr_pose, progress)
+            } else {
+                curr_pose
+            };
+            let frame = project_frame(&volume, &pose, palette);
+            paint_avatar_frame(&frame, size_px, false)
+        })
+        .size(px(size_px)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_bot_avatar_live(
     seed_key: &str,
@@ -835,8 +1049,61 @@ fn render_bot_avatar_live(
     root
 }
 
-/// Renders a crisp static frameless volumetric Bot avatar (for lists, message
-/// bubbles, and emoji badges) with optional working pulse halo.
+/// Projects a crisp static volumetric [`AvatarFrame`] for a non-Emoji Bot avatar.
+fn project_static_avatar_frame(
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    dark: bool,
+) -> AvatarFrame {
+    let spec = resolve_bot_silhouette(avatar);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let state = AvatarMotionState::from(expression);
+    let pose = compute_static_pose(state, AvatarMood::Neutral, None);
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+    project_frame(&volume, &pose, palette)
+}
+
+/// Renders an Emoji Bot avatar synchronously as a native circular badge so it
+/// paints on Frame 0 with zero deferred SVG decoding.
+fn render_emoji_avatar_badge(
+    emoji: &str,
+    tile_color: BotAvatarColor,
+    size_px: f32,
+    dark: bool,
+    outline: Option<(Hsla, f32)>,
+) -> View {
+    let palette = AvatarRenderPalette::from_bot_color(tile_color, dark);
+    let inner_size = match outline {
+        Some((_, w)) if w > 0.1 => (size_px - w * 2.0).max(12.0),
+        _ => size_px,
+    };
+    let border_w = (inner_size * 0.018).max(1.0);
+    let badge = view()
+        .size(px(inner_size))
+        .rounded_full()
+        .bg(avatar_rgba_to_hsla(palette.badge_bg))
+        .border(px(border_w))
+        .border_color(avatar_rgba_to_hsla(palette.badge_border))
+        .items_center()
+        .justify_center()
+        .child(text(emoji.to_string()).text_size(px((inner_size * 0.46).max(10.0))));
+    if let Some((outline_color, w)) = outline.filter(|(_, w)| *w > 0.1) {
+        view()
+            .size(px(size_px))
+            .rounded_full()
+            .bg(outline_color)
+            .p(px(w))
+            .items_center()
+            .justify_center()
+            .child(badge)
+    } else {
+        badge
+    }
+}
+
+/// Renders a crisp static frameless volumetric Bot avatar synchronously on
+/// Frame 0 via native NSH `canvas` (or native circular badge for Emoji avatars),
+/// avoiding deferred SVG image decode blank frames.
 pub fn bot_avatar_circle(
     avatar: &BotAvatar,
     expression: BotExpressionState,
@@ -844,9 +1111,17 @@ pub fn bot_avatar_circle(
     dark: bool,
     show_working_halo: bool,
 ) -> impl IntoElement {
-    let svg_markup = bot_avatar_svg(avatar, expression, dark);
     let pal = bot_palette(avatar.tile_color, dark);
     let is_working = show_working_halo && matches!(expression, BotExpressionState::Working);
+
+    let avatar_el = if let BotAvatarKind::Emoji { emoji } = &avatar.kind {
+        render_emoji_avatar_badge(emoji, avatar.tile_color, size_px, dark, None).into_element()
+    } else {
+        let frame = project_static_avatar_frame(avatar, expression, dark);
+        canvas(move || paint_avatar_frame(&frame, size_px, false))
+            .size(px(size_px))
+            .into_element()
+    };
 
     view()
         .relative()
@@ -857,65 +1132,25 @@ pub fn bot_avatar_circle(
         .child(when(
             move || is_working,
             move || {
-                view()
+                let mut ring = view()
                     .absolute()
                     .inset(px(-3.0))
                     .rounded_full()
                     .border_2()
                     .border_color(pal.accent)
-                    .opacity(0.65)
-                    .animate_ping()
+                    .opacity(0.55);
+                if !crate::effective_reduce_motion() {
+                    ring = ring.animate_ping();
+                }
+                ring
             },
         ))
-        .child(image(ImageSrc::svg_markup(&svg_markup)).size(px(size_px)))
+        .child(avatar_el)
 }
 
-fn hsla_to_hex(c: Hsla) -> String {
-    let h = c.h.rem_euclid(1.0);
-    let s = c.s.clamp(0.0, 1.0);
-    let l = c.l.clamp(0.0, 1.0);
-    let (r, g, b) = if s <= 1e-5 {
-        (l, l, l)
-    } else {
-        let q = if l < 0.5 {
-            l * (1.0 + s)
-        } else {
-            l + s - l * s
-        };
-        let p = 2.0 * l - q;
-        let hue_to_rgb = |mut t: f32| -> f32 {
-            if t < 0.0 {
-                t += 1.0;
-            }
-            if t > 1.0 {
-                t -= 1.0;
-            }
-            if t < 1.0 / 6.0 {
-                p + (q - p) * 6.0 * t
-            } else if t < 0.5 {
-                q
-            } else if t < 2.0 / 3.0 {
-                p + (q - p) * (2.0 / 3.0 - t) * 6.0
-            } else {
-                p
-            }
-        };
-        (
-            hue_to_rgb(h + 1.0 / 3.0),
-            hue_to_rgb(h),
-            hue_to_rgb(h - 1.0 / 3.0),
-        )
-    };
-    format!(
-        "#{:02X}{:02X}{:02X}",
-        (r * 255.0).round().clamp(0.0, 255.0) as u8,
-        (g * 255.0).round().clamp(0.0, 255.0) as u8,
-        (b * 255.0).round().clamp(0.0, 255.0) as u8,
-    )
-}
-
-/// Renders a stacked overlapping group avatar (up to 3 member Bots) with crisp
-/// shape-hugging background-colored cutout outlines separating overlapping members.
+/// Renders a stacked overlapping group avatar (up to 3 member Bots) synchronously
+/// on Frame 0 with crisp shape-hugging background-colored cutout outlines
+/// separating overlapping members.
 pub fn bot_group_avatar(
     members: &[(BotAvatar, BotExpressionState)],
     size_px: f32,
@@ -944,8 +1179,7 @@ pub fn bot_group_avatar(
         return container.child(bot_avatar_circle(av, *exp, size_px, dark, false));
     }
 
-    let outline_hex = hsla_to_hex(cutout_bg);
-    // Keep stroke crisp across sidebar (38-42px) and header (64px) sizes.
+    // Keep stroke crisp across compact (30-42px) and header (64px) sizes.
     let outline_width = if size_px <= 44.0 { 15.0 } else { 11.0 };
 
     let sub = if members.len() == 2 {
@@ -969,25 +1203,77 @@ pub fn bot_group_avatar(
         ]
     };
 
-    for (idx, (x, y)) in positions.iter().enumerate() {
-        if let Some((av, exp)) = members.get(idx) {
-            let markup = render_bot_avatar_svg_outlined(
-                av,
-                *exp,
+    let visible_count = members.len().min(positions.len());
+    let all_volumetric = members[..visible_count]
+        .iter()
+        .all(|(av, _)| !matches!(av.kind, BotAvatarKind::Emoji { .. }));
+
+    if all_volumetric {
+        let frames: Vec<(f32, f32, AvatarFrame)> = positions
+            .iter()
+            .take(visible_count)
+            .enumerate()
+            .map(|(idx, (x, y))| {
+                let (av, exp) = &members[idx];
+                (*x, *y, project_static_avatar_frame(av, *exp, dark))
+            })
+            .collect();
+        return container.child(
+            canvas(move || {
+                let mut p = Painter::new();
+                for (x, y, frame) in &frames {
+                    p = paint_avatar_frame_with_outline_into(
+                        p,
+                        frame,
+                        *x,
+                        *y,
+                        sub,
+                        false,
+                        Some((cutout_bg, outline_width)),
+                    );
+                }
+                p
+            })
+            .size(px(size_px)),
+        );
+    }
+
+    let emoji_outline_px = if size_px <= 44.0 { 2.0 } else { 2.5 };
+    for (idx, (x, y)) in positions.iter().take(visible_count).enumerate() {
+        let (av, exp) = &members[idx];
+        let member_el = if let BotAvatarKind::Emoji { emoji } = &av.kind {
+            render_emoji_avatar_badge(
+                emoji,
+                av.tile_color,
+                sub,
                 dark,
-                (sub.round() as u32).max(20),
-                &outline_hex,
-                outline_width,
-            );
-            container = container.child(
-                view()
-                    .absolute()
-                    .left(px(*x))
-                    .top(px(*y))
-                    .size(px(sub))
-                    .child(image(ImageSrc::svg_markup(&markup)).size(px(sub))),
-            );
-        }
+                Some((cutout_bg, emoji_outline_px)),
+            )
+            .into_element()
+        } else {
+            let frame = project_static_avatar_frame(av, *exp, dark);
+            canvas(move || {
+                paint_avatar_frame_with_outline_into(
+                    Painter::new(),
+                    &frame,
+                    0.0,
+                    0.0,
+                    sub,
+                    false,
+                    Some((cutout_bg, outline_width)),
+                )
+            })
+            .size(px(sub))
+            .into_element()
+        };
+        container = container.child(
+            view()
+                .absolute()
+                .left(px(*x))
+                .top(px(*y))
+                .size(px(sub))
+                .child(member_el),
+        );
     }
 
     container
@@ -1077,5 +1363,112 @@ mod tests {
             super::evaluate_blended_transition(sidebar_key, super::AvatarMotionState::Idle, 5.033);
         assert_eq!(sidebar_prev, None);
         assert!((sidebar_blend - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bot_avatar_circle_and_group_avatar_render_synchronously_without_deferred_images() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState};
+
+        #[derive(Default)]
+        struct NoopTextEngine;
+
+        impl TextEngine for NoopTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points(chars as f32 * 8.0),
+                    height: Points(16.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn AvatarSyncTestRoot() -> impl IntoElement {
+            let vol_a = BotAvatar::default();
+            let vol_b = BotAvatar {
+                tile_color: BotAvatarColor::Indigo,
+                ..BotAvatar::default()
+            };
+            let emoji_av = BotAvatar {
+                kind: BotAvatarKind::Emoji {
+                    emoji: "🤖".to_string(),
+                },
+                tile_color: BotAvatarColor::Amber,
+                ..BotAvatar::default()
+            };
+            view()
+                .child(super::bot_avatar_circle(
+                    &vol_a,
+                    BotExpressionState::Idle,
+                    30.0,
+                    true,
+                    false,
+                ))
+                .child(super::bot_avatar_circle(
+                    &emoji_av,
+                    BotExpressionState::Working,
+                    30.0,
+                    true,
+                    true,
+                ))
+                .child(super::bot_group_avatar(
+                    &[
+                        (vol_a, BotExpressionState::Idle),
+                        (vol_b, BotExpressionState::Working),
+                    ],
+                    30.0,
+                    rgb(0x111827).into(),
+                    true,
+                ))
+        }
+
+        let mut core = Core::new(
+            NoopTextEngine,
+            Size {
+                width: Points(200.0),
+                height: Points(200.0),
+            },
+        );
+        let root = Root::new::<AvatarSyncTestRoot>(|| ());
+        core.mount_root(&root);
+
+        let mut canvas_count = 0usize;
+        let mut image_count = 0usize;
+        for _ in 0..4 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                if let MountItem::Create { kind, .. } = item {
+                    match kind {
+                        ViewKind::Canvas => canvas_count += 1,
+                        ViewKind::Image => image_count += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert!(
+            canvas_count >= 2,
+            "expected synchronous Canvas nodes for static volumetric & group avatars, got {canvas_count}"
+        );
+        assert_eq!(
+            image_count, 0,
+            "static Bot & Group avatars must not mount deferred ViewKind::Image SVGs"
+        );
     }
 }

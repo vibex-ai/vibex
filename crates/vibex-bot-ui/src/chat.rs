@@ -19,7 +19,7 @@ use vibex_core::{
     AgentMessagePhase, BotAvatar, BotAvatarColor, BotAvatarKind, BotBtwResponse,
     BotExpressionState, BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotLiveCoPilotMode,
     BotLiveSummary, BotManagedSessionState, BotNeedsYouEntry, BotOfferCard, BotRoomMessage,
-    BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
+    BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
     BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary, CommandStatus,
     ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
     PlanStepPayload, PlanStepStatus, ProjectId, QualifiedBotRef, SessionRuntimeSelectionStatus,
@@ -39,7 +39,7 @@ use vibex_ui::{
 use crate::{
     avatar::{
         AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive,
-        bot_avatar_live_passive_motion, bot_group_avatar,
+        bot_avatar_live_passive_motion, bot_avatar_live_passive_reactive_motion, bot_group_avatar,
     },
     bridge::{
         BotBrandIcon, BotComposerQueueItem, BotDeviceAttentionState, BotLiveDeviceControl,
@@ -3069,6 +3069,37 @@ impl PendingOutgoingState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn effective_room_keyed(
+        &self,
+        persisted_user_count: usize,
+        persisted_reply_count: usize,
+        latest_user_routed_empty: bool,
+        has_active_streaming: bool,
+        working_count: usize,
+        is_sending: bool,
+        action_error: Option<&str>,
+        action_error_revision: u64,
+    ) -> (Vec<(usize, OptimisticUserMessage)>, bool) {
+        let mut next = self.clone();
+        next.reconcile_room(
+            persisted_user_count,
+            persisted_reply_count,
+            latest_user_routed_empty,
+            has_active_streaming,
+            working_count,
+            is_sending,
+            action_error,
+            action_error_revision,
+        );
+        let keyed = next
+            .pending_messages
+            .into_iter()
+            .map(|(msg, expected)| (expected, msg))
+            .collect();
+        (keyed, next.awaiting_reply)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn effective_room(
         &self,
         persisted_user_count: usize,
@@ -3248,7 +3279,17 @@ fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
     (user_count, reply_count)
 }
 
-fn room_message_counts(messages: &[BotRoomMessage]) -> (usize, usize, bool) {
+fn room_messages_for_room<'a>(
+    messages: &'a [BotRoomMessage],
+    room_id: &str,
+) -> Vec<&'a BotRoomMessage> {
+    messages
+        .iter()
+        .filter(|msg| msg.room_id == room_id)
+        .collect()
+}
+
+fn room_message_counts_refs(messages: &[&BotRoomMessage]) -> (usize, usize, bool) {
     let mut user_count = 0usize;
     let mut bot_count = 0usize;
     let mut latest_user_routed_empty = false;
@@ -3350,7 +3391,7 @@ fn render_optimistic_user_row(
     same_as_next: bool,
     user_max_w: Length,
     theme: SpaceTheme,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let mut bubble = view()
         .min_w(px(0.0))
         .max_w(relative(1.0))
@@ -4453,6 +4494,7 @@ fn direct_runtime_chip_memo(
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, PartialEq)]
 struct RoomStreamMemo {
     messages: Vec<BotRoomMessage>,
@@ -4469,6 +4511,7 @@ struct RoomStreamMemo {
     theme: SpaceTheme,
 }
 
+#[allow(dead_code)]
 fn room_stream_memo(
     snap: &BotSpaceSnapshot,
     room_id: &str,
@@ -4495,8 +4538,9 @@ fn room_stream_memo(
         .cloned()
         .collect();
 
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
     let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
-        room_message_counts(&snap.room_messages);
+        room_message_counts_refs(&room_msgs);
     let is_sending_room = snap.is_sending_room(&room.id);
     let effective_pending = pending.effective_room(
         persisted_user_count,
@@ -4509,16 +4553,18 @@ fn room_stream_memo(
         snap.action_error_revision,
     );
 
+    let is_loading = snap.room_messages_loading_id.as_deref() == Some(room.id.as_str());
     let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
         && streaming.is_empty();
-    let empty_room_title = (snap.room_messages.is_empty()
+    let empty_room_title = (!is_loading
+        && room_msgs.is_empty()
         && effective_pending.optimistic_messages.is_empty()
         && streaming.is_empty()
         && !show_typing)
         .then(|| room.title.clone());
 
     let mut bot_visuals_by_id = HashMap::new();
-    for msg in &snap.room_messages {
+    for msg in &room_msgs {
         if let Some(bid) = msg.sender_bot_id.as_ref()
             && !bot_visuals_by_id.contains_key(bid)
             && let Some(st) = status_by_id.get(bid)
@@ -4548,7 +4594,7 @@ fn room_stream_memo(
 
     let (known_entities, bot_visuals) = build_referenced_inline_context(
         snap,
-        snap.room_messages
+        room_msgs
             .iter()
             .filter(|msg| msg.sender_kind != BotRoomSenderKind::System)
             .map(|msg| msg.text.as_str())
@@ -4562,7 +4608,7 @@ fn room_stream_memo(
     );
 
     Some(RoomStreamMemo {
-        messages: snap.room_messages.clone(),
+        messages: room_msgs.into_iter().cloned().collect(),
         optimistic_messages: effective_pending.optimistic_messages,
         streaming,
         bot_visuals_by_id,
@@ -4579,6 +4625,1048 @@ fn room_stream_memo(
         locale: snap.locale,
         theme,
     })
+}
+
+/// Keyed persisted room message entry isolated from live streaming updates so
+/// streaming token deltas never rebuild historical message rows or avatars.
+#[derive(Clone, PartialEq)]
+struct RoomPersistedMessageItem {
+    msg: BotRoomMessage,
+    show_time: bool,
+    same_as_prev: bool,
+    same_as_next: bool,
+    top_gap_px: f32,
+    sender_visual: Option<BotVisualRef>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+/// Static content portion of a persisted message row (everything except
+/// `same_as_next`), allowing the last row's corner radius to update reactively
+/// without remounting its avatar or Markdown body when a follow-up arrives.
+#[derive(Clone, PartialEq)]
+struct RoomPersistedMessageBodyKey {
+    msg: BotRoomMessage,
+    show_time: bool,
+    same_as_prev: bool,
+    top_gap_px: f32,
+    sender_visual: Option<BotVisualRef>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+impl RoomPersistedMessageItem {
+    fn body_key(&self) -> RoomPersistedMessageBodyKey {
+        RoomPersistedMessageBodyKey {
+            msg: self.msg.clone(),
+            show_time: self.show_time,
+            same_as_prev: self.same_as_prev,
+            top_gap_px: self.top_gap_px,
+            sender_visual: self.sender_visual.clone(),
+            known_entities: self.known_entities.clone(),
+            bot_visuals: self.bot_visuals.clone(),
+            appearance: self.appearance.clone(),
+            locale: self.locale,
+            theme: self.theme,
+        }
+    }
+}
+
+/// Keyed optimistic outgoing user message rendered immediately on Send.
+#[derive(Clone, PartialEq)]
+struct RoomOptimisticMessageItem {
+    send_key: usize,
+    msg: OptimisticUserMessage,
+    same_as_prev: bool,
+    same_as_next: bool,
+    top_gap_px: f32,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+/// Stable domain identity for an active pre-stream or streaming Group Room row.
+///
+/// Sharing `RoomLiveRowKey::Bot(bot_id)` between the immediate pre-stream
+/// `Thinking` placeholder and subsequent `RoomReplyStreaming` deltas keeps the
+/// live volumetric Bot avatar canvas and sender nameplate continuously mounted
+/// across `Send -> Thinking -> Streaming`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RoomLiveRowKey {
+    Bot(BotId),
+    GroupWaiting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomLivePhase {
+    Thinking,
+    Streaming,
+}
+
+#[derive(Clone, PartialEq)]
+enum RoomLiveAvatarSpec {
+    Bot {
+        bot_id: BotId,
+        avatar: Option<BotAvatar>,
+        sender_label: String,
+    },
+    Group {
+        members: Vec<(BotAvatar, BotExpressionState)>,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomLiveAvatarKey {
+    avatar_spec: RoomLiveAvatarSpec,
+    accent: Hsla,
+    canvas_bg: Hsla,
+    dark: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomLiveHeaderKey {
+    sender_label: String,
+    accent: Hsla,
+    phase: RoomLivePhase,
+    locale: BotSpaceLocale,
+    fg_muted: Hsla,
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomLiveBubbleKey {
+    bot_id: Option<BotId>,
+    sender_label: String,
+    accent: Hsla,
+    phase: RoomLivePhase,
+    text: String,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomLiveRowItem {
+    key: RoomLiveRowKey,
+    avatar_spec: RoomLiveAvatarSpec,
+    sender_label: String,
+    accent: Hsla,
+    phase: RoomLivePhase,
+    text: String,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+impl RoomLiveRowItem {
+    fn avatar_key(&self) -> RoomLiveAvatarKey {
+        RoomLiveAvatarKey {
+            avatar_spec: self.avatar_spec.clone(),
+            accent: self.accent,
+            canvas_bg: self.theme.canvas_bg,
+            dark: self.theme.dark,
+        }
+    }
+
+    fn header_key(&self) -> RoomLiveHeaderKey {
+        RoomLiveHeaderKey {
+            sender_label: self.sender_label.clone(),
+            accent: self.accent,
+            phase: self.phase,
+            locale: self.locale,
+            fg_muted: self.theme.fg_muted,
+        }
+    }
+
+    fn bubble_key(&self) -> RoomLiveBubbleKey {
+        let bot_id = match &self.key {
+            RoomLiveRowKey::Bot(id) => Some(id.clone()),
+            RoomLiveRowKey::GroupWaiting => None,
+        };
+        RoomLiveBubbleKey {
+            bot_id,
+            sender_label: self.sender_label.clone(),
+            accent: self.accent,
+            phase: self.phase,
+            text: self.text.clone(),
+            known_entities: self.known_entities.clone(),
+            bot_visuals: self.bot_visuals.clone(),
+            appearance: self.appearance.clone(),
+            theme: self.theme,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomFooterStatusMemo {
+    unreachable_members: Vec<QualifiedBotRef>,
+    is_loading: bool,
+    empty_room_title: Option<String>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum RoomPendingResponders {
+    Single {
+        bot_id: BotId,
+        sender_label: String,
+        avatar: BotAvatar,
+    },
+    Group {
+        members: Vec<(BotAvatar, BotExpressionState)>,
+        member_names: Vec<String>,
+    },
+    Fallback,
+}
+
+/// Predicts which Bot(s) are currently waking or targeted to respond in a Group
+/// Room before the first `RoomReplyStreaming` event arrives so the user sees a
+/// real Bot avatar (or compact group avatar) aligned on the message spine on
+/// Frame 0 instead of an unattributed flush-left dot bubble.
+fn resolve_room_pending_responders(
+    room: &BotRoomRecord,
+    status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    room_msgs: &[&BotRoomMessage],
+    optimistic_messages: &[OptimisticUserMessage],
+) -> RoomPendingResponders {
+    let working: Vec<&BotStatusSnapshot> = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id).copied())
+        .filter(|s| {
+            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
+        })
+        .collect();
+    if working.len() == 1 {
+        let st = working[0];
+        return RoomPendingResponders::Single {
+            bot_id: st.bot.id.clone(),
+            sender_label: st.bot.name.clone(),
+            avatar: st.bot.avatar.clone(),
+        };
+    }
+    if working.len() > 1 {
+        return RoomPendingResponders::Group {
+            members: working
+                .iter()
+                .take(3)
+                .map(|s| (s.bot.avatar.clone(), BotExpressionState::Working))
+                .collect(),
+            member_names: working.iter().map(|s| s.bot.name.clone()).collect(),
+        };
+    }
+
+    let room_members: Vec<BotRoomMember> = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id).copied())
+        .map(|st| BotRoomMember {
+            bot_id: st.bot.id.clone(),
+            slug: st.bot.slug.clone(),
+            name: st.bot.name.clone(),
+        })
+        .collect();
+
+    let candidate_ids: Vec<BotId> = if let Some(last_opt) = optimistic_messages.last() {
+        match preview_room_draft_audience(room, &room_members, &last_opt.text) {
+            BotRoomDraftAudience::AllMembers { bot_ids, .. }
+            | BotRoomDraftAudience::Mentioned { bot_ids }
+            | BotRoomDraftAudience::Others { bot_ids } => bot_ids,
+            BotRoomDraftAudience::DefaultTarget { bot_id, .. } => vec![bot_id],
+            BotRoomDraftAudience::SilentMentionsOnly | BotRoomDraftAudience::None => Vec::new(),
+        }
+    } else if let Some(last_user) = room_msgs
+        .iter()
+        .rev()
+        .find(|m| m.sender_kind == BotRoomSenderKind::User)
+    {
+        last_user.routed_bot_ids.clone()
+    } else {
+        vec![room.lead_bot_id.clone()]
+    };
+
+    let resolved: Vec<&BotStatusSnapshot> = candidate_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id).copied())
+        .collect();
+
+    if resolved.len() == 1 {
+        let st = resolved[0];
+        return RoomPendingResponders::Single {
+            bot_id: st.bot.id.clone(),
+            sender_label: st.bot.name.clone(),
+            avatar: st.bot.avatar.clone(),
+        };
+    }
+    if resolved.len() > 1 {
+        return RoomPendingResponders::Group {
+            members: resolved
+                .iter()
+                .take(3)
+                .map(|s| (s.bot.avatar.clone(), BotExpressionState::Working))
+                .collect(),
+            member_names: resolved.iter().map(|s| s.bot.name.clone()).collect(),
+        };
+    }
+
+    let fallback_members: Vec<&BotStatusSnapshot> = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id).copied())
+        .take(3)
+        .collect();
+    if fallback_members.len() == 1 {
+        let st = fallback_members[0];
+        RoomPendingResponders::Single {
+            bot_id: st.bot.id.clone(),
+            sender_label: st.bot.name.clone(),
+            avatar: st.bot.avatar.clone(),
+        }
+    } else if fallback_members.len() > 1 {
+        RoomPendingResponders::Group {
+            members: fallback_members
+                .iter()
+                .map(|s| (s.bot.avatar.clone(), BotExpressionState::Working))
+                .collect(),
+            member_names: fallback_members
+                .iter()
+                .map(|s| s.bot.name.clone())
+                .collect(),
+        }
+    } else {
+        RoomPendingResponders::Fallback
+    }
+}
+
+fn room_persisted_items_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    optimistic_len: usize,
+    theme: SpaceTheme,
+) -> Option<Vec<RoomPersistedMessageItem>> {
+    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+
+    let (known_entities, bot_visuals) = build_referenced_inline_context(
+        snap,
+        room_msgs
+            .iter()
+            .filter(|msg| msg.sender_kind != BotRoomSenderKind::System)
+            .map(|msg| msg.text.as_str()),
+    );
+
+    let total_msgs = room_msgs.len();
+    let mut items = Vec::with_capacity(total_msgs);
+    let mut last_ts: Option<i64> = None;
+
+    for idx in 0..total_msgs {
+        let msg = room_msgs[idx];
+        let show_time = match last_ts {
+            None => msg.sender_kind != BotRoomSenderKind::System,
+            Some(prev) => msg.created_at_ms.saturating_sub(prev) > 15 * 60 * 1_000,
+        };
+        if msg.sender_kind != BotRoomSenderKind::System {
+            last_ts = Some(msg.created_at_ms);
+        }
+
+        let same_as_prev = !show_time && idx > 0 && same_room_sender(room_msgs[idx - 1], msg);
+        let next_has_time_break = idx + 1 < total_msgs
+            && room_msgs[idx + 1]
+                .created_at_ms
+                .saturating_sub(msg.created_at_ms)
+                > 15 * 60 * 1_000;
+        let same_as_next = if idx + 1 < total_msgs {
+            !next_has_time_break && same_room_sender(msg, room_msgs[idx + 1])
+        } else {
+            msg.sender_kind == BotRoomSenderKind::User && optimistic_len > 0
+        };
+        let top_gap_px = if show_time || idx == 0 {
+            4.0
+        } else if same_as_prev {
+            3.0
+        } else {
+            13.0
+        };
+
+        let sender_visual = msg
+            .sender_bot_id
+            .as_ref()
+            .and_then(|bid| status_by_id.get(bid))
+            .map(|st| BotVisualRef {
+                name: st.bot.name.clone(),
+                avatar: st.bot.avatar.clone(),
+            });
+
+        items.push(RoomPersistedMessageItem {
+            msg: msg.clone(),
+            show_time,
+            same_as_prev,
+            same_as_next,
+            top_gap_px,
+            sender_visual,
+            known_entities: known_entities.clone(),
+            bot_visuals: bot_visuals.clone(),
+            appearance: snap.appearance.clone(),
+            locale: snap.locale,
+            theme,
+        });
+    }
+
+    Some(items)
+}
+
+fn room_optimistic_items_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    pending: &PendingOutgoingState,
+    theme: SpaceTheme,
+) -> Option<Vec<RoomOptimisticMessageItem>> {
+    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
+    let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
+        room_message_counts_refs(&room_msgs);
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let working_count = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id))
+        .filter(|s| {
+            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
+        })
+        .count();
+    let has_active_streaming = snap
+        .room_streaming_replies
+        .iter()
+        .any(|r| r.room_id == room.id);
+    let is_sending_room = snap.is_sending_room(&room.id);
+    let (keyed_optimistic, _) = pending.effective_room_keyed(
+        persisted_user_count,
+        persisted_reply_count,
+        latest_user_routed_empty,
+        has_active_streaming,
+        working_count,
+        is_sending_room,
+        snap.action_error.as_deref(),
+        snap.action_error_revision,
+    );
+    if keyed_optimistic.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let (known_entities, bot_visuals) = build_referenced_inline_context(
+        snap,
+        keyed_optimistic.iter().map(|(_, msg)| msg.text.as_str()),
+    );
+    let total_msgs = room_msgs.len();
+    let last_persisted_is_user = room_msgs
+        .last()
+        .is_some_and(|m| m.sender_kind == BotRoomSenderKind::User);
+    let optimistic_len = keyed_optimistic.len();
+
+    let items = keyed_optimistic
+        .into_iter()
+        .enumerate()
+        .map(|(opt_idx, (send_key, msg))| {
+            let same_as_prev = if opt_idx == 0 {
+                last_persisted_is_user
+            } else {
+                true
+            };
+            let same_as_next = opt_idx + 1 < optimistic_len;
+            let top_gap_px = if total_msgs == 0 && opt_idx == 0 {
+                4.0
+            } else if same_as_prev {
+                3.0
+            } else {
+                13.0
+            };
+            RoomOptimisticMessageItem {
+                send_key,
+                msg,
+                same_as_prev,
+                same_as_next,
+                top_gap_px,
+                known_entities: known_entities.clone(),
+                bot_visuals: bot_visuals.clone(),
+                appearance: snap.appearance.clone(),
+                locale: snap.locale,
+                theme,
+            }
+        })
+        .collect();
+    Some(items)
+}
+
+fn room_live_rows_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    pending: &PendingOutgoingState,
+    theme: SpaceTheme,
+) -> Option<Vec<RoomLiveRowItem>> {
+    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
+    let working_count = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id))
+        .filter(|s| {
+            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
+        })
+        .count();
+
+    let streaming: Vec<&BotRoomStreamingReply> = snap
+        .room_streaming_replies
+        .iter()
+        .filter(|r| r.room_id == room.id)
+        .collect();
+
+    let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
+        room_message_counts_refs(&room_msgs);
+    let is_sending_room = snap.is_sending_room(&room.id);
+    let effective_pending = pending.effective_room(
+        persisted_user_count,
+        persisted_reply_count,
+        latest_user_routed_empty,
+        !streaming.is_empty(),
+        working_count,
+        is_sending_room,
+        snap.action_error.as_deref(),
+        snap.action_error_revision,
+    );
+
+    let (known_entities, bot_visuals) =
+        build_referenced_inline_context(snap, streaming.iter().map(|reply| reply.text.as_str()));
+
+    let mut rows = Vec::new();
+    for reply in &streaming {
+        let is_thinking_placeholder = reply.text.trim().is_empty();
+        if !is_thinking_placeholder
+            && (is_bot_quiet_reply(&reply.text) || is_potential_bot_quiet_prefix(&reply.text))
+        {
+            continue;
+        }
+        if !is_thinking_placeholder && split_bot_message_bubbles_streaming(&reply.text).is_empty() {
+            continue;
+        }
+        let sender_avatar = status_by_id
+            .get(&reply.bot_id)
+            .map(|st| st.bot.avatar.clone());
+        let accent = sender_avatar
+            .as_ref()
+            .map(|av| bot_palette(av.tile_color, theme.dark).accent)
+            .unwrap_or(theme.primary);
+        let phase = if is_thinking_placeholder {
+            RoomLivePhase::Thinking
+        } else {
+            RoomLivePhase::Streaming
+        };
+        rows.push(RoomLiveRowItem {
+            key: RoomLiveRowKey::Bot(reply.bot_id.clone()),
+            avatar_spec: RoomLiveAvatarSpec::Bot {
+                bot_id: reply.bot_id.clone(),
+                avatar: sender_avatar,
+                sender_label: reply.sender_label.clone(),
+            },
+            sender_label: reply.sender_label.clone(),
+            accent,
+            phase,
+            text: reply.text.clone(),
+            known_entities: known_entities.clone(),
+            bot_visuals: bot_visuals.clone(),
+            appearance: snap.appearance.clone(),
+            locale: snap.locale,
+            theme,
+        });
+    }
+
+    let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
+        && streaming.is_empty();
+    if show_typing {
+        match resolve_room_pending_responders(
+            room,
+            &status_by_id,
+            &room_msgs,
+            &effective_pending.optimistic_messages,
+        ) {
+            RoomPendingResponders::Single {
+                bot_id,
+                sender_label,
+                avatar,
+            } => {
+                let accent = bot_palette(avatar.tile_color, theme.dark).accent;
+                rows.push(RoomLiveRowItem {
+                    key: RoomLiveRowKey::Bot(bot_id.clone()),
+                    avatar_spec: RoomLiveAvatarSpec::Bot {
+                        bot_id,
+                        avatar: Some(avatar),
+                        sender_label: sender_label.clone(),
+                    },
+                    sender_label,
+                    accent,
+                    phase: RoomLivePhase::Thinking,
+                    text: String::new(),
+                    known_entities: Vec::new(),
+                    bot_visuals: Vec::new(),
+                    appearance: snap.appearance.clone(),
+                    locale: snap.locale,
+                    theme,
+                });
+            }
+            RoomPendingResponders::Group {
+                members,
+                member_names,
+            } => {
+                let label = if member_names.len() == 2 {
+                    format!("{} · {}", member_names[0], member_names[1])
+                } else {
+                    snap.locale.tr("Team", "群成员", "群成員").to_string()
+                };
+                rows.push(RoomLiveRowItem {
+                    key: RoomLiveRowKey::GroupWaiting,
+                    avatar_spec: RoomLiveAvatarSpec::Group { members },
+                    sender_label: label,
+                    accent: theme.primary,
+                    phase: RoomLivePhase::Thinking,
+                    text: String::new(),
+                    known_entities: Vec::new(),
+                    bot_visuals: Vec::new(),
+                    appearance: snap.appearance.clone(),
+                    locale: snap.locale,
+                    theme,
+                });
+            }
+            RoomPendingResponders::Fallback => {
+                rows.push(RoomLiveRowItem {
+                    key: RoomLiveRowKey::GroupWaiting,
+                    avatar_spec: RoomLiveAvatarSpec::Group {
+                        members: Vec::new(),
+                    },
+                    sender_label: room.title.clone(),
+                    accent: theme.primary,
+                    phase: RoomLivePhase::Thinking,
+                    text: String::new(),
+                    known_entities: Vec::new(),
+                    bot_visuals: Vec::new(),
+                    appearance: snap.appearance.clone(),
+                    locale: snap.locale,
+                    theme,
+                });
+            }
+        }
+    }
+
+    Some(rows)
+}
+
+fn room_footer_status_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    pending: &PendingOutgoingState,
+    theme: SpaceTheme,
+) -> Option<RoomFooterStatusMemo> {
+    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let working_count = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id))
+        .filter(|s| {
+            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
+        })
+        .count();
+    let has_streaming = snap
+        .room_streaming_replies
+        .iter()
+        .any(|r| r.room_id == room.id);
+    let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
+        room_message_counts_refs(&room_msgs);
+    let is_sending_room = snap.is_sending_room(&room.id);
+    let effective_pending = pending.effective_room(
+        persisted_user_count,
+        persisted_reply_count,
+        latest_user_routed_empty,
+        has_streaming,
+        working_count,
+        is_sending_room,
+        snap.action_error.as_deref(),
+        snap.action_error_revision,
+    );
+    let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
+        && !has_streaming;
+    let is_empty_stream = room_msgs.is_empty()
+        && effective_pending.optimistic_messages.is_empty()
+        && !has_streaming
+        && !show_typing;
+    let is_loading =
+        is_empty_stream && snap.room_messages_loading_id.as_deref() == Some(room.id.as_str());
+    let empty_room_title = (is_empty_stream && !is_loading).then(|| room.title.clone());
+
+    Some(RoomFooterStatusMemo {
+        unreachable_members: snap
+            .room_unreachable_members
+            .get(&room.id)
+            .cloned()
+            .unwrap_or_default(),
+        is_loading,
+        empty_room_title,
+        locale: snap.locale,
+        theme,
+    })
+}
+
+/// Maximum number of newly arriving persisted messages in a single snapshot
+/// that qualify for one-shot entrance motion; larger batches are treated as
+/// history syncs and appear immediately without cascading.
+const MAX_ROOM_ENTRANCE_BATCH: usize = 4;
+
+#[derive(Default)]
+struct RoomEntranceState {
+    seeded_persisted: bool,
+    seeded_live: bool,
+    seen_persisted_ids: HashSet<String>,
+    pending_persisted_entrances: HashSet<String>,
+    current_live_keys: HashSet<RoomLiveRowKey>,
+    pending_live_entrances: HashSet<RoomLiveRowKey>,
+    current_live_bot_ids: HashSet<BotId>,
+    recent_handoff_bot_ids: HashSet<BotId>,
+    /// Bots whose persisted handoff was already observed before `observe_live`
+    /// processed their exit from `current_live_bot_ids` on the same update.
+    consumed_handoff_before_live_exit: HashSet<BotId>,
+}
+
+/// Room-scoped tracker that decides which newly arriving messages deserve a
+/// one-shot native fade+rise entrance while guaranteeing:
+/// - initial history loads, room switches, and bulk syncs never cascade;
+/// - streaming-to-persisted Bot reply handoffs never replay an entrance flash;
+/// - reduced-motion always disables entrance animations.
+#[derive(Clone, Default)]
+struct RoomEntranceTracker {
+    inner: Rc<RefCell<RoomEntranceState>>,
+}
+
+impl RoomEntranceTracker {
+    fn observe_persisted(
+        &self,
+        items: &[RoomPersistedMessageItem],
+        is_loading: bool,
+        reduced_motion: bool,
+    ) {
+        let mut st = self.inner.borrow_mut();
+        if is_loading && items.is_empty() {
+            return;
+        }
+        if !st.seeded_persisted {
+            for item in items {
+                st.seen_persisted_ids.insert(item.msg.id.clone());
+            }
+            st.seeded_persisted = true;
+            st.pending_persisted_entrances.clear();
+            st.recent_handoff_bot_ids.clear();
+            st.consumed_handoff_before_live_exit.clear();
+            return;
+        }
+
+        let unseen: Vec<&RoomPersistedMessageItem> = items
+            .iter()
+            .filter(|item| !st.seen_persisted_ids.contains(&item.msg.id))
+            .collect();
+        if unseen.is_empty() {
+            return;
+        }
+
+        let animate_batch = !reduced_motion && unseen.len() <= MAX_ROOM_ENTRANCE_BATCH;
+        let mut consumed_recent_handoffs = Vec::new();
+        let mut consumed_active_handoffs = Vec::new();
+        let mut saw_user_message = false;
+        for item in unseen {
+            st.seen_persisted_ids.insert(item.msg.id.clone());
+            if item.msg.sender_kind == BotRoomSenderKind::User {
+                saw_user_message = true;
+            }
+            if !animate_batch {
+                continue;
+            }
+            let from_active_live = item.msg.sender_kind == BotRoomSenderKind::Bot
+                && item
+                    .msg
+                    .sender_bot_id
+                    .as_ref()
+                    .is_some_and(|bid| st.current_live_bot_ids.contains(bid));
+            let from_recent_handoff = item.msg.sender_kind == BotRoomSenderKind::Bot
+                && item
+                    .msg
+                    .sender_bot_id
+                    .as_ref()
+                    .is_some_and(|bid| st.recent_handoff_bot_ids.contains(bid));
+            if from_active_live || from_recent_handoff {
+                if let Some(bid) = item.msg.sender_bot_id.as_ref() {
+                    if from_recent_handoff {
+                        consumed_recent_handoffs.push(bid.clone());
+                    }
+                    if from_active_live {
+                        consumed_active_handoffs.push(bid.clone());
+                    }
+                }
+            } else {
+                st.pending_persisted_entrances.insert(item.msg.id.clone());
+            }
+        }
+        for bid in consumed_recent_handoffs {
+            st.recent_handoff_bot_ids.remove(&bid);
+        }
+        for bid in consumed_active_handoffs {
+            st.consumed_handoff_before_live_exit.insert(bid);
+        }
+        if saw_user_message {
+            st.recent_handoff_bot_ids.clear();
+        }
+    }
+
+    fn observe_live(&self, rows: &[RoomLiveRowItem], is_loading: bool, reduced_motion: bool) {
+        let mut st = self.inner.borrow_mut();
+        let next_keys: HashSet<RoomLiveRowKey> = rows.iter().map(|r| r.key.clone()).collect();
+        let next_bot_ids: HashSet<BotId> = rows
+            .iter()
+            .filter_map(|r| match &r.key {
+                RoomLiveRowKey::Bot(id) => Some(id.clone()),
+                RoomLiveRowKey::GroupWaiting => None,
+            })
+            .collect();
+
+        let exiting_bots: Vec<BotId> = st
+            .current_live_bot_ids
+            .iter()
+            .filter(|prev_bot| !next_bot_ids.contains(*prev_bot))
+            .cloned()
+            .collect();
+        for prev_bot in exiting_bots {
+            if !st.consumed_handoff_before_live_exit.remove(&prev_bot) {
+                st.recent_handoff_bot_ids.insert(prev_bot);
+            }
+        }
+        for active_bot in &next_bot_ids {
+            st.recent_handoff_bot_ids.remove(active_bot);
+            st.consumed_handoff_before_live_exit.remove(active_bot);
+        }
+
+        if !st.seeded_live {
+            if !is_loading || !rows.is_empty() {
+                st.seeded_live = true;
+            }
+            st.current_live_keys = next_keys;
+            st.current_live_bot_ids = next_bot_ids;
+            st.pending_live_entrances.clear();
+            return;
+        }
+
+        if !reduced_motion {
+            for key in &next_keys {
+                if !st.current_live_keys.contains(key) {
+                    st.pending_live_entrances.insert(key.clone());
+                }
+            }
+        }
+        st.current_live_keys = next_keys;
+        st.current_live_bot_ids = next_bot_ids;
+    }
+
+    fn take_persisted_entrance(&self, msg_id: &str) -> bool {
+        self.inner
+            .borrow_mut()
+            .pending_persisted_entrances
+            .remove(msg_id)
+    }
+
+    fn take_live_entrance(&self, key: &RoomLiveRowKey) -> bool {
+        self.inner.borrow_mut().pending_live_entrances.remove(key)
+    }
+}
+
+/// Binds a one-shot native compositor fade+rise entrance (`offset_pt -> 0`) onto
+/// `target`. Under reduced motion this is a zero-allocation no-op.
+fn bind_room_fade_rise(target: View, duration_ms: f32, offset_pt: f32) -> View {
+    if crate::effective_reduce_motion() {
+        return target;
+    }
+    let reveal = animated_value(0.0);
+    let _ = reveal.timing(1.0, duration_ms, Easing::EaseOut);
+    let rise = reveal.interpolate(&[0.0, 1.0], &[offset_pt, 0.0]);
+    target.bind_opacity(&reveal).bind_translate_y(&rise)
+}
+
+/// Binds a subtle one-shot opacity crossfade (`from_opacity -> 1.0`) when a
+/// live row transitions from its 3-dot thinking pill to streaming prose.
+fn bind_room_soft_reveal(target: View, from_opacity: f32, duration_ms: f32) -> View {
+    if crate::effective_reduce_motion() {
+        return target;
+    }
+    let reveal = animated_value(from_opacity);
+    let _ = reveal.timing(1.0, duration_ms, Easing::EaseOut);
+    target.bind_opacity(&reveal)
+}
+
+/// Smooth canvas-painted breathing status dot synced to `avatar_clock` so
+/// active Bot status indicators breathe gently without snapping or restarting
+/// on streaming token chunks.
+fn render_live_status_dot_canvas(
+    dot_color: Hsla,
+    is_streaming: bool,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    canvas(move || {
+        let reduced = crate::effective_reduce_motion();
+        let t = avatar_clock.time_secs();
+        let wave = if reduced {
+            0.5
+        } else {
+            let speed = if is_streaming { 3.6 } else { 2.4 };
+            0.5 + 0.5 * (t * speed).sin()
+        };
+        let cx = 5.0_f32;
+        let cy = 5.0_f32;
+        let halo_r = 3.2 + wave * 1.4;
+        let core_r = 2.4 + wave * 0.35;
+        Painter::new()
+            .begin_path()
+            .arc(cx, cy, halo_r, 0.0, std::f32::consts::TAU)
+            .close_path()
+            .fill_style(with_alpha(dot_color, 0.14 + wave * 0.16))
+            .fill()
+            .begin_path()
+            .arc(cx, cy, core_r, 0.0, std::f32::consts::TAU)
+            .close_path()
+            .fill_style(with_alpha(dot_color, 0.72 + wave * 0.28))
+            .fill()
+    })
+    .size(px(10.0))
+}
+
+/// Subtle canvas-painted breathing halo ring used behind monogram or group
+/// waiting avatars so every waking/streaming group chat avatar shares one
+/// cohesive visual language.
+fn render_avatar_soft_halo_canvas(
+    accent: Hsla,
+    size_px: f32,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let halo_pad = 4.0_f32;
+    let halo_size = size_px + halo_pad * 2.0;
+    view()
+        .absolute()
+        .inset(px(-halo_pad))
+        .size(px(halo_size))
+        .pointer_events(PointerEvents::None)
+        .child(
+            canvas(move || {
+                let reduced = crate::effective_reduce_motion();
+                let t = avatar_clock.time_secs();
+                let wave = if reduced {
+                    0.5
+                } else {
+                    0.5 + 0.5 * (t * 2.4).sin()
+                };
+                let center = halo_size * 0.5;
+                let base_r = size_px * 0.5 + 1.0;
+                Painter::new()
+                    .begin_path()
+                    .arc(
+                        center,
+                        center,
+                        base_r + 1.2 + wave * 1.5,
+                        0.0,
+                        std::f32::consts::TAU,
+                    )
+                    .close_path()
+                    .stroke_color(with_alpha(accent, 0.10 + wave * 0.14))
+                    .line_width(2.2)
+                    .stroke()
+                    .begin_path()
+                    .arc(center, center, base_r + 0.5, 0.0, std::f32::consts::TAU)
+                    .close_path()
+                    .stroke_color(with_alpha(accent, 0.24 + wave * 0.24))
+                    .line_width(1.2)
+                    .stroke()
+            })
+            .size(px(halo_size)),
+        )
+}
+
+/// Subtle group-chat message skeleton aligned on the exact `30px avatar + 10px`
+/// message spine while an uncached room loads its initial message history.
+fn render_room_loading_skeleton(
+    theme: SpaceTheme,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let rows: &[(f32, f32, f32)] = &[(78.0, 220.0, 44.0), (64.0, 176.0, 36.0)];
+    let mut stack = view().w_full().min_w(px(0.0)).pt(px(8.0)).gap(px(14.0));
+    for (idx, &(name_w, bubble_w, bubble_h)) in rows.iter().enumerate() {
+        let phase_offset = (idx as f32) * 0.85;
+        let pulse_opacity = move || {
+            if crate::effective_reduce_motion() {
+                0.55_f32
+            } else {
+                let t = avatar_clock.time_secs();
+                0.42 + 0.26 * (0.5 + 0.5 * (t * 2.3 + phase_offset).sin())
+            }
+        };
+        stack = stack.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .opacity(pulse_opacity)
+                .child(
+                    view()
+                        .size(px(ROOM_BOT_AVATAR_SIZE))
+                        .mt(px(2.0))
+                        .rounded_full()
+                        .bg(theme.surface_subtle)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .ml(px(4.0))
+                                .w(px(name_w))
+                                .h(px(11.0))
+                                .rounded_full()
+                                .bg(theme.surface_subtle),
+                        )
+                        .child(
+                            view()
+                                .w(px(bubble_w))
+                                .h(px(bubble_h))
+                                .rounded(px(18.0))
+                                .rounded_bl(px(5.0))
+                                .bg(theme.bot_bubble_bg),
+                        ),
+                ),
+        );
+    }
+    stack
 }
 
 #[derive(Clone, PartialEq)]
@@ -11693,7 +12781,6 @@ fn same_room_sender(a: &BotRoomMessage, b: &BotRoomMessage) -> bool {
 struct RoomHeaderMemo {
     title: String,
     members: Vec<(BotAvatar, BotExpressionState)>,
-    any_active: bool,
     theme: SpaceTheme,
 }
 
@@ -11776,8 +12863,9 @@ pub fn render_room_chat_stage(
                 .iter()
                 .any(|r| r.room_id == room.id);
             let is_sending_room = snap.is_sending_room(&room_id);
+            let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
             let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
-                room_message_counts(&snap.room_messages);
+                room_message_counts_refs(&room_msgs);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
                 probe
@@ -11892,7 +12980,8 @@ pub fn render_room_chat_stage(
                 action_error_revision,
                 is_generating,
             ) = snapshot.with_untracked(|snap| {
-                let (u, r, _) = room_message_counts(&snap.room_messages);
+                let room_msgs = room_messages_for_room(&snap.room_messages, &room_id);
+                let (u, r, _) = room_message_counts_refs(&room_msgs);
                 let busy = snap.is_room_generating(&room_id)
                     || pending_outgoing.with_untracked(|p| p.awaiting_reply);
                 (
@@ -11973,6 +13062,23 @@ pub fn render_room_chat_stage(
                         (s.bot.avatar.clone(), expr)
                     })
                     .collect();
+                Some(RoomHeaderMemo {
+                    title: room.title.clone(),
+                    members,
+                    theme,
+                })
+            })
+        })
+    };
+    let header_active_memo = {
+        let room_id = room_id.clone();
+        computed(move || {
+            snapshot.with(|snap| {
+                let Some(room) = snap.rooms.iter().find(|r| r.id == room_id) else {
+                    return false;
+                };
+                let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+                    snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
                 let working_count = room
                     .member_bot_ids
                     .iter()
@@ -11982,15 +13088,11 @@ pub fn render_room_chat_stage(
                             || !s.active_workers.is_empty()
                     })
                     .count();
-                let has_streaming = !streaming_bot_ids.is_empty();
-                Some(RoomHeaderMemo {
-                    title: room.title.clone(),
-                    members,
-                    any_active: working_count > 0
-                        || has_streaming
-                        || snap.is_sending_room(&room_id),
-                    theme,
-                })
+                let has_streaming = snap
+                    .room_streaming_replies
+                    .iter()
+                    .any(|r| r.room_id == room.id);
+                working_count > 0 || has_streaming || snap.is_sending_room(&room_id)
             })
         })
     };
@@ -12033,7 +13135,6 @@ pub fn render_room_chat_stage(
                 return view().into_element();
             };
             let theme = hdr.theme;
-            let any_active = hdr.any_active;
             button()
                 .on_press(move || {
                     if !inspector_open.get() {
@@ -12082,362 +13183,279 @@ pub fn render_room_chat_stage(
                                 .text_color(theme.fg)
                                 .truncate(),
                         )
-                        .child(when(
-                            move || any_active,
-                            move || {
-                                view()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme.primary)
-                                    .animate_pulse()
-                            },
-                        )),
+                        .child(when(header_active_memo, move || {
+                            render_live_status_dot_canvas(theme.primary, true, avatar_clock)
+                        })),
                 )
                 .into_element()
         }));
 
-    // Room message stream with consecutive sender grouping, optimistic user
-    // bubbles, live streaming replies, and immediate 3-dot generating bubble.
-    // Isolated behind a fine-grained PartialEq memo so updates to unrelated Bots,
-    // other rooms, or direct timelines never rebuild this room's message stream.
-    let room_stream_memo_sig = {
+    // Keyed, non-destructive Group Room message stream:
+    // - Persisted messages are keyed by `msg.id` and isolated from streaming
+    //   deltas so historical bubbles & avatars never rebuild while Bots stream.
+    // - Optimistic outgoing user messages are keyed by monotonic `send_key`.
+    // - Active pre-stream waiting and live streaming replies share one unified
+    //   keyed `RoomLiveRow` list (`Bot(bot_id)` / `GroupWaiting`), keeping each
+    //   Bot's live volumetric 3D avatar and sender header continuously mounted
+    //   across `Send -> Thinking -> Streaming` with zero blank frames or flicker.
+    let entrance_tracker = RoomEntranceTracker::default();
+    let stream_appearance_memo = computed(move || snapshot.with(|snap| snap.appearance.clone()));
+
+    let room_optimistic_memo_sig = {
         let room_id = room_id.clone();
         computed(move || {
             let theme = theme_memo.get();
             let pending = pending_outgoing.get();
-            snapshot.with(|snap| room_stream_memo(snap, &room_id, &pending, theme))
+            snapshot
+                .with(|snap| room_optimistic_items_memo(snap, &room_id, &pending, theme))
+                .unwrap_or_default()
         })
     };
-    let stream_view = {
+
+    let room_persisted_memo_sig = {
+        let room_id = room_id.clone();
+        let tracker = entrance_tracker.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let optimistic_len = room_optimistic_memo_sig.with(Vec::len);
+            let (items, is_loading) = snapshot.with(|snap| {
+                let items = room_persisted_items_memo(snap, &room_id, optimistic_len, theme)
+                    .unwrap_or_default();
+                let is_loading = snap.room_messages_loading_id.as_deref() == Some(room_id.as_str());
+                (items, is_loading)
+            });
+            tracker.observe_persisted(&items, is_loading, crate::effective_reduce_motion());
+            items
+        })
+    };
+
+    let room_live_rows_memo_sig = {
+        let room_id = room_id.clone();
+        let tracker = entrance_tracker.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let pending = pending_outgoing.get();
+            let (rows, is_loading) = snapshot.with(|snap| {
+                let rows = room_live_rows_memo(snap, &room_id, &pending, theme).unwrap_or_default();
+                let is_loading = snap.room_messages_loading_id.as_deref() == Some(room_id.as_str());
+                (rows, is_loading)
+            });
+            tracker.observe_live(&rows, is_loading, crate::effective_reduce_motion());
+            rows
+        })
+    };
+
+    let room_footer_memo_sig = {
+        let room_id = room_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let pending = pending_outgoing.get();
+            snapshot.with(|snap| room_footer_status_memo(snap, &room_id, &pending, theme))
+        })
+    };
+
+    let persisted_messages_view = {
         let bridge = bridge.clone();
-        dynamic(move || {
-            let Some(memo) = room_stream_memo_sig.get() else {
-                return view().into_element();
-            };
+        let tracker = entrance_tracker.clone();
+        each(
+            room_persisted_memo_sig,
+            |item: &RoomPersistedMessageItem| item.msg.id.clone(),
+            move |item_sig: ReadSignal<RoomPersistedMessageItem>, _| {
+                let msg_id = item_sig.with_untracked(|i| i.msg.id.clone());
+                let animate = tracker.take_persisted_entrance(&msg_id);
+                let body_memo = computed(move || item_sig.with(RoomPersistedMessageItem::body_key));
+                let same_as_next_memo = computed(move || item_sig.with(|i| i.same_as_next));
+                let bridge = bridge.clone();
 
-            let theme = memo.theme;
-            let locale = memo.locale;
-            let content_max_w = content_max_w_length(&memo.appearance);
-            let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
-            let user_max_w = user_bubble_max_w_length(&memo.appearance);
-
-            let mut stream = view()
-                .w_full()
-                .min_w(px(0.0))
-                .max_w(content_max_w)
-                .px(px(24.0))
-                .pt(px(104.0))
-                .pb(px(18.0));
-
-            let mut last_ts: Option<i64> = None;
-            let total_msgs = memo.messages.len();
-            let optimistic_len = memo.optimistic_messages.len();
-            for idx in 0..total_msgs {
-                let msg = &memo.messages[idx];
-                let show_time = match last_ts {
-                    None => msg.sender_kind != BotRoomSenderKind::System,
-                    Some(prev) => msg.created_at_ms.saturating_sub(prev) > 15 * 60 * 1_000,
-                };
-                if show_time {
-                    stream = stream.child(render_time_divider(msg.created_at_ms, theme));
-                }
-                if msg.sender_kind != BotRoomSenderKind::System {
-                    last_ts = Some(msg.created_at_ms);
-                }
-
-                let same_as_prev =
-                    !show_time && idx > 0 && same_room_sender(&memo.messages[idx - 1], msg);
-                let next_has_time_break = idx + 1 < total_msgs
-                    && memo.messages[idx + 1]
-                        .created_at_ms
-                        .saturating_sub(msg.created_at_ms)
-                        > 15 * 60 * 1_000;
-                let same_as_next = if idx + 1 < total_msgs {
-                    !next_has_time_break && same_room_sender(msg, &memo.messages[idx + 1])
-                } else {
-                    msg.sender_kind == BotRoomSenderKind::User && optimistic_len > 0
-                };
-
-                let top_gap = if show_time || idx == 0 {
-                    px(4.0)
-                } else if same_as_prev {
-                    px(3.0)
-                } else {
-                    px(13.0)
-                };
-
-                stream = stream.child(view().w_full().min_w(px(0.0)).pt(top_gap).child(
-                    render_room_message_row(
-                        msg,
-                        same_as_prev,
-                        same_as_next,
-                        &memo.bot_visuals_by_id,
-                        &memo.known_entities,
-                        &memo.bot_visuals,
-                        &memo.appearance,
-                        bot_max_w,
-                        user_max_w,
-                        locale,
-                        theme,
-                        bridge.clone(),
-                        composer_text,
-                        reply_quote,
-                        hovered_msg_key,
-                        bubble_selections,
-                        bubble_context_menu,
-                    ),
-                ));
-            }
-
-            // Optimistic outgoing user messages rendered immediately on Send until
-            // the runtime persists and refreshes `room_messages`.
-            let last_persisted_is_user = memo
-                .messages
-                .last()
-                .is_some_and(|m| m.sender_kind == BotRoomSenderKind::User);
-            for (opt_idx, opt_msg) in memo.optimistic_messages.iter().enumerate() {
-                let same_as_prev = if opt_idx == 0 {
-                    last_persisted_is_user
-                } else {
-                    true
-                };
-                let same_as_next = opt_idx + 1 < optimistic_len;
-                let top_gap = if total_msgs == 0 && opt_idx == 0 {
-                    px(4.0)
-                } else if same_as_prev {
-                    px(3.0)
-                } else {
-                    px(13.0)
-                };
-                stream = stream.child(render_optimistic_user_row(
-                    opt_msg,
-                    &memo.known_entities,
-                    &memo.bot_visuals,
-                    locale,
-                    &memo.appearance,
-                    bridge.clone(),
-                    top_gap,
-                    same_as_prev,
-                    same_as_next,
-                    user_max_w,
-                    theme,
-                ));
-            }
-
-            // Live streaming & waking Bot replies for this room
-            for streaming in &memo.streaming {
-                let sender_visual = memo.bot_visuals_by_id.get(&streaming.bot_id);
-                let accent = sender_visual
-                    .map(|v| bot_palette(v.avatar.tile_color, theme.dark).accent)
-                    .unwrap_or(theme.primary);
-                let is_thinking_placeholder = streaming.text.trim().is_empty();
-                if !is_thinking_placeholder
-                    && (is_bot_quiet_reply(&streaming.text)
-                        || is_potential_bot_quiet_prefix(&streaming.text))
-                {
-                    continue;
-                }
-
-                let avatar_slot = view()
-                    .w(px(ROOM_BOT_AVATAR_SIZE))
-                    .flex_shrink_0()
-                    .pt(px(2.0))
-                    .child(render_room_bot_avatar_badge(
-                        sender_visual.map(|v| &v.avatar),
-                        &streaming.sender_label,
-                        BotExpressionState::Working,
-                        true,
-                        accent,
-                        theme,
-                    ));
-
-                let sender_header = view()
-                    .pl(px(4.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        text(streaming.sender_label.clone())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(accent),
-                    )
-                    .child(
-                        view()
-                            .size(px(5.5))
-                            .rounded_full()
-                            .bg(accent)
-                            .animate_pulse(),
-                    );
-
-                let mut col = view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(3.0))
-                    .child(sender_header);
-
-                if is_thinking_placeholder {
-                    let bubble = view()
-                        .flex_shrink_0()
-                        .px(px(15.0))
-                        .py(px(12.0))
-                        .rounded(px(19.0))
-                        .rounded_bl(px(5.0))
-                        .bg(theme.bot_bubble_bg)
-                        .items_center()
-                        .justify_center()
-                        .child(render_typing_dots_canvas(theme.fg_secondary, avatar_clock));
-                    col = col.child(
+                let inner = dynamic(move || {
+                    let body = body_memo.get();
+                    let theme = body.theme;
+                    let bot_max_w = bot_bubble_max_w_length(&body.appearance);
+                    let user_max_w = user_bubble_max_w_length(&body.appearance);
+                    let mut block = view().w_full().min_w(px(0.0));
+                    if body.show_time {
+                        block = block.child(render_time_divider(body.msg.created_at_ms, theme));
+                    }
+                    block.child(
                         view()
                             .w_full()
                             .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .child(bubble),
-                    );
+                            .pt(px(body.top_gap_px))
+                            .child(render_room_message_row_reactive(
+                                &body.msg,
+                                body.same_as_prev,
+                                same_as_next_memo,
+                                body.sender_visual.as_ref(),
+                                &body.known_entities,
+                                &body.bot_visuals,
+                                &body.appearance,
+                                bot_max_w,
+                                user_max_w,
+                                body.locale,
+                                theme,
+                                bridge.clone(),
+                                composer_text,
+                                reply_quote,
+                                hovered_msg_key,
+                                bubble_selections,
+                                bubble_context_menu,
+                            )),
+                    )
+                });
+
+                let row = view().w_full().min_w(px(0.0)).child(inner);
+                if animate {
+                    bind_room_fade_rise(row, 180.0, 6.0)
                 } else {
-                    let live_bubbles = split_bot_message_bubbles_streaming(&streaming.text);
-                    if live_bubbles.is_empty() {
-                        continue;
-                    }
-                    let total_bubbles = live_bubbles.len();
-                    for (b_idx, bubble_text) in live_bubbles.into_iter().enumerate() {
-                        let md_view = render_bot_markdown_with_tokens(
-                            &bubble_text,
-                            true,
-                            &memo.known_entities,
-                            &memo.bot_visuals,
-                            theme,
-                            &memo.appearance,
-                            bridge.clone(),
-                        );
-                        let mut bubble = view()
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .max_w(bot_max_w)
-                            .overflow_hidden()
-                            .px(px(15.0))
-                            .py(px(10.0))
-                            .rounded(px(19.0))
-                            .bg(theme.bot_bubble_bg)
-                            .child(md_view);
-                        if b_idx > 0 {
-                            bubble = bubble.rounded_tl(px(7.0));
-                        }
-                        if b_idx + 1 < total_bubbles {
-                            bubble = bubble.rounded_bl(px(7.0));
-                        } else {
-                            bubble = bubble.rounded_bl(px(5.0));
-                        }
-                        bubble = attach_bubble_context_menu(
-                            bubble,
-                            format!("room:stream:{}:{b_idx}", streaming.bot_id.as_str()),
-                            streaming.sender_label.clone(),
-                            String::new(),
-                            bubble_text,
-                            bubble_selections,
-                            bubble_context_menu,
-                            bridge.clone(),
-                        );
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .child(bubble),
-                        );
-                    }
+                    row
                 }
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .pt(px(13.0))
-                        .flex_row()
-                        .items_start()
-                        .gap(px(10.0))
-                        .child(avatar_slot)
-                        .child(col),
-                );
-            }
-
-            if !memo.unreachable_members.is_empty() {
-                let labels: Vec<String> = memo
-                    .unreachable_members
-                    .iter()
-                    .map(|member| {
-                        let name = member
-                            .cached_name
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| member.bot_id.as_str());
-                        match member.instance_id.as_deref() {
-                            Some(inst) => format!("{name} (@{inst})"),
-                            None => name.to_string(),
-                        }
-                    })
-                    .collect();
-                let notice = locale.tr_fmt(
-                    "Offline peer members skipped: {members}",
-                    "已跳过离线的远程成员：{members}",
-                    "已略過離線的遠端成員：{members}",
-                    &[("members", labels.join(", "))],
-                );
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .pt(px(10.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            view()
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded_full()
-                                .bg(with_alpha(theme.warning, 0.12))
-                                .border(px(1.0))
-                                .border_color(with_alpha(theme.warning, 0.25))
-                                .child(text(notice).text_size(px(11.0)).text_color(theme.warning)),
-                        ),
-                );
-            }
-
-            // Immediate 3-dot generating indicator while waiting for the first
-            // routed Bot streaming token or final reply.
-            if memo.show_typing {
-                stream = stream.child(render_typing_indicator(theme, avatar_clock));
-            }
-
-            if let Some(title) = memo.empty_room_title {
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .py(px(56.0))
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(title)
-                                .text_size(px(19.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.fg),
-                        )
-                        .child(
-                            text(locale.tr(
-                                "Mention @Bot to address a specialist, or @everyone to collaborate together.",
-                                "输入 @Bot 指定某位专家，或使用 @everyone 让所有成员一起协作。",
-                                "輸入 @Bot 指定某位專家，或使用 @everyone 讓所有成員一起協作。",
-                            ))
-                            .text_size(px(13.0))
-                            .text_color(theme.fg_muted),
-                        ),
-                );
-            }
-
-            stream.into_element()
-        })
+            },
+        )
     };
+
+    let optimistic_messages_view = {
+        let bridge = bridge.clone();
+        each(
+            room_optimistic_memo_sig,
+            |item: &RoomOptimisticMessageItem| item.send_key,
+            move |item_sig: ReadSignal<RoomOptimisticMessageItem>, _| {
+                let bridge = bridge.clone();
+                let inner = dynamic(move || {
+                    let item = item_sig.get();
+                    let user_max_w = user_bubble_max_w_length(&item.appearance);
+                    render_optimistic_user_row(
+                        &item.msg,
+                        &item.known_entities,
+                        &item.bot_visuals,
+                        item.locale,
+                        &item.appearance,
+                        bridge.clone(),
+                        px(item.top_gap_px),
+                        item.same_as_prev,
+                        item.same_as_next,
+                        user_max_w,
+                        item.theme,
+                    )
+                });
+                bind_room_fade_rise(view().w_full().min_w(px(0.0)).child(inner), 150.0, 5.0)
+            },
+        )
+    };
+
+    let live_rows_view = {
+        let room_id = room_id.clone();
+        let bridge = bridge.clone();
+        let tracker = entrance_tracker.clone();
+        each(
+            room_live_rows_memo_sig,
+            |row: &RoomLiveRowItem| row.key.clone(),
+            move |row_sig: ReadSignal<RoomLiveRowItem>, _| {
+                let row_key = row_sig.with_untracked(|r| r.key.clone());
+                let animate = tracker.take_live_entrance(&row_key);
+                render_room_live_row(
+                    room_id.clone(),
+                    row_sig,
+                    animate,
+                    avatar_clock,
+                    bridge.clone(),
+                    bubble_selections,
+                    bubble_context_menu,
+                )
+            },
+        )
+    };
+
+    let footer_status_view = dynamic(move || {
+        let Some(memo) = room_footer_memo_sig.get() else {
+            return view().into_element();
+        };
+        let theme = memo.theme;
+        let locale = memo.locale;
+        let mut col = view().w_full().min_w(px(0.0));
+
+        if !memo.unreachable_members.is_empty() {
+            let labels: Vec<String> = memo
+                .unreachable_members
+                .iter()
+                .map(|member| {
+                    let name = member
+                        .cached_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| member.bot_id.as_str());
+                    match member.instance_id.as_deref() {
+                        Some(inst) => format!("{name} (@{inst})"),
+                        None => name.to_string(),
+                    }
+                })
+                .collect();
+            let notice = locale.tr_fmt(
+                "Offline peer members skipped: {members}",
+                "已跳过离线的远程成员：{members}",
+                "已略過離線的遠端成員：{members}",
+                &[("members", labels.join(", "))],
+            );
+            col = col.child(
+                view()
+                    .w_full()
+                    .pt(px(10.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(with_alpha(theme.warning, 0.12))
+                            .border(px(1.0))
+                            .border_color(with_alpha(theme.warning, 0.25))
+                            .child(text(notice).text_size(px(11.0)).text_color(theme.warning)),
+                    ),
+            );
+        }
+
+        if memo.is_loading {
+            col = col.child(render_room_loading_skeleton(theme, avatar_clock));
+        } else if let Some(title) = memo.empty_room_title {
+            col = col.child(
+                view()
+                    .w_full()
+                    .py(px(56.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(title)
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.fg),
+                    )
+                    .child(
+                        text(locale.tr(
+                            "Mention @Bot to address a specialist, or @everyone to collaborate together.",
+                            "输入 @Bot 指定某位专家，或使用 @everyone 让所有成员一起协作。",
+                            "輸入 @Bot 指定某位專家，或使用 @everyone 讓所有成員一起協作。",
+                        ))
+                        .text_size(px(13.0))
+                        .text_color(theme.fg_muted),
+                    ),
+            );
+        }
+
+        col.into_element()
+    });
+
+    let stream_view = view()
+        .w_full()
+        .min_w(px(0.0))
+        .max_w(move || content_max_w_length(&stream_appearance_memo.get()))
+        .px(px(24.0))
+        .pt(px(104.0))
+        .pb(px(18.0))
+        .child(persisted_messages_view)
+        .child(optimistic_messages_view)
+        .child(live_rows_view)
+        .child(footer_status_view);
 
     // Quick @mention pill strip (queue tray & reply quote live in independent memo slots below).
     // Isolated behind a fine-grained PartialEq memo so streaming chunks, unrelated Bots, and
@@ -13663,12 +14681,274 @@ fn render_room_bot_avatar_badge(
     }
 }
 
+/// Renders a persistently mounted live Group Room reply row (either a single
+/// waking/streaming Bot or a compact multi-Bot group waiting indicator).
+///
+/// The left avatar canvas and sender header subscribe only to narrow metadata
+/// memos (`avatar_memo` / `header_memo`) so streaming text chunks NEVER unmount
+/// or flicker the Bot avatar, breathing aura, or nameplate.
 #[allow(clippy::too_many_arguments)]
-fn render_room_message_row(
+fn render_room_live_row(
+    room_id: String,
+    row_sig: ReadSignal<RoomLiveRowItem>,
+    animate_entrance: bool,
+    avatar_clock: AvatarLiveClock,
+    bridge: Arc<BotSpaceBridge>,
+    bubble_selections: Stored<HashMap<String, String>>,
+    bubble_context_menu: Signal<Option<BubbleContextMenuState>>,
+) -> View {
+    let avatar_memo = computed(move || row_sig.with(RoomLiveRowItem::avatar_key));
+    let header_memo = computed(move || row_sig.with(RoomLiveRowItem::header_key));
+    let bubble_memo = computed(move || row_sig.with(RoomLiveRowItem::bubble_key));
+    let phase_memo = computed(move || row_sig.with(|r| r.phase));
+    let is_streaming_memo = computed(move || phase_memo.get() == RoomLivePhase::Streaming);
+
+    let avatar_slot = view()
+        .w(px(ROOM_BOT_AVATAR_SIZE))
+        .flex_shrink_0()
+        .pt(px(2.0))
+        .child(dynamic(move || {
+            let av = avatar_memo.get();
+            match av.avatar_spec {
+                RoomLiveAvatarSpec::Bot {
+                    bot_id,
+                    avatar: Some(avatar),
+                    ..
+                } => {
+                    let seed_key = format!("room-live:{}:{}", room_id, bot_id.as_str());
+                    bot_avatar_live_passive_reactive_motion(
+                        &seed_key,
+                        &avatar,
+                        move || match phase_memo.get() {
+                            RoomLivePhase::Thinking => AvatarMotionState::Thinking,
+                            RoomLivePhase::Streaming => AvatarMotionState::Working,
+                        },
+                        AvatarMood::Neutral,
+                        None,
+                        ROOM_BOT_AVATAR_SIZE,
+                        av.dark,
+                        true,
+                        avatar_clock,
+                    )
+                    .into_element()
+                }
+                RoomLiveAvatarSpec::Bot {
+                    avatar: None,
+                    sender_label,
+                    ..
+                } => view()
+                    .relative()
+                    .size(px(ROOM_BOT_AVATAR_SIZE))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(render_avatar_soft_halo_canvas(
+                        av.accent,
+                        ROOM_BOT_AVATAR_SIZE,
+                        avatar_clock,
+                    ))
+                    .child(
+                        view()
+                            .size(px(ROOM_BOT_AVATAR_SIZE))
+                            .rounded_full()
+                            .bg(with_alpha(av.accent, 0.16))
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(room_bot_fallback_monogram(&sender_label))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(av.accent),
+                            ),
+                    )
+                    .into_element(),
+                RoomLiveAvatarSpec::Group { members } => view()
+                    .relative()
+                    .size(px(ROOM_BOT_AVATAR_SIZE))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(render_avatar_soft_halo_canvas(
+                        av.accent,
+                        ROOM_BOT_AVATAR_SIZE,
+                        avatar_clock,
+                    ))
+                    .child(bot_group_avatar(
+                        &members,
+                        ROOM_BOT_AVATAR_SIZE,
+                        av.canvas_bg,
+                        av.dark,
+                    ))
+                    .into_element(),
+            }
+        }));
+
+    let sender_header = dynamic(move || {
+        let hdr = header_memo.get();
+        let is_streaming = hdr.phase == RoomLivePhase::Streaming;
+        let phase_label = if is_streaming {
+            hdr.locale.tr("Replying", "正在回复", "正在回覆")
+        } else {
+            hdr.locale.tr("Thinking", "正在思考", "正在思考")
+        };
+        view()
+            .pl(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                text(hdr.sender_label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hdr.accent),
+            )
+            .child(render_live_status_dot_canvas(
+                hdr.accent,
+                is_streaming,
+                avatar_clock,
+            ))
+            .child(
+                text(phase_label)
+                    .text_size(px(10.5))
+                    .text_color(hdr.fg_muted),
+            )
+            .into_element()
+    });
+
+    let bubble_area = when(is_streaming_memo, move || {
+        let bridge = bridge.clone();
+        let stream_body = dynamic(move || {
+            let b = bubble_memo.get();
+            let theme = b.theme;
+            let bot_max_w = bot_bubble_max_w_length(&b.appearance);
+            let live_bubbles = split_bot_message_bubbles_streaming(&b.text);
+            if live_bubbles.is_empty() {
+                return view().into_element();
+            }
+            let total_bubbles = live_bubbles.len();
+            let bot_key_id = b
+                .bot_id
+                .as_ref()
+                .map(|id| id.as_str().to_string())
+                .unwrap_or_else(|| "group".to_string());
+            let mut stack = view().w_full().min_w(px(0.0)).gap(px(3.0));
+            for (b_idx, bubble_text) in live_bubbles.into_iter().enumerate() {
+                let md_view = render_bot_markdown_with_tokens(
+                    &bubble_text,
+                    true,
+                    &b.known_entities,
+                    &b.bot_visuals,
+                    theme,
+                    &b.appearance,
+                    bridge.clone(),
+                );
+                let mut bubble = view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w(bot_max_w)
+                    .overflow_hidden()
+                    .px(px(15.0))
+                    .py(px(10.0))
+                    .rounded(px(19.0))
+                    .bg(theme.bot_bubble_bg)
+                    .border(px(1.0))
+                    .border_color(with_alpha(b.accent, 0.20))
+                    .child(md_view);
+                if b_idx > 0 {
+                    bubble = bubble.rounded_tl(px(7.0));
+                }
+                if b_idx + 1 < total_bubbles {
+                    bubble = bubble.rounded_bl(px(7.0));
+                } else {
+                    bubble = bubble.rounded_bl(px(5.0));
+                }
+                bubble = attach_bubble_context_menu(
+                    bubble,
+                    format!("room:stream:{bot_key_id}:{b_idx}"),
+                    b.sender_label.clone(),
+                    String::new(),
+                    bubble_text,
+                    bubble_selections,
+                    bubble_context_menu,
+                    bridge.clone(),
+                );
+                stack = stack.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .child(bubble),
+                );
+            }
+            stack.into_element()
+        });
+        bind_room_soft_reveal(
+            view().w_full().min_w(px(0.0)).child(stream_body),
+            0.72,
+            140.0,
+        )
+    })
+    .otherwise(move || {
+        let thinking_bubble = dynamic(move || {
+            let b = bubble_memo.get();
+            let theme = b.theme;
+            let bubble = view()
+                .flex_shrink_0()
+                .px(px(15.0))
+                .py(px(12.0))
+                .rounded(px(19.0))
+                .rounded_bl(px(5.0))
+                .bg(theme.bot_bubble_bg)
+                .border(px(1.0))
+                .border_color(with_alpha(b.accent, 0.16))
+                .items_center()
+                .justify_center()
+                .child(render_typing_dots_canvas(
+                    with_alpha(b.accent, 0.85),
+                    avatar_clock,
+                ));
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .child(bubble)
+                .into_element()
+        });
+        view().w_full().min_w(px(0.0)).child(thinking_bubble)
+    });
+
+    let col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(3.0))
+        .child(sender_header)
+        .child(bubble_area);
+
+    let row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .pt(px(13.0))
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .child(avatar_slot)
+        .child(col);
+
+    if animate_entrance {
+        bind_room_fade_rise(row, 200.0, 8.0)
+    } else {
+        row
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_room_message_row_reactive(
     msg: &BotRoomMessage,
     same_as_prev: bool,
-    same_as_next: bool,
-    bot_visuals_by_id: &HashMap<BotId, BotVisualRef>,
+    same_as_next_memo: Memo<bool>,
+    sender_visual: Option<&BotVisualRef>,
     known_entities: &[vibex_ui::inline_token::KnownInlineEntity],
     bot_visuals: &[BotTokenVisual],
     appearance: &BotSpaceAppearance,
@@ -13705,6 +14985,13 @@ fn render_room_message_row(
                 .px(px(14.0))
                 .py(px(9.5))
                 .rounded(px(19.0))
+                .rounded_br(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
                 .bg(theme.user_bubble_bg);
             if !clean_text.trim().is_empty() || !extracted_attachments.is_empty() {
                 bubble = bubble.child(render_user_message_with_tokens_and_attachments(
@@ -13720,11 +15007,6 @@ fn render_room_message_row(
             }
             if same_as_prev {
                 bubble = bubble.rounded_tr(px(7.0));
-            }
-            if same_as_next {
-                bubble = bubble.rounded_br(px(7.0));
-            } else {
-                bubble = bubble.rounded_br(px(5.0));
             }
             bubble = attach_bubble_context_menu(
                 bubble,
@@ -13824,10 +15106,6 @@ fn render_room_message_row(
             ),
         BotRoomSenderKind::Bot => {
             let msg_key = format!("room:bot:{}", msg.id);
-            let sender_visual = msg
-                .sender_bot_id
-                .as_ref()
-                .and_then(|id| bot_visuals_by_id.get(id));
             let accent = sender_visual
                 .map(|v| bot_palette(v.avatar.tile_color, theme.dark).accent)
                 .unwrap_or(theme.primary);
@@ -13858,15 +15136,17 @@ fn render_room_message_row(
                 .px(px(15.0))
                 .py(px(10.0))
                 .rounded(px(19.0))
+                .rounded_bl(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
                 .bg(theme.bot_bubble_bg)
                 .child(md_view);
             if same_as_prev {
                 bubble = bubble.rounded_tl(px(7.0));
-            }
-            if same_as_next {
-                bubble = bubble.rounded_bl(px(7.0));
-            } else {
-                bubble = bubble.rounded_bl(px(5.0));
             }
             bubble = attach_bubble_context_menu(
                 bubble,
@@ -26886,5 +28166,724 @@ mod tests {
             } if *item_id == item_pr && reply_text == "Ship it"
         ));
         assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
+    }
+
+    #[test]
+    fn room_pending_responders_predicts_single_and_group_targets() {
+        use std::collections::HashMap;
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotRoomRecord, BotRoomReplyMode, BotStatusSnapshot, SessionToolSettings,
+            WorkspaceId,
+        };
+
+        let alpha = BotId::parse("bot_alpha_pred").unwrap();
+        let beta = BotId::parse("bot_beta_pred").unwrap();
+
+        let make_status =
+            |id: &BotId, name: &str, color: BotAvatarColor, expr: BotExpressionState| {
+                let avatar = BotAvatar {
+                    tile_color: color,
+                    ..BotAvatar::default()
+                };
+                BotStatusSnapshot {
+                    bot: BotRecord {
+                        id: id.clone(),
+                        slug: name.to_lowercase(),
+                        name: name.into(),
+                        description: String::new(),
+                        template_id: None,
+                        avatar,
+                        reply_style: BotReplyStyle::default(),
+                        soul: String::new(),
+                        soul_sha256: String::new(),
+                        paused: false,
+                        first_look_completed: true,
+                        default_runtime: None,
+                        autonomy_preset: BotAutonomyPreset::default(),
+                        safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                        tools: SessionToolSettings::default(),
+                        execution_policy: BotExecutionPolicy::default(),
+                        allowed_project_ids: Vec::new(),
+                        skill_project_ids: Vec::new(),
+                        home_workspace_id: WorkspaceId::new(),
+                        home_session_id: None,
+                        accepted_offers: Vec::new(),
+                        memory_config: BotMemoryConfig::default(),
+                        look_around: BotLookAroundConfig::default(),
+                        created_at_ms: 1_000,
+                        updated_at_ms: 1_000,
+                        archived_at_ms: None,
+                    },
+                    expression: expr,
+                    active_workers: Vec::new(),
+                    needs_you: Vec::new(),
+                    pending_waits: Vec::new(),
+                    open_items: Vec::new(),
+                    unread_count: 0,
+                    first_look: None,
+                    authority_host_label: "local".into(),
+                    is_headless_server: false,
+                    quota_resume_at_ms: None,
+                    pending_offers: Vec::new(),
+                    managed_sessions: Vec::new(),
+                }
+            };
+
+        let st_alpha = make_status(
+            &alpha,
+            "Alpha",
+            BotAvatarColor::Indigo,
+            BotExpressionState::Idle,
+        );
+        let st_beta = make_status(
+            &beta,
+            "Beta",
+            BotAvatarColor::Emerald,
+            BotExpressionState::Idle,
+        );
+        let mut by_id = HashMap::new();
+        by_id.insert(&alpha, &st_alpha);
+        by_id.insert(&beta, &st_beta);
+
+        let room = BotRoomRecord {
+            id: "room-pred".into(),
+            group_id: None,
+            title: "Design".into(),
+            member_bot_ids: vec![alpha.clone(), beta.clone()],
+            member_refs: Vec::new(),
+            lead_bot_id: alpha.clone(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
+            last_addressed_bot_id: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+
+        // Plain message in DefaultBot mode predicts the lead Bot immediately.
+        let opt_default = vec![super::OptimisticUserMessage {
+            text: "help check this".into(),
+            attachments: Vec::new(),
+        }];
+        assert!(matches!(
+            super::resolve_room_pending_responders(&room, &by_id, &[], &opt_default),
+            super::RoomPendingResponders::Single { ref bot_id, ref sender_label, .. }
+                if *bot_id == alpha && sender_label == "Alpha"
+        ));
+
+        // Explicit @Beta mention predicts Beta specifically.
+        let opt_beta = vec![super::OptimisticUserMessage {
+            text: "@Beta review this PR".into(),
+            attachments: Vec::new(),
+        }];
+        assert!(matches!(
+            super::resolve_room_pending_responders(&room, &by_id, &[], &opt_beta),
+            super::RoomPendingResponders::Single { ref bot_id, ref sender_label, .. }
+                if *bot_id == beta && sender_label == "Beta"
+        ));
+
+        // @everyone predicts a multi-bot group indicator.
+        let opt_all = vec![super::OptimisticUserMessage {
+            text: "@everyone brainstorm".into(),
+            attachments: Vec::new(),
+        }];
+        assert!(matches!(
+            super::resolve_room_pending_responders(&room, &by_id, &[], &opt_all),
+            super::RoomPendingResponders::Group { ref members, .. } if members.len() == 2
+        ));
+    }
+
+    #[test]
+    fn room_entrance_tracker_suppresses_initial_load_and_stream_handoffs() {
+        use vibex_core::{BotId, BotRoomMessage, BotRoomSenderKind};
+
+        use crate::{bridge::BotSpaceSnapshot, theme::SpaceTheme};
+
+        let bot_a = BotId::parse("bot_entr_a").unwrap();
+        let bot_b = BotId::parse("bot_entr_b").unwrap();
+        let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+
+        let make_persisted = |id: &str, bot: Option<&BotId>| super::RoomPersistedMessageItem {
+            msg: BotRoomMessage {
+                id: id.into(),
+                room_id: "room-e".into(),
+                sender_kind: if bot.is_some() {
+                    BotRoomSenderKind::Bot
+                } else {
+                    BotRoomSenderKind::User
+                },
+                sender_bot_id: bot.cloned(),
+                sender_instance_id: None,
+                sender_label: "Alpha".into(),
+                text: "msg".into(),
+                routed_bot_ids: Vec::new(),
+                created_at_ms: 1_000,
+            },
+            show_time: false,
+            same_as_prev: false,
+            same_as_next: false,
+            top_gap_px: 4.0,
+            sender_visual: None,
+            known_entities: Vec::new(),
+            bot_visuals: Vec::new(),
+            appearance: Default::default(),
+            locale: Default::default(),
+            theme,
+        };
+        let make_live = |bot: &BotId| super::RoomLiveRowItem {
+            key: super::RoomLiveRowKey::Bot(bot.clone()),
+            avatar_spec: super::RoomLiveAvatarSpec::Bot {
+                bot_id: bot.clone(),
+                avatar: None,
+                sender_label: "Alpha".into(),
+            },
+            sender_label: "Alpha".into(),
+            accent: theme.primary,
+            phase: super::RoomLivePhase::Streaming,
+            text: "hi".into(),
+            known_entities: Vec::new(),
+            bot_visuals: Vec::new(),
+            appearance: Default::default(),
+            locale: Default::default(),
+            theme,
+        };
+
+        let tracker = super::RoomEntranceTracker::default();
+
+        // While initial room fetch is in flight, stay unseeded.
+        tracker.observe_persisted(&[], true, false);
+        tracker.observe_live(&[], true, false);
+
+        // Initial history load must never animate.
+        let initial = vec![
+            make_persisted("m1", None),
+            make_persisted("m2", Some(&bot_a)),
+        ];
+        tracker.observe_persisted(&initial, false, false);
+        tracker.observe_live(&[], false, false);
+        assert!(!tracker.take_persisted_entrance("m1"));
+        assert!(!tracker.take_persisted_entrance("m2"));
+
+        // Bot A starts streaming live -> live row animates once.
+        let live_a = vec![make_live(&bot_a)];
+        tracker.observe_live(&live_a, false, false);
+        assert!(tracker.take_live_entrance(&super::RoomLiveRowKey::Bot(bot_a.clone())));
+        assert!(!tracker.take_live_entrance(&super::RoomLiveRowKey::Bot(bot_a.clone())));
+
+        // Atomic handoff Order A: `observe_persisted` runs BEFORE `observe_live` exits Bot A.
+        let mut with_handoff = initial.clone();
+        with_handoff.push(make_persisted("m3", Some(&bot_a)));
+        tracker.observe_persisted(&with_handoff, false, false);
+        tracker.observe_live(&[], false, false);
+        assert!(
+            !tracker.take_persisted_entrance("m3"),
+            "streaming-to-persisted handoff must not replay entrance animation"
+        );
+
+        // Atomic handoff Order B: `observe_live` exits Bot B BEFORE `observe_persisted` lands.
+        let live_b = vec![make_live(&bot_b)];
+        tracker.observe_live(&live_b, false, false);
+        assert!(tracker.take_live_entrance(&super::RoomLiveRowKey::Bot(bot_b.clone())));
+        tracker.observe_live(&[], false, false);
+        with_handoff.push(make_persisted("m4", Some(&bot_b)));
+        tracker.observe_persisted(&with_handoff, false, false);
+        assert!(
+            !tracker.take_persisted_entrance("m4"),
+            "streaming-to-persisted handoff must suppress entrance regardless of memo order"
+        );
+
+        // A direct non-streamed Bot reply arriving later DOES animate cleanly.
+        with_handoff.push(make_persisted("m5", Some(&bot_a)));
+        tracker.observe_persisted(&with_handoff, false, false);
+        assert!(tracker.take_persisted_entrance("m5"));
+    }
+
+    #[test]
+    fn room_chat_streaming_keeps_persisted_rows_and_live_avatar_mounted() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind,
+            BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotRoomStreamingReply, BotSpaceBridge, BotSpaceSnapshot, BotSpaceViewTarget},
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let room_id = "room_stream_stable".to_string();
+        let alpha_id = BotId::parse("bot_room_stream_alpha").unwrap();
+        let alpha_avatar = BotAvatar {
+            tile_color: BotAvatarColor::Indigo,
+            ..BotAvatar::default()
+        };
+
+        let mut initial_snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Room(room_id.clone()),
+            ..Default::default()
+        };
+        initial_snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: alpha_id.clone(),
+                slug: "alpha".into(),
+                name: "Alpha".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: alpha_avatar,
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        initial_snap.rooms.push(BotRoomRecord {
+            id: room_id.clone(),
+            group_id: None,
+            title: "Core Team".into(),
+            lead_bot_id: alpha_id.clone(),
+            last_addressed_bot_id: None,
+            member_bot_ids: vec![alpha_id.clone()],
+            member_refs: Vec::new(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        initial_snap.room_messages.push(BotRoomMessage {
+            id: "rmsg-history-1".into(),
+            room_id: room_id.clone(),
+            sender_kind: BotRoomSenderKind::Bot,
+            sender_bot_id: Some(alpha_id.clone()),
+            sender_instance_id: None,
+            sender_label: "Alpha".into(),
+            text: "Historical message stays mounted".into(),
+            routed_bot_ids: Vec::new(),
+            created_at_ms: 1_100,
+        });
+
+        let (bridge, _rx) = BotSpaceBridge::new(initial_snap.clone());
+        type RoomStableSetup = (String, BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static ROOM_STABLE_SETUP: RefCell<Option<RoomStableSetup>> = const { RefCell::new(None) };
+        }
+        ROOM_STABLE_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((room_id.clone(), alpha_id.clone(), initial_snap, bridge));
+        });
+
+        #[component]
+        fn RoomStreamStableStage() -> impl IntoElement {
+            let (room_id, alpha_id, snap, bridge) = ROOM_STABLE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("room stable setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            let rid_p1 = room_id.clone();
+            let rid_p2 = room_id.clone();
+            let rid_p4 = room_id.clone();
+            let alpha_p2 = alpha_id.clone();
+            let alpha_p4 = alpha_id;
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    button()
+                        .on_press(move || {
+                            let rid = rid_p1.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.sending_room_ids.push(rid);
+                            });
+                        })
+                        .child(text("__room_phase_1_waiting__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            let rid = rid_p2.clone();
+                            let bid = alpha_p2.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.room_streaming_replies.push(BotRoomStreamingReply {
+                                    room_id: rid,
+                                    bot_id: bid,
+                                    sender_label: "Alpha".into(),
+                                    text: "First chunk".into(),
+                                });
+                            });
+                        })
+                        .child(text("__room_phase_2_stream_1__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.room_streaming_replies[0].text =
+                                    "First chunk, second chunk, third chunk!".into();
+                            });
+                        })
+                        .child(text("__room_phase_3_stream_2__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            let rid = rid_p4.clone();
+                            let bid = alpha_p4.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.sending_room_ids.clear();
+                                s.room_streaming_replies.clear();
+                                s.room_messages.push(BotRoomMessage {
+                                    id: "rmsg-final-2".into(),
+                                    room_id: rid,
+                                    sender_kind: BotRoomSenderKind::Bot,
+                                    sender_bot_id: Some(bid),
+                                    sender_instance_id: None,
+                                    sender_label: "Alpha".into(),
+                                    text: "First chunk, second chunk, third chunk!".into(),
+                                    routed_bot_ids: Vec::new(),
+                                    created_at_ms: 1_200,
+                                });
+                            });
+                        })
+                        .child(text("__room_phase_4_settled__")),
+                )
+                .child(super::render_room_chat_stage(
+                    room_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<RoomStreamStableStage>(|| ());
+        core.mount_root(&root);
+
+        let mut kinds = HashMap::<NodeId, ViewKind>::new();
+        let mut parents = HashMap::<NodeId, NodeId>::new();
+        let mut children = HashMap::<NodeId, Vec<NodeId>>::new();
+        let mut texts = HashMap::<NodeId, String>::new();
+        let mut pressable = HashSet::<NodeId>::new();
+        let mut live_nodes = HashSet::<NodeId>::new();
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    kinds: &mut HashMap<NodeId, ViewKind>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    children: &mut HashMap<NodeId, Vec<NodeId>>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>,
+                    live_nodes: &mut HashSet<NodeId>| {
+            for _ in 0..8 {
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Create { id, kind } => {
+                            kinds.insert(id, kind);
+                            live_nodes.insert(id);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            if let Some(prev) = parents.insert(child, parent)
+                                && let Some(sibs) = children.get_mut(&prev)
+                            {
+                                sibs.retain(|&c| c != child);
+                            }
+                            let sibs = children.entry(parent).or_default();
+                            if !sibs.contains(&child) {
+                                sibs.push(child);
+                            }
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            if let Some(parent) = parents.remove(&id)
+                                && let Some(sibs) = children.get_mut(&parent)
+                            {
+                                sibs.retain(|&c| c != id);
+                            }
+                            live_nodes.remove(&id);
+                            texts.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let find_btn = |label: &str,
+                        parents: &HashMap<NodeId, NodeId>,
+                        texts: &HashMap<NodeId, String>,
+                        pressable: &HashSet<NodeId>|
+         -> NodeId {
+            let mut cur = texts
+                .iter()
+                .find(|(_, t)| t.as_str() == label)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| panic!("missing button label {label}"));
+            for _ in 0..8 {
+                if pressable.contains(&cur) {
+                    return cur;
+                }
+                cur = *parents.get(&cur).expect("button ancestor");
+            }
+            panic!("no pressable ancestor for {label}")
+        };
+        let find_nearby_canvas = |start: NodeId,
+                                  parents: &HashMap<NodeId, NodeId>,
+                                  children: &HashMap<NodeId, Vec<NodeId>>,
+                                  kinds: &HashMap<NodeId, ViewKind>,
+                                  live_nodes: &HashSet<NodeId>|
+         -> NodeId {
+            let mut ancestor = start;
+            for _ in 0..12 {
+                let mut stack = vec![ancestor];
+                while let Some(node) = stack.pop() {
+                    if live_nodes.contains(&node) && kinds.get(&node) == Some(&ViewKind::Canvas) {
+                        return node;
+                    }
+                    if let Some(kids) = children.get(&node) {
+                        stack.extend(kids.iter().copied());
+                    }
+                }
+                let Some(&p) = parents.get(&ancestor) else {
+                    break;
+                };
+                ancestor = p;
+            }
+            panic!("expected synchronous Canvas avatar in message row subtree");
+        };
+
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        let history_text_id = texts
+            .iter()
+            .find(|(_, t)| t.contains("Historical message stays mounted"))
+            .map(|(&id, _)| id)
+            .expect("historical bot message mounted");
+        let history_avatar_canvas_id =
+            find_nearby_canvas(history_text_id, &parents, &children, &kinds, &live_nodes);
+        let initial_canvases: HashSet<NodeId> = live_nodes
+            .iter()
+            .copied()
+            .filter(|id| kinds.get(id) == Some(&ViewKind::Canvas))
+            .collect();
+        let initial_images = live_nodes
+            .iter()
+            .filter(|id| kinds.get(id) == Some(&ViewKind::Image))
+            .count();
+        assert_eq!(
+            initial_images, 0,
+            "group room avatars must not rely on deferred ViewKind::Image SVGs"
+        );
+
+        // Phase 1: Immediately after send (`sending_room_ids` set, before any streaming chunk)
+        // the predicted Bot's live avatar canvas mounts right away.
+        let p1_btn = find_btn("__room_phase_1_waiting__", &parents, &texts, &pressable);
+        core.component_event(p1_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+
+        let after_waiting_canvases: HashSet<NodeId> = live_nodes
+            .iter()
+            .copied()
+            .filter(|id| kinds.get(id) == Some(&ViewKind::Canvas))
+            .collect();
+        let new_live_canvases: HashSet<NodeId> = after_waiting_canvases
+            .difference(&initial_canvases)
+            .copied()
+            .collect();
+        assert!(
+            new_live_canvases.len() >= 2,
+            "pre-stream waiting row should immediately mount Bot live avatar + halo/status canvases"
+        );
+        assert!(
+            live_nodes.contains(&history_text_id) && live_nodes.contains(&history_avatar_canvas_id),
+            "historical persisted message and its avatar canvas must stay mounted when live waiting starts"
+        );
+
+        // Phase 2: Backend starts streaming tokens for the SAME Bot.
+        let p2_btn = find_btn("__room_phase_2_stream_1__", &parents, &texts, &pressable);
+        core.component_event(p2_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+
+        // Phase 3: More streaming chunks arrive.
+        let p3_btn = find_btn("__room_phase_3_stream_2__", &parents, &texts, &pressable);
+        core.component_event(p3_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+
+        // Historical message + its avatar canvas AND the live Bot's avatar + halo canvases
+        // stayed mounted across pre-stream waiting -> first chunk -> subsequent deltas!
+        assert!(
+            live_nodes.contains(&history_text_id),
+            "historical message node must NEVER unmount during streaming"
+        );
+        assert!(
+            live_nodes.contains(&history_avatar_canvas_id),
+            "historical Bot avatar canvas must NEVER unmount during streaming"
+        );
+        let surviving_live_canvases = new_live_canvases
+            .iter()
+            .filter(|id| live_nodes.contains(id))
+            .count();
+        assert!(
+            surviving_live_canvases >= 2,
+            "streaming Bot avatar & halo canvases must stay continuously mounted from pre-stream waiting through streaming deltas (survived={surviving_live_canvases})"
+        );
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("First chunk, second chunk, third chunk!")),
+            "streaming text should update in place"
+        );
+
+        // Phase 4: Atomic completion handoff into persisted BotRoomMessage keeps
+        // the earlier history mounted and renders zero deferred ViewKind::Image avatars.
+        let p4_btn = find_btn("__room_phase_4_settled__", &parents, &texts, &pressable);
+        core.component_event(p4_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        assert!(live_nodes.contains(&history_text_id));
+        assert!(live_nodes.contains(&history_avatar_canvas_id));
+        assert_eq!(
+            live_nodes
+                .iter()
+                .filter(|id| kinds.get(id) == Some(&ViewKind::Image))
+                .count(),
+            0,
+            "settled room messages must render synchronous Canvas avatars without ViewKind::Image"
+        );
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("First chunk, second chunk, third chunk!")),
+            "settled persisted message text should remain visible immediately after handoff"
+        );
     }
 }

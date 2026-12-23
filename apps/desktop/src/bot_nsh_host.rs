@@ -161,9 +161,7 @@ fn reconcile_room_interrupt_outcome(
         )
     });
     if outcome.first_error.is_none() && !any_updated_running {
-        bot_shell
-            .room_streaming_replies
-            .retain(|(rid, _), _| rid != room_id);
+        bot_shell.clear_room_streaming_for_room(room_id);
     } else if !outcome.updated_sessions.is_empty() {
         let settled_session_ids: HashSet<&VibexSessionId> = outcome
             .updated_sessions
@@ -191,6 +189,9 @@ fn reconcile_room_interrupt_outcome(
                 bot_shell
                     .room_streaming_replies
                     .retain(|(rid, bid), _| rid != room_id || !settled_bot_ids.contains(bid));
+                bot_shell
+                    .settling_room_streaming_replies
+                    .retain(|(rid, bid)| rid != room_id || !settled_bot_ids.contains(bid));
             }
         }
     }
@@ -202,10 +203,7 @@ fn reconcile_room_interrupt_outcome(
 
     let still_busy = any_registered_session_running
         || bot_shell.sending_room_ids.contains(room_id)
-        || bot_shell
-            .room_streaming_replies
-            .keys()
-            .any(|(rid, _)| rid == room_id);
+        || bot_shell.has_active_room_streaming(room_id);
     bot_shell.complete_queue_steer_interrupt(scope_key, still_busy)
 }
 
@@ -1354,6 +1352,7 @@ impl VibexWorkbench {
             workspace_files: self.bot_shell.nsh_workspace_files.clone(),
             file_preview: self.bot_shell.nsh_file_preview.clone(),
             room_messages: self.bot_shell.selected_room_messages.clone(),
+            room_messages_loading_id: self.bot_shell.loading_room_messages_id.clone(),
             room_streaming_replies,
             projects,
             workspaces,
@@ -3219,9 +3218,7 @@ impl VibexWorkbench {
     ) {
         self.bot_shell.room_send_tasks.remove(&room_id);
         self.bot_shell.sending_room_ids.remove(&room_id);
-        self.bot_shell
-            .room_streaming_replies
-            .retain(|(rid, _), _| rid != &room_id);
+        self.bot_shell.clear_room_streaming_for_room(&room_id);
         let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
         self.bot_shell.clear_queue_steer_for_scope(&scope_key);
         if pause_queue
@@ -3745,7 +3742,13 @@ impl VibexWorkbench {
             .bot_shell
             .room_streaming_replies
             .keys()
-            .filter(|(rid, _)| rid == &room_id)
+            .filter(|key| {
+                key.0 == room_id
+                    && !self
+                        .bot_shell
+                        .settling_room_streaming_replies
+                        .contains(*key)
+            })
             .map(|(_, bot_id)| bot_id.clone())
             .collect();
         let initial_targets = select_room_interrupt_targets(&candidates, &streaming_bot_ids);
@@ -3928,11 +3931,7 @@ impl VibexWorkbench {
 
     fn is_room_busy_for_queue(&self, room_id: &str) -> bool {
         if self.bot_shell.sending_room_ids.contains(room_id)
-            || self
-                .bot_shell
-                .room_streaming_replies
-                .keys()
-                .any(|(rid, _)| rid == room_id)
+            || self.bot_shell.has_active_room_streaming(room_id)
         {
             return true;
         }

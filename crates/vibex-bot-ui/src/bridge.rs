@@ -698,6 +698,8 @@ pub struct BotSpaceSnapshot {
     pub file_preview: Option<BotFilePreviewSnapshot>,
 
     pub room_messages: Vec<BotRoomMessage>,
+    /// Room ID whose initial (uncached) message history is currently loading.
+    pub room_messages_loading_id: Option<String>,
     pub room_streaming_replies: Vec<BotRoomStreamingReply>,
 
     pub projects: Vec<BotProjectChoice>,
