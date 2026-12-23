@@ -6849,6 +6849,8 @@ fn timeline_turn_ui_segments_keep_card_and_text_order_stable_across_completion()
         failed: false,
         runtime_attribution: None,
         file_path: None,
+        subagent_parent_ref: None,
+        subagent_ref: None,
     };
     let make_unit = |row_index: usize, id: &str| TimelineProcessUnit {
         rows: row_index..row_index + 1,

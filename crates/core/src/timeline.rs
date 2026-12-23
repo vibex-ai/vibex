@@ -633,13 +633,61 @@ fn one_sided_patch(old_text: &str, new_text: &str) -> String {
     patch
 }
 
-/// The event metadata key naming the Claude Code subagent (its `Agent`/`Task`
-/// tool call) that made a report.
+/// The event metadata key naming the Claude Code subagent that made a report.
+///
+/// The value is an opaque reference, never the provider's own tool-call id: it
+/// equals the [`CLAUDE_SUBAGENT_REF_META_KEY`] of the `Agent`/`Task` row that
+/// launched the subagent, so a reader can place the report under that row.
 pub const CLAUDE_PARENT_TOOL_USE_ID_META_KEY: &str = "claude_parent_tool_use_id";
+/// The event metadata key an `Agent`/`Task` row carries: the opaque reference
+/// its subagent's own reports name in [`CLAUDE_PARENT_TOOL_USE_ID_META_KEY`].
+pub const CLAUDE_SUBAGENT_REF_META_KEY: &str = "claude_subagent_ref";
+/// The Claude Code tool behind a row (`Agent`, `Bash`, `Monitor`, ...).
+pub const CLAUDE_TOOL_NAME_META_KEY: &str = "claude_tool_name";
+/// The subagent type of an `Agent`/`Task` row (`Explore`, a custom agent, ...).
+pub const CLAUDE_SUBAGENT_TYPE_META_KEY: &str = "claude_subagent_type";
+/// Tokens a finished subagent spent in total.
+pub const CLAUDE_AGENT_TOTAL_TOKENS_META_KEY: &str = "claude_agent_total_tokens";
+/// How long a finished subagent ran, in milliseconds.
+pub const CLAUDE_AGENT_DURATION_MS_META_KEY: &str = "claude_agent_duration_ms";
+/// How many tool calls a finished subagent made.
+pub const CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY: &str = "claude_agent_tool_use_count";
+
+/// The collaboration action of a row in an Agent's background task list: a
+/// command, monitor or subagent the Agent runs in the background. Its
+/// `agent_label` names the kind of work and its `summary` the work itself.
+pub const BACKGROUND_TASK_COLLABORATION_ACTION: &str = "background_task";
+
+/// The prefix of the provider correlation id of text and thinking a Claude
+/// subagent wrote. The rest is `<subagent ref>:<message id>`; see
+/// [`claude_subagent_message_correlation_id`].
+pub const CLAUDE_SUBAGENT_MESSAGE_PREFIX: &str = "claude-subagent:";
+
+/// The provider correlation id of one subagent message: the subagent's opaque
+/// reference first, so [`TimelineItem::subagent_parent_ref`] can read it back,
+/// then the provider's message id when it sent one.
+pub fn claude_subagent_message_correlation_id(
+    subagent_ref: &str,
+    message_id: Option<&str>,
+) -> String {
+    format!(
+        "{CLAUDE_SUBAGENT_MESSAGE_PREFIX}{subagent_ref}:{}",
+        message_id.unwrap_or("text")
+    )
+}
 
 /// Event metadata a collapsed (summary-depth) row still carries: the keys that
-/// say where the row belongs rather than what it holds.
-const SUMMARY_META_KEYS: [&str; 1] = [CLAUDE_PARENT_TOOL_USE_ID_META_KEY];
+/// say where the row belongs and what a collapsed subagent card states, rather
+/// than what the row holds. Every value is a short label or a number.
+const SUMMARY_META_KEYS: [&str; 7] = [
+    CLAUDE_PARENT_TOOL_USE_ID_META_KEY,
+    CLAUDE_SUBAGENT_REF_META_KEY,
+    CLAUDE_TOOL_NAME_META_KEY,
+    CLAUDE_SUBAGENT_TYPE_META_KEY,
+    CLAUDE_AGENT_TOTAL_TOKENS_META_KEY,
+    CLAUDE_AGENT_DURATION_MS_META_KEY,
+    CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY,
+];
 
 const RAW_EVENT_TEXT_LIMIT: usize = 4_096;
 const RAW_EVENT_SUMMARY_LIMIT: usize = 512;
@@ -1351,6 +1399,59 @@ impl TimelineItem {
 }
 
 impl TimelineItem {
+    /// The bounded event metadata of a tool-like payload, if it has any.
+    fn event_meta(&self) -> Option<&BTreeMap<String, String>> {
+        let extension = match &self.payload {
+            TimelinePayload::ToolCall(tool) => tool.raw_extension.as_ref(),
+            TimelinePayload::Command(command) => command.raw_extension.as_ref(),
+            TimelinePayload::FileOperation(file) => file.raw_extension.as_ref(),
+            TimelinePayload::WebSearch(search) => search.raw_extension.as_ref(),
+            TimelinePayload::TodoUpdate(todo) => todo.raw_extension.as_ref(),
+            TimelinePayload::Collaboration(collaboration) => collaboration.raw_extension.as_ref(),
+            TimelinePayload::ImageGeneration(image) => image.raw_extension.as_ref(),
+            _ => None,
+        }?;
+        Some(&extension.meta)
+    }
+
+    /// The Claude Code subagent this item came from, as an opaque reference.
+    ///
+    /// Tool rows name it in their metadata; text and thinking in their
+    /// provider correlation id. `None` for the main conversation and for every
+    /// Agent that does not report subagents.
+    pub fn subagent_parent_ref(&self) -> Option<&str> {
+        match &self.payload {
+            TimelinePayload::AgentMessageDelta(_)
+            | TimelinePayload::AgentMessage(_)
+            | TimelinePayload::Reasoning(_) => self
+                .provider_correlation_id
+                .as_deref()?
+                .strip_prefix(CLAUDE_SUBAGENT_MESSAGE_PREFIX)?
+                .split_once(':')
+                .map(|(subagent_ref, _)| subagent_ref)
+                .filter(|subagent_ref| !subagent_ref.is_empty()),
+            _ => self
+                .event_meta()?
+                .get(CLAUDE_PARENT_TOOL_USE_ID_META_KEY)
+                .map(String::as_str)
+                .filter(|value| !value.is_empty()),
+        }
+    }
+
+    /// The reference this item's own subagent goes by, when the item is the
+    /// `Agent`/`Task` call that launched one.
+    pub fn subagent_ref(&self) -> Option<&str> {
+        self.event_meta()?
+            .get(CLAUDE_SUBAGENT_REF_META_KEY)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// One bounded metadata value of a tool-like payload.
+    pub fn event_meta_value(&self, key: &str) -> Option<&str> {
+        self.event_meta()?.get(key).map(String::as_str)
+    }
+
     /// Whether this item already carries its complete payload.
     pub fn has_complete_payload(&self) -> bool {
         self.payload_depth == TimelinePayloadDepth::Detail

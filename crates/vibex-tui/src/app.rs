@@ -1062,6 +1062,8 @@ impl PendingSend {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         }
     }
 

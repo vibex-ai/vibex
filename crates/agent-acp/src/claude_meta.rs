@@ -29,9 +29,15 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 /// The Claude Code tool behind an ACP tool call (`Bash`, `Agent`, `Monitor`).
-pub const CLAUDE_TOOL_NAME_META_KEY: &str = "claude_tool_name";
-/// The `Agent`/`Task` tool call of the subagent that made this report.
+pub const CLAUDE_TOOL_NAME_META_KEY: &str = vibex_core::CLAUDE_TOOL_NAME_META_KEY;
+/// The subagent that made this report. Parsed as the provider's
+/// `parentToolUseId`; the runtime replaces it with the opaque reference the
+/// launching row carries under [`CLAUDE_SUBAGENT_REF_META_KEY`] before the
+/// event leaves the attachment.
 pub const CLAUDE_PARENT_TOOL_USE_ID_META_KEY: &str = vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY;
+/// The opaque reference an `Agent`/`Task` row's subagent goes by. Written by
+/// the runtime, never parsed from the namespace.
+pub const CLAUDE_SUBAGENT_REF_META_KEY: &str = vibex_core::CLAUDE_SUBAGENT_REF_META_KEY;
 /// The background task a command or subagent became (`backgroundTaskId`).
 pub const CLAUDE_BACKGROUND_TASK_ID_META_KEY: &str = "claude_background_task_id";
 /// `true` when the user, not the model, sent the command to the background.
@@ -47,13 +53,14 @@ pub const CLAUDE_DECISION_REASON_TYPE_META_KEY: &str = "claude_decision_reason_t
 /// The id of the subagent an `Agent` call ran.
 pub const CLAUDE_AGENT_ID_META_KEY: &str = "claude_agent_id";
 /// The subagent type (`general-purpose`, a custom agent name, ...).
-pub const CLAUDE_SUBAGENT_TYPE_META_KEY: &str = "claude_subagent_type";
+pub const CLAUDE_SUBAGENT_TYPE_META_KEY: &str = vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY;
 /// Tokens the subagent spent in total.
-pub const CLAUDE_AGENT_TOTAL_TOKENS_META_KEY: &str = "claude_agent_total_tokens";
+pub const CLAUDE_AGENT_TOTAL_TOKENS_META_KEY: &str = vibex_core::CLAUDE_AGENT_TOTAL_TOKENS_META_KEY;
 /// How long the subagent ran, in milliseconds.
-pub const CLAUDE_AGENT_DURATION_MS_META_KEY: &str = "claude_agent_duration_ms";
+pub const CLAUDE_AGENT_DURATION_MS_META_KEY: &str = vibex_core::CLAUDE_AGENT_DURATION_MS_META_KEY;
 /// How many tool calls the subagent made.
-pub const CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY: &str = "claude_agent_tool_use_count";
+pub const CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY: &str =
+    vibex_core::CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY;
 /// Seconds a running tool has been going, from the adapter's heartbeat.
 pub const CLAUDE_ELAPSED_SECONDS_META_KEY: &str = "claude_elapsed_seconds";
 /// The adapter's own classification of an update (`informational`, ...).
@@ -61,9 +68,10 @@ pub const CLAUDE_UPDATE_KIND_META_KEY: &str = "claude_update_kind";
 
 /// Every key this module writes. [`crate::parse_event_meta`] and the canonical
 /// event metadata keep exactly these from the `claudeCode` namespace.
-pub const CLAUDE_EVENT_META_KEYS: [&str; 15] = [
+pub const CLAUDE_EVENT_META_KEYS: [&str; 16] = [
     CLAUDE_TOOL_NAME_META_KEY,
     CLAUDE_PARENT_TOOL_USE_ID_META_KEY,
+    CLAUDE_SUBAGENT_REF_META_KEY,
     CLAUDE_BACKGROUND_TASK_ID_META_KEY,
     CLAUDE_BACKGROUNDED_BY_USER_META_KEY,
     CLAUDE_IS_ASYNC_META_KEY,

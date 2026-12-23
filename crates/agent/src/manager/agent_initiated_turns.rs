@@ -108,6 +108,19 @@ pub(super) fn agent_initiated_turn_open(
         .unwrap_or(true)
 }
 
+/// Whether `payload` is the end of a row in an Agent's background task list.
+fn ends_background_task(payload: &TimelinePayload) -> bool {
+    matches!(
+        payload,
+        TimelinePayload::Collaboration(collaboration)
+            if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+                && matches!(
+                    collaboration.status,
+                    vibex_core::ToolCallStatus::Completed | vibex_core::ToolCallStatus::Failed
+                )
+    )
+}
+
 /// One session's out-of-turn event pump.
 pub(super) struct SessionEventPump {
     pub(super) db_path: PathBuf,
@@ -244,12 +257,16 @@ impl SessionEventPump {
         let Some(first_sequence) = first_sequence else {
             // Once a prompt turn has taken the session over, late turn output
             // from the yielded agent turn must not append after the new user
-            // message; only out-of-turn session state (goals, notices) applies.
+            // message; only out-of-turn session state (goals, notices, the end
+            // of a background task) applies. A detach or crash in the middle
+            // of a prompt ends the task list's rows here, and dropping them
+            // would leave those tasks listed as running for good.
             if self.prompt_turn_in_flight()
                 && !matches!(
                     event.payload,
                     TimelinePayload::Goal(_) | TimelinePayload::SystemNotice(_)
                 )
+                && !ends_background_task(&event.payload)
             {
                 return Ok(());
             }

@@ -9921,6 +9921,51 @@ impl TimelineRepository {
         ))
     }
 
+    /// Every collaboration row of one action in a session, oldest first.
+    ///
+    /// A background task list is a handful of rows in a timeline that can hold
+    /// tens of thousands; this reads them over the session's own index range
+    /// without decoding any other row.
+    pub fn fetch_collaborations(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        action: &str,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let collaboration = enum_to_db(&TimelineItemKind::Collaboration)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
+                        correlation_id, provider_correlation_id, payload_json, redaction_state,
+                        execution_attribution_json
+                 FROM agent_timeline_items
+                 WHERE session_id = ?1
+                     AND kind = ?2
+                     AND json_extract(payload_json, '$.data.action') = ?3
+                 ORDER BY sequence ASC",
+            )
+            .map_err(storage_err(
+                "timeline_collaboration_fetch_failed",
+                "failed to prepare the collaboration read",
+            ))?;
+        let rows = stmt
+            .query_map(
+                params![session_id.as_str(), collaboration, action],
+                map_timeline_item,
+            )
+            .map_err(storage_err(
+                "timeline_collaboration_fetch_failed",
+                "failed to read the session's collaboration rows",
+            ))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(storage_err(
+                "timeline_decode_failed",
+                "failed to decode timeline row",
+            ))?);
+        }
+        Ok(items)
+    }
+
     /// How many user turns a session's timeline is made of.
     ///
     /// One user-message row opens one conversational turn, so the count is the

@@ -1833,6 +1833,21 @@ static NEXT_AGENT_TURN_ID: AtomicU64 = AtomicU64::new(1);
 /// Such a turn is how the Agent reports on a command it sent to the
 /// background, so ending one releases the oldest command the attachment
 /// holds for that (see [`ACP_BACKGROUND_COMMAND_MAX_HOLD`]).
+/// Keeps the process hold only for the background tasks the task list still
+/// shows. An interrupted turn does not stop a backgrounded task, and Claude Code
+/// reports each task's own end, so the list and the process's life agree;
+/// wakeups, foreground subagents and unlisted work are released.
+fn keep_sdk_holds_for_listed_tasks(state: &mut AcpAttachmentShared) {
+    let listed = state
+        .claude_task_board
+        .shown_task_ids()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    state
+        .claude_sdk_holds
+        .retain_tasks(listed.iter().map(String::as_str));
+}
+
 fn take_agent_turn(state: &mut AcpAttachmentShared) -> Option<ActiveTurn> {
     if !state
         .active_turn
@@ -3959,6 +3974,9 @@ struct AcpAttachmentShared {
     /// lifecycle, scheduled wakeups). Bounded per entry; see
     /// [`crate::claude_sdk::ClaudeBackgroundWorkHolds`].
     claude_sdk_holds: crate::claude_sdk::ClaudeBackgroundWorkHolds,
+    /// The background work Claude Code reported, as the rows of the session's
+    /// background task list. See [`crate::claude_sdk::ClaudeBackgroundTaskBoard`].
+    claude_task_board: crate::claude_sdk::ClaudeBackgroundTaskBoard,
 }
 
 struct AcpSessionAttachment {
@@ -5472,12 +5490,12 @@ impl AcpSessionAttachment {
     }
 
     /// Forgets the background work this attachment holds the process for:
-    /// backgrounded commands and the work Claude Code reported over its SDK
-    /// stream. Work that is still running announces itself again.
+    /// backgrounded commands and the SDK holds of anything the task list does
+    /// not show. Work that is still running announces itself again.
     fn clear_background_commands(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.background_commands.clear();
-            state.claude_sdk_holds.clear();
+            keep_sdk_holds_for_listed_tasks(&mut state);
         }
     }
 
@@ -7547,7 +7565,10 @@ impl AcpSessionAttachment {
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
-            state.claude_sdk_holds.clear();
+            // The background task list is left alone: an interrupted turn does
+            // not stop a backgrounded command, and Claude Code reports each
+            // task's own end.
+            keep_sdk_holds_for_listed_tasks(&mut state);
             state.active_terminal_ids.clear();
             agent_turn
         } else {
@@ -7570,7 +7591,7 @@ impl AcpSessionAttachment {
         // A turn the Agent started on its own has no prompt that the crash
         // could fail, so it ends here.
         self.end_agent_turn(None);
-        if let Ok(mut state) = self.state.lock() {
+        let stopped_tasks = if let Ok(mut state) = self.state.lock() {
             state.pending_permissions.clear();
             state.pending_elicitations.clear();
             state.pending_terminal_creates.clear();
@@ -7578,7 +7599,11 @@ impl AcpSessionAttachment {
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
             state.claude_sdk_holds.clear();
-        }
+            state.claude_task_board.drain_stopped()
+        } else {
+            Vec::new()
+        };
+        self.emit_claude_task_rows(stopped_tasks);
     }
 
     /// The live command catalog this attachment was told about, if any.
@@ -7858,13 +7883,30 @@ impl AcpSessionAttachment {
                     }
                     self.recover_active_retries();
                     self.record_opencode_stream_progress();
-                    self.append_assistant_text(&text, phase);
+                    // A Claude Code subagent's text is its own: it never joins
+                    // the answer the turn settles with, and it is marked as
+                    // commentary so no surface can pick it as the conclusion.
+                    let claude_parent = claude_parent_tool_use_id(update)
+                        .map(|parent| claude_subagent_ref(&process.compatibility_identity, parent));
+                    let (phase, message_id) = match claude_parent {
+                        Some(parent) => (
+                            Some(AgentMessagePhase::Commentary),
+                            Some(vibex_core::claude_subagent_message_correlation_id(
+                                &parent,
+                                acp_message_id(update, None).as_deref(),
+                            )),
+                        ),
+                        None => {
+                            self.append_assistant_text(&text, phase);
+                            (phase, acp_message_id(update, subagent.as_ref()))
+                        }
+                    };
                     let chunk_index = self.next_chunk_index();
                     self.emit_turn_event(AcpEvent::AssistantDelta {
                         text_delta: text,
                         chunk_index,
                         phase,
-                        message_id: acp_message_id(update, subagent.as_ref()),
+                        message_id,
                     });
                 }
             }
@@ -7882,10 +7924,17 @@ impl AcpSessionAttachment {
                     }
                     self.recover_active_retries();
                     self.record_opencode_stream_progress();
+                    let message_id = match claude_parent_tool_use_id(update) {
+                        Some(parent) => Some(vibex_core::claude_subagent_message_correlation_id(
+                            &claude_subagent_ref(&process.compatibility_identity, parent),
+                            acp_message_id(update, None).as_deref(),
+                        )),
+                        None => acp_message_id(update, subagent.as_ref()),
+                    };
                     self.emit_turn_event(AcpEvent::Reasoning {
                         text,
                         is_final: false,
-                        message_id: acp_message_id(update, subagent.as_ref()),
+                        message_id,
                     });
                 }
             }
@@ -8094,10 +8143,69 @@ impl AcpSessionAttachment {
                 }
             }
             task_message => {
-                if let Ok(mut state) = self.state.lock() {
-                    state.claude_sdk_holds.apply(&task_message, Instant::now());
-                }
+                let rows = if let Ok(mut state) = self.state.lock() {
+                    let now = Instant::now();
+                    state.claude_sdk_holds.apply(&task_message, now);
+                    state.claude_task_board.apply(&task_message, now)
+                } else {
+                    Vec::new()
+                };
+                self.emit_claude_task_rows(rows);
             }
+        }
+    }
+
+    /// Ends every row the background task list still shows as stopped, and
+    /// lets go of the holds that kept the process for them.
+    fn stop_claude_task_rows(&self) {
+        let rows = self
+            .state
+            .lock()
+            .map(|mut state| {
+                state.claude_sdk_holds.clear();
+                state.claude_task_board.drain_stopped()
+            })
+            .unwrap_or_default();
+        self.emit_claude_task_rows(rows);
+    }
+
+    /// Writes rows of the session's background task list.
+    ///
+    /// Each task is one collaboration row: every update of a task shares the
+    /// task's correlation id, so the timeline folds them into one row and the
+    /// task list reads the newest status.
+    fn emit_claude_task_rows(&self, rows: Vec<crate::claude_sdk::ClaudeTaskRowUpdate>) {
+        use crate::claude_sdk::ClaudeTaskRowPhase;
+        if rows.is_empty() {
+            return;
+        }
+        let identity = self.process().compatibility_identity.clone();
+        for row in rows {
+            let status = match row.phase {
+                ClaudeTaskRowPhase::Started => ToolCallStatus::Started,
+                ClaudeTaskRowPhase::Progress => ToolCallStatus::Progress,
+                ClaudeTaskRowPhase::Completed => ToolCallStatus::Completed,
+                ClaudeTaskRowPhase::Failed => ToolCallStatus::Failed,
+            };
+            self.emit_session_state_event(AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                provider_correlation_id: crate::stable_event_correlation_id(
+                    &identity,
+                    &format!("claude-task:{}", row.task_id),
+                    "collaboration",
+                    0,
+                ),
+                event: crate::CanonicalAgentEvent::Collaboration(
+                    vibex_core::CollaborationPayload {
+                        action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.to_string(),
+                        status,
+                        summary: row.summary,
+                        agent_label: Some(row.label),
+                        delegation_id: None,
+                        child_session_id: None,
+                        raw_extension: None,
+                    },
+                ),
+            }));
         }
     }
 
@@ -8154,6 +8262,61 @@ impl AcpSessionAttachment {
         }
     }
 
+    /// Who a Claude Code permission request comes from, when it is a subagent.
+    ///
+    /// The adapter announces a subagent's tool call before it asks, stamped
+    /// with the launching `Agent`/`Task` call; the request names the same call
+    /// or only its id. The launching call is still open, so its snapshot has
+    /// the subagent's type and description.
+    fn claude_subagent_label_for(&self, tool_call: Option<&Value>) -> Option<String> {
+        let tool_call = tool_call?;
+        let state = self.state.lock().ok()?;
+        let parent = claude_parent_tool_use_id(tool_call)
+            .map(str::to_string)
+            .or_else(|| {
+                let id = tool_call
+                    .get("toolCallId")
+                    .or_else(|| tool_call.get("id"))
+                    .and_then(Value::as_str)?;
+                state
+                    .tool_calls
+                    .get(id)?
+                    .meta
+                    .get(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY)
+                    .cloned()
+            })?;
+        let launch = state.tool_calls.get(&parent);
+        let input_text = |key: &str| {
+            launch
+                .and_then(|snapshot| snapshot.raw_input.as_ref())
+                .and_then(|input| input.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let kind = input_text("subagent_type").or_else(|| {
+            launch.and_then(|snapshot| {
+                snapshot
+                    .meta
+                    .get(crate::claude_meta::CLAUDE_SUBAGENT_TYPE_META_KEY)
+                    .cloned()
+            })
+        });
+        let description = input_text("description").or_else(|| {
+            launch
+                .map(|snapshot| snapshot.title.trim().to_string())
+                .filter(|title| !title.is_empty())
+        });
+        let label = match (kind, description) {
+            (Some(kind), Some(description)) => format!("{kind} · {description}"),
+            (Some(kind), None) => kind,
+            (None, Some(description)) => description,
+            (None, None) => "Subagent".to_string(),
+        };
+        Some(bounded_session_content(&label))
+    }
+
     fn merge_tool_call_update(
         &self,
         kind: &str,
@@ -8184,7 +8347,13 @@ impl AcpSessionAttachment {
             state.tool_calls.remove(&tool_call_id);
             remember_completed_tool_call(&mut state, &tool_call_id);
         }
+        // A Claude subagent's call is no step of the main conversation, so it
+        // leaves the answer the main conversation is writing alone.
+        let claude_subagent_call = snapshot
+            .meta
+            .contains_key(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY);
         if status == ToolCallStatus::Started
+            && !claude_subagent_call
             && let Some(turn) = state.active_turn.as_mut()
         {
             turn.assistant_segment.clear();
@@ -8193,6 +8362,12 @@ impl AcpSessionAttachment {
         }
         drop(state);
         let process = self.process();
+        attribute_claude_subagent(
+            &mut snapshot.meta,
+            &process.compatibility_identity,
+            raw_tool_call_id,
+            snapshot.raw_input.as_ref(),
+        );
         if (process.event_enricher == AgentEventEnricherKind::Antigravity
             || process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID)
             && let Some(gemini_home) = process.antigravity_home.as_deref()
@@ -10239,6 +10414,9 @@ impl AcpProcess {
                 let mut details = Vec::new();
                 if let Some(kind) = string_field(tool_call, &["kind"]) {
                     push_detail(&mut details, "tool", &kind);
+                }
+                if let Some(label) = attachment.claude_subagent_label_for(tool_call) {
+                    push_detail(&mut details, "subagent", &label);
                 }
                 if let Some(tool_call_id) = string_field(tool_call, &["toolCallId", "id"]) {
                     push_detail(&mut details, "toolCallId", &tool_call_id);
@@ -14119,7 +14297,7 @@ impl ActiveWorkGate for AcpRuntimeSwitchBridge {
                     state.active_turn = None;
                     state.tool_calls.clear();
                     state.background_commands.clear();
-                    state.claude_sdk_holds.clear();
+                    keep_sdk_holds_for_listed_tasks(&mut state);
                     agent_turn
                 } else {
                     None
@@ -16508,6 +16686,9 @@ impl AcpRuntimeClient {
             protocol::build_session_cancel_params(&attachment.native_session_id),
         );
         attachment.clear_turn_and_host_requests();
+        // Detached, the session hears nothing more from its tasks; end the
+        // rows its task list still shows rather than leave them running.
+        attachment.stop_claude_task_rows();
         let remaining = attachment.lease.detach().unwrap_or_default();
         if remaining == 0 {
             let instance_id = attachment.process_instance_id().clone();
@@ -28215,6 +28396,77 @@ fn subagent_scoped_id(attribution: Option<&AcpSubagentAttribution>, id: &str) ->
     }
 }
 
+/// The opaque reference a Claude Code subagent goes by on the timeline.
+///
+/// The provider's own tool-call ids never cross the timeline boundary, so the
+/// `Agent`/`Task` call that launched a subagent and every report the subagent
+/// makes are matched by this hash of the launching call's id instead.
+fn claude_subagent_ref(compatibility_identity: &str, tool_use_id: &str) -> String {
+    crate::stable_event_correlation_id(compatibility_identity, tool_use_id, "claude_subagent", 0)
+}
+
+/// Turns Claude Code's subagent attribution into the timeline's references.
+///
+/// A report's `parentToolUseId` is replaced with the opaque reference of its
+/// subagent, and an `Agent`/`Task` call gains the reference its subagent's
+/// reports will name, and its subagent type from the call's input while the
+/// result has not named it yet: the recorded input is cut at 4 KB, so a long
+/// prompt leaves a reader no JSON to find the type in. Metadata without
+/// Claude Code keys is left alone.
+fn attribute_claude_subagent(
+    meta: &mut BTreeMap<String, String>,
+    compatibility_identity: &str,
+    tool_use_id: &str,
+    raw_input: Option<&Value>,
+) {
+    use crate::claude_meta::{
+        CLAUDE_PARENT_TOOL_USE_ID_META_KEY, CLAUDE_SUBAGENT_REF_META_KEY,
+        CLAUDE_SUBAGENT_TYPE_META_KEY, CLAUDE_TOOL_NAME_META_KEY,
+    };
+    if let Some(parent) = meta.get_mut(CLAUDE_PARENT_TOOL_USE_ID_META_KEY) {
+        *parent = claude_subagent_ref(compatibility_identity, parent);
+    }
+    if meta
+        .get(CLAUDE_TOOL_NAME_META_KEY)
+        .is_some_and(|name| is_claude_subagent_tool(name))
+    {
+        meta.insert(
+            CLAUDE_SUBAGENT_REF_META_KEY.to_string(),
+            claude_subagent_ref(compatibility_identity, tool_use_id),
+        );
+        if !meta.contains_key(CLAUDE_SUBAGENT_TYPE_META_KEY)
+            && let Some(kind) = raw_input
+                .and_then(|input| input.get("subagent_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+        {
+            meta.insert(
+                CLAUDE_SUBAGENT_TYPE_META_KEY.to_string(),
+                kind.chars().take(CLAUDE_SUBAGENT_TYPE_LIMIT).collect(),
+            );
+        }
+    }
+}
+
+/// Longest subagent type a launching row's metadata carries.
+const CLAUDE_SUBAGENT_TYPE_LIMIT: usize = 160;
+
+/// Whether a Claude Code tool launches a subagent.
+fn is_claude_subagent_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "Agent" | "Task")
+}
+
+/// The `Agent`/`Task` call a Claude Code update came from, as the provider
+/// names it (`_meta.claudeCode.parentToolUseId`).
+fn claude_parent_tool_use_id(update: &Value) -> Option<&str> {
+    update
+        .pointer("/_meta/claudeCode/parentToolUseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// The Agent's id for the message one update belongs to.
 fn acp_message_id(update: &Value, subagent: Option<&AcpSubagentAttribution>) -> Option<String> {
     update
@@ -30207,10 +30459,215 @@ mod tests {
         }));
         assert_eq!(background_count(), 1, "moved to the background, it counts");
 
-        // Stopping the turn releases every hold the SDK stream set.
+        // Stopping the turn does not stop a backgrounded task: the task list
+        // still shows it, so its hold stays until Claude Code reports its end.
         client.interrupt(&binding).await.unwrap();
+        assert!(payload.has_background_command_hold());
+        assert_eq!(background_count(), 1, "still listed, still held");
+        sdk(json!({
+            "type": "system", "subtype": "task_updated", "task_id": "agent-1",
+            "patch": { "status": "stopped" }
+        }));
         assert!(!payload.has_background_command_hold());
         assert_eq!(background_count(), 0);
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    /// A Claude subagent's calls and words are attributed to the `Agent` call
+    /// that launched it, through opaque references; its text never joins the
+    /// answer, its permission requests name it, and Claude Code's background
+    /// tasks become rows of the session's task list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_subagents_and_background_tasks_are_attributed() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "claude-subagent-attribution",
+            Some(vibex_core::AgentId::parse(CLAUDE_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let payload = client.current_attachment(&session_id).unwrap().payload();
+
+        payload.begin_turn(TurnSink::Buffer(Vec::new())).unwrap();
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "toolu_agent",
+                "title": "Explore the protocol",
+                "kind": "think",
+                "status": "pending",
+                "rawInput": {
+                    "description": "Explore the protocol",
+                    "subagent_type": "Explore",
+                    "prompt": "Read the protocol module"
+                },
+                "_meta": { "claudeCode": { "toolName": "Agent" } }
+            }
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "toolu_read",
+                "title": "Read protocol.rs",
+                "kind": "read",
+                "status": "pending",
+                "rawInput": { "file_path": "src/protocol.rs" },
+                "_meta": {
+                    "claudeCode": { "toolName": "Read", "parentToolUseId": "toolu_agent" }
+                }
+            }
+        }));
+        assert_eq!(
+            payload
+                .claude_subagent_label_for(Some(&json!({ "toolCallId": "toolu_read" })))
+                .as_deref(),
+            Some("Explore · Explore the protocol"),
+            "a request that only names the call still finds its subagent"
+        );
+        assert_eq!(
+            payload.claude_subagent_label_for(Some(&json!({ "toolCallId": "toolu_agent" }))),
+            None,
+            "the main conversation's own call is no subagent's"
+        );
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "The protocol has three layers." },
+                "_meta": { "claudeCode": { "parentToolUseId": "toolu_agent" } }
+            }
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "Start with the envelope." },
+                "_meta": { "claudeCode": { "parentToolUseId": "toolu_agent" } }
+            }
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Done." }
+            }
+        }));
+        // A subagent still working starts a call while the main conversation
+        // is writing; the answer it is writing stays whole.
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "toolu_grep",
+                "title": "Grep envelope",
+                "kind": "search",
+                "status": "pending",
+                "rawInput": { "pattern": "envelope" },
+                "_meta": {
+                    "claudeCode": { "toolName": "Grep", "parentToolUseId": "toolu_agent" }
+                }
+            }
+        }));
+        payload.handle_claude_extension(
+            "_claude/sdkMessage",
+            &json!({
+                "sessionId": "mock-session-1",
+                "message": {
+                    "type": "system", "subtype": "task_started", "task_id": "bash-1",
+                    "description": "npm run dev", "task_type": "local_bash",
+                    "is_backgrounded": true
+                }
+            }),
+        );
+        let events = payload.finish_turn(true).unwrap();
+
+        let canonical_meta = |wanted: &str| {
+            events
+                .iter()
+                .find_map(|event| match event {
+                    AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                        event: crate::CanonicalAgentEvent::ToolCall(tool),
+                        ..
+                    }) if tool.summary == wanted => {
+                        tool.raw_extension.as_ref().map(|ext| ext.meta.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("a tool row for {wanted}"))
+        };
+        let launch = canonical_meta("Explore the protocol");
+        let subagent_ref = launch
+            .get(vibex_core::CLAUDE_SUBAGENT_REF_META_KEY)
+            .expect("the Agent row carries its subagent's reference")
+            .clone();
+        assert!(
+            !subagent_ref.contains("toolu_"),
+            "the provider id never leaves"
+        );
+        assert_eq!(
+            launch
+                .get(vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY)
+                .map(String::as_str),
+            Some("Explore"),
+            "a running launch names its subagent type before the result does"
+        );
+        let nested = canonical_meta("Read protocol.rs");
+        assert_eq!(
+            nested.get(vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY),
+            Some(&subagent_ref),
+            "the nested call names the same reference"
+        );
+
+        let subagent_message =
+            vibex_core::claude_subagent_message_correlation_id(&subagent_ref, None);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta {
+                text_delta,
+                phase: Some(AgentMessagePhase::Commentary),
+                message_id: Some(message_id),
+                ..
+            } if text_delta == "The protocol has three layers." && *message_id == subagent_message
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::Reasoning { text, message_id: Some(message_id), .. }
+                if text == "Start with the envelope." && *message_id == subagent_message
+        )));
+        // The answer the turn settles with is the main conversation's alone.
+        let answer = events
+            .iter()
+            .filter_map(|event| match event {
+                AcpEvent::AssistantMessage {
+                    text,
+                    is_final: true,
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(!answer.contains("three layers"), "answer was {answer:?}");
+        assert!(answer.contains("Done."), "answer was {answer:?}");
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                event: crate::CanonicalAgentEvent::Collaboration(task),
+                ..
+            }) if task.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+                && task.status == ToolCallStatus::Started
+                && task.summary == "npm run dev"
+                && task.agent_label.as_deref() == Some("Background command")
+        )));
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
