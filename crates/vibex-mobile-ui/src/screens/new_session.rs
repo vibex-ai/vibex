@@ -1310,533 +1310,562 @@ fn new_bot_form(
         .w_full()
         .flex_col()
         .child(
-            scroll().flex_1().min_h(px(0.0)).w_full().child(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .px(px(theme::SPACING_MD))
-                    .pt(move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM))
-                    .pb(px(theme::SPACING_XL))
-                    .gap(px(theme::SPACING_MD))
-                    // 1. Live Bot Avatar Preview + Silhouette Strip + Color Swatches
-                    .child(
-                        surface::card()
-                            .p(px(theme::SPACING_MD))
-                            .gap(px(theme::SPACING_MD))
-                            .items_center()
-                            .child(
-                                view()
-                                    .size(px(96.0))
-                                    .rounded(px(26.0))
-                                    .bg(theme::block_surface)
-                                    .items_center()
-                                    .justify_center()
-                                    .child(dynamic(move || {
-                                        let preset = selected_preset.get();
-                                        let color = selected_color.get();
-                                        let markup = render_preview(&preset, &color);
-                                        if markup.is_empty() {
-                                            svg(icon!("bot"))
-                                                .size(px(48.0))
-                                                .text_color(theme::text_secondary)
-                                                .into_element()
-                                        } else {
-                                            image(ImageSrc::svg_markup(&markup))
-                                                .size(px(78.0))
-                                                .rounded(px(18.0))
-                                                .into_element()
-                                        }
-                                    })),
-                            )
-                            .child(
-                                text(move || {
-                                    let pid = selected_preset.get();
-                                    presets_for_caption
-                                        .iter()
-                                        .find(|p| p.id == pid)
-                                        .map(|p| {
-                                            if p.traits.is_empty() {
-                                                p.name.clone()
-                                            } else {
-                                                format!("{} · {}", p.name, p.traits)
-                                            }
-                                        })
-                                        .unwrap_or_default()
-                                })
-                                .text_center()
-                                .text_size(px(theme::font_caption()))
-                                .text_color(theme::text_secondary),
-                            )
-                            .child(when(
-                                {
-                                    let presets = presets_for_strip.clone();
-                                    move || !presets.is_empty()
-                                },
-                                move || {
-                                    let presets = presets_for_strip.clone();
-                                    scroll()
-                                        .horizontal()
-                                        .scrollbar(false)
-                                        .w_full()
-                                        .on_touch(move |event: &TouchEvent| match event.phase {
-                                            TouchPhase::Start => touch_lock.set_active(true),
-                                            TouchPhase::End | TouchPhase::Cancel => {
-                                                touch_lock.set_active(false)
-                                            }
-                                            TouchPhase::Move => {}
-                                        })
-                                        .on_scroll_drag_start(move |_: &Point<Points>| {
-                                            scroll_lock.set_active(true)
-                                        })
-                                        .on_scroll_drag_end(move |_: &Point<Points>| {
-                                            scroll_lock.set_active(false)
-                                        })
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .py(px(2.0))
-                                                .children(presets.iter().map(|preset| {
-                                                    let pid = preset.id.clone();
-                                                    let pid_check = pid.clone();
-                                                    let pid_border = pid.clone();
-                                                    let default_color =
-                                                        preset.default_color_id.clone();
-                                                    let svg_markup = preset.preview_svg.clone();
-                                                    let label = preset.name.clone();
-                                                    let test_id_str =
-                                                        format!("new-bot-preset-{pid}");
-                                                    button()
-                                                        .test_id(&test_id_str)
-                                                        .accessibility_label(label)
-                                                        .size(px(50.0))
-                                                        .flex_shrink_0()
-                                                        .rounded(px(15.0))
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .bg(move || {
-                                                            if selected_preset
-                                                                .with(|cur| cur == &pid_check)
-                                                            {
-                                                                theme::tint(theme::primary())
-                                                            } else {
-                                                                theme::block_surface()
-                                                            }
-                                                        })
-                                                        .border(px(1.5))
-                                                        .border_color(move || {
-                                                            if selected_preset
-                                                                .with(|cur| cur == &pid_border)
-                                                            {
-                                                                theme::primary()
-                                                            } else {
-                                                                theme::border_subtle()
-                                                            }
-                                                        })
-                                                        .active(|style| style.opacity(0.7))
-                                                        .on_press(move || {
-                                                            crate::motion::tick();
-                                                            selected_preset.set(pid.clone());
-                                                            if !default_color.is_empty() {
-                                                                selected_color
-                                                                    .set(default_color.clone());
-                                                            }
-                                                        })
-                                                        .child(
-                                                            image(ImageSrc::svg_markup(
-                                                                &svg_markup,
-                                                            ))
-                                                            .size(px(38.0))
-                                                            .rounded(px(10.0)),
-                                                        )
-                                                })),
-                                        )
-                                },
-                            ))
-                            .child(when(
-                                {
-                                    let colors = colors_for_strip.clone();
-                                    move || !colors.is_empty()
-                                },
-                                move || {
-                                    let colors = colors_for_strip.clone();
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .px(px(theme::SPACING_MD))
+                        .pt(move || {
+                            px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM)
+                        })
+                        .pb(px(theme::SPACING_XL))
+                        .gap(px(theme::SPACING_MD))
+                        // 1. Live Bot Avatar Preview + Silhouette Strip + Color Swatches
+                        .child(
+                            surface::card()
+                                .p(px(theme::SPACING_MD))
+                                .gap(px(theme::SPACING_MD))
+                                .items_center()
+                                .child(
                                     view()
-                                        .w_full()
-                                        .flex_row()
-                                        .flex_wrap()
+                                        .size(px(96.0))
+                                        .rounded(px(26.0))
+                                        .bg(theme::block_surface)
                                         .items_center()
                                         .justify_center()
-                                        .gap(px(10.0))
-                                        .children(colors.iter().map(|color| {
-                                            let cid = color.id.clone();
-                                            let cid_check = cid.clone();
-                                            let hex = color.hex;
-                                            let label = color.label.clone();
-                                            let test_id_str = format!("new-bot-color-{cid}");
-                                            button()
-                                                .test_id(&test_id_str)
-                                                .accessibility_label(label)
-                                                .size(px(26.0))
-                                                .rounded_full()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(nsh_core::color::rgb(hex))
-                                                .border(px(2.0))
-                                                .border_color(move || {
-                                                    if selected_color.with(|cur| cur == &cid_check)
-                                                    {
-                                                        theme::foreground()
-                                                    } else {
-                                                        transparent_black()
-                                                    }
-                                                })
-                                                .active(|style| style.opacity(0.75))
-                                                .on_press(move || {
-                                                    crate::motion::tick();
-                                                    selected_color.set(cid.clone());
-                                                })
-                                        }))
-                                },
-                            )),
-                    )
-                    // 2. Identity: Name & Role/Description
-                    .child(
-                        surface::card()
-                            .p(px(theme::SPACING_MD))
-                            .gap(px(theme::SPACING_SM))
-                            .child(surface::group_label(copy::text(
-                                "Identity",
-                                "基础信息",
-                                "基本資訊",
-                            )))
-                            .child(
-                                field::text_field_well(
-                                    name,
-                                    copy::text("Bot name", "Bot 名称", "Bot 名稱"),
+                                        .child(dynamic(move || {
+                                            let preset = selected_preset.get();
+                                            let color = selected_color.get();
+                                            let markup = render_preview(&preset, &color);
+                                            if markup.is_empty() {
+                                                svg(icon!("bot"))
+                                                    .size(px(48.0))
+                                                    .text_color(theme::text_secondary)
+                                                    .into_element()
+                                            } else {
+                                                image(ImageSrc::svg_markup(&markup))
+                                                    .size(px(78.0))
+                                                    .rounded(px(18.0))
+                                                    .into_element()
+                                            }
+                                        })),
                                 )
-                                .test_id("new-bot-name-input"),
-                            )
-                            .child(
-                                field::text_field_well(
-                                    description,
-                                    copy::text(
-                                        "Role or focus (optional)",
-                                        "职责或定位（可选）",
-                                        "職責或定位（選填）",
-                                    ),
+                                .child(
+                                    text(move || {
+                                        let pid = selected_preset.get();
+                                        presets_for_caption
+                                            .iter()
+                                            .find(|p| p.id == pid)
+                                            .map(|p| {
+                                                if p.traits.is_empty() {
+                                                    p.name.clone()
+                                                } else {
+                                                    format!("{} · {}", p.name, p.traits)
+                                                }
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                    .text_center()
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_secondary),
                                 )
-                                .test_id("new-bot-description-input"),
-                            ),
-                    )
-                    // 3. Runtime, Reply Style & Autonomy
-                    .child(
-                        surface::card()
-                            .p(px(theme::SPACING_MD))
-                            .gap(px(theme::SPACING_MD))
-                            .child(
-                                view()
-                                    .w_full()
-                                    .flex_col()
-                                    .gap(px(theme::SPACING_XS))
-                                    .child(surface::group_label(copy::text(
-                                        "Runtime",
-                                        "运行引擎",
-                                        "執行引擎",
-                                    )))
-                                    .child(
-                                        button()
-                                            .test_id("new-bot-runtime-trigger")
+                                .child(when(
+                                    {
+                                        let presets = presets_for_strip.clone();
+                                        move || !presets.is_empty()
+                                    },
+                                    move || {
+                                        let presets = presets_for_strip.clone();
+                                        scroll()
+                                            .horizontal()
+                                            .scrollbar(false)
+                                            .fading_edge_length(|| {
+                                                nsh_core::FadingEdge::both(px(16.0))
+                                            })
                                             .w_full()
-                                            .min_h(px(42.0))
-                                            .px(px(theme::SPACING_SM))
-                                            .rounded(px(theme::RADIUS_CARD))
-                                            .bg(theme::block_surface)
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(theme::SPACING_SM))
-                                            .disabled(move || busy.get() || runtime_busy.get())
-                                            .active(|style| style.opacity(0.7))
-                                            .on_press(on_open_runtime)
+                                            .on_touch(move |event: &TouchEvent| match event.phase {
+                                                TouchPhase::Start => touch_lock.set_active(true),
+                                                TouchPhase::End | TouchPhase::Cancel => {
+                                                    touch_lock.set_active(false)
+                                                }
+                                                TouchPhase::Move => {}
+                                            })
+                                            .on_scroll_drag_start(move |_: &Point<Points>| {
+                                                scroll_lock.set_active(true)
+                                            })
+                                            .on_scroll_drag_end(move |_: &Point<Points>| {
+                                                scroll_lock.set_active(false)
+                                            })
                                             .child(
                                                 view()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
                                                     .flex_row()
                                                     .items_center()
                                                     .gap(px(8.0))
-                                                    .child(dynamic(move || {
-                                                        let mark = runtime_summary.with(|s| {
-                                                            s.as_ref().map_or_else(
-                                                                || icon!("sparkles"),
-                                                                |summary| {
-                                                                    session::agent_mark_svg(
-                                                                        &summary.agent_id,
-                                                                        &summary.agent,
-                                                                        &summary.model_id,
-                                                                    )
-                                                                },
-                                                            )
-                                                        });
-                                                        svg(mark)
-                                                            .size(px(16.0))
+                                                    .py(px(2.0))
+                                                    .children(presets.iter().map(|preset| {
+                                                        let pid = preset.id.clone();
+                                                        let pid_check = pid.clone();
+                                                        let pid_border = pid.clone();
+                                                        let default_color =
+                                                            preset.default_color_id.clone();
+                                                        let svg_markup = preset.preview_svg.clone();
+                                                        let label = preset.name.clone();
+                                                        let test_id_str =
+                                                            format!("new-bot-preset-{pid}");
+                                                        button()
+                                                            .test_id(&test_id_str)
+                                                            .accessibility_label(label)
+                                                            .size(px(50.0))
                                                             .flex_shrink_0()
-                                                            .text_color(theme::foreground)
-                                                    }))
-                                                    .child(
-                                                        text(move || {
-                                                            runtime_summary.with(|s| {
-                                                                s.as_ref().map_or_else(
-                                                                    || {
-                                                                        copy::text(
-                                                                            "Choose runtime",
-                                                                            "选择运行引擎",
-                                                                            "選擇執行引擎",
-                                                                        )
-                                                                        .to_owned()
-                                                                    },
-                                                                    |summary| {
-                                                                        if summary
-                                                                            .model
-                                                                            .trim()
-                                                                            .is_empty()
-                                                                        {
-                                                                            summary.agent.clone()
-                                                                        } else {
-                                                                            format!(
-                                                                                "{} · {}",
-                                                                                summary.agent,
-                                                                                summary.model
-                                                                            )
-                                                                        }
-                                                                    },
-                                                                )
+                                                            .rounded(px(15.0))
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .bg(move || {
+                                                                if selected_preset
+                                                                    .with(|cur| cur == &pid_check)
+                                                                {
+                                                                    theme::tint(theme::primary())
+                                                                } else {
+                                                                    theme::block_surface()
+                                                                }
                                                             })
-                                                        })
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .truncate()
-                                                        .text_size(px(theme::font_detail()))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme::foreground),
-                                                    ),
+                                                            .border(px(1.5))
+                                                            .border_color(move || {
+                                                                if selected_preset
+                                                                    .with(|cur| cur == &pid_border)
+                                                                {
+                                                                    theme::primary()
+                                                                } else {
+                                                                    theme::border_subtle()
+                                                                }
+                                                            })
+                                                            .active(|style| style.opacity(0.7))
+                                                            .on_press(move || {
+                                                                crate::motion::tick();
+                                                                selected_preset.set(pid.clone());
+                                                                if !default_color.is_empty() {
+                                                                    selected_color
+                                                                        .set(default_color.clone());
+                                                                }
+                                                            })
+                                                            .child(
+                                                                image(ImageSrc::svg_markup(
+                                                                    &svg_markup,
+                                                                ))
+                                                                .size(px(38.0))
+                                                                .rounded(px(10.0)),
+                                                            )
+                                                    })),
                                             )
-                                            .child(
-                                                svg(icon!("chevron-down"))
-                                                    .size(px(13.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(theme::text_muted),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .w_full()
-                                    .flex_col()
-                                    .gap(px(theme::SPACING_XS))
-                                    .child(surface::group_label(copy::text(
-                                        "Reply style",
-                                        "回复风格",
-                                        "回覆風格",
-                                    )))
-                                    .child(
+                                    },
+                                ))
+                                .child(when(
+                                    {
+                                        let colors = colors_for_strip.clone();
+                                        move || !colors.is_empty()
+                                    },
+                                    move || {
+                                        let colors = colors_for_strip.clone();
                                         view()
                                             .w_full()
                                             .flex_row()
                                             .flex_wrap()
-                                            .gap(px(6.0))
-                                            .child(bot_option_chip(
-                                                "new-bot-style-concise".to_owned(),
-                                                copy::text("Concise", "简明直接", "簡明直接")
-                                                    .to_owned(),
-                                                move || {
-                                                    reply_style.get() == NewBotReplyStyle::Concise
-                                                },
-                                                move || {
-                                                    crate::motion::tick();
-                                                    reply_style.set(NewBotReplyStyle::Concise);
-                                                },
-                                            ))
-                                            .child(bot_option_chip(
-                                                "new-bot-style-warm".to_owned(),
-                                                copy::text("Warm", "温和细致", "溫和細緻")
-                                                    .to_owned(),
-                                                move || {
-                                                    reply_style.get()
-                                                        == NewBotReplyStyle::WarmDetailed
-                                                },
-                                                move || {
-                                                    crate::motion::tick();
-                                                    reply_style.set(NewBotReplyStyle::WarmDetailed);
-                                                },
-                                            ))
-                                            .child(bot_option_chip(
-                                                "new-bot-style-bullets".to_owned(),
-                                                copy::text("Bullets", "要点分条", "要點分條")
-                                                    .to_owned(),
-                                                move || {
-                                                    reply_style.get()
-                                                        == NewBotReplyStyle::BulletPoints
-                                                },
-                                                move || {
-                                                    crate::motion::tick();
-                                                    reply_style.set(NewBotReplyStyle::BulletPoints);
-                                                },
-                                            ))
-                                            .child(bot_option_chip(
-                                                "new-bot-style-chatty".to_owned(),
-                                                copy::text("Chatty", "轻快分段", "輕快分段")
-                                                    .to_owned(),
-                                                move || {
-                                                    reply_style.get()
-                                                        == NewBotReplyStyle::ChattyBurst
-                                                },
-                                                move || {
-                                                    crate::motion::tick();
-                                                    reply_style.set(NewBotReplyStyle::ChattyBurst);
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .w_full()
-                                    .flex_col()
-                                    .gap(px(theme::SPACING_XS))
-                                    .child(surface::group_label(copy::text(
-                                        "Autonomy",
-                                        "自主权限",
-                                        "自主權限",
-                                    )))
-                                    .child(
-                                        view()
-                                            .w_full()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap(px(6.0))
-                                            .child(bot_option_chip(
-                                                "new-bot-autonomy-cautious".to_owned(),
-                                                copy::text("Cautious", "谨慎确认", "謹慎確認")
-                                                    .to_owned(),
-                                                move || autonomy.get() == NewBotAutonomy::Cautious,
-                                                move || {
-                                                    crate::motion::tick();
-                                                    autonomy.set(NewBotAutonomy::Cautious);
-                                                },
-                                            ))
-                                            .child(bot_option_chip(
-                                                "new-bot-autonomy-standard".to_owned(),
-                                                copy::text("Standard", "标准工程", "標準工程")
-                                                    .to_owned(),
-                                                move || {
-                                                    autonomy.get()
-                                                        == NewBotAutonomy::StandardEngineering
-                                                },
-                                                move || {
-                                                    crate::motion::tick();
-                                                    autonomy
-                                                        .set(NewBotAutonomy::StandardEngineering);
-                                                },
-                                            ))
-                                            .child(bot_option_chip(
-                                                "new-bot-autonomy-high".to_owned(),
-                                                copy::text("High", "高度自主", "高度自主")
-                                                    .to_owned(),
-                                                move || {
-                                                    autonomy.get() == NewBotAutonomy::HighAutonomy
-                                                },
-                                                move || {
-                                                    crate::motion::tick();
-                                                    autonomy.set(NewBotAutonomy::HighAutonomy);
-                                                },
-                                            )),
-                                    ),
-                            ),
-                    )
-                    // 4. Optional Project Access Grants
-                    .child(when(
-                        move || !unique_projects.with(Vec::is_empty),
-                        move || {
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(10.0))
+                                            .children(colors.iter().map(|color| {
+                                                let cid = color.id.clone();
+                                                let cid_check = cid.clone();
+                                                let hex = color.hex;
+                                                let label = color.label.clone();
+                                                let test_id_str = format!("new-bot-color-{cid}");
+                                                button()
+                                                    .test_id(&test_id_str)
+                                                    .accessibility_label(label)
+                                                    .size(px(26.0))
+                                                    .rounded_full()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(nsh_core::color::rgb(hex))
+                                                    .border(px(2.0))
+                                                    .border_color(move || {
+                                                        if selected_color
+                                                            .with(|cur| cur == &cid_check)
+                                                        {
+                                                            theme::foreground()
+                                                        } else {
+                                                            transparent_black()
+                                                        }
+                                                    })
+                                                    .active(|style| style.opacity(0.75))
+                                                    .on_press(move || {
+                                                        crate::motion::tick();
+                                                        selected_color.set(cid.clone());
+                                                    })
+                                            }))
+                                    },
+                                )),
+                        )
+                        // 2. Identity: Name & Role/Description
+                        .child(
                             surface::card()
                                 .p(px(theme::SPACING_MD))
                                 .gap(px(theme::SPACING_SM))
                                 .child(surface::group_label(copy::text(
-                                    "Project access (optional)",
-                                    "授权访问项目（可选）",
-                                    "授權存取專案（選填）",
+                                    "Identity",
+                                    "基础信息",
+                                    "基本資訊",
                                 )))
-                                .child(view().w_full().flex_row().flex_wrap().gap(px(6.0)).child(
-                                    each(
-                                        move || unique_projects.get(),
-                                        |(id, _)| id.clone(),
-                                        move |entry, _| {
-                                            let (pid, pname) = entry.get_untracked();
-                                            let pid_check = pid.clone();
-                                            let pid_border = pid.clone();
-                                            let pid_text = pid.clone();
-                                            let pid_toggle = pid.clone();
-                                            let test_id_str = format!("new-bot-project-{pid}");
+                                .child(
+                                    field::text_field_well(
+                                        name,
+                                        copy::text("Bot name", "Bot 名称", "Bot 名稱"),
+                                    )
+                                    .test_id("new-bot-name-input"),
+                                )
+                                .child(
+                                    field::text_field_well(
+                                        description,
+                                        copy::text(
+                                            "Role or focus (optional)",
+                                            "职责或定位（可选）",
+                                            "職責或定位（選填）",
+                                        ),
+                                    )
+                                    .test_id("new-bot-description-input"),
+                                ),
+                        )
+                        // 3. Runtime, Reply Style & Autonomy
+                        .child(
+                            surface::card()
+                                .p(px(theme::SPACING_MD))
+                                .gap(px(theme::SPACING_MD))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_col()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(surface::group_label(copy::text(
+                                            "Runtime",
+                                            "运行引擎",
+                                            "執行引擎",
+                                        )))
+                                        .child(
                                             button()
-                                                .test_id(&test_id_str)
-                                                .h(px(32.0))
-                                                .px(px(12.0))
-                                                .rounded_full()
+                                                .test_id("new-bot-runtime-trigger")
+                                                .w_full()
+                                                .min_h(px(42.0))
+                                                .px(px(theme::SPACING_SM))
+                                                .rounded(px(theme::RADIUS_CARD))
+                                                .bg(theme::block_surface)
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(px(5.0))
-                                                .bg(move || {
-                                                    if allowed_projects
-                                                        .with(|ids| ids.contains(&pid_check))
-                                                    {
-                                                        theme::tint(theme::primary())
-                                                    } else {
-                                                        theme::fill()
-                                                    }
-                                                })
-                                                .border_1()
-                                                .border_color(move || {
-                                                    if allowed_projects
-                                                        .with(|ids| ids.contains(&pid_border))
-                                                    {
-                                                        theme::primary().opacity(0.45)
-                                                    } else {
-                                                        transparent_black()
-                                                    }
-                                                })
-                                                .active(|style| style.opacity(0.72))
-                                                .on_press(move || {
-                                                    crate::motion::tick();
-                                                    allowed_projects.update(|ids| {
-                                                        if let Some(pos) = ids
-                                                            .iter()
-                                                            .position(|id| id == &pid_toggle)
-                                                        {
-                                                            ids.remove(pos);
-                                                        } else {
-                                                            ids.push(pid_toggle.clone());
-                                                        }
-                                                    });
-                                                })
+                                                .justify_between()
+                                                .gap(px(theme::SPACING_SM))
+                                                .disabled(move || busy.get() || runtime_busy.get())
+                                                .active(|style| style.opacity(0.7))
+                                                .on_press(on_open_runtime)
                                                 .child(
-                                                    text(pname)
-                                                        .text_size(px(theme::font_caption()))
-                                                        .text_color(move || {
-                                                            if allowed_projects
-                                                                .with(|ids| ids.contains(&pid_text))
-                                                            {
-                                                                theme::primary()
-                                                            } else {
-                                                                theme::text_secondary()
-                                                            }
-                                                        }),
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(dynamic(move || {
+                                                            let mark = runtime_summary.with(|s| {
+                                                                s.as_ref().map_or_else(
+                                                                    || icon!("sparkles"),
+                                                                    |summary| {
+                                                                        session::agent_mark_svg(
+                                                                            &summary.agent_id,
+                                                                            &summary.agent,
+                                                                            &summary.model_id,
+                                                                        )
+                                                                    },
+                                                                )
+                                                            });
+                                                            svg(mark)
+                                                                .size(px(16.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(theme::foreground)
+                                                        }))
+                                                        .child(
+                                                            text(move || {
+                                                                runtime_summary.with(|s| {
+                                                                    s.as_ref().map_or_else(
+                                                                        || {
+                                                                            copy::text(
+                                                                                "Choose runtime",
+                                                                                "选择运行引擎",
+                                                                                "選擇執行引擎",
+                                                                            )
+                                                                            .to_owned()
+                                                                        },
+                                                                        |summary| {
+                                                                            if summary
+                                                                                .model
+                                                                                .trim()
+                                                                                .is_empty()
+                                                                            {
+                                                                                summary
+                                                                                    .agent
+                                                                                    .clone()
+                                                                            } else {
+                                                                                format!(
+                                                                                    "{} · {}",
+                                                                                    summary.agent,
+                                                                                    summary.model
+                                                                                )
+                                                                            }
+                                                                        },
+                                                                    )
+                                                                })
+                                                            })
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .truncate()
+                                                            .text_size(px(theme::font_detail()))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::foreground),
+                                                        ),
                                                 )
-                                        },
-                                    ),
-                                ))
-                        },
-                    )),
-            ),
+                                                .child(
+                                                    svg(icon!("chevron-down"))
+                                                        .size(px(13.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme::text_muted),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_col()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(surface::group_label(copy::text(
+                                            "Reply style",
+                                            "回复风格",
+                                            "回覆風格",
+                                        )))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .child(bot_option_chip(
+                                                    "new-bot-style-concise".to_owned(),
+                                                    copy::text("Concise", "简明直接", "簡明直接")
+                                                        .to_owned(),
+                                                    move || {
+                                                        reply_style.get()
+                                                            == NewBotReplyStyle::Concise
+                                                    },
+                                                    move || {
+                                                        crate::motion::tick();
+                                                        reply_style.set(NewBotReplyStyle::Concise);
+                                                    },
+                                                ))
+                                                .child(bot_option_chip(
+                                                    "new-bot-style-warm".to_owned(),
+                                                    copy::text("Warm", "温和细致", "溫和細緻")
+                                                        .to_owned(),
+                                                    move || {
+                                                        reply_style.get()
+                                                            == NewBotReplyStyle::WarmDetailed
+                                                    },
+                                                    move || {
+                                                        crate::motion::tick();
+                                                        reply_style
+                                                            .set(NewBotReplyStyle::WarmDetailed);
+                                                    },
+                                                ))
+                                                .child(bot_option_chip(
+                                                    "new-bot-style-bullets".to_owned(),
+                                                    copy::text("Bullets", "要点分条", "要點分條")
+                                                        .to_owned(),
+                                                    move || {
+                                                        reply_style.get()
+                                                            == NewBotReplyStyle::BulletPoints
+                                                    },
+                                                    move || {
+                                                        crate::motion::tick();
+                                                        reply_style
+                                                            .set(NewBotReplyStyle::BulletPoints);
+                                                    },
+                                                ))
+                                                .child(bot_option_chip(
+                                                    "new-bot-style-chatty".to_owned(),
+                                                    copy::text("Chatty", "轻快分段", "輕快分段")
+                                                        .to_owned(),
+                                                    move || {
+                                                        reply_style.get()
+                                                            == NewBotReplyStyle::ChattyBurst
+                                                    },
+                                                    move || {
+                                                        crate::motion::tick();
+                                                        reply_style
+                                                            .set(NewBotReplyStyle::ChattyBurst);
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_col()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(surface::group_label(copy::text(
+                                            "Autonomy",
+                                            "自主权限",
+                                            "自主權限",
+                                        )))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .child(bot_option_chip(
+                                                    "new-bot-autonomy-cautious".to_owned(),
+                                                    copy::text("Cautious", "谨慎确认", "謹慎確認")
+                                                        .to_owned(),
+                                                    move || {
+                                                        autonomy.get() == NewBotAutonomy::Cautious
+                                                    },
+                                                    move || {
+                                                        crate::motion::tick();
+                                                        autonomy.set(NewBotAutonomy::Cautious);
+                                                    },
+                                                ))
+                                                .child(bot_option_chip(
+                                                    "new-bot-autonomy-standard".to_owned(),
+                                                    copy::text("Standard", "标准工程", "標準工程")
+                                                        .to_owned(),
+                                                    move || {
+                                                        autonomy.get()
+                                                            == NewBotAutonomy::StandardEngineering
+                                                    },
+                                                    move || {
+                                                        crate::motion::tick();
+                                                        autonomy.set(
+                                                            NewBotAutonomy::StandardEngineering,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(bot_option_chip(
+                                                    "new-bot-autonomy-high".to_owned(),
+                                                    copy::text("High", "高度自主", "高度自主")
+                                                        .to_owned(),
+                                                    move || {
+                                                        autonomy.get()
+                                                            == NewBotAutonomy::HighAutonomy
+                                                    },
+                                                    move || {
+                                                        crate::motion::tick();
+                                                        autonomy.set(NewBotAutonomy::HighAutonomy);
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                        // 4. Optional Project Access Grants
+                        .child(when(
+                            move || !unique_projects.with(Vec::is_empty),
+                            move || {
+                                surface::card()
+                                    .p(px(theme::SPACING_MD))
+                                    .gap(px(theme::SPACING_SM))
+                                    .child(surface::group_label(copy::text(
+                                        "Project access (optional)",
+                                        "授权访问项目（可选）",
+                                        "授權存取專案（選填）",
+                                    )))
+                                    .child(
+                                        view().w_full().flex_row().flex_wrap().gap(px(6.0)).child(
+                                            each(
+                                                move || unique_projects.get(),
+                                                |(id, _)| id.clone(),
+                                                move |entry, _| {
+                                                    let (pid, pname) = entry.get_untracked();
+                                                    let pid_check = pid.clone();
+                                                    let pid_border = pid.clone();
+                                                    let pid_text = pid.clone();
+                                                    let pid_toggle = pid.clone();
+                                                    let test_id_str =
+                                                        format!("new-bot-project-{pid}");
+                                                    button()
+                                                        .test_id(&test_id_str)
+                                                        .h(px(32.0))
+                                                        .px(px(12.0))
+                                                        .rounded_full()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .bg(move || {
+                                                            if allowed_projects.with(|ids| {
+                                                                ids.contains(&pid_check)
+                                                            }) {
+                                                                theme::tint(theme::primary())
+                                                            } else {
+                                                                theme::fill()
+                                                            }
+                                                        })
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if allowed_projects.with(|ids| {
+                                                                ids.contains(&pid_border)
+                                                            }) {
+                                                                theme::primary().opacity(0.45)
+                                                            } else {
+                                                                transparent_black()
+                                                            }
+                                                        })
+                                                        .active(|style| style.opacity(0.72))
+                                                        .on_press(move || {
+                                                            crate::motion::tick();
+                                                            allowed_projects.update(|ids| {
+                                                                if let Some(pos) =
+                                                                    ids.iter().position(|id| {
+                                                                        id == &pid_toggle
+                                                                    })
+                                                                {
+                                                                    ids.remove(pos);
+                                                                } else {
+                                                                    ids.push(pid_toggle.clone());
+                                                                }
+                                                            });
+                                                        })
+                                                        .child(
+                                                            text(pname)
+                                                                .text_size(
+                                                                    px(theme::font_caption()),
+                                                                )
+                                                                .text_color(move || {
+                                                                    if allowed_projects.with(
+                                                                        |ids| {
+                                                                            ids.contains(&pid_text)
+                                                                        },
+                                                                    ) {
+                                                                        theme::primary()
+                                                                    } else {
+                                                                        theme::text_secondary()
+                                                                    }
+                                                                }),
+                                                        )
+                                                },
+                                            ),
+                                        ),
+                                    )
+                            },
+                        )),
+                ),
         )
         // Sticky Create Bot CTA Footer
         .child(
@@ -1902,302 +1931,326 @@ fn new_bot_room_form(room: NewBotRoomHost) -> impl IntoElement {
         .w_full()
         .flex_col()
         .child(
-            scroll().flex_1().min_h(px(0.0)).w_full().child(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .px(px(theme::SPACING_MD))
-                    .pt(move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM))
-                    .pb(px(theme::SPACING_XL))
-                    .gap(px(theme::SPACING_MD))
-                    // 1. Live Stacked Group Avatar Preview + Group Name input
-                    .child(
-                        surface::card()
-                            .p(px(theme::SPACING_MD))
-                            .gap(px(theme::SPACING_MD))
-                            .items_center()
-                            .child(dynamic({
-                                let render_avatar = render_avatar.clone();
-                                move || {
-                                    let members = selected_members.get();
-                                    render_bot_room_avatar(
-                                        &render_avatar,
-                                        &members,
-                                        72.0,
-                                        theme::background_card(),
-                                    )
-                                }
-                            }))
-                            .child(
-                                text(move || {
-                                    let typed = title.get();
-                                    if !typed.trim().is_empty() {
-                                        return typed;
-                                    }
-                                    let names: Vec<String> = selected_members
-                                        .with(|list| list.iter().map(|m| m.name.clone()).collect());
-                                    if names.is_empty() {
-                                        copy::text(
-                                            "Select Bots below to start a group",
-                                            "在下方选择 Bot 组建群聊",
-                                            "在下方選擇 Bot 組建群聊",
-                                        )
-                                        .to_owned()
-                                    } else {
-                                        names.join("、")
-                                    }
-                                })
-                                .text_center()
-                                .text_size(px(theme::font_caption()))
-                                .text_color(theme::text_secondary),
-                            )
-                            .child(
-                                view().w_full().child(
-                                    field::text_field_well(
-                                        title,
-                                        copy::text(
-                                            "Group name (optional)",
-                                            "群聊名称（可选，留空按成员自动命名）",
-                                            "群聊名稱（選填，留空依成員自動命名）",
-                                        ),
-                                    )
-                                    .test_id("new-bot-room-title-input"),
-                                ),
-                            ),
-                    )
-                    // 2. Member Bots multi-select + Lead selector
-                    .child(
-                        surface::card()
-                            .p(px(theme::SPACING_MD))
-                            .gap(px(theme::SPACING_SM))
-                            .child(surface::group_label(copy::text(
-                                "Select member Bots",
-                                "选择群成员 Bot",
-                                "選擇群成員 Bot",
-                            )))
-                            .child(view().w_full().flex_col().child(each(
-                                move || available_bots.get(),
-                                |m| m.bot_id.clone(),
-                                {
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .px(px(theme::SPACING_MD))
+                        .pt(move || {
+                            px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM)
+                        })
+                        .pb(px(theme::SPACING_XL))
+                        .gap(px(theme::SPACING_MD))
+                        // 1. Live Stacked Group Avatar Preview + Group Name input
+                        .child(
+                            surface::card()
+                                .p(px(theme::SPACING_MD))
+                                .gap(px(theme::SPACING_MD))
+                                .items_center()
+                                .child(dynamic({
                                     let render_avatar = render_avatar.clone();
-                                    move |member: ReadSignal<BotRoomMemberView>, _| {
-                                        let m = member.get_untracked();
-                                        let bot_id = m.bot_id.clone();
-                                        let check_id = bot_id.clone();
-                                        let toggle_id = bot_id.clone();
-                                        let lead_check_id = bot_id.clone();
-                                        let lead_set_id = bot_id.clone();
-                                        let lead_visible_id = bot_id.clone();
-                                        let is_checked = computed(move || {
-                                            selected_ids.with(|ids| ids.contains(&check_id))
+                                    move || {
+                                        let members = selected_members.get();
+                                        render_bot_room_avatar(
+                                            &render_avatar,
+                                            &members,
+                                            72.0,
+                                            theme::background_card(),
+                                        )
+                                    }
+                                }))
+                                .child(
+                                    text(move || {
+                                        let typed = title.get();
+                                        if !typed.trim().is_empty() {
+                                            return typed;
+                                        }
+                                        let names: Vec<String> = selected_members.with(|list| {
+                                            list.iter().map(|m| m.name.clone()).collect()
                                         });
-                                        let tid = format!("new-bot-room-member-{bot_id}");
-                                        let lead_tid = format!("new-bot-room-lead-{bot_id}");
+                                        if names.is_empty() {
+                                            copy::text(
+                                                "Select Bots below to start a group",
+                                                "在下方选择 Bot 组建群聊",
+                                                "在下方選擇 Bot 組建群聊",
+                                            )
+                                            .to_owned()
+                                        } else {
+                                            names.join("、")
+                                        }
+                                    })
+                                    .text_center()
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_secondary),
+                                )
+                                .child(
+                                    view().w_full().child(
+                                        field::text_field_well(
+                                            title,
+                                            copy::text(
+                                                "Group name (optional)",
+                                                "群聊名称（可选，留空按成员自动命名）",
+                                                "群聊名稱（選填，留空依成員自動命名）",
+                                            ),
+                                        )
+                                        .test_id("new-bot-room-title-input"),
+                                    ),
+                                ),
+                        )
+                        // 2. Member Bots multi-select + Lead selector
+                        .child(
+                            surface::card()
+                                .p(px(theme::SPACING_MD))
+                                .gap(px(theme::SPACING_SM))
+                                .child(surface::group_label(copy::text(
+                                    "Select member Bots",
+                                    "选择群成员 Bot",
+                                    "選擇群成員 Bot",
+                                )))
+                                .child(view().w_full().flex_col().child(each(
+                                    move || available_bots.get(),
+                                    |m| m.bot_id.clone(),
+                                    {
                                         let render_avatar = render_avatar.clone();
-                                        view()
-                                            .w_full()
-                                            .min_h(px(52.0))
-                                            .py(px(6.0))
-                                            .border_b_1()
-                                            .border_b_color(theme::hairline)
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                button()
-                                                    .test_id(&tid)
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(10.0))
-                                                    .active(|s| s.opacity(0.7))
-                                                    .on_press(move || {
-                                                        crate::motion::tick();
-                                                        selected_ids.update(|ids| {
-                                                            if let Some(pos) = ids
-                                                                .iter()
-                                                                .position(|id| id == &toggle_id)
-                                                            {
-                                                                ids.remove(pos);
-                                                            } else {
-                                                                ids.push(toggle_id.clone());
-                                                            }
-                                                        });
-                                                        let current_ids =
-                                                            selected_ids.get_untracked();
-                                                        let cur_lead = lead_id.get_untracked();
-                                                        let lead_valid =
-                                                            cur_lead.as_deref().is_some_and(|l| {
-                                                                current_ids.iter().any(|id| id == l)
+                                        move |member: ReadSignal<BotRoomMemberView>, _| {
+                                            let m = member.get_untracked();
+                                            let bot_id = m.bot_id.clone();
+                                            let check_id = bot_id.clone();
+                                            let toggle_id = bot_id.clone();
+                                            let lead_check_id = bot_id.clone();
+                                            let lead_set_id = bot_id.clone();
+                                            let lead_visible_id = bot_id.clone();
+                                            let is_checked = computed(move || {
+                                                selected_ids.with(|ids| ids.contains(&check_id))
+                                            });
+                                            let tid = format!("new-bot-room-member-{bot_id}");
+                                            let lead_tid = format!("new-bot-room-lead-{bot_id}");
+                                            let render_avatar = render_avatar.clone();
+                                            view()
+                                                .w_full()
+                                                .min_h(px(52.0))
+                                                .py(px(6.0))
+                                                .border_b_1()
+                                                .border_b_color(theme::hairline)
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    button()
+                                                        .test_id(&tid)
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(10.0))
+                                                        .active(|s| s.opacity(0.7))
+                                                        .on_press(move || {
+                                                            crate::motion::tick();
+                                                            selected_ids.update(|ids| {
+                                                                if let Some(pos) = ids
+                                                                    .iter()
+                                                                    .position(|id| id == &toggle_id)
+                                                                {
+                                                                    ids.remove(pos);
+                                                                } else {
+                                                                    ids.push(toggle_id.clone());
+                                                                }
                                                             });
-                                                        if !lead_valid {
-                                                            lead_id
-                                                                .set(current_ids.first().cloned());
-                                                        }
-                                                    })
-                                                    .child(surface::check_mark(move || {
-                                                        is_checked.get().then_some(true)
-                                                    }))
-                                                    .child(render_bot_avatar(
-                                                        &render_avatar,
-                                                        &bot_id,
-                                                        m.avatar_svg.as_deref(),
-                                                        30.0,
-                                                        false,
-                                                    ))
-                                                    .child(
-                                                        view()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .flex_col()
-                                                            .gap(px(1.0))
-                                                            .child(
-                                                                text(m.name.clone())
-                                                                    .truncate()
-                                                                    .text_size(px(
-                                                                        theme::font_detail(),
-                                                                    ))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(theme::foreground),
-                                                            )
-                                                            .child(
-                                                                text(m.expression_label.clone())
+                                                            let current_ids =
+                                                                selected_ids.get_untracked();
+                                                            let cur_lead = lead_id.get_untracked();
+                                                            let lead_valid = cur_lead
+                                                                .as_deref()
+                                                                .is_some_and(|l| {
+                                                                    current_ids
+                                                                        .iter()
+                                                                        .any(|id| id == l)
+                                                                });
+                                                            if !lead_valid {
+                                                                lead_id.set(
+                                                                    current_ids.first().cloned(),
+                                                                );
+                                                            }
+                                                        })
+                                                        .child(surface::check_mark(move || {
+                                                            is_checked.get().then_some(true)
+                                                        }))
+                                                        .child(render_bot_avatar(
+                                                            &render_avatar,
+                                                            &bot_id,
+                                                            m.avatar_svg.as_deref(),
+                                                            30.0,
+                                                            false,
+                                                        ))
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .flex_col()
+                                                                .gap(px(1.0))
+                                                                .child(
+                                                                    text(m.name.clone())
+                                                                        .truncate()
+                                                                        .text_size(px(
+                                                                            theme::font_detail(),
+                                                                        ))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme::foreground,
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    text(
+                                                                        m.expression_label.clone(),
+                                                                    )
                                                                     .truncate()
                                                                     .text_size(px(11.0))
                                                                     .text_color(theme::text_muted),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(when(
-                                                move || {
-                                                    selected_ids
-                                                        .with(|ids| ids.contains(&lead_visible_id))
-                                                },
-                                                move || {
-                                                    let lead_check_id = lead_check_id.clone();
-                                                    let lead_check_text = lead_check_id.clone();
-                                                    let lead_check_fg = lead_check_id.clone();
-                                                    let lead_set_id = lead_set_id.clone();
-                                                    button()
-                                                        .test_id(&lead_tid)
-                                                        .h(px(26.0))
-                                                        .px(px(9.0))
-                                                        .rounded_full()
-                                                        .flex_shrink_0()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .bg(move || {
-                                                            if lead_id.with(|l| {
-                                                                l.as_deref()
-                                                                    == Some(lead_check_id.as_str())
-                                                            }) {
-                                                                theme::tint(theme::primary())
-                                                            } else {
-                                                                theme::fill()
-                                                            }
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(when(
+                                                    move || {
+                                                        selected_ids.with(|ids| {
+                                                            ids.contains(&lead_visible_id)
                                                         })
-                                                        .active(|s| s.opacity(0.68))
-                                                        .on_press(move || {
-                                                            crate::motion::tick();
-                                                            lead_id.set(Some(lead_set_id.clone()));
-                                                        })
-                                                        .child(
-                                                            text(move || {
+                                                    },
+                                                    move || {
+                                                        let lead_check_id = lead_check_id.clone();
+                                                        let lead_check_text = lead_check_id.clone();
+                                                        let lead_check_fg = lead_check_id.clone();
+                                                        let lead_set_id = lead_set_id.clone();
+                                                        button()
+                                                            .test_id(&lead_tid)
+                                                            .h(px(26.0))
+                                                            .px(px(9.0))
+                                                            .rounded_full()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .bg(move || {
                                                                 if lead_id.with(|l| {
                                                                     l.as_deref()
                                                                         == Some(
-                                                                            lead_check_text
-                                                                                .as_str(),
+                                                                            lead_check_id.as_str(),
                                                                         )
                                                                 }) {
-                                                                    copy::text(
-                                                                        "Lead", "主控", "主控",
-                                                                    )
+                                                                    theme::tint(theme::primary())
                                                                 } else {
-                                                                    copy::text(
-                                                                        "Set lead",
-                                                                        "设主控",
-                                                                        "設主控",
-                                                                    )
+                                                                    theme::fill()
                                                                 }
                                                             })
-                                                            .text_size(px(11.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(move || {
-                                                                if lead_id.with(|l| {
-                                                                    l.as_deref()
-                                                                        == Some(
-                                                                            lead_check_fg.as_str(),
+                                                            .active(|s| s.opacity(0.68))
+                                                            .on_press(move || {
+                                                                crate::motion::tick();
+                                                                lead_id
+                                                                    .set(Some(lead_set_id.clone()));
+                                                            })
+                                                            .child(
+                                                                text(move || {
+                                                                    if lead_id.with(|l| {
+                                                                        l.as_deref()
+                                                                            == Some(
+                                                                                lead_check_text
+                                                                                    .as_str(),
+                                                                            )
+                                                                    }) {
+                                                                        copy::text(
+                                                                            "Lead", "主控", "主控",
                                                                         )
-                                                                }) {
-                                                                    theme::primary()
-                                                                } else {
-                                                                    theme::text_secondary()
-                                                                }
-                                                            }),
-                                                        )
-                                                },
-                                            ))
-                                    }
-                                },
-                            ))),
-                    )
-                    // 3. Reply Mode
-                    .child(
-                        surface::card()
-                            .p(px(theme::SPACING_MD))
-                            .gap(px(theme::SPACING_SM))
-                            .child(surface::group_label(copy::text(
-                                "Reply routing",
-                                "回复触发策略",
-                                "回覆觸發策略",
-                            )))
-                            .child(
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .child(bot_option_chip(
-                                        "new-bot-room-mode-default".to_owned(),
-                                        BotRoomReplyModeView::DefaultBot.label().to_owned(),
-                                        move || {
-                                            reply_mode.get() == BotRoomReplyModeView::DefaultBot
-                                        },
-                                        move || {
-                                            crate::motion::tick();
-                                            reply_mode.set(BotRoomReplyModeView::DefaultBot);
-                                        },
-                                    ))
-                                    .child(bot_option_chip(
-                                        "new-bot-room-mode-all".to_owned(),
-                                        BotRoomReplyModeView::All.label().to_owned(),
-                                        move || reply_mode.get() == BotRoomReplyModeView::All,
-                                        move || {
-                                            crate::motion::tick();
-                                            reply_mode.set(BotRoomReplyModeView::All);
-                                        },
-                                    ))
-                                    .child(bot_option_chip(
-                                        "new-bot-room-mode-mentions".to_owned(),
-                                        BotRoomReplyModeView::MentionsOnly.label().to_owned(),
-                                        move || {
-                                            reply_mode.get() == BotRoomReplyModeView::MentionsOnly
-                                        },
-                                        move || {
-                                            crate::motion::tick();
-                                            reply_mode.set(BotRoomReplyModeView::MentionsOnly);
-                                        },
-                                    )),
-                            )
-                            .child(
-                                text(move || reply_mode.get().description())
-                                    .text_size(px(12.0))
-                                    .text_color(theme::text_muted),
-                            ),
-                    ),
-            ),
+                                                                    } else {
+                                                                        copy::text(
+                                                                            "Set lead",
+                                                                            "设主控",
+                                                                            "設主控",
+                                                                        )
+                                                                    }
+                                                                })
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(move || {
+                                                                    if lead_id.with(|l| {
+                                                                        l.as_deref()
+                                                                            == Some(
+                                                                                lead_check_fg
+                                                                                    .as_str(),
+                                                                            )
+                                                                    }) {
+                                                                        theme::primary()
+                                                                    } else {
+                                                                        theme::text_secondary()
+                                                                    }
+                                                                }),
+                                                            )
+                                                    },
+                                                ))
+                                        }
+                                    },
+                                ))),
+                        )
+                        // 3. Reply Mode
+                        .child(
+                            surface::card()
+                                .p(px(theme::SPACING_MD))
+                                .gap(px(theme::SPACING_SM))
+                                .child(surface::group_label(copy::text(
+                                    "Reply routing",
+                                    "回复触发策略",
+                                    "回覆觸發策略",
+                                )))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(bot_option_chip(
+                                            "new-bot-room-mode-default".to_owned(),
+                                            BotRoomReplyModeView::DefaultBot.label().to_owned(),
+                                            move || {
+                                                reply_mode.get() == BotRoomReplyModeView::DefaultBot
+                                            },
+                                            move || {
+                                                crate::motion::tick();
+                                                reply_mode.set(BotRoomReplyModeView::DefaultBot);
+                                            },
+                                        ))
+                                        .child(bot_option_chip(
+                                            "new-bot-room-mode-all".to_owned(),
+                                            BotRoomReplyModeView::All.label().to_owned(),
+                                            move || reply_mode.get() == BotRoomReplyModeView::All,
+                                            move || {
+                                                crate::motion::tick();
+                                                reply_mode.set(BotRoomReplyModeView::All);
+                                            },
+                                        ))
+                                        .child(bot_option_chip(
+                                            "new-bot-room-mode-mentions".to_owned(),
+                                            BotRoomReplyModeView::MentionsOnly.label().to_owned(),
+                                            move || {
+                                                reply_mode.get()
+                                                    == BotRoomReplyModeView::MentionsOnly
+                                            },
+                                            move || {
+                                                crate::motion::tick();
+                                                reply_mode.set(BotRoomReplyModeView::MentionsOnly);
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    text(move || reply_mode.get().description())
+                                        .text_size(px(12.0))
+                                        .text_color(theme::text_muted),
+                                ),
+                        ),
+                ),
         )
         // Sticky Create Group CTA footer
         .child(

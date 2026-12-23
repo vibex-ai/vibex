@@ -1033,7 +1033,7 @@ fn gpui_chord_to_nsh_stroke(chord: &str) -> String {
                     "esc" => "escape",
                     "del" => "delete",
                     "minus" => "-",
-                    "equal" | "equals" => "=",
+                    "equal" | "equals" | "+" | "plus" => "=",
                     "comma" => ",",
                     "period" => ".",
                     "slash" => "/",
@@ -3011,6 +3011,7 @@ mod tests {
         assert_eq!(gpui_chord_to_nsh_stroke("ctrl-shift-p"), "ctrl+shift+p");
         assert_eq!(gpui_chord_to_nsh_stroke("cmd-k"), "cmd+k");
         assert_eq!(gpui_chord_to_nsh_stroke("cmd--"), "cmd+-");
+        assert_eq!(gpui_chord_to_nsh_stroke("cmd-+"), "cmd+=");
         assert_eq!(gpui_chord_to_nsh_stroke("alt-space"), "alt+space");
         assert_eq!(gpui_chord_to_nsh_stroke("ctrl-esc"), "ctrl+escape");
         assert_eq!(gpui_chord_to_nsh_stroke(""), "");

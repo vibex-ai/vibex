@@ -767,6 +767,7 @@ pub fn bot_room_page(
                     scroll()
                         .test_id("mobile-bot-room-transcript")
                         .element_ref(&scroll_ref)
+                        .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
                         .flex_1()
                         .size_full()
                         .on_scroll(move |ev: &ScrollEvent| {
@@ -1046,6 +1047,7 @@ pub fn bot_room_page(
                         scroll()
                             .horizontal()
                             .scrollbar(false)
+                            .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
                             .w_full()
                             .on_touch(move |event: &TouchEvent| match event.phase {
                                 TouchPhase::Start => chips_touch_lock.set_active(true),

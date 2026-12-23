@@ -12757,13 +12757,22 @@ fn session_search_highlighted_text(
 /// Style painted behind one matched keyword.
 ///
 /// Only the keyword is tinted — never the message around it — and the find
-/// bar's current match is painted stronger than the other hits, so the row the
-/// bar scrolled to stays identifiable inside a wall of text.
+/// bar's current match wears solid warning fill paired with warning foreground
+/// ink so the active hit stays legible inside a wall of text.
 pub(crate) fn session_search_keyword_highlight(active: bool, cx: &App) -> HighlightStyle {
-    HighlightStyle {
-        background_color: Some(cx.theme().warning.opacity(if active { 0.65 } else { 0.42 })),
-        font_weight: Some(FontWeight::BOLD),
-        ..Default::default()
+    if active {
+        HighlightStyle {
+            color: Some(cx.theme().warning_foreground),
+            background_color: Some(cx.theme().warning),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        }
+    } else {
+        HighlightStyle {
+            background_color: Some(cx.theme().warning.opacity(0.42)),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        }
     }
 }
 
@@ -14652,7 +14661,7 @@ impl Render for TimelineSurfaceView {
         // `cached` applies its style to the view, and a surface that sizes
         // itself through `flex_1` inside the pane needs the wrapper to take the
         // pane's height first.
-        // Note: `contain_text_selection` in `gpui-base 1.0.0` mutates the
+        // Note: `contain_text_selection` in `gpui-base 1.1.0` mutates the
         // `TextSelectionScopeStacks` global via `cx.global_mut` during every
         // layout/prepaint/paint pass, which invalidates gpui-fast view
         // retention across the entire window.
@@ -63922,12 +63931,17 @@ impl VibexWorkbench {
             return;
         }
         entry.searched = Some(text.clone());
-        let background = session_search_keyword_highlight(entry.active, cx)
-            .background_color
-            .unwrap_or_default();
+        let style = session_search_keyword_highlight(entry.active, cx);
+        let background = style.background_color.unwrap_or_default();
         let highlights = session_search_match_ranges(text.as_str(), &query)
             .into_iter()
-            .map(|range| RangeHighlight::new(range, background));
+            .map(|range| {
+                let highlight = RangeHighlight::new(range, background);
+                match style.color {
+                    Some(foreground) => highlight.with_foreground(foreground),
+                    None => highlight,
+                }
+            });
         state.update(cx, |state, cx| {
             let _ = state.set_range_highlights(highlights, cx);
         });
