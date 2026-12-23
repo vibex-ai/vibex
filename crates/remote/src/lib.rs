@@ -6073,6 +6073,7 @@ async fn dispatch_agent_request(
         | RemoteAgentRequest::UnarchiveSession(..)
         | RemoteAgentRequest::RestartTerminalSession(..)
         | RemoteAgentRequest::ArchiveSession(..)
+        | RemoteAgentRequest::ArchiveSessionIfUnchanged(..)
         | RemoteAgentRequest::DeleteSession(..)
         | RemoteAgentRequest::FetchTimeline(..)
         | RemoteAgentRequest::FetchTimelineItem(..)
@@ -6917,6 +6918,39 @@ async fn dispatch_agent_request_part_2(
             result?;
             serde_json::to_value(RemoteAgentSessionActionResponse { completed: true })
                 .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::ArchiveSessionIfUnchanged(request) => {
+            request.request.validate()?;
+            let target_id = request.request.session_id.as_str().to_string();
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let result = manager
+                .archive_session_for_port(
+                    &request.request.session_id,
+                    request.request.expected_end_sequence,
+                )
+                .await;
+            audit_agent_mutation(
+                &manager,
+                Some(auth.device_id),
+                RemoteAuditTargetKind::AgentSession,
+                target_id,
+                "Agent session archive (project moved)",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            serde_json::to_value(
+                vibex_core::remote::RemoteAgentArchiveSessionIfUnchangedResponse {
+                    outcome: result?,
+                },
+            )
+            .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::DeleteSession(request) => {
             let target_id = request.session_id.as_str().to_string();
@@ -8647,6 +8681,7 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::ProjectPortExportStatus(..)
         | RemoteWorkbenchRequest::ProjectPortDownloadChunk(..)
         | RemoteWorkbenchRequest::ProjectPortRelease(..)
+        | RemoteWorkbenchRequest::ProjectPortSetMoved(..)
         | RemoteWorkbenchRequest::TerminalKill(..)) => {
             Box::pin(dispatch_workbench_request_part_3(
                 state,
@@ -9759,6 +9794,12 @@ async fn dispatch_workbench_request_part_3(
         }
         RemoteWorkbenchRequest::ProjectPortRelease(request) => {
             project_port::release(runtime, request, request_id, correlation_id)
+        }
+        RemoteWorkbenchRequest::ProjectPortSetMoved(request) => {
+            let response = project_port::set_moved(runtime, request, request_id, correlation_id)?;
+            // The marker changes how every client lists the project.
+            state.catalog.record([CatalogChangeKind::Workspaces]);
+            Ok(response)
         }
         RemoteWorkbenchRequest::TerminalKill(request) => {
             let auth = authorize_workbench_action(
@@ -14017,6 +14058,153 @@ mod tests {
                 .join("vibex")
                 .join("sessions")
         );
+        cleanup_db(db_path);
+    }
+
+    /// Project Port move mode over the wire: the agent RPC archives a session
+    /// only while its timeline is unchanged and answers every other case with
+    /// an outcome, a rerun finds it archived, and the workbench RPC sets and
+    /// clears the project's "moved" marker. Read-only devices are refused.
+    #[tokio::test]
+    async fn remote_project_port_move_archives_unchanged_sessions_and_marks_the_project() {
+        use vibex_core::project_port::{
+            ProjectPortArchiveOutcome, ProjectPortArchiveSessionRequest, ProjectPortSetMovedRequest,
+        };
+        use vibex_core::remote::{
+            RemoteAgentArchiveSessionIfUnchangedRequest,
+            RemoteAgentArchiveSessionIfUnchangedResponse, RemoteProjectPortSetMovedRequest,
+            RemoteProjectPortSetMovedResponse,
+        };
+        let (db_path, manager) = test_agent_manager("project-port-move");
+        let unchanged = create_mock_session(&manager, "port-move-unchanged").await;
+        let changed = create_mock_session(&manager, "port-move-changed").await;
+        append_mock_timeline(&manager, &unchanged, "exported");
+        append_mock_timeline(&manager, &changed, "exported");
+        // The export recorded both ends at 2; `changed` gains items since.
+        append_mock_timeline(&manager, &changed, "after the export");
+        let reader = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let controller = pair_device(
+            &db_path,
+            RemoteDevicePermissionLevel::FullControl,
+            "Controller",
+        );
+        let router = build_router_with_agent_and_workbench(
+            RemoteServiceConfig::loopback_disabled(),
+            manager.clone(),
+            RemoteWorkbenchRuntime::new(db_path.clone(), TerminalManager::new()),
+        );
+        let archive = |auth: RemoteAuthProof, session: &AgentSession, end: i64| {
+            RemoteAgentRequest::ArchiveSessionIfUnchanged(
+                RemoteAgentArchiveSessionIfUnchangedRequest {
+                    auth,
+                    request: ProjectPortArchiveSessionRequest {
+                        session_id: session.id.clone(),
+                        expected_end_sequence: end,
+                    },
+                },
+            )
+        };
+        let outcome = |response: RemoteResponseEnvelope| {
+            assert_eq!(
+                response.status,
+                RemoteEnvelopeStatus::Ok,
+                "{:?}",
+                response.error
+            );
+            serde_json::from_value::<RemoteAgentArchiveSessionIfUnchangedResponse>(
+                response.payload.unwrap(),
+            )
+            .unwrap()
+            .outcome
+        };
+
+        let denied = post_agent(router.clone(), archive(reader.clone(), &unchanged, 2)).await;
+        assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+
+        assert_eq!(
+            outcome(post_agent(router.clone(), archive(controller.clone(), &unchanged, 2)).await),
+            ProjectPortArchiveOutcome::Archived
+        );
+        assert_eq!(
+            outcome(post_agent(router.clone(), archive(controller.clone(), &changed, 2)).await),
+            ProjectPortArchiveOutcome::SourceChanged
+        );
+        // Finalising again after a crash.
+        assert_eq!(
+            outcome(post_agent(router.clone(), archive(controller.clone(), &unchanged, 2)).await),
+            ProjectPortArchiveOutcome::AlreadyArchived
+        );
+        let conn = open_database(&db_path).unwrap();
+        let state = |id: &vibex_core::VibexSessionId| {
+            SessionRepository::get(&conn, id).unwrap().unwrap().state
+        };
+        assert_eq!(
+            state(&unchanged.id),
+            vibex_core::AgentSessionState::Archived
+        );
+        assert_eq!(state(&changed.id), vibex_core::AgentSessionState::Idle);
+
+        let set_moved = |auth: RemoteAuthProof, moved_to: Option<&str>| {
+            RemoteWorkbenchRequest::ProjectPortSetMoved(RemoteProjectPortSetMovedRequest {
+                auth,
+                request: ProjectPortSetMovedRequest {
+                    project_id: unchanged.project_id.clone(),
+                    moved_to: moved_to.map(str::to_string),
+                },
+            })
+        };
+        let denied = post_workbench(
+            router.clone(),
+            RemoteOperationKind::WorkspaceFile,
+            set_moved(reader, Some("Laptop")),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+        let marked = post_workbench(
+            router.clone(),
+            RemoteOperationKind::WorkspaceFile,
+            set_moved(controller.clone(), Some("Laptop")),
+        )
+        .await;
+        assert_eq!(
+            marked.status,
+            RemoteEnvelopeStatus::Ok,
+            "{:?}",
+            marked.error
+        );
+        let marked: RemoteProjectPortSetMovedResponse =
+            serde_json::from_value(marked.payload.unwrap()).unwrap();
+        assert_eq!(marked.project.moved.unwrap().target_label, "Laptop");
+        let listed = post_workbench(
+            router.clone(),
+            RemoteOperationKind::WorkspaceFile,
+            RemoteWorkbenchRequest::ListWorkspaces(
+                vibex_core::RemoteWorkbenchListWorkspacesRequest {
+                    auth: controller.clone(),
+                },
+            ),
+        )
+        .await;
+        let listed: RemoteWorkbenchListWorkspacesResponse =
+            serde_json::from_value(listed.payload.unwrap()).unwrap();
+        assert!(
+            listed
+                .workspaces
+                .iter()
+                .any(|summary| summary.project.id == unchanged.project_id
+                    && summary.project.is_moved()),
+            "the marker reaches every client that lists projects"
+        );
+        let cleared = post_workbench(
+            router,
+            RemoteOperationKind::WorkspaceFile,
+            set_moved(controller, None),
+        )
+        .await;
+        let cleared: RemoteProjectPortSetMovedResponse =
+            serde_json::from_value(cleared.payload.unwrap()).unwrap();
+        assert_eq!(cleared.project.moved, None);
+
         cleanup_db(db_path);
     }
 

@@ -8151,6 +8151,7 @@ fn mutation_requires_idempotency(kind: &str) -> bool {
             | "revoke_device"
             | "project_port_export_start"
             | "project_port_release"
+            | "project_port_set_moved"
     )
 }
 
@@ -8994,6 +8995,7 @@ fn gateway_capabilities() -> Vec<String> {
         REMOTE_CAPABILITY_PEER_FEDERATION_V1,
         REMOTE_CAPABILITY_PEER_COLLAB_V2,
         vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_V1,
+        vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1,
         // Requests may leave their per-request proof out: every RPC is
         // answered under the connection's authentication.
         REMOTE_CAPABILITY_CONNECTION_AUTH_V1,
@@ -15226,6 +15228,60 @@ mod tests {
         assert!(!mutation_requires_idempotency(&status_kind));
         assert!(!mutation_requires_idempotency(&chunk_kind));
         assert!(!status.is_priority() && !chunk.is_priority() && !start.is_priority());
+    }
+
+    /// Move mode's two RPCs are advertised under their own capability and
+    /// classified as mutations: never cut short. Setting the marker needs an
+    /// idempotency key; the archive is idempotent by its outcome.
+    #[test]
+    fn project_port_move_rpcs_are_advertised_and_classified_as_mutations() {
+        use vibex_core::project_port::{
+            ProjectPortArchiveSessionRequest, ProjectPortSetMovedRequest,
+            REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1,
+        };
+        use vibex_core::remote::{
+            RemoteAgentArchiveSessionIfUnchangedRequest, RemoteProjectPortSetMovedRequest,
+        };
+        assert!(
+            gateway_capabilities().contains(&REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1.to_string())
+        );
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "token".to_string(),
+        };
+        let archive = vibex_core::RemoteAgentRequest::ArchiveSessionIfUnchanged(
+            RemoteAgentArchiveSessionIfUnchangedRequest {
+                auth: auth.clone(),
+                request: ProjectPortArchiveSessionRequest {
+                    session_id: VibexSessionId::new(),
+                    expected_end_sequence: 4,
+                },
+            },
+        );
+        let set_moved = vibex_core::RemoteWorkbenchRequest::ProjectPortSetMoved(
+            RemoteProjectPortSetMovedRequest {
+                auth,
+                request: ProjectPortSetMovedRequest {
+                    project_id: vibex_core::ProjectId::new(),
+                    moved_to: Some("Laptop".to_string()),
+                },
+            },
+        );
+        assert!(!archive.is_read_only() && !set_moved.is_read_only());
+        let archive_json = serde_json::to_value(&archive).unwrap();
+        let set_moved_json = serde_json::to_value(&set_moved).unwrap();
+        assert_eq!(archive_json["type"], "archive_session_if_unchanged");
+        assert_eq!(set_moved_json["type"], "project_port_set_moved");
+        assert!(!mutation_requires_idempotency(
+            "archive_session_if_unchanged"
+        ));
+        assert!(mutation_requires_idempotency("project_port_set_moved"));
+        let archive_rpc =
+            RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, Some(archive_json));
+        let set_moved_rpc =
+            RemoteRpcRequestV2::new(RemoteOperationKind::WorkspaceFile, Some(set_moved_json));
+        assert!(!rpc_is_cancellable(&archive_rpc));
+        assert!(!rpc_is_cancellable(&set_moved_rpc));
     }
 
     /// Only an operation the server classifies as read-only is cancelled. A

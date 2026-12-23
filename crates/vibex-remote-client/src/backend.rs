@@ -2677,6 +2677,45 @@ impl AgentBackend for WebRemoteBackend {
         })
     }
 
+    fn archive_session_if_timeline_unchanged(
+        &self,
+        request: MutationRequest<vibex_core::project_port::ProjectPortArchiveSessionRequest>,
+    ) -> BackendFuture<'_, vibex_core::project_port::ProjectPortArchiveOutcome> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            request.payload.validate()?;
+            if !WorkspaceBackend::supports_project_port_move(&this) {
+                // An older runtime would archive unconditionally through the
+                // plain archive RPC; never fall back to it.
+                return Err(BackendError::unsupported(
+                    "project_port_move_unavailable",
+                    "this authority cannot finish a project move",
+                ));
+            }
+            let key = Self::mutation_key(&request);
+            let payload = RemoteAgentRequest::ArchiveSessionIfUnchanged(
+                vibex_core::remote::RemoteAgentArchiveSessionIfUnchangedRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, None, None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(
+                decode::<vibex_core::remote::RemoteAgentArchiveSessionIfUnchangedResponse>(value)?
+                    .outcome,
+            )
+        })
+    }
+
     fn list_archived_sessions(&self, limit: usize) -> BackendFuture<'_, Vec<AgentSession>> {
         let page = self.list_archived_sessions_page(limit, 0);
         Box::pin(async move { page.await.map(|page| page.sessions) })
@@ -3645,6 +3684,47 @@ impl WorkspaceBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<vibex_core::remote::RemoteProjectPortReleaseResponse>(value)?.released)
+        })
+    }
+
+    fn supports_project_port_move(&self) -> bool {
+        self.transport.server_info().is_some_and(|info| {
+            info.capabilities.iter().any(|capability| {
+                capability == vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1
+            })
+        })
+    }
+
+    fn project_port_set_moved(
+        &self,
+        request: MutationRequest<vibex_core::project_port::ProjectPortSetMovedRequest>,
+    ) -> BackendFuture<'_, ProjectRecord> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            if !this.supports_project_port_move() {
+                return Err(BackendError::unsupported(
+                    "project_port_move_unavailable",
+                    "this authority cannot finish a project move",
+                ));
+            }
+            let key = Self::mutation_key(&request);
+            let payload = RemoteWorkbenchRequest::ProjectPortSetMoved(
+                vibex_core::remote::RemoteProjectPortSetMovedRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, None, None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::remote::RemoteProjectPortSetMovedResponse>(value)?.project)
         })
     }
 
@@ -12637,6 +12717,94 @@ mod tests {
             "project_port_download_chunk"
         );
         assert!(requests[1].mutation.is_none());
+    }
+
+    /// Move mode is sent only to a runtime that advertises
+    /// `project_port.move.v1`: an older one would have to archive through the
+    /// unconditional `archive_session`, so the client refuses instead of
+    /// falling back. The archive goes out as an agent mutation, the marker as
+    /// a workbench mutation, both with idempotency keys.
+    #[tokio::test]
+    async fn project_port_move_rpcs_reach_only_a_runtime_that_advertises_them() {
+        use vibex_core::project_port::{
+            ProjectPortArchiveOutcome, ProjectPortArchiveSessionRequest,
+            ProjectPortSetMovedRequest, REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1,
+            REMOTE_CAPABILITY_PROJECT_PORT_V1,
+        };
+        let transport = Arc::new(MockTransport::with_responses([
+            rpc_ok(serde_json::json!({ "outcome": "source_changed" })),
+            rpc_ok(serde_json::json!({
+                "project": {
+                    "id": "project_moved1", "name": "app", "rootPath": "/src/app",
+                    "createdAtMs": 1, "updatedAtMs": 2,
+                    "moved": { "targetLabel": "Laptop", "movedAtMs": 2 },
+                },
+            })),
+        ]));
+        let mut info = full_control_server_info(&["agent"]);
+        info.capabilities = vec![REMOTE_CAPABILITY_PROJECT_PORT_V1.to_string()];
+        transport.set_server_info(info);
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        let archive = || {
+            MutationRequest::new(ProjectPortArchiveSessionRequest {
+                session_id: VibexSessionId::new(),
+                expected_end_sequence: 7,
+            })
+        };
+        let set_moved = || {
+            MutationRequest::new(ProjectPortSetMovedRequest {
+                project_id: ProjectId::new(),
+                moved_to: Some("Laptop".to_string()),
+            })
+        };
+        assert!(!WorkspaceBackend::supports_project_port_move(&backend));
+        assert_eq!(
+            backend
+                .archive_session_if_timeline_unchanged(archive())
+                .await
+                .unwrap_err()
+                .code,
+            "project_port_move_unavailable"
+        );
+        assert_eq!(
+            backend
+                .project_port_set_moved(set_moved())
+                .await
+                .unwrap_err()
+                .code,
+            "project_port_move_unavailable"
+        );
+        assert!(transport.requests().is_empty(), "nothing was sent");
+
+        let mut info = full_control_server_info(&["agent"]);
+        info.capabilities = vec![
+            REMOTE_CAPABILITY_PROJECT_PORT_V1.to_string(),
+            REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1.to_string(),
+        ];
+        transport.set_server_info(info);
+        assert!(WorkspaceBackend::supports_project_port_move(&backend));
+        assert_eq!(
+            backend
+                .archive_session_if_timeline_unchanged(archive())
+                .await
+                .unwrap(),
+            ProjectPortArchiveOutcome::SourceChanged
+        );
+        let project = backend.project_port_set_moved(set_moved()).await.unwrap();
+        assert_eq!(project.moved.unwrap().target_label, "Laptop");
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        let archive = requests[0].payload.as_ref().unwrap();
+        assert_eq!(archive["type"], "archive_session_if_unchanged");
+        assert_eq!(archive["data"]["request"]["expectedEndSequence"], 7);
+        assert_eq!(requests[0].operation, "agent_session");
+        assert!(requests[0].mutation.is_some());
+        assert_eq!(
+            requests[1].payload.as_ref().unwrap()["type"],
+            "project_port_set_moved"
+        );
+        assert!(requests[1].mutation.is_some());
     }
 
     /// A `sidebar` event naming a revision this connection already holds would

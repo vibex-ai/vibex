@@ -670,6 +670,22 @@ pub trait AgentBackend: BackendBound {
 
     fn archive_session(&self, request: MutationRequest<VibexSessionId>) -> BackendFuture<'_, ()>;
 
+    /// Project Port move mode: archives a session only while its timeline
+    /// still ends at the expected sequence and no turn runs. Sent only to an
+    /// authority that advertises `project_port.move.v1`
+    /// ([`crate::WorkspaceBackend::supports_project_port_move`]).
+    fn archive_session_if_timeline_unchanged(
+        &self,
+        _request: MutationRequest<vibex_core::project_port::ProjectPortArchiveSessionRequest>,
+    ) -> BackendFuture<'_, vibex_core::project_port::ProjectPortArchiveOutcome> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "project_port_move_unavailable",
+                "this authority cannot finish a project move",
+            ))
+        })
+    }
+
     /// Restores an archived session to the active list and returns its new
     /// snapshot, so a client can reinsert the row without a full refetch.
     fn unarchive_session(

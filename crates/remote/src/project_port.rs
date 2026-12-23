@@ -13,6 +13,12 @@
 //!   `FullControl` check, so a 2 GiB download does not write 4,000 audit rows.
 //!   The transfer itself is bound to the device and grant revision that
 //!   started it, which an audited `ExportStart` established.
+//!
+//! Move mode (`project_port.move.v1`) adds `SetMoved`, which writes the
+//! project's reversible "moved" marker. It is authorized like renaming a
+//! project (`MutateFile`, audited per call) rather than as an export: it hides
+//! a project, it hands nothing over. The matching session archive is an agent
+//! RPC (`ArchiveSessionIfUnchanged`, `MutateAgentSession` like any archive).
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +28,7 @@ use vibex_core::project_port::{
 use vibex_core::remote::{
     RemoteProjectPortChunkRequest, RemoteProjectPortChunkResponse,
     RemoteProjectPortExportStartRequest, RemoteProjectPortReleaseResponse,
+    RemoteProjectPortSetMovedRequest, RemoteProjectPortSetMovedResponse,
     RemoteProjectPortTransferRequest, RemoteProjectPortTransferResponse,
 };
 use vibex_core::{
@@ -258,6 +265,60 @@ pub(crate) fn release(
         correlation_id,
     )?;
     serde_json::to_value(RemoteProjectPortReleaseResponse { released: result? })
+        .map_err(remote_payload_encode_error)
+}
+
+/// Sets or clears the project's "moved" marker. Temporary and Bot home
+/// projects never port, so they cannot be marked as moved either; clearing
+/// is always allowed.
+pub(crate) fn set_moved(
+    runtime: &RemoteWorkbenchRuntime,
+    request: RemoteProjectPortSetMovedRequest,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+) -> VibexResult<serde_json::Value> {
+    let label = request.request.validated_label()?;
+    let auth = authorize_workbench_action(
+        runtime,
+        request.auth,
+        RemoteActionClass::MutateFile,
+        Some(request_id.clone()),
+        correlation_id.clone(),
+    )?;
+    let project_id = request.request.project_id;
+    let result = (|| {
+        let conn = open_migrated_database(&runtime.db_path)?;
+        let project = WorkspaceRepository::get_project(&conn, &project_id)?.ok_or_else(|| {
+            VibexError::validation("project_not_found", "the project does not exist")
+                .with_diagnostic("projectId", project_id.as_str().to_string())
+        })?;
+        let home = runtime.db_path.parent();
+        if label.is_some()
+            && (project.is_temporary()
+                || vibex_core::is_bot_home_root_path(&project.root_path, home))
+        {
+            return Err(VibexError::validation(
+                "project_port_project_unsupported",
+                "temporary and Bot home projects cannot be ported",
+            ));
+        }
+        WorkspaceRepository::set_project_moved(&conn, &project_id, label.as_deref())
+    })();
+    let summary = match &label {
+        Some(label) => format!("Project moved to {label}"),
+        None => "Project move marker cleared".to_string(),
+    };
+    audit_workbench_mutation(
+        runtime,
+        &auth,
+        RemoteAuditTargetKind::WorkspaceFile,
+        format!("project_port_moved:{}", project_id.as_str()),
+        summary,
+        result.is_ok(),
+        Some(request_id),
+        correlation_id,
+    )?;
+    serde_json::to_value(RemoteProjectPortSetMovedResponse { project: result? })
         .map_err(remote_payload_encode_error)
 }
 

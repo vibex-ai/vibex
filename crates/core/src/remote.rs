@@ -587,6 +587,7 @@ pub enum RemoteAgentOperationKind {
     CreateTerminalSession,
     RenameSession,
     ArchiveSession,
+    ArchiveSessionIfUnchanged,
     UnarchiveSession,
     DeleteSession,
     RestartTerminalSession,
@@ -843,6 +844,22 @@ pub struct RemoteAgentSessionActionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentSessionActionResponse {
     pub completed: bool,
+}
+
+/// Project Port move mode (capability `project_port.move.v1`): archives a
+/// ported session only while its timeline still ends where the export saw it.
+/// Authorized like `ArchiveSession` (`MutateAgentSession`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentArchiveSessionIfUnchangedRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::project_port::ProjectPortArchiveSessionRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentArchiveSessionIfUnchangedResponse {
+    pub outcome: crate::project_port::ProjectPortArchiveOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1813,6 +1830,8 @@ pub enum RemoteAgentRequest {
     ForkSession(RemoteAgentForkSessionRequest),
     RenameSession(RemoteAgentRenameSessionRequest),
     ArchiveSession(RemoteAgentSessionActionRequest),
+    /// Sent only to a runtime that advertises `project_port.move.v1`.
+    ArchiveSessionIfUnchanged(RemoteAgentArchiveSessionIfUnchangedRequest),
     UnarchiveSession(RemoteAgentSessionActionRequest),
     DeleteSession(RemoteAgentSessionActionRequest),
     RestartTerminalSession(RemoteAgentSessionActionRequest),
@@ -1934,6 +1953,7 @@ impl RemoteAgentRequest {
             | Self::ForkSession(_)
             | Self::RenameSession(_)
             | Self::ArchiveSession(_)
+            | Self::ArchiveSessionIfUnchanged(_)
             | Self::UnarchiveSession(_)
             | Self::DeleteSession(_)
             | Self::RestartTerminalSession(_)
@@ -1996,6 +2016,9 @@ impl RemoteAgentRequest {
             Self::ForkSession(_) => RemoteAgentOperationKind::ForkSession,
             Self::RenameSession(_) => RemoteAgentOperationKind::RenameSession,
             Self::ArchiveSession(_) => RemoteAgentOperationKind::ArchiveSession,
+            Self::ArchiveSessionIfUnchanged(_) => {
+                RemoteAgentOperationKind::ArchiveSessionIfUnchanged
+            }
             Self::UnarchiveSession(_) => RemoteAgentOperationKind::UnarchiveSession,
             Self::DeleteSession(_) => RemoteAgentOperationKind::DeleteSession,
             Self::RestartTerminalSession(_) => RemoteAgentOperationKind::RestartTerminalSession,
@@ -2125,6 +2148,7 @@ pub enum RemoteWorkbenchOperationKind {
     ProjectPortExportStatus,
     ProjectPortDownloadChunk,
     ProjectPortRelease,
+    ProjectPortSetMoved,
 }
 
 /// Starts packing a project for a Project Port (capability
@@ -2168,6 +2192,22 @@ pub struct RemoteProjectPortChunkResponse {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteProjectPortReleaseResponse {
     pub released: bool,
+}
+
+/// Sets or clears a project's "moved" marker (capability
+/// `project_port.move.v1`). Authorized like `RenameProject` (`MutateFile`)
+/// and audited per call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProjectPortSetMovedRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::project_port::ProjectPortSetMovedRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProjectPortSetMovedResponse {
+    pub project: crate::workspace::ProjectRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2860,6 +2900,8 @@ pub enum RemoteWorkbenchRequest {
     ProjectPortExportStatus(RemoteProjectPortTransferRequest),
     ProjectPortDownloadChunk(RemoteProjectPortChunkRequest),
     ProjectPortRelease(RemoteProjectPortTransferRequest),
+    /// Sent only to a runtime that advertises `project_port.move.v1`.
+    ProjectPortSetMoved(RemoteProjectPortSetMovedRequest),
 }
 
 impl RemoteWorkbenchRequest {
@@ -2934,7 +2976,9 @@ impl RemoteWorkbenchRequest {
             // Starting an export creates staged state on the source; releasing
             // one deletes it.
             | Self::ProjectPortExportStart(_)
-            | Self::ProjectPortRelease(_) => false,
+            | Self::ProjectPortRelease(_)
+            // Writes the project's move marker.
+            | Self::ProjectPortSetMoved(_) => false,
         }
     }
 
@@ -3008,6 +3052,7 @@ impl RemoteWorkbenchRequest {
                 RemoteWorkbenchOperationKind::ProjectPortDownloadChunk
             }
             Self::ProjectPortRelease(_) => RemoteWorkbenchOperationKind::ProjectPortRelease,
+            Self::ProjectPortSetMoved(_) => RemoteWorkbenchOperationKind::ProjectPortSetMoved,
         }
     }
 }

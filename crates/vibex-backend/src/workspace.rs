@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use vibex_core::project_port::{
     ProjectPortChunk, ProjectPortChunkRequest, ProjectPortExportStartRequest,
-    ProjectPortTransferStatus,
+    ProjectPortSetMovedRequest, ProjectPortTransferStatus,
 };
 use vibex_core::{
     OpenWorkspaceRequest, ProjectId, ProjectRecord, RemoteWorkspaceDirectoryListing,
@@ -116,6 +116,30 @@ pub trait WorkspaceBackend: BackendBound {
     ) -> BackendFuture<'_, bool> {
         Box::pin(async { Err(project_port_unavailable()) })
     }
+
+    /// Whether the authority can finish a port in move mode (capability
+    /// `project_port.move.v1`): archive its ported sessions only while they
+    /// are unchanged, and mark the project as moved. Decided by what the
+    /// authority advertised, like [`Self::supports_project_port`].
+    fn supports_project_port_move(&self) -> bool {
+        false
+    }
+
+    /// Sets or clears a project's "moved" marker on the authority and returns
+    /// the updated project.
+    fn project_port_set_moved(
+        &self,
+        _request: MutationRequest<ProjectPortSetMovedRequest>,
+    ) -> BackendFuture<'_, ProjectRecord> {
+        Box::pin(async { Err(project_port_move_unavailable()) })
+    }
+}
+
+fn project_port_move_unavailable() -> crate::BackendError {
+    crate::BackendError::unsupported(
+        "project_port_move_unavailable",
+        "this authority cannot finish a project move",
+    )
 }
 
 fn project_port_unavailable() -> crate::BackendError {
