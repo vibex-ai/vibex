@@ -268,9 +268,18 @@ fn render_favorite_tile(
     let ctx_target_bg = ctx_target.clone();
     let ctx_target_border = ctx_target.clone();
 
+    let tile_height = signal(64.0_f32);
     let mut tile = view()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = bounds.size.height.0;
+            if h > 1.0 && (tile_height.get_untracked() - h).abs() > 0.5 {
+                tile_height.set(h);
+            }
+        })
         .on_mouse_enter(move |ev: &MouseEvent| {
-            schedule_hover_preview(signals, &b_enter, hover_target.clone(), ev.page_position.y.0);
+            let tile_center_y =
+                ev.page_position.y.0 - ev.position.y.0 + tile_height.get_untracked() * 0.5;
+            schedule_hover_preview(signals, &b_enter, hover_target.clone(), tile_center_y);
         })
         .on_mouse_leave(move |_ev: &MouseEvent| {
             schedule_hover_clear(signals, &b_leave);

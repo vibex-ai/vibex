@@ -369,6 +369,7 @@ pub(crate) fn render_bot_row(
     };
 
     let row_hovered = signal(false);
+    let row_height = signal(54.0_f32);
     let bot_id_press = s.bot.id.clone();
     let bot_id_down = s.bot.id.clone();
     let bot_id_hover = s.bot.id.clone();
@@ -393,13 +394,21 @@ pub(crate) fn render_bot_row(
         .collect();
 
     let mut row = view()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = bounds.size.height.0;
+            if h > 1.0 && (row_height.get_untracked() - h).abs() > 0.5 {
+                row_height.set(h);
+            }
+        })
         .on_mouse_enter(move |ev: &MouseEvent| {
             row_hovered.set(true);
+            let row_center_y =
+                ev.page_position.y.0 - ev.position.y.0 + row_height.get_untracked() * 0.5;
             schedule_hover_preview(
                 signals,
                 &b_hover_enter,
                 SidebarHoverTarget::Bot(bot_id_hover.clone()),
-                ev.page_position.y.0,
+                row_center_y,
             );
         })
         .on_mouse_leave(move |_ev: &MouseEvent| {
@@ -997,13 +1006,22 @@ pub(crate) fn render_room_row(
     let b_hover_leave = bridge.clone();
     let b_ctx = bridge.clone();
 
+    let room_row_height = signal(54.0_f32);
     let mut row = view()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = bounds.size.height.0;
+            if h > 1.0 && (room_row_height.get_untracked() - h).abs() > 0.5 {
+                room_row_height.set(h);
+            }
+        })
         .on_mouse_enter(move |ev: &MouseEvent| {
+            let row_center_y =
+                ev.page_position.y.0 - ev.position.y.0 + room_row_height.get_untracked() * 0.5;
             schedule_hover_preview(
                 signals,
                 &b_hover_enter,
                 SidebarHoverTarget::Room(room_id_hover.clone()),
-                ev.page_position.y.0,
+                row_center_y,
             );
         })
         .on_mouse_leave(move |_ev: &MouseEvent| {

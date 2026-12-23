@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -1730,6 +1730,8 @@ pub struct BotSpaceBridge {
     command_tx: UnboundedSender<BotSpaceCommand>,
     animations_paused: AtomicBool,
     reduced_motion: AtomicBool,
+    sidebar_origin_y_bits: AtomicU32,
+    main_origin_y_bits: AtomicU32,
 }
 
 impl BotSpaceBridge {
@@ -1749,6 +1751,8 @@ impl BotSpaceBridge {
             command_tx,
             animations_paused: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(initial_reduced_motion),
+            sidebar_origin_y_bits: AtomicU32::new(0.0_f32.to_bits()),
+            main_origin_y_bits: AtomicU32::new(0.0_f32.to_bits()),
         });
         (bridge, command_rx)
     }
@@ -1884,6 +1888,31 @@ impl BotSpaceBridge {
             subs.push(tx);
         }
         rx
+    }
+
+    /// Records the desktop window-space top Y coordinate of `BotSidebarRoot` so
+    /// cross-root overlays in `BotMainRoot` align vertically with sidebar rows.
+    pub fn set_sidebar_origin_y_px(&self, y_px: f32) {
+        if y_px.is_finite() {
+            self.sidebar_origin_y_bits
+                .store(y_px.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Records the desktop window-space top Y coordinate of `BotMainRoot`.
+    pub fn set_main_origin_y_px(&self, y_px: f32) {
+        if y_px.is_finite() {
+            self.main_origin_y_bits
+                .store(y_px.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `sidebar_top_y - main_top_y` in logical pixels so a Y coordinate
+    /// inside `BotSidebarRoot` translates directly into `BotMainRoot`'s frame.
+    pub fn sidebar_to_main_y_offset_px(&self) -> f32 {
+        let sidebar_y = f32::from_bits(self.sidebar_origin_y_bits.load(Ordering::Relaxed));
+        let main_y = f32::from_bits(self.main_origin_y_bits.load(Ordering::Relaxed));
+        sidebar_y - main_y
     }
 
     /// Publishes or clears the active Sidebar Hover Summary Card preview across

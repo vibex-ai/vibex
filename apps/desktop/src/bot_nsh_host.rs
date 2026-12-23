@@ -565,21 +565,33 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_bot_nsh_host(window, cx);
-        let sidebar_view = self
-            .bot_shell
-            .nsh_host
-            .as_ref()
-            .expect("nsh_host initialized")
-            .sidebar_view
-            .clone();
+        let (sidebar_view, sidebar_bridge) = {
+            let host = self
+                .bot_shell
+                .nsh_host
+                .as_ref()
+                .expect("nsh_host initialized");
+            (host.sidebar_view.clone(), host.bridge.clone())
+        };
 
         div()
             .id("bot-nsh-sidebar")
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
             .bg(cx.theme().sidebar)
+            .child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        sidebar_bridge.set_sidebar_origin_y_px(f32::from(bounds.origin.y));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(sidebar_view.cached(gpui::StyleRefinement::default().size_full()))
             .into_any_element()
     }
@@ -594,13 +606,14 @@ impl VibexWorkbench {
     ) -> AnyElement {
         self.ensure_bot_nsh_host(window, cx);
         self.ensure_bot_device_event_bridges(window, cx);
-        let main_view = self
-            .bot_shell
-            .nsh_host
-            .as_ref()
-            .expect("nsh_host initialized")
-            .main_view
-            .clone();
+        let (main_view, main_bridge) = {
+            let host = self
+                .bot_shell
+                .nsh_host
+                .as_ref()
+                .expect("nsh_host initialized");
+            (host.main_view.clone(), host.bridge.clone())
+        };
         let side_fullscreen = self.bot_stage_is_fullscreen();
         let side_canvas = self.render_bot_live_stage(window, cx);
 
@@ -614,6 +627,7 @@ impl VibexWorkbench {
             .child(
                 gpui::canvas(
                     move |bounds, window, _cx| {
+                        main_bridge.set_main_origin_y_px(f32::from(bounds.origin.y));
                         stage_geom_slot.set(Some((bounds, window.window_bounds().get_bounds())));
                     },
                     |_, _, _, _| {},

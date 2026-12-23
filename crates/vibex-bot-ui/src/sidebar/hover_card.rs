@@ -88,11 +88,13 @@ pub(crate) fn clear_hover_immediately(signals: BotSidebarSignals, bridge: &Arc<B
     bridge.set_sidebar_hover_preview(None);
 }
 
-/// Clamps the Hover Summary Card's top Y coordinate cleanly inside `BotMainRoot`.
+/// Centers the Hover Summary Card vertically around `anchor_y_px` (the hovered
+/// sidebar row's vertical midpoint in `BotMainRoot` coordinates) and clamps it
+/// cleanly inside `BotMainRoot`.
 pub fn clamp_hover_card_top(anchor_y_px: f32, card_height_px: f32, stage_height_px: f32) -> f32 {
     let margin = 12.0_f32;
     let max_y = (stage_height_px - card_height_px - margin).max(margin);
-    (anchor_y_px - 18.0).clamp(margin, max_y)
+    (anchor_y_px - card_height_px * 0.5).clamp(margin, max_y)
 }
 
 /// Mounted inside `BotMainRoot` (`lib.rs`) at `z_index: 35` so the Hover
@@ -105,6 +107,7 @@ pub(crate) fn render_sidebar_hover_overlay(
     let active_preview = signal(Option::<SidebarHoverPreview>::None);
     let card_hovered = signal(false);
     let card_leave_seq = signal(0u64);
+    let measured_card_height = signal(Option::<(SidebarHoverTarget, f32)>::None);
 
     let mut rx = bridge.subscribe_sidebar_hover_preview();
     spawn(async move {
@@ -138,7 +141,6 @@ pub(crate) fn render_sidebar_hover_overlay(
                 };
                 let snap = snapshot.get();
                 let theme = SpaceTheme::from_snapshot(&snap);
-                let stage_h = main_stage_size.get().1.max(320.0);
 
                 let est_height = match &preview.target {
                     SidebarHoverTarget::Bot(bot_id) => {
@@ -148,11 +150,13 @@ pub(crate) fn render_sidebar_hover_overlay(
                             .find(|s| &s.bot.id == bot_id)
                             .map(|s| s.needs_you.len().min(3))
                             .unwrap_or(0);
-                        148.0 + (ny_count as f32) * 34.0
+                        184.0 + (ny_count as f32) * 34.0
                     }
-                    SidebarHoverTarget::Room(_) => 186.0,
+                    SidebarHoverTarget::Room(_) => 196.0,
                 };
-                let top_px = clamp_hover_card_top(preview.anchor_y_px, est_height, stage_h);
+                let anchor_in_main_y = preview.anchor_y_px + b_card.sidebar_to_main_y_offset_px();
+                let target_for_top = preview.target.clone();
+                let target_for_layout = preview.target.clone();
 
                 let content: Option<AnyElement> = match &preview.target {
                     SidebarHoverTarget::Bot(bot_id) => snap
@@ -192,7 +196,28 @@ pub(crate) fn render_sidebar_hover_overlay(
                 view()
                     .absolute()
                     .left(px(8.0))
-                    .top(px(top_px))
+                    .top(move || {
+                        let stage_h = main_stage_size.get().1.max(320.0);
+                        let card_h = measured_card_height
+                            .get()
+                            .and_then(|(t, h)| (t == target_for_top).then_some(h))
+                            .unwrap_or(est_height);
+                        px(clamp_hover_card_top(anchor_in_main_y, card_h, stage_h))
+                    })
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        let h = bounds.size.height.0;
+                        if h > 1.0 {
+                            let changed =
+                                measured_card_height
+                                    .get_untracked()
+                                    .is_none_or(|(t, prev)| {
+                                        t != target_for_layout || (prev - h).abs() > 0.5
+                                    });
+                            if changed {
+                                measured_card_height.set(Some((target_for_layout.clone(), h)));
+                            }
+                        }
+                    })
                     .z_index(35)
                     .w(px(280.0))
                     .p(px(12.0))

@@ -3147,7 +3147,7 @@ mod tests {
     fn clamp_hover_card_top_keeps_card_within_stage_bounds() {
         assert_eq!(clamp_hover_card_top(5.0, 200.0, 600.0), 12.0);
         assert_eq!(clamp_hover_card_top(590.0, 200.0, 600.0), 388.0);
-        assert_eq!(clamp_hover_card_top(240.0, 200.0, 600.0), 222.0);
+        assert_eq!(clamp_hover_card_top(240.0, 200.0, 600.0), 140.0);
     }
 
     #[test]
