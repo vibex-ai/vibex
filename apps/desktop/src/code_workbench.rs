@@ -37262,21 +37262,31 @@ const EDITOR_LANGUAGE_CHOICES: &[(&str, &str)] = &[
     ("go", "Go"),
     ("java", "Java"),
     ("kotlin", "Kotlin"),
+    ("scala", "Scala"),
     ("swift", "Swift"),
     ("c", "C"),
     ("cpp", "C++"),
     ("csharp", "C#"),
     ("lua", "Lua"),
     ("ruby", "Ruby"),
+    ("elixir", "Elixir"),
     ("php", "PHP"),
     ("zig", "Zig"),
     ("sql", "SQL"),
+    ("graphql", "GraphQL"),
+    ("proto", "Protobuf"),
     ("json", "JSON"),
     ("yaml", "YAML"),
     ("toml", "TOML"),
     ("markdown", "Markdown"),
     ("html", "HTML"),
     ("css", "CSS"),
+    ("svelte", "Svelte"),
+    ("astro", "Astro"),
+    ("ejs", "EJS"),
+    ("erb", "ERB"),
+    ("make", "Makefile"),
+    ("cmake", "CMake"),
     ("bash", "Shell"),
     ("diff", "Diff"),
 ];
@@ -37293,9 +37303,13 @@ fn language_for_path(path: &str) -> &'static str {
         if name == "gemfile" || name == "rakefile" {
             return "ruby";
         }
-        if name == "makefile"
-            || name == "gnumakefile"
-            || name == ".bashrc"
+        if name == "makefile" || name == "gnumakefile" {
+            return "make";
+        }
+        if name == "cmakelists.txt" {
+            return "cmake";
+        }
+        if name == ".bashrc"
             || name == ".zshrc"
             || name == ".profile"
             || name == ".bash_profile"
@@ -37326,17 +37340,27 @@ fn language_for_path(path: &str) -> &'static str {
         Some("go") => "go",
         Some("java") => "java",
         Some("kt" | "kts" | "ktm") => "kotlin",
+        Some("scala" | "sc" | "sbt") => "scala",
         Some("swift") => "swift",
         Some("c" | "h") => "c",
         Some("cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh") => "cpp",
         Some("cs") => "csharp",
         Some("lua" | "luau") => "lua",
         Some("rb" | "rake" | "gemspec") => "ruby",
+        Some("ex" | "exs" | "heex") => "elixir",
         Some("php" | "phtml") => "php",
         Some("zig" | "zon") => "zig",
         Some("sql") => "sql",
+        Some("graphql" | "gql") => "graphql",
+        Some("proto") => "proto",
         Some("css" | "scss" | "less") => "css",
         Some("html" | "htm" | "xml" | "svg") => "html",
+        Some("svelte") => "svelte",
+        Some("astro") => "astro",
+        Some("ejs") => "ejs",
+        Some("erb") => "erb",
+        Some("mk" | "mak") => "make",
+        Some("cmake") => "cmake",
         Some("sh" | "bash" | "zsh" | "fish") => "bash",
         Some("diff" | "patch") => "diff",
         _ => "text",
@@ -39857,6 +39881,16 @@ mod tests {
         assert_eq!(language_for_path("scripts/init.lua"), "lua");
         assert_eq!(language_for_path("Cargo.lock"), "toml");
         assert_eq!(language_for_path("Gemfile"), "ruby");
+        assert_eq!(language_for_path("Makefile"), "make");
+        assert_eq!(language_for_path("CMakeLists.txt"), "cmake");
+        assert_eq!(language_for_path("schema.graphql"), "graphql");
+        assert_eq!(language_for_path("api/service.proto"), "proto");
+        assert_eq!(language_for_path("src/App.svelte"), "svelte");
+        assert_eq!(language_for_path("src/pages/index.astro"), "astro");
+        assert_eq!(language_for_path("lib/app.ex"), "elixir");
+        assert_eq!(language_for_path("Main.scala"), "scala");
+        assert_eq!(language_for_path("views/index.ejs"), "ejs");
+        assert_eq!(language_for_path("views/index.erb"), "erb");
         assert_eq!(language_for_path(".env.local"), "bash");
         assert_eq!(image_format_for_path("asset.webp"), Some(ImageFormat::Webp));
         assert_eq!(image_format_for_path("asset.svg"), Some(ImageFormat::Svg));

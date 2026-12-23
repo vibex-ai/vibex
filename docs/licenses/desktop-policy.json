@@ -123,10 +123,21 @@
     "Apache-2.0/MIT": "Apache-2.0 OR MIT",
     "BSD-3-Clause/MIT": "BSD-3-Clause OR MIT",
     "MIT / Apache-2.0": "MIT OR Apache-2.0",
+    "MIT or Apache-2.0": "MIT OR Apache-2.0",
     "MIT/Apache-2.0": "MIT OR Apache-2.0",
     "Unlicense/MIT": "Unlicense OR MIT"
   },
-  "packageLicenseOverrides": [],
+  "packageLicenseOverrides": [
+    {
+      "name": "tree-sitter-graphql",
+      "version": "0.1.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "licenseExpression": "MIT",
+      "evidencePath": "LICENSE",
+      "upstreamPath": "https://github.com/joowani/tree-sitter-graphql/blob/main/LICENSE",
+      "evidenceSha256": "5ea7d9ec06cb21ca0a800b69cd954e346bafba94620eb115c4b1fead3f3b30f8"
+    }
+  ],
   "assetInputs": [
     {
       "id": "gpui-kit-lucide-icons",

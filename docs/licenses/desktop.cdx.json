@@ -31445,6 +31445,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:tree-sitter-astro-next@0.1.1:c19b7c6f923b580a",
+      "name": "tree-sitter-astro-next",
+      "version": "0.1.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-astro-next@0.1.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/PRRPCHT/tree-sitter-astro-next"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:tree-sitter-bash@0.23.3:c19b7c6f923b580a",
       "name": "tree-sitter-bash",
       "version": "0.23.3",
@@ -31548,6 +31584,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/tree-sitter/tree-sitter-c-sharp"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:tree-sitter-cmake@0.7.6:c19b7c6f923b580a",
+      "name": "tree-sitter-cmake",
+      "version": "0.7.6",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-cmake@0.7.6",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/uyha/tree-sitter-cmake"
         }
       ]
     },
@@ -31661,6 +31733,78 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:tree-sitter-elixir@0.3.5:c19b7c6f923b580a",
+      "name": "tree-sitter-elixir",
+      "version": "0.3.5",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-elixir@0.3.5",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/elixir-lang/tree-sitter-elixir"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:tree-sitter-embedded-template@0.23.2:c19b7c6f923b580a",
+      "name": "tree-sitter-embedded-template",
+      "version": "0.23.2",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-embedded-template@0.23.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/tree-sitter/tree-sitter-embedded-template"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:tree-sitter-go@0.23.4:c19b7c6f923b580a",
       "name": "tree-sitter-go",
       "version": "0.23.4",
@@ -31692,6 +31836,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/tree-sitter/tree-sitter-go"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:tree-sitter-graphql@0.1.0:c19b7c6f923b580a",
+      "name": "tree-sitter-graphql",
+      "version": "0.1.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-graphql@0.1.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "https://github.com/joowani/tree-sitter-graphql/blob/main/LICENSE#sha256=5ea7d9ec06cb21ca0a800b69cd954e346bafba94620eb115c4b1fead3f3b30f8"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/joowani/tree-sitter-graphql"
         }
       ]
     },
@@ -31800,6 +31980,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/tree-sitter/tree-sitter-javascript"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:tree-sitter-jsdoc@0.23.2:c19b7c6f923b580a",
+      "name": "tree-sitter-jsdoc",
+      "version": "0.23.2",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-jsdoc@0.23.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/tree-sitter/tree-sitter-jsdoc"
         }
       ]
     },
@@ -31949,6 +32165,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:tree-sitter-make@1.1.1:c19b7c6f923b580a",
+      "name": "tree-sitter-make",
+      "version": "1.1.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-make@1.1.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/tree-sitter-grammars/tree-sitter-make"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:tree-sitter-md@0.5.4:c19b7c6f923b580a",
       "name": "tree-sitter-md",
       "version": "0.5.4",
@@ -32016,6 +32268,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/tree-sitter/tree-sitter-php"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:tree-sitter-proto@0.2.0:c19b7c6f923b580a",
+      "name": "tree-sitter-proto",
+      "version": "0.2.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-proto@0.2.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/coder3101/tree-sitter-proto"
         }
       ]
     },
@@ -32129,6 +32417,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:tree-sitter-scala@0.23.4:c19b7c6f923b580a",
+      "name": "tree-sitter-scala",
+      "version": "0.23.4",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-scala@0.23.4",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/tree-sitter/tree-sitter-scala"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:tree-sitter-sequel@0.3.13:c19b7c6f923b580a",
       "name": "tree-sitter-sequel",
       "version": "0.3.13",
@@ -32160,6 +32484,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/derekstride/tree-sitter-sql.git"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:tree-sitter-svelte-next@0.1.1:c19b7c6f923b580a",
+      "name": "tree-sitter-svelte-next",
+      "version": "0.1.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/tree-sitter-svelte-next@0.1.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/PRRPCHT/tree-sitter-svelte-next"
         }
       ]
     },
@@ -45012,25 +45372,35 @@
         "cargo:smallvec@1.15.2:c19b7c6f923b580a",
         "cargo:smol@2.0.2:c19b7c6f923b580a",
         "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:tree-sitter-astro-next@0.1.1:c19b7c6f923b580a",
         "cargo:tree-sitter-bash@0.23.3:c19b7c6f923b580a",
         "cargo:tree-sitter-c-sharp@0.23.5:c19b7c6f923b580a",
         "cargo:tree-sitter-c@0.24.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-cmake@0.7.6:c19b7c6f923b580a",
         "cargo:tree-sitter-cpp@0.23.4:c19b7c6f923b580a",
         "cargo:tree-sitter-css@0.23.2:c19b7c6f923b580a",
         "cargo:tree-sitter-diff@0.1.0:c19b7c6f923b580a",
+        "cargo:tree-sitter-elixir@0.3.5:c19b7c6f923b580a",
+        "cargo:tree-sitter-embedded-template@0.23.2:c19b7c6f923b580a",
         "cargo:tree-sitter-go@0.23.4:c19b7c6f923b580a",
+        "cargo:tree-sitter-graphql@0.1.0:c19b7c6f923b580a",
         "cargo:tree-sitter-html@0.23.2:c19b7c6f923b580a",
         "cargo:tree-sitter-java@0.23.5:c19b7c6f923b580a",
         "cargo:tree-sitter-javascript@0.23.1:c19b7c6f923b580a",
+        "cargo:tree-sitter-jsdoc@0.23.2:c19b7c6f923b580a",
         "cargo:tree-sitter-json@0.24.8:c19b7c6f923b580a",
         "cargo:tree-sitter-kotlin-sg@0.4.1:c19b7c6f923b580a",
         "cargo:tree-sitter-lua@0.4.1:c19b7c6f923b580a",
+        "cargo:tree-sitter-make@1.1.1:c19b7c6f923b580a",
         "cargo:tree-sitter-md@0.5.4:c19b7c6f923b580a",
         "cargo:tree-sitter-php@0.24.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-proto@0.2.0:c19b7c6f923b580a",
         "cargo:tree-sitter-python@0.23.6:c19b7c6f923b580a",
         "cargo:tree-sitter-ruby@0.23.1:c19b7c6f923b580a",
         "cargo:tree-sitter-rust@0.24.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-scala@0.23.4:c19b7c6f923b580a",
         "cargo:tree-sitter-sequel@0.3.13:c19b7c6f923b580a",
+        "cargo:tree-sitter-svelte-next@0.1.1:c19b7c6f923b580a",
         "cargo:tree-sitter-swift@0.7.3:c19b7c6f923b580a",
         "cargo:tree-sitter-toml-ng@0.7.0:c19b7c6f923b580a",
         "cargo:tree-sitter-typescript@0.23.2:c19b7c6f923b580a",
@@ -49742,6 +50112,13 @@
       ]
     },
     {
+      "ref": "cargo:tree-sitter-astro-next@0.1.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:tree-sitter-bash@0.23.3:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
@@ -49757,6 +50134,13 @@
     },
     {
       "ref": "cargo:tree-sitter-c@0.24.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:tree-sitter-cmake@0.7.6:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
         "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
@@ -49784,7 +50168,28 @@
       ]
     },
     {
+      "ref": "cargo:tree-sitter-elixir@0.3.5:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:tree-sitter-embedded-template@0.23.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:tree-sitter-go@0.23.4:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:tree-sitter-graphql@0.1.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
         "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
@@ -49806,6 +50211,13 @@
     },
     {
       "ref": "cargo:tree-sitter-javascript@0.23.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:tree-sitter-jsdoc@0.23.2:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
         "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
@@ -49837,6 +50249,13 @@
       ]
     },
     {
+      "ref": "cargo:tree-sitter-make@1.1.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:tree-sitter-md@0.5.4:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
@@ -49845,6 +50264,13 @@
     },
     {
       "ref": "cargo:tree-sitter-php@0.24.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:tree-sitter-proto@0.2.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
         "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
@@ -49872,7 +50298,21 @@
       ]
     },
     {
+      "ref": "cargo:tree-sitter-scala@0.23.4:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:tree-sitter-sequel@0.3.13:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:cc@1.11.2:c19b7c6f923b580a",
+        "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:tree-sitter-svelte-next@0.1.1:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
         "cargo:tree-sitter-language@0.1.9:c19b7c6f923b580a"
