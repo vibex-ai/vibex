@@ -408,6 +408,10 @@ pub(super) struct BotShellState {
     pub live_platform_capabilities: Option<vibex_core::BotLivePlatformCapabilities>,
     /// True while a host capability probe is in flight (prevents duplicate startup probes).
     pub live_capabilities_probing: bool,
+    /// True after an automatic startup capability probe has been attempted for
+    /// the current backend authority (prevents render-loop re-probing when an
+    /// offline or failing backend returns `Err`).
+    pub live_capabilities_attempted: bool,
     /// In-flight capability probe task.
     pub live_capabilities_task: Option<Task<()>>,
     /// Monotonic sequence counter for Bot composer speech dictation insertions.
@@ -1205,6 +1209,7 @@ impl BotShellState {
         self.closed_items_task = None;
         self.live_capabilities_task = None;
         self.live_capabilities_probing = false;
+        self.live_capabilities_attempted = false;
         self.live_platform_capabilities = None;
         self.active_live_copilot = None;
         self.mutation_task = None;
@@ -8552,6 +8557,7 @@ mod tests {
             copy_notice: Some("copied".to_string()),
             export_notice: Some("exported".to_string()),
             live_capabilities_probing: true,
+            live_capabilities_attempted: true,
             has_applied_backend_snapshot: true,
             snapshot_stale_after_switch: false,
             ..Default::default()
@@ -8595,6 +8601,7 @@ mod tests {
         assert!(shell.copy_notice.is_none());
         assert!(shell.export_notice.is_none());
         assert!(!shell.live_capabilities_probing);
+        assert!(!shell.live_capabilities_attempted);
         assert!(!shell.has_applied_backend_snapshot);
         assert!(shell.snapshot_stale_after_switch);
 

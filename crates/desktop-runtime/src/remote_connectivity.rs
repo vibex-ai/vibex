@@ -6035,8 +6035,10 @@ mod tests {
     fn remote_connectivity_store_migrates_legacy_official_relay_origin() {
         let directory = tempdir().unwrap();
         let store = RemoteConnectivityStore::for_home(directory.path());
-        let mut settings = RemoteConnectivitySettingsV1::default();
-        settings.desired_enabled = true;
+        let mut settings = RemoteConnectivitySettingsV1 {
+            desired_enabled: true,
+            ..Default::default()
+        };
         settings.relay.desired_enabled = true;
         settings.relay.origin = Some("https://relay.peatboy.com".to_string());
         store.save(&settings).unwrap();
@@ -6051,8 +6053,10 @@ mod tests {
         assert!(persisted.contains(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN));
         assert!(!persisted.contains("https://relay.peatboy.com"));
 
-        let mut custom = RemoteConnectivitySettingsV1::default();
-        custom.desired_enabled = true;
+        let mut custom = RemoteConnectivitySettingsV1 {
+            desired_enabled: true,
+            ..Default::default()
+        };
         custom.relay.desired_enabled = true;
         custom.relay.origin = Some("https://relay.example.com".to_string());
         store.save(&custom).unwrap();

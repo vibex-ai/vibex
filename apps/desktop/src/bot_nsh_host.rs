@@ -310,6 +310,7 @@ impl VibexWorkbench {
         self.maybe_drain_bot_composer_queue(cx);
         if self.bot_shell.live_platform_capabilities.is_none()
             && !self.bot_shell.live_capabilities_probing
+            && !self.bot_shell.live_capabilities_attempted
             && self.backend.is_some()
         {
             self.refresh_bot_live_capabilities_from_ui(cx);
@@ -6516,6 +6517,7 @@ impl VibexWorkbench {
             return;
         };
         self.bot_shell.live_capabilities_probing = true;
+        self.bot_shell.live_capabilities_attempted = true;
         let tokio = gpui_tokio::Tokio::handle(cx);
         let join = tokio.spawn(async move { backend.bot().probe_bot_live_capabilities().await });
         self.bot_shell.live_capabilities_task = Some(cx.spawn(async move |this, cx| {
@@ -6525,8 +6527,8 @@ impl VibexWorkbench {
                 this.bot_shell.live_capabilities_task = None;
                 if let Some(caps) = probed {
                     this.bot_shell.live_platform_capabilities = Some(caps);
+                    cx.notify();
                 }
-                cx.notify();
             });
         }));
     }
