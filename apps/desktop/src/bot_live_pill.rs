@@ -329,6 +329,7 @@ pub struct BotLivePillSurface {
     return_fallback_task: Option<Task<()>>,
     close_requested: bool,
     return_finished_emitted: bool,
+    stt_download_error_active: bool,
     hover_leave_task: Option<Task<()>>,
     _command_task: Task<()>,
     _event_task: Task<()>,
@@ -421,21 +422,44 @@ impl BotLivePillSurface {
         let event_backend = backend.clone();
         let event_tokio = tokio.clone();
         let event_task = cx.spawn(async move |this, cx| {
-            let (tx, mut rx) = futures_channel::mpsc::unbounded::<BotLiveCoPilotEvent>();
+            enum PillLiveStreamItem {
+                Snapshot(Box<BotLiveCoPilotSnapshot>),
+                Event(Box<BotLiveCoPilotEvent>),
+            }
+
+            let (tx, mut rx) = futures_channel::mpsc::unbounded::<PillLiveStreamItem>();
             let pump_handle = event_tokio.spawn(async move {
                 let Ok(mut sub) = event_backend.bot().subscribe_bot_live_events() else {
                     return;
                 };
+                // Reconcile the authoritative snapshot right after subscribing so
+                // any fast transition (such as STT download finishing during window
+                // creation) is never missed.
+                if let Ok(Some(fresh)) = event_backend.bot().get_bot_live_snapshot().await
+                    && tx
+                        .unbounded_send(PillLiveStreamItem::Snapshot(Box::new(fresh)))
+                        .is_err()
+                {
+                    return;
+                }
                 while let Ok(Some(ev)) = sub.next().await {
-                    if tx.unbounded_send(ev).is_err() {
+                    if tx
+                        .unbounded_send(PillLiveStreamItem::Event(Box::new(ev)))
+                        .is_err()
+                    {
                         break;
                     }
                 }
             });
 
-            while let Some(ev) = rx.next().await {
-                let updated = this.update(cx, |this, cx| {
-                    this.apply_live_event(ev, cx);
+            while let Some(item) = rx.next().await {
+                let updated = this.update(cx, |this, cx| match item {
+                    PillLiveStreamItem::Snapshot(fresh) => {
+                        this.reconcile_live_snapshot(*fresh, cx);
+                    }
+                    PillLiveStreamItem::Event(ev) => {
+                        this.apply_live_event(*ev, cx);
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -465,6 +489,7 @@ impl BotLivePillSurface {
             return_fallback_task: None,
             close_requested: false,
             return_finished_emitted: false,
+            stt_download_error_active: false,
             hover_leave_task: None,
             _command_task: command_task,
             _event_task: event_task,
@@ -1346,6 +1371,29 @@ impl BotLivePillSurface {
         self.push_snapshot(cx);
     }
 
+    fn reconcile_live_snapshot(&mut self, fresh: BotLiveCoPilotSnapshot, cx: &mut Context<Self>) {
+        if fresh.bot_id != self.snapshot.bot_id {
+            return;
+        }
+        let is_newer = self
+            .snapshot
+            .live
+            .as_ref()
+            .is_none_or(|cur| cur.session_id != fresh.session_id || fresh.seq >= cur.seq);
+        if !is_newer {
+            return;
+        }
+        if !fresh.stt_model_downloading && self.stt_download_error_active {
+            self.snapshot.status_error = None;
+            self.stt_download_error_active = false;
+        }
+        self.snapshot.live = Some(fresh.clone());
+        cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+            fresh,
+        ))));
+        self.push_snapshot(cx);
+    }
+
     fn apply_live_event(&mut self, event: BotLiveCoPilotEvent, cx: &mut Context<Self>) {
         if event.bot_id != self.snapshot.bot_id {
             return;
@@ -1452,6 +1500,44 @@ impl BotLivePillSurface {
                     live.demo_recording = recording;
                     cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
                         live.clone(),
+                    ))));
+                }
+            }
+            BotLiveCoPilotEventKind::SttModelDownloadStateChanged {
+                downloading,
+                percent,
+                error,
+            } => {
+                if let Some(live) = self.snapshot.live.as_ref()
+                    && event.seq < live.seq
+                {
+                    return;
+                }
+                let mut emit_snap = None;
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    let toggled = live.stt_model_downloading != downloading;
+                    live.seq = event.seq;
+                    live.stt_model_downloading = downloading;
+                    live.stt_download_percent = percent;
+                    if toggled {
+                        emit_snap = Some(live.clone());
+                    }
+                }
+                if downloading {
+                    if self.stt_download_error_active {
+                        self.snapshot.status_error = None;
+                        self.stt_download_error_active = false;
+                    }
+                } else if let Some(err) = error {
+                    self.snapshot.status_error = Some(err);
+                    self.stt_download_error_active = true;
+                } else if self.stt_download_error_active {
+                    self.snapshot.status_error = None;
+                    self.stt_download_error_active = false;
+                }
+                if let Some(live) = emit_snap {
+                    cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                        live,
                     ))));
                 }
             }
@@ -1691,6 +1777,7 @@ impl BotLivePillSurface {
         if primary_mod && event.keystroke.modifiers.shift {
             if event.keystroke.key.eq_ignore_ascii_case("m")
                 && let Some(live) = self.snapshot.live.as_ref()
+                && !live.stt_model_downloading
             {
                 let next_muted = !live.muted;
                 self.handle_pill_command(BotLivePillCommand::ToggleMute(next_muted), window, cx);

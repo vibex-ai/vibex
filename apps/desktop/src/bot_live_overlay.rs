@@ -1279,7 +1279,8 @@ impl BotLiveOverlaySurface {
             | BotLiveCoPilotEventKind::WorkerStatusLinked { .. }
             | BotLiveCoPilotEventKind::CapabilitiesDegraded { .. }
             | BotLiveCoPilotEventKind::CaptureScopeChanged { .. }
-            | BotLiveCoPilotEventKind::DemoRecordingUpdated { .. } => {}
+            | BotLiveCoPilotEventKind::DemoRecordingUpdated { .. }
+            | BotLiveCoPilotEventKind::SttModelDownloadStateChanged { .. } => {}
         }
         self.sync_click_through(window);
         cx.notify();

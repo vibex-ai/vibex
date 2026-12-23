@@ -229,6 +229,12 @@ impl SpeechService {
         self.events.subscribe()
     }
 
+    /// Returns the active offline model download progress snapshot, if any,
+    /// without blocking on audio device probing.
+    pub async fn current_download_progress(&self) -> Option<SpeechDownloadProgress> {
+        self.inner.lock().await.download_progress.clone()
+    }
+
     /// Returns `true` when both the `transcribe.cpp` native runtime and the
     /// requested curated built-in GGUF model are installed and verified on disk.
     pub fn is_builtin_model_ready(&self, model_id: &str) -> bool {

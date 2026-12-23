@@ -609,6 +609,13 @@ pub struct BotLiveCoPilotSnapshot {
     pub speaking: bool,
     pub muted: bool,
     pub speak_replies: bool,
+    /// True while the session's built-in offline speech recognition model is still
+    /// downloading and installing before microphone recording begins.
+    #[serde(default)]
+    pub stt_model_downloading: bool,
+    /// Optional download progress percentage (`0..=100`) while `stt_model_downloading` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_download_percent: Option<u8>,
     pub scene_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_pointer: Option<DeicticPointerContext>,
@@ -690,6 +697,13 @@ pub enum BotLiveCoPilotEventKind {
     },
     DemoRecordingUpdated {
         recording: Option<BotLiveDemoRecording>,
+    },
+    SttModelDownloadStateChanged {
+        downloading: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     SessionEnded {
         summary: BotLiveSummary,

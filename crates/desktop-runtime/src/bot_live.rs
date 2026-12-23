@@ -130,6 +130,8 @@ struct LiveSessionState {
     speaking: bool,
     muted: bool,
     speak_replies: bool,
+    stt_model_downloading: bool,
+    stt_download_percent: Option<u8>,
     pointer_copilot_enabled: bool,
     active_app_id: Option<String>,
     active_window_id: Option<String>,
@@ -166,6 +168,8 @@ impl LiveSessionState {
             speaking: self.speaking,
             muted: self.muted,
             speak_replies: self.speak_replies,
+            stt_model_downloading: self.stt_model_downloading,
+            stt_download_percent: self.stt_download_percent,
             scene_generation: self.floor.scene_generation(),
             latest_pointer: self.pointer.latest_context().cloned(),
             pending_confirm: self.confirm_gate.pending().cloned(),
@@ -399,7 +403,25 @@ impl BotLiveCoPilotRuntime {
             .unwrap_or(BotLiveBackendSelection::BotDefault {
                 stt: BotLiveSttConfig::Off,
             });
+        let pending_stt_model_id = match &selection {
+            BotLiveBackendSelection::BotDefault {
+                stt: BotLiveSttConfig::Builtin { model_id, .. },
+            }
+            | BotLiveBackendSelection::Composed {
+                stt: BotLiveSttConfig::Builtin { model_id, .. },
+                ..
+            } => {
+                let resolved_id = if model_id.trim().is_empty() {
+                    vibex_speech::DEFAULT_MODEL_ID
+                } else {
+                    model_id.trim()
+                };
+                (!self.speech.is_builtin_model_ready(resolved_id)).then(|| resolved_id.to_string())
+            }
+            _ => None,
+        };
         let backend = self.resolve_backend(&request.bot_id, &selection)?;
+        let mut acquired_mic_lease = false;
         let (audio, input_monitor, frame_source): (
             Box<dyn AudioBackend>,
             Box<dyn InputMonitor>,
@@ -429,6 +451,7 @@ impl BotLiveCoPilotRuntime {
                     self.speech.acquire_live_mic_lease().await.map_err(|e| {
                         VibexError::conflict("speech_microphone_busy", e.to_string())
                     })?;
+                    acquired_mic_lease = true;
                     Box::new(vibex_speech::CpalAudioBackend::new())
                 } else {
                     Box::new(NullAudioBackend::default())
@@ -440,15 +463,23 @@ impl BotLiveCoPilotRuntime {
                 )
             }
         };
-        self.start_session_with_frame_source(
-            request,
-            backend,
-            audio,
-            input_monitor,
-            frame_source,
-            DEFAULT_FRAME_PUMP_POLL,
-        )
-        .await
+        let result = self
+            .start_session_with_frame_source_inner(
+                request,
+                backend,
+                audio,
+                input_monitor,
+                frame_source,
+                DEFAULT_FRAME_PUMP_POLL,
+                pending_stt_model_id,
+                true,
+                None,
+            )
+            .await;
+        if acquired_mic_lease && result.is_err() && self.active.lock().await.is_none() {
+            self.speech.release_live_mic_lease().await;
+        }
+        result
     }
 
     /// Starts a Live Co-Pilot session using an explicit [`LiveCortexBackend`]
@@ -504,11 +535,38 @@ impl BotLiveCoPilotRuntime {
     pub async fn start_session_with_frame_source(
         self: &Arc<Self>,
         request: StartBotLiveCoPilotRequest,
+        backend: Box<dyn LiveCortexBackend>,
+        audio: Box<dyn AudioBackend>,
+        input_monitor: Box<dyn InputMonitor>,
+        frame_source: Arc<dyn ScreenFrameSource>,
+        frame_poll_interval: Duration,
+    ) -> VibexResult<BotLiveCoPilotSnapshot> {
+        self.start_session_with_frame_source_inner(
+            request,
+            backend,
+            audio,
+            input_monitor,
+            frame_source,
+            frame_poll_interval,
+            None,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_session_with_frame_source_inner(
+        self: &Arc<Self>,
+        request: StartBotLiveCoPilotRequest,
         mut backend: Box<dyn LiveCortexBackend>,
         mut audio: Box<dyn AudioBackend>,
         mut input_monitor: Box<dyn InputMonitor>,
         frame_source: Arc<dyn ScreenFrameSource>,
         frame_poll_interval: Duration,
+        pending_stt_model_id: Option<String>,
+        ensure_stt_download: bool,
+        speech_rx_override: Option<broadcast::Receiver<vibex_speech::SpeechEvent>>,
     ) -> VibexResult<BotLiveCoPilotSnapshot> {
         let bot = self.bots.get_bot(&request.bot_id)?;
         let mode = request
@@ -584,6 +642,30 @@ impl BotLiveCoPilotRuntime {
         };
         let mut event_stream = backend.start(init).await.map_err(VibexError::from)?;
 
+        // Subscribe to speech events *before* re-checking installation status so
+        // no completion event can be missed between the check and the watcher loop.
+        let deferred_stt_rx = pending_stt_model_id
+            .as_ref()
+            .map(|_| speech_rx_override.unwrap_or_else(|| self.speech.subscribe_events()));
+        if ensure_stt_download
+            && let Some(mid) = pending_stt_model_id.as_deref()
+            && !self.speech.is_builtin_model_ready(mid)
+        {
+            let _ = self.speech.start_model_download(mid.to_string()).await;
+        }
+        let pending_stt_model_id =
+            pending_stt_model_id.filter(|mid| !self.speech.is_builtin_model_ready(mid));
+        let stt_model_downloading = pending_stt_model_id.is_some();
+        let initial_stt_download_percent = if let Some(mid) = pending_stt_model_id.as_deref() {
+            self.speech
+                .current_download_progress()
+                .await
+                .filter(|d| d.model_id == mid)
+                .map(|d| speech_download_percent(&d))
+        } else {
+            None
+        };
+
         let now_ms = unix_timestamp_ms();
         let idle_timeout_secs = request
             .idle_timeout_secs
@@ -612,6 +694,8 @@ impl BotLiveCoPilotRuntime {
             speaking: false,
             muted: false,
             speak_replies,
+            stt_model_downloading,
+            stt_download_percent: initial_stt_download_percent,
             pointer_copilot_enabled,
             active_app_id: None,
             active_window_id: None,
@@ -634,7 +718,13 @@ impl BotLiveCoPilotRuntime {
             last_activity_at_ms: now_ms,
         }));
         let backend_arc = Arc::new(Mutex::new(backend));
-        let capture_rx = audio.start_capture_16k().await.ok();
+        // Defer microphone capture until the built-in offline STT model finishes
+        // downloading so we do not open the mic or pretend to record prematurely.
+        let capture_rx = if stt_model_downloading {
+            None
+        } else {
+            audio.start_capture_16k().await.ok()
+        };
         let audio_arc = Arc::new(Mutex::new(audio));
         let input_rx = input_monitor.start(Arc::clone(&synthetic)).ok();
         let input_monitor_arc = Arc::new(Mutex::new(input_monitor));
@@ -662,55 +752,33 @@ impl BotLiveCoPilotRuntime {
             }
         });
 
-        // 3b. Spawn 16 kHz microphone capture -> EchoGate -> LiveCortexBackend pump.
+        // 3b. Spawn 16 kHz microphone capture -> EchoGate -> LiveCortexBackend pump
+        //     (or defer until the built-in offline STT model finishes installing).
         let mut spawned_tasks = vec![driver_task];
-        if let Some(mut mic_rx) = capture_rx {
+        if let (Some(model_id), Some(speech_rx)) = (pending_stt_model_id, deferred_stt_rx) {
+            let runtime_dl = Arc::clone(self);
+            let state_dl = Arc::clone(&state);
+            let backend_dl = Arc::clone(&backend_arc);
+            let audio_dl = Arc::clone(&audio_arc);
+            let echo_dl = Arc::clone(&echo_gate_arc);
+            let deferred_mic_task = tokio::spawn(async move {
+                runtime_dl
+                    .wait_for_stt_model_and_start_capture(
+                        model_id, speech_rx, state_dl, backend_dl, audio_dl, echo_dl,
+                    )
+                    .await;
+            });
+            spawned_tasks.push(deferred_mic_task);
+        } else if let Some(mic_rx) = capture_rx {
             let runtime_mic = Arc::clone(self);
             let state_mic = Arc::clone(&state);
             let backend_mic = Arc::clone(&backend_arc);
             let audio_mic = Arc::clone(&audio_arc);
             let echo_mic = Arc::clone(&echo_gate_arc);
             let mic_task = tokio::spawn(async move {
-                while let Some(pcm) = mic_rx.recv().await {
-                    let now_ms = unix_timestamp_ms();
-                    let skip = {
-                        let st = state_mic.lock().await;
-                        st.muted || st.floor.is_hard_stopped()
-                    };
-                    if skip {
-                        continue;
-                    }
-                    let decision = echo_mic.lock().await.evaluate_mic_frame(&pcm, now_ms);
-                    if decision.barge_in_detected {
-                        echo_mic.lock().await.flush_playback();
-                        let _ = audio_mic.lock().await.flush_playback().await;
-                        let _ = backend_mic.lock().await.interrupt().await;
-                        let mut st = state_mic.lock().await;
-                        st.speaking = false;
-                        let scene_gen = st.floor.on_barge_in();
-                        runtime_mic.emit_event(
-                            &st.session_id,
-                            &st.bot_id,
-                            BotLiveCoPilotEventKind::PhaseChanged {
-                                phase: st.floor.phase(),
-                                expression_hint: BotLiveExpressionHint::from_phase(
-                                    st.floor.phase(),
-                                    false,
-                                ),
-                                scene_generation: scene_gen,
-                            },
-                        );
-                    }
-                    if decision.forward_audio {
-                        {
-                            let mut st = state_mic.lock().await;
-                            st.last_activity_at_ms = now_ms;
-                        }
-                        if backend_mic.lock().await.send_audio_16k(pcm).await.is_err() {
-                            break;
-                        }
-                    }
-                }
+                runtime_mic
+                    .run_mic_capture_pump(mic_rx, state_mic, backend_mic, audio_mic, echo_mic)
+                    .await;
             });
             spawned_tasks.push(mic_task);
         }
@@ -920,12 +988,18 @@ impl BotLiveCoPilotRuntime {
             let watchdog_session_id = session_id.clone();
             let idle_task = tokio::spawn(async move {
                 loop {
-                    let (timeout_ms, last_activity_ms, phase) = {
+                    let (timeout_ms, last_activity_ms, phase, stt_downloading) = {
                         let st = state_idle.lock().await;
-                        (st.idle_timeout_ms, st.last_activity_at_ms, st.floor.phase())
+                        (
+                            st.idle_timeout_ms,
+                            st.last_activity_at_ms,
+                            st.floor.phase(),
+                            st.stt_model_downloading,
+                        )
                     };
                     if timeout_ms > 0
                         && phase != BotLiveCoPilotPhase::AwaitingConfirm
+                        && !stt_downloading
                         && unix_timestamp_ms().saturating_sub(last_activity_ms) >= timeout_ms
                     {
                         // Spawn on a detached task because `finalize_lease` aborts all
@@ -3744,6 +3818,186 @@ impl BotLiveCoPilotRuntime {
         }
     }
 
+    async fn run_mic_capture_pump(
+        self: &Arc<Self>,
+        mut mic_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+        state_mic: Arc<Mutex<LiveSessionState>>,
+        backend_mic: Arc<Mutex<Box<dyn LiveCortexBackend>>>,
+        audio_mic: Arc<Mutex<Box<dyn AudioBackend>>>,
+        echo_mic: Arc<Mutex<EchoGate>>,
+    ) {
+        while let Some(pcm) = mic_rx.recv().await {
+            let now_ms = unix_timestamp_ms();
+            let skip = {
+                let st = state_mic.lock().await;
+                st.muted || st.floor.is_hard_stopped()
+            };
+            if skip {
+                continue;
+            }
+            let decision = echo_mic.lock().await.evaluate_mic_frame(&pcm, now_ms);
+            if decision.barge_in_detected {
+                echo_mic.lock().await.flush_playback();
+                let _ = audio_mic.lock().await.flush_playback().await;
+                let _ = backend_mic.lock().await.interrupt().await;
+                let mut st = state_mic.lock().await;
+                st.speaking = false;
+                let scene_gen = st.floor.on_barge_in();
+                self.emit_event(
+                    &st.session_id,
+                    &st.bot_id,
+                    BotLiveCoPilotEventKind::PhaseChanged {
+                        phase: st.floor.phase(),
+                        expression_hint: BotLiveExpressionHint::from_phase(st.floor.phase(), false),
+                        scene_generation: scene_gen,
+                    },
+                );
+            }
+            if decision.forward_audio {
+                {
+                    let mut st = state_mic.lock().await;
+                    st.last_activity_at_ms = now_ms;
+                }
+                if backend_mic.lock().await.send_audio_16k(pcm).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn wait_for_stt_model_and_start_capture(
+        self: Arc<Self>,
+        model_id: String,
+        mut speech_rx: broadcast::Receiver<vibex_speech::SpeechEvent>,
+        state: Arc<Mutex<LiveSessionState>>,
+        backend: Arc<Mutex<Box<dyn LiveCortexBackend>>>,
+        audio: Arc<Mutex<Box<dyn AudioBackend>>>,
+        echo_gate: Arc<Mutex<EchoGate>>,
+    ) {
+        let mut ready = self.speech.is_builtin_model_ready(&model_id);
+        while !ready {
+            match speech_rx.recv().await {
+                Ok(vibex_speech::SpeechEvent::StatusChanged(snap)) => {
+                    let installed = snap.runtime_installed
+                        && snap
+                            .models
+                            .iter()
+                            .any(|m| m.entry.id == model_id && m.installed);
+                    if installed && snap.download.is_none() {
+                        ready = true;
+                        break;
+                    }
+                    if let Some(dl) = snap.download.as_ref().filter(|d| d.model_id == model_id) {
+                        let pct = speech_download_percent(dl);
+                        let changed = {
+                            let mut st = state.lock().await;
+                            if !st.stt_model_downloading || st.stt_download_percent != Some(pct) {
+                                st.stt_model_downloading = true;
+                                st.stt_download_percent = Some(pct);
+                                Some((st.session_id.clone(), st.bot_id.clone()))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((sid, bid)) = changed {
+                            self.emit_event(
+                                &sid,
+                                &bid,
+                                BotLiveCoPilotEventKind::SttModelDownloadStateChanged {
+                                    downloading: true,
+                                    percent: Some(pct),
+                                    error: None,
+                                },
+                            );
+                        }
+                    } else if snap.download.is_none() {
+                        let err_msg = snap.last_error.clone().unwrap_or_else(|| {
+                            "Offline speech model download was cancelled.".to_string()
+                        });
+                        let changed = {
+                            let mut st = state.lock().await;
+                            if st.stt_model_downloading {
+                                st.stt_model_downloading = false;
+                                st.stt_download_percent = None;
+                                Some((st.session_id.clone(), st.bot_id.clone()))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((sid, bid)) = changed {
+                            self.emit_event(
+                                &sid,
+                                &bid,
+                                BotLiveCoPilotEventKind::SttModelDownloadStateChanged {
+                                    downloading: false,
+                                    percent: None,
+                                    error: Some(err_msg),
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if self.speech.is_builtin_model_ready(&model_id) {
+                        ready = true;
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+
+        if !ready {
+            return;
+        }
+
+        let capture_result = audio.lock().await.start_capture_16k().await;
+        let now_ms = unix_timestamp_ms();
+        let (sid, bid, degraded_caps) = {
+            let mut st = state.lock().await;
+            st.stt_model_downloading = false;
+            st.stt_download_percent = None;
+            st.last_activity_at_ms = now_ms;
+            let degraded = match &capture_result {
+                Ok(_) => None,
+                Err(err) => {
+                    let reason =
+                        format!("Microphone capture unavailable after speech model install: {err}");
+                    st.capabilities.audio_capture = BotLiveCapabilitySupport::Degraded;
+                    if !st.capabilities.notes.iter().any(|n| n == &reason) {
+                        st.capabilities.notes.push(reason.clone());
+                    }
+                    Some((reason, st.capabilities.clone()))
+                }
+            };
+            (st.session_id.clone(), st.bot_id.clone(), degraded)
+        };
+        self.emit_event(
+            &sid,
+            &bid,
+            BotLiveCoPilotEventKind::SttModelDownloadStateChanged {
+                downloading: false,
+                percent: None,
+                error: None,
+            },
+        );
+        if let Some((reason, capabilities)) = degraded_caps {
+            self.emit_event(
+                &sid,
+                &bid,
+                BotLiveCoPilotEventKind::CapabilitiesDegraded {
+                    reason,
+                    capabilities,
+                },
+            );
+        }
+        if let Ok(mic_rx) = capture_result {
+            self.run_mic_capture_pump(mic_rx, state, backend, audio, echo_gate)
+                .await;
+        }
+    }
+
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::AcqRel)
     }
@@ -4166,6 +4420,14 @@ fn format_worker_notice(
         )),
         _ => None,
     }
+}
+
+fn speech_download_percent(dl: &vibex_speech::SpeechDownloadProgress) -> u8 {
+    dl.downloaded_bytes
+        .saturating_mul(100)
+        .checked_div(dl.total_bytes)
+        .unwrap_or(0)
+        .min(100) as u8
 }
 
 fn mode_slug(mode: BotLiveCoPilotMode) -> &'static str {
@@ -4794,6 +5056,167 @@ mod tests {
             .is_err()
         );
 
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deferred_stt_download_waits_for_install_before_starting_mic_capture() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::{broadcast, mpsc};
+        use vibex_realtime::{AudioBackend, PlaybackKey, RealtimeResult, VoiceDeviceState};
+        use vibex_speech::{
+            DEFAULT_MODEL_ID, SpeechDownloadProgress, SpeechEvent, SpeechModelStatusRow,
+            SpeechStatusSnapshot, find_speech_model,
+        };
+
+        struct DeferredTestAudio {
+            capture_started: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl AudioBackend for DeferredTestAudio {
+            async fn start_capture_16k(&mut self) -> RealtimeResult<mpsc::Receiver<Vec<i16>>> {
+                self.capture_started.store(true, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel(8);
+                let _ = tx.send(vec![1_200i16; 320]).await;
+                Ok(rx)
+            }
+
+            async fn play_24k(&mut self, _key: PlaybackKey, _pcm: Vec<i16>) -> RealtimeResult<()> {
+                Ok(())
+            }
+
+            async fn flush_playback(&mut self) -> RealtimeResult<()> {
+                Ok(())
+            }
+
+            fn device_state(&self) -> VoiceDeviceState {
+                VoiceDeviceState::Healthy
+            }
+        }
+
+        let (_tmp, runtime) = test_runtime().await;
+        let bot = create_test_bot(&runtime, "Capsule").await;
+        let live = runtime.bot_live();
+        let mut live_events = live.subscribe_events();
+
+        let backend = MockLiveCortexBackend::new(Vec::new());
+        let recorder = backend.recorder();
+        let capture_started = Arc::new(AtomicBool::new(false));
+        let audio = DeferredTestAudio {
+            capture_started: Arc::clone(&capture_started),
+        };
+        let (speech_tx, speech_rx) = broadcast::channel::<SpeechEvent>(16);
+
+        let initial = live
+            .start_session_with_frame_source_inner(
+                StartBotLiveCoPilotRequest {
+                    bot_id: bot.id.clone(),
+                    mode: Some(BotLiveCoPilotMode::CoOp),
+                    capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
+                    backend: None,
+                    idle_timeout_secs: Some(60),
+                    speak_replies: Some(false),
+                    pointer_copilot_enabled: Some(false),
+                    force_handover: false,
+                },
+                Box::new(backend),
+                Box::new(audio),
+                Box::new(super::NullInputMonitor),
+                Arc::new(super::NullScreenFrameSource),
+                Duration::from_secs(60),
+                Some(DEFAULT_MODEL_ID.to_string()),
+                false,
+                Some(speech_rx),
+            )
+            .await
+            .unwrap();
+
+        assert!(initial.stt_model_downloading);
+        assert!(!capture_started.load(Ordering::SeqCst));
+        assert_eq!(recorder.lock().unwrap().received_audio_samples, 0);
+
+        let entry = find_speech_model(DEFAULT_MODEL_ID).expect("default model exists");
+        let _ = speech_tx.send(SpeechEvent::StatusChanged(Box::new(SpeechStatusSnapshot {
+            runtime_installed: false,
+            download: Some(SpeechDownloadProgress {
+                model_id: DEFAULT_MODEL_ID.to_string(),
+                stage: "model".to_string(),
+                downloaded_bytes: 42,
+                total_bytes: 100,
+            }),
+            models: vec![SpeechModelStatusRow {
+                entry: entry.clone(),
+                installed: false,
+                linked_source: None,
+                loaded: false,
+                downloading: true,
+            }],
+            ..Default::default()
+        })));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if live.snapshot().await.unwrap().stt_download_percent == Some(42) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!capture_started.load(Ordering::SeqCst));
+
+        // Complete installation: recording should start automatically and forward audio.
+        let _ = speech_tx.send(SpeechEvent::StatusChanged(Box::new(SpeechStatusSnapshot {
+            runtime_installed: true,
+            download: None,
+            models: vec![SpeechModelStatusRow {
+                entry,
+                installed: true,
+                linked_source: None,
+                loaded: false,
+                downloading: false,
+            }],
+            ..Default::default()
+        })));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = live.snapshot().await.unwrap();
+                if !snap.stt_model_downloading
+                    && capture_started.load(Ordering::SeqCst)
+                    && recorder.lock().unwrap().received_audio_samples > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut saw_progress = false;
+        let mut saw_ready = false;
+        while let Ok(ev) = live_events.try_recv() {
+            if let BotLiveCoPilotEventKind::SttModelDownloadStateChanged {
+                downloading,
+                percent,
+                error,
+            } = ev.kind
+            {
+                if downloading && percent == Some(42) && error.is_none() {
+                    saw_progress = true;
+                }
+                if !downloading && percent.is_none() && error.is_none() {
+                    saw_ready = true;
+                }
+            }
+        }
+        assert!(saw_progress, "expected downloading progress event");
+        assert!(saw_ready, "expected download-complete transition event");
+
+        let _ = live.stop_session("test_done").await;
         let _ = runtime.shutdown().await;
     }
 }

@@ -20810,6 +20810,8 @@ mod tests {
                 speaking: false,
                 muted: false,
                 speak_replies: false,
+                stt_model_downloading: false,
+                stt_download_percent: None,
                 scene_generation: 1,
                 latest_pointer: None,
                 pending_confirm: None,

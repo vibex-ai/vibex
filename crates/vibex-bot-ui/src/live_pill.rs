@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use futures_channel::mpsc;
 use futures_util::StreamExt as _;
 use nsh_base::{button, input};
-use nsh_core::prelude::*;
+use nsh_core::{canvas::LineCap, prelude::*};
 use vibex_core::{
     BotAvatar, BotExpressionState, BotId, BotLiveCaptureScope, BotLiveCoPilotMode,
     BotLiveCoPilotPhase, BotLiveCoPilotSnapshot, BotLiveTranscriptRole, VibexSessionId,
@@ -544,13 +544,89 @@ fn capture_scope_label(scope: BotLiveCaptureScope, locale: BotSpaceLocale) -> &'
     }
 }
 
+/// Concise localized status label shown inside the floating Bot nameplate while
+/// the built-in offline speech recognition model is downloading before recording.
+pub fn stt_downloading_label(percent: Option<u8>, locale: BotSpaceLocale) -> String {
+    match percent.filter(|&pct| pct > 0) {
+        Some(pct) => locale.tr_fmt(
+            "Downloading speech {pct}%",
+            "语音模型下载中 {pct}%",
+            "語音模型下載中 {pct}%",
+            &[("pct", pct.to_string())],
+        ),
+        None => locale
+            .tr(
+                "Downloading speech model",
+                "语音模型下载中",
+                "語音模型下載中",
+            )
+            .to_string(),
+    }
+}
+
+/// Compact localized downloading copy for ultra-narrow surfaces (e.g. top-docked pill).
+pub fn stt_downloading_compact_label(locale: BotSpaceLocale) -> &'static str {
+    locale.tr("Downloading speech", "语音模型下载中", "語音模型下載中")
+}
+
+/// Renders a crisp circular loading spinner driven by `AvatarLiveClock`
+/// (falling back to a static progress arc when reduced motion is enabled).
+fn render_stt_loading_spinner(
+    size_px: f32,
+    percent: Option<u8>,
+    color: Hsla,
+    dark: bool,
+    clock: AvatarLiveClock,
+) -> AnyElement {
+    canvas(move || {
+        let reduced = crate::effective_reduce_motion();
+        let t = if reduced { 0.0 } else { clock.time_secs() };
+        let center = size_px * 0.5;
+        let radius = (size_px * 0.5 - 2.0).max(2.0);
+        let stroke_w = if size_px >= 13.5 { 1.8 } else { 1.6 };
+        let mut p = Painter::new()
+            .begin_path()
+            .arc(center, center, radius, 0.0, std::f32::consts::TAU)
+            .close_path()
+            .stroke_color(with_alpha(color, if dark { 0.22 } else { 0.16 }))
+            .line_width(stroke_w)
+            .stroke();
+
+        let (arc_start, arc_sweep) = if reduced {
+            let sweep = percent
+                .filter(|&pct| pct > 0)
+                .map(|pct| (f32::from(pct) / 100.0).clamp(0.15, 1.0) * std::f32::consts::TAU)
+                .unwrap_or(std::f32::consts::PI * 1.35);
+            (-std::f32::consts::FRAC_PI_2, sweep)
+        } else {
+            (t * 5.2, 2.55_f32)
+        };
+        p = p
+            .begin_path()
+            .arc(center, center, radius, arc_start, arc_start + arc_sweep)
+            .stroke_color(color)
+            .line_width(stroke_w)
+            .line_cap(LineCap::Round)
+            .stroke();
+        p
+    })
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink_0()
+    .into_element()
+}
+
 /// Renders an isolated 30 fps live phase effect (soundwave equalizer, speaking
-/// cadence bars, acting scan wave, connecting shimmer, or calm paused dot)
-/// inside the Bot nameplate pill without re-rendering the outer control tree.
+/// cadence bars, acting scan wave, connecting shimmer, STT model download
+/// loading spinner, or calm paused dot) inside the Bot nameplate pill without
+/// re-rendering the outer control tree.
+#[allow(clippy::too_many_arguments)]
 fn render_live_status_effect(
     phase: BotLiveCoPilotPhase,
     speaking: bool,
     muted: bool,
+    stt_downloading: bool,
+    stt_download_percent: Option<u8>,
     has_error: bool,
     accent: Hsla,
     theme: SpaceTheme,
@@ -565,14 +641,6 @@ fn render_live_status_effect(
             .into_element();
     }
 
-    if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted {
-        return svg(icons::mic_off())
-            .size(px(12.0))
-            .text_color(theme.danger)
-            .flex_shrink_0()
-            .into_element();
-    }
-
     if matches!(
         phase,
         BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
@@ -581,6 +649,24 @@ fn render_live_status_effect(
             .size(px(6.5))
             .rounded_full()
             .bg(theme.fg_muted)
+            .flex_shrink_0()
+            .into_element();
+    }
+
+    if stt_downloading {
+        return render_stt_loading_spinner(
+            14.0,
+            stt_download_percent,
+            theme.primary,
+            theme.dark,
+            clock,
+        );
+    }
+
+    if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted {
+        return svg(icons::mic_off())
+            .size(px(12.0))
+            .text_color(theme.danger)
             .flex_shrink_0()
             .into_element();
     }
@@ -762,6 +848,8 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .unwrap_or(BotLiveCoPilotPhase::Connecting);
             let speaking = live.is_some_and(|l| l.speaking);
             let muted = live.is_some_and(|l| l.muted);
+            let stt_downloading = live.is_some_and(|l| l.stt_model_downloading);
+            let stt_download_percent = live.and_then(|l| l.stt_download_percent);
             let mode = live.map(|l| l.mode).unwrap_or(BotLiveCoPilotMode::CoOp);
             let capture_scope = live
                 .map(|l| l.capture_scope)
@@ -774,13 +862,27 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .status_error
                 .as_ref()
                 .is_some_and(|e| !e.trim().is_empty());
-            let (expr, motion_state, mood, _status_label) =
-                live_phase_presentation(phase, speaking, locale);
+            let stt_loading_active = stt_downloading && !has_error && !is_paused_or_stopped;
+            let (expr, motion_state, mood, _status_label) = if stt_loading_active {
+                (
+                    BotExpressionState::Waiting,
+                    AvatarMotionState::Thinking,
+                    AvatarMood::Neutral,
+                    stt_downloading_compact_label(locale),
+                )
+            } else {
+                live_phase_presentation(phase, speaking, locale)
+            };
             let nameplate_border = if has_error
                 || matches!(phase, BotLiveCoPilotPhase::AwaitingConfirm)
-                || (matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted)
+                || (!stt_loading_active
+                    && matches!(phase, BotLiveCoPilotPhase::Listening)
+                    && !speaking
+                    && muted)
             {
                 with_alpha(theme.danger, 0.36)
+            } else if stt_loading_active {
+                with_alpha(theme.primary, 0.28)
             } else if matches!(phase, BotLiveCoPilotPhase::Listening) && !muted && !speaking {
                 with_alpha(theme.success, 0.30)
             } else if matches!(phase, BotLiveCoPilotPhase::Acting) || speaking {
@@ -811,9 +913,14 @@ pub fn BotLivePillRoot() -> impl IntoElement {
             if is_tucked {
                 let accent_bar_color = if has_error
                     || matches!(phase, BotLiveCoPilotPhase::AwaitingConfirm)
-                    || (matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted)
+                    || (!stt_loading_active
+                        && matches!(phase, BotLiveCoPilotPhase::Listening)
+                        && !speaking
+                        && muted)
                 {
                     theme.danger
+                } else if stt_loading_active {
+                    theme.primary
                 } else if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking {
                     theme.success
                 } else if matches!(phase, BotLiveCoPilotPhase::Acting) || speaking {
@@ -984,13 +1091,19 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 phase,
                                 speaking,
                                 muted,
+                                stt_downloading,
+                                stt_download_percent,
                                 has_error,
                                 pal.accent,
                                 theme,
                                 avatar_clock,
                             ))
                             .child(
-                                text(snap.bot_name.clone())
+                                text(if stt_loading_active {
+                                    stt_downloading_compact_label(locale).to_string()
+                                } else {
+                                    snap.bot_name.clone()
+                                })
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
@@ -1104,17 +1217,23 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                     phase,
                     speaking,
                     muted,
+                    stt_downloading,
+                    stt_download_percent,
                     has_error,
                     pal.accent,
                     theme,
                     avatar_clock,
                 ))
                 .child(
-                    text(snap.bot_name.clone())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg)
-                        .truncate(),
+                    text(if stt_loading_active {
+                        stt_downloading_label(stt_download_percent, locale)
+                    } else {
+                        snap.bot_name.clone()
+                    })
+                    .text_size(px(if stt_loading_active { 12.0 } else { 12.5 }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg)
+                    .truncate(),
                 );
 
             if !show_quick_bar {
@@ -1151,8 +1270,32 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .on_mouse_leave(move |_ev: &MouseEvent| {
                     bridge_bar_leave.send(BotLivePillCommand::SetHovered(false));
                 })
-                // 2a. Listening / Mute toggle
-                .child(
+                // 2a. Listening / Mute toggle (shows downloading status until STT model is ready)
+                .child(if stt_loading_active {
+                    view()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .bg(theme.surface_subtle)
+                        .child(render_stt_loading_spinner(
+                            12.0,
+                            stt_download_percent,
+                            theme.primary,
+                            theme.dark,
+                            avatar_clock,
+                        ))
+                        .child(
+                            text(locale.tr("Downloading", "下载中", "下載中"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .into_element()
+                } else {
                     button()
                         .on_press(move || {
                             bridge_mute.send(BotLivePillCommand::ToggleMute(!muted));
@@ -1202,8 +1345,9 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                             } else {
                                 theme.success
                             }),
-                        ),
-                )
+                        )
+                        .into_element()
+                })
                 // 2b. Pause / Resume toggle
                 .child(
                     button()
@@ -1739,11 +1883,19 @@ pub fn BotLivePillRoot() -> impl IntoElement {
             let mut transcript_col = view().w_full().p(px(8.0)).flex_col().gap(px(6.0));
             if snap.transcript.is_empty() {
                 transcript_col = transcript_col.child(
-                    text(locale.tr(
-                        "Speak naturally or type below to work together on screen.",
-                        "直接说话或在下方输入指令，我会看着屏幕和你一起操作。",
-                        "直接說話或在下方輸入指令，我會看著螢幕和你一起操作。",
-                    ))
+                    text(if stt_loading_active {
+                        locale.tr(
+                            "Downloading offline speech model. Voice recording will start automatically once finished; you can type below in the meantime.",
+                            "语音模型下载中，下载完成后会自动开始语音录音；期间可先在下方输入文字指令。",
+                            "語音模型下載中，下載完成後會自動開始語音錄音；期間可先在下方輸入文字指令。",
+                        )
+                    } else {
+                        locale.tr(
+                            "Speak naturally or type below to work together on screen.",
+                            "直接说话或在下方输入指令，我会看着屏幕和你一起操作。",
+                            "直接說話或在下方輸入指令，我會看著螢幕和你一起操作。",
+                        )
+                    })
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
                 );
@@ -2309,5 +2461,43 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn stt_downloading_labels_are_localized_and_have_no_trailing_ellipses() {
+        assert_eq!(
+            stt_downloading_label(None, BotSpaceLocale::ZhCn),
+            "语音模型下载中"
+        );
+        assert_eq!(
+            stt_downloading_label(Some(0), BotSpaceLocale::ZhCn),
+            "语音模型下载中"
+        );
+        assert_eq!(
+            stt_downloading_label(Some(42), BotSpaceLocale::ZhCn),
+            "语音模型下载中 42%"
+        );
+        assert_eq!(
+            stt_downloading_label(None, BotSpaceLocale::En),
+            "Downloading speech model"
+        );
+        assert_eq!(
+            stt_downloading_label(Some(75), BotSpaceLocale::En),
+            "Downloading speech 75%"
+        );
+        for locale in [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ] {
+            for pct in [None, Some(0), Some(42), Some(100)] {
+                let lbl = stt_downloading_label(pct, locale);
+                assert!(!lbl.is_empty());
+                assert!(!lbl.ends_with('…') && !lbl.ends_with("..."));
+            }
+            let compact = stt_downloading_compact_label(locale);
+            assert!(!compact.is_empty());
+            assert!(!compact.ends_with('…') && !compact.ends_with("..."));
+        }
     }
 }
