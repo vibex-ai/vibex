@@ -539,7 +539,10 @@ mod linux_impl {
                 ("XDG_SESSION_TYPE".to_string(), "x11".to_string()),
                 ("GDK_BACKEND".to_string(), "x11".to_string()),
                 ("QT_QPA_PLATFORM".to_string(), "xcb".to_string()),
-                ("ELECTRON_OZONE_PLATFORM_HINT".to_string(), "x11".to_string()),
+                (
+                    "ELECTRON_OZONE_PLATFORM_HINT".to_string(),
+                    "x11".to_string(),
+                ),
                 ("OZONE_PLATFORM".to_string(), "x11".to_string()),
                 ("MOZ_ENABLE_WAYLAND".to_string(), "0".to_string()),
                 ("MOZ_NO_REMOTE".to_string(), "1".to_string()),

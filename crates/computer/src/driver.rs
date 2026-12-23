@@ -1774,9 +1774,7 @@ fn filter_virtual_desktop_apps(
 
     let mut launcher_ids: HashSet<String> = HashSet::new();
     directory.retain_mut(|entry| {
-        if entry.windows.is_empty()
-            && entry.pid.is_some_and(|pid| foreign_pids.contains(&pid))
-        {
+        if entry.windows.is_empty() && entry.pid.is_some_and(|pid| foreign_pids.contains(&pid)) {
             if entry
                 .launch_path
                 .as_deref()
@@ -3299,8 +3297,8 @@ fn classify_refusal(
     // cua-driver 0.84.0 (#9853) returns `background_occluded` when a covered
     // Chromium window cannot accept background `set_value`; 0.82.0 (#9902)
     // returns `target_occluded` when an Xvfb background drag path is covered.
-    let occluded = refusal_code.contains("background_occluded")
-        || refusal_code.contains("target_occluded");
+    let occluded =
+        refusal_code.contains("background_occluded") || refusal_code.contains("target_occluded");
     if occluded {
         let mut error = ComputerError::capability(
             codes::BACKGROUND_UNAVAILABLE,
