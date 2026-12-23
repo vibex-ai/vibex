@@ -1540,6 +1540,27 @@ impl VibexWorkbench {
                     .cloned()
                     .unwrap_or_default()
             };
+            let sec_authority = self.sidebar_authority_for_runtime(&sec.runtime_id);
+            let sec_bot_sidebar = self.ui_state.bot_sidebar.state_for(&sec_authority);
+            let sec_custom_groups: Vec<BotSidebarGroup> = sec_bot_sidebar
+                .groups
+                .into_iter()
+                .map(|g| BotSidebarGroup {
+                    id: g.id,
+                    name: g.name,
+                    collapsed: g.collapsed,
+                })
+                .collect();
+            let sec_bot_group_assignments: HashMap<BotId, String> = sec_bot_sidebar
+                .bot_group_assignments
+                .into_iter()
+                .filter_map(|(bid, gid)| BotId::parse(bid).ok().map(|id| (id, gid)))
+                .collect();
+            let sec_bot_tags: HashMap<BotId, String> = sec_bot_sidebar
+                .bot_tags
+                .into_iter()
+                .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag)))
+                .collect();
             sections.push(BotRuntimeSectionSnapshot {
                 runtime_id: sec.runtime_id,
                 display_name: sec.display_name,
@@ -1560,6 +1581,10 @@ impl VibexWorkbench {
                 room_previews: mirror.room_previews,
                 room_unread_counts: mirror.room_unread_counts,
                 selected_session_by_bot: mirror.selected_session_by_bot,
+                pinned_keys: sec_bot_sidebar.pinned_keys,
+                custom_groups: sec_custom_groups,
+                bot_group_assignments: sec_bot_group_assignments,
+                bot_tags: sec_bot_tags,
             });
         }
 

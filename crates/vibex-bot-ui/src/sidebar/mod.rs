@@ -877,10 +877,12 @@ pub(crate) fn collect_visible_search_hits(
                                 if query.is_empty() {
                                     return true;
                                 }
-                                let tag_hit = section.is_focal
-                                    && snap.bot_tags.get(&s.bot.id).is_some_and(|tag| {
-                                        tag.to_ascii_lowercase().contains(&query)
-                                    });
+                                let tag_hit = if section.is_focal {
+                                    snap.bot_tags.get(&s.bot.id)
+                                } else {
+                                    section.bot_tags.get(&s.bot.id)
+                                }
+                                .is_some_and(|tag| tag.to_ascii_lowercase().contains(&query));
                                 s.bot.name.to_ascii_lowercase().contains(&query)
                                     || s.bot.description.to_ascii_lowercase().contains(&query)
                                     || tag_hit
@@ -938,15 +940,54 @@ pub(crate) fn collect_visible_search_hits(
                             .statuses
                             .iter()
                             .filter(|s| {
-                                bot_passes_extra_filters(s, hide_paused, active_only)
-                                    && (query.is_empty()
-                                        || s.bot.name.to_ascii_lowercase().contains(&query)
-                                        || s.bot.description.to_ascii_lowercase().contains(&query))
+                                if !bot_passes_extra_filters(s, hide_paused, active_only) {
+                                    return false;
+                                }
+                                if query.is_empty() {
+                                    return true;
+                                }
+                                let tag_hit = section
+                                    .bot_tags
+                                    .get(&s.bot.id)
+                                    .is_some_and(|tag| tag.to_ascii_lowercase().contains(&query));
+                                s.bot.name.to_ascii_lowercase().contains(&query)
+                                    || s.bot.description.to_ascii_lowercase().contains(&query)
+                                    || tag_hit
                             })
                             .collect()
                     };
                     sort_section_bots(&mut matching_bots, section, active_sort);
+                    let valid_group_ids: HashSet<&str> = section
+                        .custom_groups
+                        .iter()
+                        .map(|g| g.id.as_str())
+                        .collect();
+                    let mut bots_by_group: HashMap<&str, Vec<&BotStatusSnapshot>> = HashMap::new();
+                    let mut ungrouped_bots: Vec<&BotStatusSnapshot> = Vec::new();
                     for s in matching_bots {
+                        if let Some(gid) = section
+                            .bot_group_assignments
+                            .get(&s.bot.id)
+                            .map(|g| g.as_str())
+                            .filter(|gid| valid_group_ids.contains(gid))
+                        {
+                            bots_by_group.entry(gid).or_default().push(s);
+                        } else {
+                            ungrouped_bots.push(s);
+                        }
+                    }
+                    for group in &section.custom_groups {
+                        let is_expanded = !group.collapsed || !query.is_empty();
+                        if is_expanded && let Some(members) = bots_by_group.get(group.id.as_str()) {
+                            for s in members {
+                                hits.push(SidebarSearchHit::Bot {
+                                    runtime_id: Some(section.runtime_id.clone()),
+                                    bot_id: s.bot.id.clone(),
+                                });
+                            }
+                        }
+                    }
+                    for s in ungrouped_bots {
                         hits.push(SidebarSearchHit::Bot {
                             runtime_id: Some(section.runtime_id.clone()),
                             bot_id: s.bot.id.clone(),
@@ -1715,6 +1756,7 @@ fn render_single_instance_body(
                     now_ms,
                     &status_by_id,
                     is_search_hl,
+                    false,
                     locale,
                     theme,
                     bridge.clone(),
@@ -1818,6 +1860,7 @@ fn render_single_instance_body(
                                 multi_select_active,
                                 &selected_set,
                                 is_search_hl,
+                                false,
                                 locale,
                                 theme,
                                 bridge.clone(),
@@ -1954,6 +1997,7 @@ fn render_single_instance_body(
                             multi_select_active,
                             &selected_set,
                             is_search_hl,
+                            false,
                             locale,
                             theme,
                             bridge.clone(),
@@ -1987,11 +2031,14 @@ fn render_non_focal_tab_body(
     let active_filter = signals.filter_tab.get().min(2);
     let hide_paused = signals.hide_paused.get();
     let active_only = signals.active_only.get();
+    let has_extra_filters = hide_paused || active_only;
     let active_sort = signals.sort_mode.get();
     let highlighted_hit = active_search_highlight_target(snap, signals);
 
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         section.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let room_by_id: HashMap<&str, &BotRoomRecord> =
+        section.rooms.iter().map(|r| (r.id.as_str(), r)).collect();
 
     let mut matching_bots: Vec<&BotStatusSnapshot> = if active_filter == 2 {
         Vec::new()
@@ -2000,10 +2047,19 @@ fn render_non_focal_tab_body(
             .statuses
             .iter()
             .filter(|s| {
-                bot_passes_extra_filters(s, hide_paused, active_only)
-                    && (query.is_empty()
-                        || s.bot.name.to_ascii_lowercase().contains(&query)
-                        || s.bot.description.to_ascii_lowercase().contains(&query))
+                if !bot_passes_extra_filters(s, hide_paused, active_only) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let tag_hit = section
+                    .bot_tags
+                    .get(&s.bot.id)
+                    .is_some_and(|tag| tag.to_ascii_lowercase().contains(&query));
+                s.bot.name.to_ascii_lowercase().contains(&query)
+                    || s.bot.description.to_ascii_lowercase().contains(&query)
+                    || tag_hit
             })
             .collect()
     };
@@ -2028,6 +2084,60 @@ fn render_non_focal_tab_body(
     };
     sort_rooms(&mut matching_rooms, active_sort);
 
+    let matching_bot_ids: HashSet<&BotId> = matching_bots.iter().map(|s| &s.bot.id).collect();
+    let matching_room_ids: HashSet<&str> = matching_rooms.iter().map(|r| r.id.as_str()).collect();
+
+    let valid_group_ids: HashSet<&str> = section
+        .custom_groups
+        .iter()
+        .map(|g| g.id.as_str())
+        .collect();
+    let mut bots_by_group: HashMap<&str, Vec<&BotStatusSnapshot>> = HashMap::new();
+    let mut ungrouped_bots: Vec<&BotStatusSnapshot> = Vec::new();
+    for s in &matching_bots {
+        if let Some(gid) = section
+            .bot_group_assignments
+            .get(&s.bot.id)
+            .map(|g| g.as_str())
+            .filter(|gid| valid_group_ids.contains(gid))
+        {
+            bots_by_group.entry(gid).or_default().push(s);
+        } else {
+            ungrouped_bots.push(s);
+        }
+    }
+
+    let mut favorite_entries: Vec<favorites::FavoriteEntry<'_>> = Vec::new();
+    for key in &section.pinned_keys {
+        if let Some(raw_bid) = key.strip_prefix("bot:") {
+            if let Some(status) = section
+                .statuses
+                .iter()
+                .find(|s| s.bot.id.as_str() == raw_bid)
+                .filter(|s| matching_bot_ids.contains(&s.bot.id))
+            {
+                favorite_entries.push(favorites::FavoriteEntry::Bot(status));
+            }
+        } else if let Some(raw_rid) = key.strip_prefix("room:")
+            && let Some(room) = room_by_id
+                .get(raw_rid)
+                .copied()
+                .filter(|r| matching_room_ids.contains(r.id.as_str()))
+        {
+            favorite_entries.push(favorites::FavoriteEntry::Room(room));
+        }
+    }
+
+    let favorites_section = favorites::render_mirrored_favorites_section(
+        &favorite_entries,
+        section,
+        &status_by_id,
+        theme,
+        bridge.clone(),
+        signals,
+        avatar_clock,
+    );
+
     let mut list_col = view().w_full().px(px(8.0)).pb(px(16.0)).gap(px(3.0));
     if let Some(banner) =
         groups::render_runtime_status_banner(section, locale, theme, bridge.clone())
@@ -2035,7 +2145,14 @@ fn render_non_focal_tab_body(
         list_col = list_col.child(view().w_full().pb(px(4.0)).child(banner));
     }
 
-    if matching_bots.is_empty() && matching_rooms.is_empty() {
+    let has_any_visible = !matching_bots.is_empty()
+        || !matching_rooms.is_empty()
+        || (query.is_empty()
+            && !has_extra_filters
+            && active_filter != 2
+            && !section.custom_groups.is_empty());
+
+    if !has_any_visible {
         let rt_empty = section.runtime_id.clone();
         let b_empty = bridge;
         let can_create = section.is_online && query.is_empty();
@@ -2063,7 +2180,7 @@ fn render_non_focal_tab_body(
                     ),
             )
             .child(
-                text(if !query.is_empty() {
+                text(if !query.is_empty() || has_extra_filters {
                     locale.tr("No matches", "没有匹配结果", "沒有符合的結果")
                 } else if active_filter == 2 {
                     locale.tr("No groups yet", "还没有群聊", "還沒有群聊")
@@ -2127,6 +2244,7 @@ fn render_non_focal_tab_body(
                     now_ms,
                     &status_by_id,
                     is_search_hl,
+                    false,
                     locale,
                     theme,
                     bridge.clone(),
@@ -2134,38 +2252,93 @@ fn render_non_focal_tab_body(
                 ));
             }
         }
-        if !matching_bots.is_empty() {
-            if !matching_rooms.is_empty() {
-                list_col = list_col.child(render_section_label(
-                    locale.tr("Bots", "Bots", "Bots"),
-                    theme,
-                ));
-            }
-            for s in &matching_bots {
-                let is_search_hl = matches!(
-                    &highlighted_hit,
-                    Some(SidebarSearchHit::Bot {
-                        runtime_id: Some(rt),
-                        bot_id,
-                    }) if rt == &section.runtime_id && bot_id == &s.bot.id
+        if active_filter != 2 {
+            let mut rendered_custom_groups = 0usize;
+            for group in &section.custom_groups {
+                let members = bots_by_group
+                    .get(group.id.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if (!query.is_empty() || has_extra_filters) && members.is_empty() {
+                    continue;
+                }
+                rendered_custom_groups += 1;
+                let is_expanded = !group.collapsed || !query.is_empty();
+                let mut group_zone = view().w_full().pb(px(2.0)).gap(px(1.5)).child(
+                    groups::render_mirrored_custom_group_header(
+                        group,
+                        members.len(),
+                        is_expanded,
+                        section.is_online,
+                        theme,
+                    ),
                 );
-                list_col = list_col.child(bot_row::render_mirrored_bot_row(
-                    &section.runtime_id,
-                    s,
-                    section,
-                    now_ms,
-                    is_search_hl,
-                    locale,
-                    theme,
-                    bridge.clone(),
-                    signals,
-                    avatar_clock,
-                ));
+                if is_expanded {
+                    for s in members {
+                        let is_search_hl = matches!(
+                            &highlighted_hit,
+                            Some(SidebarSearchHit::Bot {
+                                runtime_id: Some(rt),
+                                bot_id,
+                            }) if rt == &section.runtime_id && bot_id == &s.bot.id
+                        );
+                        group_zone = group_zone.child(bot_row::render_mirrored_bot_row(
+                            &section.runtime_id,
+                            s,
+                            section,
+                            now_ms,
+                            is_search_hl,
+                            false,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                            avatar_clock,
+                        ));
+                    }
+                }
+                list_col = list_col.child(group_zone);
+            }
+
+            if !ungrouped_bots.is_empty() {
+                if rendered_custom_groups > 0 {
+                    list_col = list_col.child(render_section_label(
+                        locale.tr("Other Bots", "其他 Bot", "其他 Bot"),
+                        theme,
+                    ));
+                } else if !matching_rooms.is_empty() {
+                    list_col = list_col.child(render_section_label(
+                        locale.tr("Bots", "Bots", "Bots"),
+                        theme,
+                    ));
+                }
+                for s in &ungrouped_bots {
+                    let is_search_hl = matches!(
+                        &highlighted_hit,
+                        Some(SidebarSearchHit::Bot {
+                            runtime_id: Some(rt),
+                            bot_id,
+                        }) if rt == &section.runtime_id && bot_id == &s.bot.id
+                    );
+                    list_col = list_col.child(bot_row::render_mirrored_bot_row(
+                        &section.runtime_id,
+                        s,
+                        section,
+                        now_ms,
+                        is_search_hl,
+                        false,
+                        locale,
+                        theme,
+                        bridge.clone(),
+                        signals,
+                        avatar_clock,
+                    ));
+                }
             }
         }
     }
 
-    list_col
+    view().w_full().child(favorites_section).child(list_col)
 }
 
 fn render_grouped_multi_instance_body(
@@ -2225,11 +2398,12 @@ fn render_grouped_multi_instance_body(
                     if query.is_empty() {
                         return true;
                     }
-                    let tag_hit = section.is_focal
-                        && snap
-                            .bot_tags
-                            .get(&s.bot.id)
-                            .is_some_and(|tag| tag.to_ascii_lowercase().contains(&query));
+                    let tag_hit = if section.is_focal {
+                        snap.bot_tags.get(&s.bot.id)
+                    } else {
+                        section.bot_tags.get(&s.bot.id)
+                    }
+                    .is_some_and(|tag| tag.to_ascii_lowercase().contains(&query));
                     s.bot.name.to_ascii_lowercase().contains(&query)
                         || s.bot.description.to_ascii_lowercase().contains(&query)
                         || tag_hit
@@ -2433,12 +2607,17 @@ fn render_grouped_multi_instance_body(
                                 room_id,
                             }) if room_id == &r.id
                         );
+                        let is_pinned = snap
+                            .pinned_keys
+                            .iter()
+                            .any(|k| k.strip_prefix("room:") == Some(r.id.as_str()));
                         body = body.child(bot_row::render_room_row(
                             r,
                             snap,
                             now_ms,
                             &focal_status_by_id,
                             is_search_hl,
+                            is_pinned,
                             locale,
                             theme,
                             bridge.clone(),
@@ -2461,6 +2640,10 @@ fn render_grouped_multi_instance_body(
                                 bot_id,
                             }) if bot_id == &s.bot.id
                         );
+                        let is_pinned = snap
+                            .pinned_keys
+                            .iter()
+                            .any(|k| k.strip_prefix("bot:") == Some(s.bot.id.as_str()));
                         body = body.child(bot_row::render_bot_row(
                             s,
                             snap,
@@ -2470,6 +2653,7 @@ fn render_grouped_multi_instance_body(
                             false,
                             &empty_selected,
                             is_search_hl,
+                            is_pinned,
                             locale,
                             theme,
                             bridge.clone(),
@@ -2494,6 +2678,10 @@ fn render_grouped_multi_instance_body(
                                 room_id,
                             }) if rt == &section.runtime_id && room_id == &r.id
                         );
+                        let is_pinned = section
+                            .pinned_keys
+                            .iter()
+                            .any(|k| k.strip_prefix("room:") == Some(r.id.as_str()));
                         body = body.child(bot_row::render_mirrored_room_row(
                             &section.runtime_id,
                             r,
@@ -2501,6 +2689,7 @@ fn render_grouped_multi_instance_body(
                             now_ms,
                             &status_by_id,
                             is_search_hl,
+                            is_pinned,
                             locale,
                             theme,
                             bridge.clone(),
@@ -2523,12 +2712,17 @@ fn render_grouped_multi_instance_body(
                                 bot_id,
                             }) if rt == &section.runtime_id && bot_id == &s.bot.id
                         );
+                        let is_pinned = section
+                            .pinned_keys
+                            .iter()
+                            .any(|k| k.strip_prefix("bot:") == Some(s.bot.id.as_str()));
                         body = body.child(bot_row::render_mirrored_bot_row(
                             &section.runtime_id,
                             s,
                             section,
                             now_ms,
                             is_search_hl,
+                            is_pinned,
                             locale,
                             theme,
                             bridge.clone(),
@@ -3566,5 +3760,117 @@ mod tests {
         assert!(!txt.is_empty());
         assert_ne!(txt, "Persistent engineering Bot");
         assert_ne!(txt, "随时可以对话");
+    }
+
+    #[test]
+    fn multi_instance_search_matches_non_focal_tags_and_walks_mirrored_groups() {
+        let local_bot = make_bot_status("local-bot", "LocalOne", 2_000);
+        let remote_grouped = make_bot_status("remote-grouped", "Alpha", 1_000);
+        let remote_collapsed = make_bot_status("remote-collapsed", "Beta", 3_000);
+        let remote_ungrouped = make_bot_status("remote-ungrouped", "Gamma", 4_000);
+
+        let local_section = BotRuntimeSectionSnapshot {
+            runtime_id: "local".to_string(),
+            display_name: "Local".to_string(),
+            is_local: true,
+            is_focal: true,
+            is_online: true,
+            statuses: vec![local_bot.clone()],
+            bot_tags: HashMap::from([(local_bot.bot.id.clone(), "LocalOnly".to_string())]),
+            ..Default::default()
+        };
+        let remote_section = BotRuntimeSectionSnapshot {
+            runtime_id: "remote-a".to_string(),
+            display_name: "Remote A".to_string(),
+            is_local: false,
+            is_focal: false,
+            is_online: false,
+            statuses: vec![
+                remote_grouped.clone(),
+                remote_collapsed.clone(),
+                remote_ungrouped.clone(),
+            ],
+            pinned_keys: vec![format!("bot:{}", remote_grouped.bot.id.as_str())],
+            custom_groups: vec![
+                crate::bridge::BotSidebarGroup {
+                    id: "grp-open".to_string(),
+                    name: "Core".to_string(),
+                    collapsed: false,
+                },
+                crate::bridge::BotSidebarGroup {
+                    id: "grp-closed".to_string(),
+                    name: "Ops".to_string(),
+                    collapsed: true,
+                },
+            ],
+            bot_group_assignments: HashMap::from([
+                (remote_grouped.bot.id.clone(), "grp-open".to_string()),
+                (remote_collapsed.bot.id.clone(), "grp-closed".to_string()),
+            ]),
+            bot_tags: HashMap::from([
+                (remote_grouped.bot.id.clone(), "Release".to_string()),
+                (remote_collapsed.bot.id.clone(), "OnCall".to_string()),
+            ]),
+            ..Default::default()
+        };
+
+        // 1. Grouped view: searching a non-focal Bot's tag finds only that non-focal Bot.
+        let mut snap = BotSpaceSnapshot {
+            statuses: vec![local_bot.clone()],
+            bot_tags: HashMap::from([(local_bot.bot.id.clone(), "LocalOnly".to_string())]),
+            multi_instance_mode: BotSidebarMultiInstanceMode::Grouped,
+            runtime_sections: vec![local_section.clone(), remote_section.clone()],
+            ..Default::default()
+        };
+        let grouped_hits =
+            collect_visible_search_hits(&snap, "release", 0, false, false, BotSidebarSort::Smart);
+        assert_eq!(
+            grouped_hits,
+            vec![SidebarSearchHit::Bot {
+                runtime_id: Some("remote-a".to_string()),
+                bot_id: remote_grouped.bot.id.clone(),
+            }]
+        );
+
+        // Searching the focal Bot's tag must not leak onto non-focal Bots.
+        let focal_only_hits =
+            collect_visible_search_hits(&snap, "localonly", 0, false, false, BotSidebarSort::Smart);
+        assert_eq!(
+            focal_only_hits,
+            vec![SidebarSearchHit::Bot {
+                runtime_id: None,
+                bot_id: local_bot.bot.id.clone(),
+            }]
+        );
+
+        // 2. Tabs view (non-focal offline tab): empty query walks expanded custom groups then ungrouped.
+        snap.multi_instance_mode = BotSidebarMultiInstanceMode::Tabs;
+        snap.selected_runtime_id = Some("remote-a".to_string());
+        let tab_empty_hits =
+            collect_visible_search_hits(&snap, "", 0, false, false, BotSidebarSort::Smart);
+        assert_eq!(
+            tab_empty_hits,
+            vec![
+                SidebarSearchHit::Bot {
+                    runtime_id: Some("remote-a".to_string()),
+                    bot_id: remote_grouped.bot.id.clone(),
+                },
+                SidebarSearchHit::Bot {
+                    runtime_id: Some("remote-a".to_string()),
+                    bot_id: remote_ungrouped.bot.id.clone(),
+                },
+            ]
+        );
+
+        // Searching by tag inside a collapsed mirrored custom group reveals it.
+        let tab_tag_hits =
+            collect_visible_search_hits(&snap, "oncall", 0, false, false, BotSidebarSort::Smart);
+        assert_eq!(
+            tab_tag_hits,
+            vec![SidebarSearchHit::Bot {
+                runtime_id: Some("remote-a".to_string()),
+                bot_id: remote_collapsed.bot.id.clone(),
+            }]
+        );
     }
 }

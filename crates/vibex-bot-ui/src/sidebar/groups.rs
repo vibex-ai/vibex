@@ -20,6 +20,54 @@ use super::{
     SidebarHoveredRow,
 };
 
+/// Read-only custom Bot group header mirrored for non-focal / offline runtime
+/// tabs so cached group structure stays visible without flashing on reconnect.
+pub(crate) fn render_mirrored_custom_group_header(
+    group: &BotSidebarGroup,
+    bot_count: usize,
+    is_expanded: bool,
+    online: bool,
+    theme: SpaceTheme,
+) -> impl IntoElement {
+    let label = if !is_expanded && bot_count > 0 {
+        format!("{} · {bot_count}", group.name)
+    } else {
+        group.name.clone()
+    };
+    let fg = if online {
+        theme.fg_muted
+    } else {
+        with_alpha(theme.fg_muted, 0.72)
+    };
+    view()
+        .w_full()
+        .px(px(8.0))
+        .pt(px(8.0))
+        .pb(px(3.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            svg(if is_expanded {
+                icons::chevron_down()
+            } else {
+                icons::chevron_right()
+            })
+            .size(px(11.0))
+            .flex_shrink_0()
+            .text_color(fg),
+        )
+        .child(
+            text(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .truncate(),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_custom_group_header(
     group: &BotSidebarGroup,

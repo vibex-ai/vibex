@@ -383,6 +383,10 @@ pub struct BotRuntimeSectionSnapshot {
     pub room_previews: HashMap<String, String>,
     pub room_unread_counts: HashMap<String, usize>,
     pub selected_session_by_bot: HashMap<BotId, VibexSessionId>,
+    pub pinned_keys: Vec<String>,
+    pub custom_groups: Vec<BotSidebarGroup>,
+    pub bot_group_assignments: HashMap<BotId, String>,
+    pub bot_tags: HashMap<BotId, String>,
 }
 
 /// Embedded brand SVG logo supplied by the desktop host for an Agent, Provider, or Model.

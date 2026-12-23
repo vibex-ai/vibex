@@ -161,6 +161,17 @@ pub fn resolve_bot_second_line_summary(
     (text, BotSecondLineTone::Muted)
 }
 
+fn render_inline_pin_star(theme: SpaceTheme, online: bool) -> impl IntoElement {
+    svg(icons::star(true))
+        .size(px(10.5))
+        .flex_shrink_0()
+        .text_color(if online {
+            theme.warning
+        } else {
+            with_alpha(theme.warning, 0.65)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_bot_row(
     s: &BotStatusSnapshot,
@@ -171,6 +182,7 @@ pub(crate) fn render_bot_row(
     multi_select_active: bool,
     selected_set: &HashSet<&BotId>,
     is_search_highlighted: bool,
+    show_pin_badge: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -607,6 +619,10 @@ pub(crate) fn render_bot_row(
                 .truncate(),
         );
 
+    if show_pin_badge {
+        name_cluster = name_cluster.child(render_inline_pin_star(theme, true));
+    }
+
     if let Some(tag) = tag_label {
         name_cluster = name_cluster.child(render_inline_tag_pill(&tag, theme, true));
     }
@@ -854,6 +870,7 @@ pub(crate) fn render_room_row(
     now_ms: i64,
     status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
     is_search_highlighted: bool,
+    show_pin_badge: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -1102,21 +1119,32 @@ pub(crate) fn render_room_row(
         row = row.hover(move |s| s.bg(theme.surface_hover));
     }
 
+    let mut name_cluster = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            text(r.title.clone())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+    if show_pin_badge {
+        name_cluster = name_cluster.child(render_inline_pin_star(theme, true));
+    }
+
     let title_row = view()
         .w_full()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(6.0))
-        .child(
-            text(r.title.clone())
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .truncate(),
-        )
+        .child(name_cluster)
         .child(when(
             move || has_ts,
             move || {
@@ -1184,6 +1212,7 @@ pub(crate) fn render_mirrored_bot_row(
     section: &BotRuntimeSectionSnapshot,
     now_ms: i64,
     is_search_highlighted: bool,
+    show_pin_badge: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -1200,6 +1229,7 @@ pub(crate) fn render_mirrored_bot_row(
     let is_paused = s.bot.paused;
     let unread = if section.is_online { s.unread_count } else { 0 };
     let accent_col = pal.accent;
+    let tag_label = section.bot_tags.get(&s.bot.id).cloned();
 
     let mut av_box = view()
         .relative()
@@ -1274,15 +1304,15 @@ pub(crate) fn render_mirrored_bot_row(
     let hover_key_leave = hover_key;
     let row_hovered = computed(move || signals.is_row_hovered(&hover_key_memo));
 
-    let title_row = view()
-        .w_full()
+    let mut name_cluster = view()
+        .flex_1()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .child(
             text(s.bot.name.clone())
-                .flex_1()
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1292,7 +1322,21 @@ pub(crate) fn render_mirrored_bot_row(
                     with_alpha(theme.fg, 0.72)
                 })
                 .truncate(),
-        )
+        );
+    if show_pin_badge {
+        name_cluster = name_cluster.child(render_inline_pin_star(theme, section.is_online));
+    }
+    if let Some(tag) = tag_label {
+        name_cluster = name_cluster.child(render_inline_tag_pill(&tag, theme, true));
+    }
+
+    let title_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(name_cluster)
         .child(when(
             move || has_ts && !row_hovered.get(),
             move || {
@@ -1550,6 +1594,7 @@ pub(crate) fn render_mirrored_room_row(
     now_ms: i64,
     status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
     is_search_highlighted: bool,
+    show_pin_badge: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -1584,15 +1629,15 @@ pub(crate) fn render_mirrored_room_row(
     let rt_select = runtime_id.to_string();
     let room_id = r.id.clone();
 
-    let title_row = view()
-        .w_full()
+    let mut name_cluster = view()
+        .flex_1()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .child(
             text(r.title.clone())
-                .flex_1()
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1602,7 +1647,18 @@ pub(crate) fn render_mirrored_room_row(
                     with_alpha(theme.fg, 0.72)
                 })
                 .truncate(),
-        )
+        );
+    if show_pin_badge {
+        name_cluster = name_cluster.child(render_inline_pin_star(theme, section.is_online));
+    }
+
+    let title_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(name_cluster)
         .child(when(
             move || has_ts,
             move || {
