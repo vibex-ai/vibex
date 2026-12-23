@@ -219,6 +219,9 @@ struct CachedTimeline {
     items: Vec<vibex_core::TimelineItem>,
 }
 
+/// Hydrated `UserMessage` attachments cached by `(session_id, sequence)`.
+type HydratedUserAttachmentsCache = BTreeMap<(String, i64), Vec<MessageAttachment>>;
+
 /// Full in-memory snapshot of a recently visited session so switching sessions
 /// renders immediately and only fetches incremental deltas.
 #[derive(Clone)]
@@ -731,6 +734,16 @@ pub struct SessionService {
     ui_surface_html_cache: Rc<RefCell<BTreeMap<String, String>>>,
     /// Surface keys currently being prefetched for inline HTML rendering.
     ui_surface_html_loading: Rc<RefCell<BTreeSet<String>>>,
+    /// Hydrated `UserMessage` attachments fetched via `fetch_timeline_item` so
+    /// remote `vibex-inline-attachment://` summaries render real image thumbnails.
+    hydrated_user_attachments: Rc<RefCell<HydratedUserAttachmentsCache>>,
+    /// Insertion order for bounded eviction of [`Self::hydrated_user_attachments`].
+    hydrated_user_attachments_order: Rc<RefCell<std::collections::VecDeque<(String, i64)>>>,
+    /// `(session_id, sequence)` keys currently being hydrated via `fetch_timeline_item`.
+    hydrated_user_attachments_loading: Rc<RefCell<BTreeSet<(String, i64)>>>,
+    /// `(session_id, sequence)` keys whose inline image hydration failed or had
+    /// no readable bytes on the host; prevents retry storms until tapped or reset.
+    hydrated_user_attachments_failed: Rc<RefCell<BTreeSet<(String, i64)>>>,
     commands: Signal<Vec<CommandEntry>>,
     commands_status: Signal<PaletteStatus>,
     commands_scope: Rc<RefCell<Option<PaletteScope>>>,
@@ -1267,6 +1280,12 @@ impl SessionService {
             ui_surface: signal(None),
             ui_surface_html_cache: Rc::new(RefCell::new(BTreeMap::new())),
             ui_surface_html_loading: Rc::new(RefCell::new(BTreeSet::new())),
+            hydrated_user_attachments: Rc::new(RefCell::new(BTreeMap::new())),
+            hydrated_user_attachments_order: Rc::new(RefCell::new(
+                std::collections::VecDeque::new(),
+            )),
+            hydrated_user_attachments_loading: Rc::new(RefCell::new(BTreeSet::new())),
+            hydrated_user_attachments_failed: Rc::new(RefCell::new(BTreeSet::new())),
             commands: signal(Vec::new()),
             commands_status: signal(PaletteStatus::Idle),
             commands_scope: Rc::new(RefCell::new(None)),
@@ -2167,9 +2186,7 @@ impl SessionService {
             attachment_preview: self.attachment_preview,
             on_open_attachment: {
                 let service = self.clone();
-                Rc::new(move |item: &AttachmentItem| {
-                    service.attachment_preview.set(Some(item.clone()))
-                })
+                Rc::new(move |item: &AttachmentItem| service.open_attachment_preview(item))
             },
             on_close_attachment: {
                 let service = self.clone();
@@ -2700,6 +2717,7 @@ impl SessionService {
     /// the live stream, for something the user is waiting on: a mutation they
     /// just made, or the link coming back. Coalesced, not debounced.
     fn refresh(&self) {
+        self.hydrated_user_attachments_failed.borrow_mut().clear();
         self.request_refresh(RefreshUrgency::Prompt, true);
     }
 
@@ -8542,6 +8560,17 @@ impl SessionService {
         } else {
             state
         };
+        if let Some(pending) = pending_for_active.as_ref()
+            && pending_has_authoritative
+        {
+            seed_hydrated_attachments_from_pending(
+                pending,
+                &model.items,
+                &mut self.hydrated_user_attachments.borrow_mut(),
+                &mut self.hydrated_user_attachments_order.borrow_mut(),
+                &mut self.hydrated_user_attachments_failed.borrow_mut(),
+            );
+        }
         if active.as_deref().is_some_and(|id| self.is_bot_session(id)) {
             let entries = project_bot_timeline_entries(
                 &model.items,
@@ -8549,6 +8578,8 @@ impl SessionService {
                 pending_has_authoritative,
                 effective_state,
                 &self.ui_surface_html_cache.borrow(),
+                &self.hydrated_user_attachments.borrow(),
+                &self.hydrated_user_attachments_failed.borrow(),
             );
             let predicted_input = vibex_desktop_model::predicted_session_input_from_items(
                 &model.items,
@@ -8914,12 +8945,31 @@ impl SessionService {
             .filter(|card| card.is_rich_surface() && card.inline_html.is_none())
             .map(|card| (card.surface_id.clone(), card.revision))
             .collect();
+        let user_attachments_to_prefetch: Vec<i64> = entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.kind == EntryKind::User && entry.last_sequence > 0)
+            .filter(|entry| {
+                entry.attachments.iter().any(|attachment| {
+                    vibex_core::inline_attachment_index(&attachment.uri).is_some()
+                })
+            })
+            .map(|entry| entry.last_sequence)
+            .collect();
         if self.timeline.with_untracked(|current| *current != entries) {
             self.timeline.set(entries);
         }
         if let Some(session_id) = active.as_deref() {
             for (surface_id, revision) in inline_html_to_prefetch {
                 self.prefetch_inline_ui_surface_html(session_id, surface_id, revision);
+            }
+            for sequence in user_attachments_to_prefetch {
+                if self.hydrated_user_attachments_loading.borrow().len()
+                    >= MAX_CONCURRENT_ATTACHMENT_HYDRATIONS
+                {
+                    break;
+                }
+                self.prefetch_user_message_attachments(session_id, sequence);
             }
         }
         // The runtime's rows have arrived, so the placeholder turn steps aside.
@@ -9000,7 +9050,19 @@ impl SessionService {
             turn_id: turn.id.clone(),
             expanded,
             expandable: shared.is_some() || kind == EntryKind::Reasoning,
-            attachments: row_attachments(row, payload),
+            attachments: {
+                let hydrated = item.and_then(|item| {
+                    let key = (item.session_id.as_str().to_owned(), item.sequence);
+                    self.hydrated_user_attachments.borrow().get(&key).cloned()
+                });
+                let failed = item.is_some_and(|item| {
+                    let key = (item.session_id.as_str().to_owned(), item.sequence);
+                    self.hydrated_user_attachments_failed
+                        .borrow()
+                        .contains(&key)
+                });
+                row_attachments(row, payload, hydrated.as_deref(), failed)
+            },
             last_sequence: row.last_sequence,
             started_at_ms: turn.started_at_ms,
             ended_at_ms: turn.ended_at_ms.unwrap_or(0),
@@ -9408,6 +9470,141 @@ impl SessionService {
                 if service.active.get_untracked().as_deref() == Some(session_id.as_str()) {
                     service.publish();
                 }
+            }
+        });
+    }
+
+    /// Opens the attachment preview sheet and, if the attachment is still a
+    /// remote `vibex-inline-attachment://` summary marker, prioritizes hydrating
+    /// its full image bytes from the host immediately.
+    fn open_attachment_preview(&self, item: &AttachmentItem) {
+        self.attachment_preview.set(Some(item.clone()));
+        if vibex_core::inline_attachment_index(&item.uri).is_none() {
+            return;
+        }
+        let Some(session_id) = self.active.get_untracked() else {
+            return;
+        };
+        let sequence = self.timeline.with_untracked(|entries| {
+            entries
+                .iter()
+                .find(|entry| {
+                    entry.kind == EntryKind::User
+                        && entry.last_sequence > 0
+                        && entry.attachments.iter().any(|att| att.id == item.id)
+                })
+                .map(|entry| entry.last_sequence)
+        });
+        if let Some(sequence) = sequence {
+            self.hydrated_user_attachments_failed
+                .borrow_mut()
+                .remove(&(session_id.clone(), sequence));
+            self.prefetch_user_message_attachments(&session_id, sequence);
+        }
+    }
+
+    /// Hydrates a remote summary `UserMessage` item's inline image attachments
+    /// via `fetch_timeline_item` so thumbnails and full-screen previews render
+    /// real host-side pictures over LAN/Relay.
+    fn prefetch_user_message_attachments(&self, session_id: &str, sequence: i64) {
+        if sequence <= 0 {
+            return;
+        }
+        let cache_key = (session_id.to_owned(), sequence);
+        if self
+            .hydrated_user_attachments
+            .borrow()
+            .contains_key(&cache_key)
+            || self
+                .hydrated_user_attachments_failed
+                .borrow()
+                .contains(&cache_key)
+            || !self
+                .hydrated_user_attachments_loading
+                .borrow_mut()
+                .insert(cache_key.clone())
+        {
+            return;
+        }
+        let Ok(parsed_session) = VibexSessionId::parse(session_id.to_owned()) else {
+            self.hydrated_user_attachments_loading
+                .borrow_mut()
+                .remove(&cache_key);
+            return;
+        };
+        let session_id = session_id.to_owned();
+        let service = self.clone();
+        let backend = self.backend.clone();
+        spawn(async move {
+            let outcome = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .fetch_timeline_item(FetchTimelineItemRequest {
+                            session_id: parsed_session,
+                            sequence,
+                            include_full_detail: true,
+                        })
+                        .await
+                })
+                .await;
+            service
+                .hydrated_user_attachments_loading
+                .borrow_mut()
+                .remove(&cache_key);
+            let hydrated = match outcome {
+                Ok(Ok(item)) => match item.payload {
+                    TimelinePayload::UserMessage(message)
+                        if message.attachments.iter().any(|att| {
+                            att.uri.as_deref().map(str::trim).is_some_and(|uri| {
+                                !uri.is_empty()
+                                    && vibex_core::inline_attachment_index(uri).is_none()
+                            })
+                        }) =>
+                    {
+                        Some(message.attachments)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(attachments) = hydrated {
+                insert_bounded_hydrated_attachments(
+                    &mut service.hydrated_user_attachments.borrow_mut(),
+                    &mut service.hydrated_user_attachments_order.borrow_mut(),
+                    cache_key,
+                    attachments.clone(),
+                );
+                // If the user opened the preview sheet while this item was still
+                // hydrating, swap in the resolved image URI live.
+                service.attachment_preview.update(|preview| {
+                    let Some(open) = preview.as_mut() else {
+                        return;
+                    };
+                    if let Some(index) = vibex_core::inline_attachment_index(&open.uri)
+                        && let Some(resolved) = attachments.get(index)
+                        && let Some(uri) = resolved.uri.as_deref().map(str::trim).filter(|u| {
+                            !u.is_empty() && vibex_core::inline_attachment_index(u).is_none()
+                        })
+                    {
+                        open.uri = uri.to_owned();
+                        if let Some(mime) = resolved
+                            .mime_type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                        {
+                            open.mime_type = mime.to_owned();
+                        }
+                    }
+                });
+            } else {
+                service
+                    .hydrated_user_attachments_failed
+                    .borrow_mut()
+                    .insert(cache_key);
+            }
+            if service.active.get_untracked().as_deref() == Some(session_id.as_str()) {
+                service.publish();
             }
         });
     }
@@ -19440,22 +19637,155 @@ fn row_meta(payload: Option<&TimelinePayload>) -> String {
     }
 }
 
+/// Maximum number of hydrated `UserMessage` attachment sets retained in memory
+/// across sessions so mobile RAM stays bounded on image-heavy histories.
+const MAX_HYDRATED_USER_ATTACHMENT_ITEMS: usize = 32;
+/// Maximum number of concurrent `fetch_timeline_item` image hydrations in flight.
+const MAX_CONCURRENT_ATTACHMENT_HYDRATIONS: usize = 4;
+
+fn insert_bounded_hydrated_attachments(
+    cache: &mut BTreeMap<(String, i64), Vec<MessageAttachment>>,
+    order: &mut std::collections::VecDeque<(String, i64)>,
+    key: (String, i64),
+    attachments: Vec<MessageAttachment>,
+) {
+    if !cache.contains_key(&key) {
+        order.push_back(key.clone());
+    }
+    cache.insert(key, attachments);
+    while cache.len() > MAX_HYDRATED_USER_ATTACHMENT_ITEMS {
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+}
+
+/// Resolves summary `MessageAttachment` entries against any hydrated host bytes.
+///
+/// Remote timeline summaries replace `data:image/...` and host-local image paths
+/// with `vibex-inline-attachment://{index}` markers. When hydrated bytes have
+/// arrived, they are substituted in place; when hydration has failed for this
+/// sequence, the unresolved marker is cleared so the UI falls back cleanly from
+/// the loading skeleton tile to the attachment chip.
+fn resolve_user_attachments(
+    id_prefix: &str,
+    attachments: &[MessageAttachment],
+    hydrated: Option<&[MessageAttachment]>,
+    hydration_failed: bool,
+) -> Vec<AttachmentItem> {
+    attachments
+        .iter()
+        .enumerate()
+        .map(|(index, attachment)| {
+            let raw_uri = attachment.uri.as_deref().unwrap_or_default().trim();
+            let raw_mime = attachment.mime_type.as_deref().unwrap_or_default().trim();
+            let (uri, mime_type) =
+                if let Some(target_idx) = vibex_core::inline_attachment_index(raw_uri) {
+                    if let Some(resolved) = hydrated
+                        .and_then(|list| list.get(target_idx).or_else(|| list.get(index)))
+                        .filter(|resolved| {
+                            resolved.uri.as_deref().map(str::trim).is_some_and(|u| {
+                                !u.is_empty() && vibex_core::inline_attachment_index(u).is_none()
+                            })
+                        })
+                    {
+                        let resolved_uri = resolved.uri.as_deref().unwrap_or_default().trim();
+                        let resolved_mime = resolved
+                            .mime_type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                            .unwrap_or(raw_mime);
+                        (resolved_uri.to_owned(), resolved_mime.to_owned())
+                    } else if hydration_failed {
+                        (String::new(), raw_mime.to_owned())
+                    } else {
+                        (raw_uri.to_owned(), raw_mime.to_owned())
+                    }
+                } else {
+                    (raw_uri.to_owned(), raw_mime.to_owned())
+                };
+            AttachmentItem {
+                id: format!("{id_prefix}:{index}"),
+                label: attachment.display_label().to_owned(),
+                mime_type,
+                uri,
+            }
+        })
+        .collect()
+}
+
+/// Seeds the hydrated attachment cache directly from a locally-sent optimistic
+/// [`PendingTurn`] once its authoritative summary `UserMessage` arrives, so
+/// mobile-sent images hand off with zero skeleton flash and zero extra RPC.
+fn seed_hydrated_attachments_from_pending(
+    pending: &PendingTurn,
+    items: &[vibex_core::TimelineItem],
+    cache: &mut BTreeMap<(String, i64), Vec<MessageAttachment>>,
+    order: &mut std::collections::VecDeque<(String, i64)>,
+    failed: &mut BTreeSet<(String, i64)>,
+) {
+    if pending.attachments.is_empty()
+        || !pending
+            .attachments
+            .iter()
+            .any(|att| att.uri.trim().to_ascii_lowercase().starts_with("data:"))
+    {
+        return;
+    }
+    let Some(item) = items.iter().rev().find(|item| {
+        item.session_id.as_str() == pending.session_id
+            && pending
+                .baseline_sequence
+                .is_none_or(|baseline| item.sequence > baseline)
+            && matches!(
+                &item.payload,
+                TimelinePayload::UserMessage(msg)
+                    if msg.attachments.len() == pending.attachments.len()
+                        && msg.attachments.iter().any(|att| {
+                            att.uri
+                                .as_deref()
+                                .is_some_and(|uri| vibex_core::inline_attachment_index(uri).is_some())
+                        })
+                        && msg
+                            .attachments
+                            .iter()
+                            .zip(pending.attachments.iter())
+                            .all(|(remote, local)| remote.display_label() == local.label)
+            )
+    }) else {
+        return;
+    };
+    let key = (pending.session_id.clone(), item.sequence);
+    if cache.contains_key(&key) {
+        return;
+    }
+    let seeded = pending
+        .attachments
+        .iter()
+        .map(|att| MessageAttachment {
+            label: att.label.clone(),
+            mime_type: (!att.mime_type.trim().is_empty()).then(|| att.mime_type.clone()),
+            uri: (!att.uri.trim().is_empty()).then(|| att.uri.clone()),
+            inline_text_offset: None,
+        })
+        .collect();
+    failed.remove(&key);
+    insert_bounded_hydrated_attachments(cache, order, key, seeded);
+}
+
 /// The attachments a user row carried, from the items behind it.
-fn row_attachments(row: &TimelineRow, payload: Option<&TimelinePayload>) -> Vec<AttachmentItem> {
+fn row_attachments(
+    row: &TimelineRow,
+    payload: Option<&TimelinePayload>,
+    hydrated: Option<&[MessageAttachment]>,
+    hydration_failed: bool,
+) -> Vec<AttachmentItem> {
     let Some(TimelinePayload::UserMessage(message)) = payload else {
         return Vec::new();
     };
-    message
-        .attachments
-        .iter()
-        .enumerate()
-        .map(|(index, attachment)| AttachmentItem {
-            id: format!("{}:{index}", row.id),
-            label: attachment.display_label().to_owned(),
-            mime_type: attachment.mime_type.clone().unwrap_or_default(),
-            uri: attachment.uri.clone().unwrap_or_default(),
-        })
-        .collect()
+    resolve_user_attachments(&row.id, &message.attachments, hydrated, hydration_failed)
 }
 
 fn process_header(turn: &TimelineConversationTurn, agent: &str) -> TimelineEntry {
@@ -19693,6 +20023,8 @@ fn project_bot_timeline_entries(
     pending_has_authoritative: bool,
     effective_state: Option<AgentSessionState>,
     ui_surface_html_cache: &BTreeMap<String, String>,
+    hydrated_user_attachments: &BTreeMap<(String, i64), Vec<MessageAttachment>>,
+    hydrated_user_attachments_failed: &BTreeSet<(String, i64)>,
 ) -> Vec<TimelineEntry> {
     let resolved_surfaces = vibex_ui::resolve_session_ui_surfaces(items);
     let mut seen_surfaces: BTreeSet<vibex_core::UiSurfaceId> = BTreeSet::new();
@@ -19757,17 +20089,15 @@ fn project_bot_timeline_entries(
                     continue;
                 }
                 current_turn_id = item.id.as_str().to_owned();
-                let attachments = msg
-                    .attachments
-                    .iter()
-                    .enumerate()
-                    .map(|(index, attachment)| AttachmentItem {
-                        id: format!("{}:{index}", item.id.as_str()),
-                        label: attachment.display_label().to_owned(),
-                        mime_type: attachment.mime_type.clone().unwrap_or_default(),
-                        uri: attachment.uri.clone().unwrap_or_default(),
-                    })
-                    .collect();
+                let hydration_key = (item.session_id.as_str().to_owned(), item.sequence);
+                let attachments = resolve_user_attachments(
+                    item.id.as_str(),
+                    &msg.attachments,
+                    hydrated_user_attachments
+                        .get(&hydration_key)
+                        .map(Vec::as_slice),
+                    hydrated_user_attachments_failed.contains(&hydration_key),
+                );
                 entries.push(TimelineEntry {
                     id: format!("bot-user:{}", item.id.as_str()),
                     kind: EntryKind::User,
@@ -28995,6 +29325,8 @@ mod background_send_reconciliation_tests {
             false,
             Some(AgentSessionState::Idle),
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
         );
 
         assert_eq!(entries.len(), 4);
@@ -29064,6 +29396,8 @@ mod background_send_reconciliation_tests {
             false,
             Some(AgentSessionState::Running),
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
         );
         assert_eq!(running_entries.len(), 2);
         assert_eq!(running_entries[1].kind, EntryKind::Generating);
@@ -29096,6 +29430,8 @@ mod background_send_reconciliation_tests {
             false,
             Some(AgentSessionState::Running),
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
         );
         assert_eq!(streaming_entries.len(), 3);
         assert_eq!(streaming_entries[1].kind, EntryKind::Agent);
@@ -29122,6 +29458,8 @@ mod background_send_reconciliation_tests {
             false,
             Some(AgentSessionState::Running),
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
         );
         assert_eq!(continued_entries.len(), 4);
         assert_eq!(
@@ -30259,5 +30597,128 @@ mod background_send_reconciliation_tests {
         ))
         .unwrap();
         app.wait_for("prefetch-ok").unwrap();
+    }
+
+    #[test]
+    fn resolve_user_attachments_hydrates_summary_markers_and_handles_failures() {
+        use super::{
+            AttachmentItem, BTreeMap, BTreeSet, MessageAttachment, PendingTurn,
+            insert_bounded_hydrated_attachments, project_bot_timeline_entries,
+            resolve_user_attachments, seed_hydrated_attachments_from_pending,
+        };
+        use vibex_core::{
+            MessageProvenance, TimelineItem, TimelineItemId, TimelineRedactionState,
+            TimelineSource, UserMessageDelivery, UserMessagePayload,
+        };
+
+        const SAMPLE_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+        let summary_attachments = vec![
+            MessageAttachment {
+                label: "粘贴的图片.png".to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                uri: Some("vibex-inline-attachment://0".to_owned()),
+                inline_text_offset: Some(0),
+            },
+            MessageAttachment {
+                label: "notes.txt".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                uri: Some("file:///repo/notes.txt".to_owned()),
+                inline_text_offset: None,
+            },
+        ];
+
+        // 1. Before hydration completes, keep the inline marker so the UI shows a placeholder tile.
+        let pending_resolved = resolve_user_attachments("row-1", &summary_attachments, None, false);
+        assert_eq!(pending_resolved[0].uri, "vibex-inline-attachment://0");
+        assert_eq!(pending_resolved[1].uri, "file:///repo/notes.txt");
+
+        // 2. Once hydrated bytes arrive, substitute the real data:image URI.
+        let hydrated = vec![MessageAttachment {
+            label: "粘贴的图片.png".to_owned(),
+            mime_type: Some("image/png".to_owned()),
+            uri: Some(SAMPLE_PNG.to_owned()),
+            inline_text_offset: Some(0),
+        }];
+        let ready = resolve_user_attachments("row-1", &summary_attachments, Some(&hydrated), false);
+        assert_eq!(ready[0].uri, SAMPLE_PNG);
+        assert_eq!(ready[0].mime_type, "image/png");
+
+        // 3. When hydration fails, clear the marker so no infinite skeleton remains.
+        let failed = resolve_user_attachments("row-1", &summary_attachments, None, true);
+        assert!(failed[0].uri.is_empty());
+
+        // 4. Local optimistic pending send seeds the hydrated cache immediately on handoff.
+        let session_id = VibexSessionId::new();
+        let remote_item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: 12,
+            timestamp_ms: 12_000,
+            source: TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+            payload: TimelinePayload::UserMessage(UserMessagePayload {
+                text: "搓一个形象".to_owned(),
+                attachments: vec![summary_attachments[0].clone()],
+                mentions: Vec::new(),
+                delivery: UserMessageDelivery::Prompt,
+                provenance: MessageProvenance::HumanInput,
+            }),
+        };
+        let pending = PendingTurn {
+            token: 1,
+            session_id: session_id.as_str().to_owned(),
+            text: "搓一个形象".to_owned(),
+            attachments: vec![AttachmentItem {
+                id: "attachment-1".to_owned(),
+                label: "粘贴的图片.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                uri: SAMPLE_PNG.to_owned(),
+            }],
+            title: "搓一个形象".to_owned(),
+            agent_id: String::new(),
+            baseline_sequence: Some(11),
+            previous_state: None,
+            started_at_ms: 11_500,
+        };
+        let mut cache = BTreeMap::new();
+        let mut order = std::collections::VecDeque::new();
+        let mut failed_keys = BTreeSet::new();
+        seed_hydrated_attachments_from_pending(
+            &pending,
+            std::slice::from_ref(&remote_item),
+            &mut cache,
+            &mut order,
+            &mut failed_keys,
+        );
+        let bot_entries = project_bot_timeline_entries(
+            std::slice::from_ref(&remote_item),
+            None,
+            false,
+            Some(AgentSessionState::Idle),
+            &BTreeMap::new(),
+            &cache,
+            &failed_keys,
+        );
+        assert_eq!(bot_entries.len(), 1);
+        assert_eq!(bot_entries[0].attachments.len(), 1);
+        assert_eq!(bot_entries[0].attachments[0].uri, SAMPLE_PNG);
+
+        // 5. Bounded cache evicts oldest entries beyond MAX_HYDRATED_USER_ATTACHMENT_ITEMS.
+        for seq in 100..145 {
+            insert_bounded_hydrated_attachments(
+                &mut cache,
+                &mut order,
+                ("sess-evict".to_owned(), seq),
+                hydrated.clone(),
+            );
+        }
+        assert!(cache.len() <= super::MAX_HYDRATED_USER_ATTACHMENT_ITEMS);
+        assert!(!cache.contains_key(&("sess-evict".to_owned(), 100)));
+        assert!(cache.contains_key(&("sess-evict".to_owned(), 144)));
     }
 }

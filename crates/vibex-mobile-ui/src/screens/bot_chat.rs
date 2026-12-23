@@ -4262,6 +4262,11 @@ pub(crate) fn bot_user_bubble(
 ) -> impl IntoElement {
     let has_edge_marks =
         computed(move || reaction.with(Option::is_some) || delivery.with(Option::is_some));
+    let show_text_bubble = computed(move || {
+        !body.with(|text| text.trim().is_empty())
+            || attachments.with(Vec::is_empty)
+            || has_edge_marks.get()
+    });
     view()
         .w_full()
         .flex_col()
@@ -4275,89 +4280,115 @@ pub(crate) fn bot_user_bubble(
             }
         })
         .pb(move || {
-            if has_edge_marks.get() {
+            if has_edge_marks.get() && attachments.with(Vec::is_empty) {
                 px(BOT_REACTION_HANG + 2.0)
             } else {
                 px(0.0)
             }
         })
-        .child(
-            view()
-                .max_w(relative(BOT_USER_BUBBLE_MAX_WIDTH))
-                .relative()
-                .child(
-                    view()
-                        .rounded(px(BOT_BUBBLE_RADIUS))
-                        .style_when(
-                            move || same_as_prev.get(),
-                            |style| style.rounded_tr(px(BOT_BUBBLE_GROUPED_RADIUS)),
-                        )
-                        .style_when(
-                            move || same_as_next.get(),
-                            |style| style.rounded_br(px(BOT_BUBBLE_GROUPED_RADIUS)),
-                        )
-                        .style_when(
-                            move || !same_as_next.get(),
-                            |style| style.rounded_br(px(BOT_BUBBLE_TAIL_RADIUS)),
-                        )
-                        .bg(theme::bubble)
-                        .px(px(surface::ROW_INSET))
-                        .py(px(10.0))
-                        .child(crate::screens::session::find::marked_user_message_view(
-                            body,
-                            query,
-                            active,
-                            known_entities,
-                            on_activate_inline_token,
-                        )),
-                )
-                .child(when(
-                    move || has_edge_marks.get(),
-                    move || {
+        .child(when(
+            move || {
+                attachments.with(|items| crate::screens::session::has_thumbnail_attachments(items))
+            },
+            {
+                let on_open_attachment = on_open_attachment.clone();
+                move || {
+                    crate::screens::session::message_image_thumbnails(
+                        attachments,
+                        on_open_attachment.clone(),
+                    )
+                }
+            },
+        ))
+        .child(when(move || show_text_bubble.get(), {
+            let on_activate_inline_token = on_activate_inline_token.clone();
+            move || {
+                view()
+                    .max_w(relative(BOT_USER_BUBBLE_MAX_WIDTH))
+                    .relative()
+                    .mb(move || {
+                        if has_edge_marks.get() && !attachments.with(Vec::is_empty) {
+                            px(BOT_REACTION_HANG)
+                        } else {
+                            px(0.0)
+                        }
+                    })
+                    .child(
                         view()
-                            .absolute()
-                            .bottom(px(-BOT_REACTION_HANG))
-                            .right(px(theme::SPACING_XS))
-                            .h(px(BOT_REACTION_SIZE))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .px(px(theme::SPACING_SM))
-                            .rounded_full()
-                            .bg(theme::block_surface)
-                            .shadow(theme::floating_pane_shadow())
-                            .child(when(
-                                move || reaction.with(Option::is_some),
-                                move || {
-                                    text(move || {
-                                        reaction
-                                            .with(|reaction| reaction.clone())
-                                            .unwrap_or_default()
-                                    })
-                                    .text_size(px(theme::font_caption()))
-                                },
-                            ))
-                            .child(when(
-                                move || delivery.with(Option::is_some),
-                                move || {
-                                    if delivery.get()
-                                        == Some(crate::screens::session::MessageDelivery::Resend)
-                                    {
-                                        svg(icon!("rotate-ccw"))
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(theme::accent_yellow())
-                                    } else {
-                                        svg(icon!("corner-down-right"))
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(theme::accent_success())
-                                    }
-                                },
-                            ))
-                    },
-                )),
-        )
+                            .rounded(px(BOT_BUBBLE_RADIUS))
+                            .style_when(
+                                move || same_as_prev.get(),
+                                |style| style.rounded_tr(px(BOT_BUBBLE_GROUPED_RADIUS)),
+                            )
+                            .style_when(
+                                move || same_as_next.get(),
+                                |style| style.rounded_br(px(BOT_BUBBLE_GROUPED_RADIUS)),
+                            )
+                            .style_when(
+                                move || !same_as_next.get(),
+                                |style| style.rounded_br(px(BOT_BUBBLE_TAIL_RADIUS)),
+                            )
+                            .bg(theme::bubble)
+                            .px(px(surface::ROW_INSET))
+                            .py(px(10.0))
+                            .child(crate::screens::session::find::marked_user_message_view(
+                                body,
+                                query,
+                                active,
+                                known_entities,
+                                on_activate_inline_token.clone(),
+                            )),
+                    )
+                    .child(when(
+                        move || has_edge_marks.get(),
+                        move || {
+                            view()
+                                .absolute()
+                                .bottom(px(-BOT_REACTION_HANG))
+                                .right(px(theme::SPACING_XS))
+                                .h(px(BOT_REACTION_SIZE))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .px(px(theme::SPACING_SM))
+                                .rounded_full()
+                                .bg(theme::block_surface)
+                                .shadow(theme::floating_pane_shadow())
+                                .child(when(
+                                    move || reaction.with(Option::is_some),
+                                    move || {
+                                        text(move || {
+                                            reaction
+                                                .with(|reaction| reaction.clone())
+                                                .unwrap_or_default()
+                                        })
+                                        .text_size(px(theme::font_caption()))
+                                    },
+                                ))
+                                .child(when(
+                                    move || delivery.with(Option::is_some),
+                                    move || {
+                                        if delivery.get()
+                                            == Some(
+                                                crate::screens::session::MessageDelivery::Resend,
+                                            )
+                                        {
+                                            svg(icon!("rotate-ccw"))
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::accent_yellow())
+                                        } else {
+                                            svg(icon!("corner-down-right"))
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::accent_success())
+                                        }
+                                    },
+                                ))
+                        },
+                    ))
+            }
+        }))
         .child(when(
             move || !attachments.with(|items| items.is_empty()),
             move || {

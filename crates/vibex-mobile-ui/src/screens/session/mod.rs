@@ -5500,6 +5500,11 @@ fn user_bubble(
     // edge region does.
     let has_edge_marks =
         computed(move || reaction.with(Option::is_some) || delivery.with(Option::is_some));
+    let show_text_bubble = computed(move || {
+        !body.with(|text| text.trim().is_empty())
+            || attachments.with(Vec::is_empty)
+            || has_edge_marks.get()
+    });
     view()
         .w_full()
         .flex_col()
@@ -5515,80 +5520,97 @@ fn user_bubble(
                     .text_color(theme::text_muted)
             },
         ))
-        .child(
-            // The bubble and the marks it earned: both are anchored to the
-            // bubble's own lower corner rather than stacked under it, so they
-            // read as belonging to this message the way the desktop's do, and
-            // the row does not grow a second surface.
-            view()
-                .max_w(relative(0.86))
-                .relative()
-                .child(
-                    view()
-                        .rounded(px(theme::RADIUS_BUBBLE))
-                        .rounded_br(px(theme::RADIUS_BUBBLE_TAIL))
-                        .bg(theme::bubble)
-                        .px(px(surface::ROW_INSET))
-                        .py(px(10.0))
-                        .child(find::marked_user_message_view(
-                            body,
-                            query,
-                            active,
-                            known_entities,
-                            on_activate_inline_token,
-                        )),
-                )
-                .child(when(
-                    move || has_edge_marks.get(),
-                    move || {
+        .child(when(
+            move || attachments.with(|items| has_thumbnail_attachments(items)),
+            {
+                let on_open_attachment = on_open_attachment.clone();
+                move || message_image_thumbnails(attachments, on_open_attachment.clone())
+            },
+        ))
+        .child(when(move || show_text_bubble.get(), {
+            let on_activate_inline_token = on_activate_inline_token.clone();
+            move || {
+                // The bubble and the marks it earned: both are anchored to the
+                // bubble's own lower corner rather than stacked under it, so they
+                // read as belonging to this message the way the desktop's do, and
+                // the row does not grow a second surface.
+                view()
+                    .max_w(relative(0.86))
+                    .relative()
+                    .mb(move || {
+                        if has_edge_marks.get() && !attachments.with(Vec::is_empty) {
+                            px(REACTION_HANG)
+                        } else {
+                            px(0.0)
+                        }
+                    })
+                    .child(
                         view()
-                            .absolute()
-                            .bottom(px(-REACTION_HANG))
-                            .right(px(theme::SPACING_XS))
-                            .h(px(REACTION_SIZE))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .px(px(theme::SPACING_SM))
-                            .rounded_full()
-                            .bg(theme::block_surface)
-                            .border_1()
-                            .border_color(theme::hairline)
-                            .child(when(
-                                move || reaction.with(Option::is_some),
-                                move || {
-                                    text(move || {
-                                        reaction
-                                            .with(|reaction| reaction.clone())
-                                            .unwrap_or_default()
-                                    })
-                                    .text_size(px(theme::font_caption()))
-                                },
-                            ))
-                            .child(when(
-                                move || delivery.with(Option::is_some),
-                                move || {
-                                    // The glyph the desktop uses for the same
-                                    // fact: a message that went into a turn that
-                                    // was already running, or one that cut it off
-                                    // and took over. `icon!` takes a literal, so
-                                    // each case names its own file.
-                                    if delivery.get() == Some(MessageDelivery::Resend) {
-                                        svg(icon!("rotate-ccw"))
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(theme::accent_yellow())
-                                    } else {
-                                        svg(icon!("corner-down-right"))
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(theme::accent_success())
-                                    }
-                                },
-                            ))
-                    },
-                )),
-        )
+                            .rounded(px(theme::RADIUS_BUBBLE))
+                            .rounded_br(px(theme::RADIUS_BUBBLE_TAIL))
+                            .bg(theme::bubble)
+                            .px(px(surface::ROW_INSET))
+                            .py(px(10.0))
+                            .child(find::marked_user_message_view(
+                                body,
+                                query,
+                                active,
+                                known_entities,
+                                on_activate_inline_token.clone(),
+                            )),
+                    )
+                    .child(when(
+                        move || has_edge_marks.get(),
+                        move || {
+                            view()
+                                .absolute()
+                                .bottom(px(-REACTION_HANG))
+                                .right(px(theme::SPACING_XS))
+                                .h(px(REACTION_SIZE))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .px(px(theme::SPACING_SM))
+                                .rounded_full()
+                                .bg(theme::block_surface)
+                                .border_1()
+                                .border_color(theme::hairline)
+                                .child(when(
+                                    move || reaction.with(Option::is_some),
+                                    move || {
+                                        text(move || {
+                                            reaction
+                                                .with(|reaction| reaction.clone())
+                                                .unwrap_or_default()
+                                        })
+                                        .text_size(px(theme::font_caption()))
+                                    },
+                                ))
+                                .child(when(
+                                    move || delivery.with(Option::is_some),
+                                    move || {
+                                        // The glyph the desktop uses for the same
+                                        // fact: a message that went into a turn that
+                                        // was already running, or one that cut it off
+                                        // and took over. `icon!` takes a literal, so
+                                        // each case names its own file.
+                                        if delivery.get() == Some(MessageDelivery::Resend) {
+                                            svg(icon!("rotate-ccw"))
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::accent_yellow())
+                                        } else {
+                                            svg(icon!("corner-down-right"))
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::accent_success())
+                                        }
+                                    },
+                                ))
+                        },
+                    ))
+            }
+        }))
         .child(when(
             move || !attachments.with(|items| items.is_empty()),
             move || message_attachments(attachments, on_open_attachment.clone()),
@@ -5614,6 +5636,139 @@ fn user_bubble(
                 .child(copy_message(body))
                 .child(share_message(body)),
         )
+}
+
+/// Square size of each image thumbnail tile rendered above a user bubble
+/// (desktop uses `64px`; mobile uses `68px` for comfortable touch targets while
+/// fitting 4 tiles cleanly across a 390pt viewport).
+const USER_MESSAGE_IMAGE_TILE_PX: f32 = 68.0;
+const USER_MESSAGE_IMAGE_TILE_RADIUS_PX: f32 = 12.0;
+const USER_MESSAGE_IMAGE_TILE_GAP_PX: f32 = 8.0;
+const INLINE_ATTACHMENT_URI_PREFIX: &str = "vibex-inline-attachment://";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachmentThumbnailState {
+    Ready,
+    Hydrating,
+    None,
+}
+
+pub(crate) fn is_renderable_image_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:image/") {
+        return trimmed
+            .split_once(',')
+            .is_some_and(|(_, payload)| !payload.trim().is_empty());
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = trimmed.split_once("://").map_or("", |(_, tail)| tail);
+        return !rest.trim().is_empty();
+    }
+    false
+}
+
+pub(crate) fn attachment_thumbnail_state(item: &AttachmentItem) -> AttachmentThumbnailState {
+    let kind =
+        crate::ui::inline_token::classify_attachment_item(&item.mime_type, &item.label, &item.uri);
+    if kind != crate::ui::inline_token::InlineTokenKind::Image {
+        return AttachmentThumbnailState::None;
+    }
+    let uri = item.uri.trim();
+    if uri.starts_with(INLINE_ATTACHMENT_URI_PREFIX) {
+        return AttachmentThumbnailState::Hydrating;
+    }
+    if is_renderable_image_uri(uri) {
+        return AttachmentThumbnailState::Ready;
+    }
+    AttachmentThumbnailState::None
+}
+
+pub(crate) fn has_thumbnail_attachments(items: &[AttachmentItem]) -> bool {
+    items
+        .iter()
+        .any(|item| attachment_thumbnail_state(item) != AttachmentThumbnailState::None)
+}
+
+/// Right-aligned strip of rounded image thumbnails rendered above a user
+/// message bubble, aligned with Desktop's project & Bot chat UX. Tapping any
+/// thumbnail opens the full attachment preview sheet.
+pub(crate) fn message_image_thumbnails(
+    attachments: Memo<Vec<AttachmentItem>>,
+    on_open: OpenAttachment,
+) -> impl IntoElement {
+    view()
+        .test_id("user-message-image-thumbnails")
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(USER_MESSAGE_IMAGE_TILE_GAP_PX))
+        .child(each(
+            move || {
+                attachments.with(|items| {
+                    items
+                        .iter()
+                        .filter(|item| {
+                            attachment_thumbnail_state(item) != AttachmentThumbnailState::None
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            },
+            |item| item.id.clone(),
+            move |item, _| {
+                let on_open = on_open.clone();
+                let accessibility_label = item.with_untracked(|entry| entry.label.clone());
+                let tile_test_id =
+                    item.with_untracked(|entry| format!("user-message-image-tile:{}", entry.id));
+                button()
+                    .test_id(&tile_test_id)
+                    .accessibility_label(accessibility_label)
+                    .on_press(move || {
+                        let entry = item.get_untracked();
+                        on_open(&entry);
+                    })
+                    .size(px(USER_MESSAGE_IMAGE_TILE_PX))
+                    .flex_shrink_0()
+                    .rounded(px(USER_MESSAGE_IMAGE_TILE_RADIUS_PX))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme::hairline)
+                    .bg(theme::fill)
+                    .items_center()
+                    .justify_center()
+                    .active(|style| style.opacity(0.75))
+                    .child(when(
+                        move || {
+                            item.with(|entry| {
+                                attachment_thumbnail_state(entry) == AttachmentThumbnailState::Ready
+                            })
+                        },
+                        move || {
+                            image(move || ImageSrc::from(item.with(|entry| entry.uri.clone())))
+                                .size_full()
+                                .object_fit(nsh_core::ResizeMode::Cover)
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            item.with(|entry| {
+                                attachment_thumbnail_state(entry)
+                                    == AttachmentThumbnailState::Hydrating
+                            })
+                        },
+                        move || {
+                            svg(icon!("image"))
+                                .size(px(20.0))
+                                .text_color(theme::text_muted)
+                        },
+                    ))
+            },
+        ))
 }
 
 pub(crate) fn message_attachments(
@@ -11535,11 +11690,18 @@ fn attachment_preview_sheet(
     close: Action,
 ) -> impl IntoElement {
     use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_header};
-    let image_shown = move || {
+    let image_ready = move || {
         preview.with(|preview| {
-            preview
-                .as_ref()
-                .is_some_and(|preview| preview.mime_type.starts_with("image/"))
+            preview.as_ref().is_some_and(|item| {
+                attachment_thumbnail_state(item) == AttachmentThumbnailState::Ready
+            })
+        })
+    };
+    let image_hydrating = move || {
+        preview.with(|preview| {
+            preview.as_ref().is_some_and(|item| {
+                attachment_thumbnail_state(item) == AttachmentThumbnailState::Hydrating
+            })
         })
     };
     bottom_sheet(
@@ -11558,7 +11720,7 @@ fn attachment_preview_sheet(
             ))
             .child(
                 sheet_body()
-                    .child(when(image_shown, move || {
+                    .child(when(image_ready, move || {
                         image(move || {
                             ImageSrc::from(preview.with(|preview| {
                                 preview
@@ -11568,8 +11730,33 @@ fn attachment_preview_sheet(
                             }))
                         })
                         .w_full()
+                        .max_h(move || px(window().height.0 * 0.56))
                         .rounded(px(theme::RADIUS_GROUP))
                         .object_fit(nsh_core::ResizeMode::Contain)
+                    }))
+                    .child(when(image_hydrating, move || {
+                        view()
+                            .w_full()
+                            .h(px(180.0))
+                            .rounded(px(theme::RADIUS_GROUP))
+                            .bg(theme::fill)
+                            .items_center()
+                            .justify_center()
+                            .gap(px(theme::SPACING_SM))
+                            .child(
+                                svg(icon!("image"))
+                                    .size(px(28.0))
+                                    .text_color(theme::text_muted),
+                            )
+                            .child(
+                                text(copy::text(
+                                    "Loading image…",
+                                    "正在加载图片…",
+                                    "正在載入圖片…",
+                                ))
+                                .text_size(px(theme::font_caption()))
+                                .text_color(theme::text_muted),
+                            )
                     }))
                     .child(
                         surface::card().child(
@@ -14460,5 +14647,65 @@ mod tests {
             &unbound,
             Some("session_phone")
         ));
+    }
+
+    #[test]
+    fn attachment_thumbnail_state_classifies_ready_hydrating_and_non_image_items() {
+        use super::{AttachmentItem, AttachmentThumbnailState, attachment_thumbnail_state};
+
+        let ready = AttachmentItem {
+            id: "a1".to_owned(),
+            label: "粘贴的图片.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&ready),
+            AttachmentThumbnailState::Ready
+        );
+
+        let empty_data = AttachmentItem {
+            id: "a2".to_owned(),
+            label: "photo.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            uri: "data:image/jpeg;base64,".to_owned(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&empty_data),
+            AttachmentThumbnailState::None
+        );
+
+        let hydrating = AttachmentItem {
+            id: "a3".to_owned(),
+            label: "粘贴的图片.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: "vibex-inline-attachment://0".to_owned(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&hydrating),
+            AttachmentThumbnailState::Hydrating
+        );
+
+        let failed_cleared = AttachmentItem {
+            id: "a4".to_owned(),
+            label: "粘贴的图片.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: String::new(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&failed_cleared),
+            AttachmentThumbnailState::None
+        );
+
+        let pdf = AttachmentItem {
+            id: "a5".to_owned(),
+            label: "spec.pdf".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            uri: "file:///repo/spec.pdf".to_owned(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&pdf),
+            AttachmentThumbnailState::None
+        );
     }
 }

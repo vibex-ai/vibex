@@ -7441,3 +7441,100 @@ fn collapsing_projects_docks_projects_to_bottom_and_expands_desktop_style_bot_si
     app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
     app.wait_for("Projects").unwrap();
 }
+
+#[component]
+fn UserImageThumbnailShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::bot_chat::BotChatBannerView;
+    const SAMPLE_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+    let mut host = host_with(None, None);
+    let preview = host.attachment_preview;
+    host.on_open_attachment = Rc::new(move |item: &AttachmentItem| {
+        preview.set(Some(item.clone()));
+    });
+    host.on_close_attachment = Rc::new(move || preview.set(None));
+    host.bot.chat.banner.set(Some(BotChatBannerView {
+        bot_id: "bot-capsule".to_owned(),
+        bot_name: "Capsule".to_owned(),
+        bot_description: "Design companion".to_owned(),
+        expression_label: "Online".to_owned(),
+        is_paused: false,
+        authority_host_label: "local".to_owned(),
+        is_headless_server: false,
+        avatar_svg: None,
+        active_worker_count: 0,
+        managed_session_count: 0,
+        managed_controlled_count: 0,
+        needs_you_count: 0,
+        needs_you_preview_title: None,
+        first_look_summary: None,
+        quota_resume_caption: None,
+        offers: Vec::new(),
+        active_session_id: Some("one".to_owned()),
+        active_topic_title: "Main chat".to_owned(),
+        active_topic_is_home: true,
+        active_topic_is_archived: false,
+        topic_count: 1,
+        topics_supported: true,
+        topics: Vec::new(),
+    }));
+    let mut user = entry(
+        "bot-user:1",
+        EntryKind::User,
+        "",
+        "Make an avatar based on this picture",
+    );
+    user.last_sequence = 1;
+    user.reaction = Some("😎".into());
+    user.attachments = vec![
+        AttachmentItem {
+            id: "bot-user:1:0".to_owned(),
+            label: "pasted-image.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: SAMPLE_PNG.to_owned(),
+        },
+        AttachmentItem {
+            id: "bot-user:1:1".to_owned(),
+            label: "hydrating-image.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: "vibex-inline-attachment://1".to_owned(),
+        },
+    ];
+    host.timeline = signal(vec![user]);
+    session::session(host)
+}
+
+#[test]
+fn user_message_renders_image_thumbnails_above_bubble_and_opens_preview() {
+    let mut config = EngineConfig::new(Root::of::<UserImageThumbnailShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+
+    app.wait_for("id:user-message-image-thumbnails").unwrap();
+    app.wait_for("id:user-message-image-tile:bot-user:1:0")
+        .unwrap();
+    app.wait_for("id:user-message-image-tile:bot-user:1:1")
+        .unwrap();
+    app.wait_for("Make an avatar based on this picture")
+        .unwrap();
+
+    // Thumbnail strip sits cleanly ABOVE the user message bubble text, matching Desktop.
+    let strip_rect = app
+        .screen()
+        .layout("id:user-message-image-thumbnails")
+        .unwrap()
+        .expect("thumbnail strip layout");
+    let bubble_rect = app
+        .screen()
+        .layout("Make an avatar based on this picture")
+        .unwrap()
+        .expect("user bubble text layout");
+    assert!(
+        strip_rect.bounds.origin.y + strip_rect.bounds.size.height <= bubble_rect.bounds.origin.y,
+        "thumbnail strip ({strip_rect:?}) must appear above the user message bubble ({bubble_rect:?})"
+    );
+
+    // Tapping the thumbnail opens the Attachment preview sheet.
+    app.press("id:user-message-image-tile:bot-user:1:0")
+        .unwrap();
+    app.wait_for("Attachment").unwrap();
+}
