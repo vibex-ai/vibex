@@ -1,27 +1,28 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{OnceLock, RwLock};
 
 use fs2::FileExt as _;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vibex_core::{
-    GitBlameLine, GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest,
-    GitBranchCreateRequest, GitBranchListResponse, GitBranchSummary, GitChange, GitChangeKind,
-    GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange, GitCommitRequest,
-    GitCommitResult, GitCommitSummary, GitDiffRequest, GitDiffResponse, GitHistoryAuthor,
-    GitHistoryRequest, GitHistoryResponse, GitMergeAction, GitMergeRequest, GitMergeResult,
-    GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRebaseResult, GitRefDecoration,
-    GitRefKind, GitRemoteActionKind, GitRemoteActionRequest, GitRemoteActionResult,
-    GitRemoteSummary, GitStageRequest, GitStashAction, GitStashDetail, GitStashDetailRequest,
-    GitStashEntry, GitStashRequest, GitStashResult, GitStatusSummary, GitWorktreeChangeSummary,
-    GitWorktreeConflictFile, GitWorktreeConflictKind, GitWorktreeConflictVersion,
-    GitWorktreeCreateRequest, GitWorktreeDiscardRequest, GitWorktreeListResponse,
-    GitWorktreeMergeRequest, GitWorktreeMergeStrategy, GitWorktreeSummary, VibexError, VibexResult,
-    WorkspaceId, unix_timestamp_ms,
+    GitApplyPatchMode, GitApplyPatchRequest, GitBlameLine, GitBlameRequest, GitBlameResponse,
+    GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse, GitBranchSummary,
+    GitChange, GitChangeKind, GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange,
+    GitCommitRequest, GitCommitResult, GitCommitSummary, GitDiffRequest, GitDiffResponse,
+    GitHistoryAuthor, GitHistoryRequest, GitHistoryResponse, GitMergeAction, GitMergeRequest,
+    GitMergeResult, GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRebaseResult,
+    GitRefDecoration, GitRefKind, GitRemoteActionKind, GitRemoteActionRequest,
+    GitRemoteActionResult, GitRemoteSummary, GitStageRequest, GitStashAction, GitStashDetail,
+    GitStashDetailRequest, GitStashEntry, GitStashRequest, GitStashResult, GitStatusSummary,
+    GitWorktreeChangeSummary, GitWorktreeConflictFile, GitWorktreeConflictKind,
+    GitWorktreeConflictVersion, GitWorktreeCreateRequest, GitWorktreeDiscardRequest,
+    GitWorktreeListResponse, GitWorktreeMergeRequest, GitWorktreeMergeStrategy, GitWorktreeSummary,
+    VibexError, VibexResult, WorkspaceId, unix_timestamp_ms,
 };
 
 mod identity;
@@ -1675,6 +1676,77 @@ pub fn revert(
     }
     if !tracked.is_empty() {
         run_git_paths(&root, &["restore", "--staged", "--worktree"], &tracked)?;
+    }
+    status(workspace_id, root)
+}
+
+/// Apply a single-hunk or partial unified patch to the Git index (`Stage` /
+/// `Unstage`) or working tree (`Revert`) via `git apply`.
+pub fn apply_patch(
+    workspace_id: WorkspaceId,
+    repo_path: impl AsRef<Path>,
+    request: &GitApplyPatchRequest,
+) -> VibexResult<GitStatusSummary> {
+    let root = repo_root(repo_path.as_ref())?;
+    let _mutation = GitMutationGuard::claim(&root)?;
+    validate_git_path(&request.path)?;
+    if request.patch.trim().is_empty() {
+        return Err(VibexError::validation(
+            "git_patch_empty",
+            "git patch payload must not be empty",
+        ));
+    }
+    if request.patch.len() > MAX_DIFF_BYTES {
+        return Err(VibexError::validation(
+            "git_patch_too_large",
+            "git patch payload exceeds maximum allowed size",
+        ));
+    }
+    let args: &[&str] = match request.mode {
+        GitApplyPatchMode::Stage => &["apply", "--cached", "--recount", "--whitespace=nowarn"],
+        GitApplyPatchMode::Unstage => &[
+            "apply",
+            "--cached",
+            "--reverse",
+            "--recount",
+            "--whitespace=nowarn",
+        ],
+        GitApplyPatchMode::Revert => &["apply", "--reverse", "--recount", "--whitespace=nowarn"],
+    };
+    let mut child = git_command()
+        .arg("-C")
+        .arg(&root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            VibexError::process("git_spawn_failed", "failed to spawn git apply")
+                .with_diagnostic("error", err.to_string())
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(request.patch.as_bytes()).map_err(|err| {
+            VibexError::process("git_apply_stdin_failed", "failed to write patch to git")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        if !request.patch.ends_with('\n') {
+            stdin.write_all(b"\n").map_err(|err| {
+                VibexError::process("git_apply_stdin_failed", "failed to write patch to git")
+                    .with_diagnostic("error", err.to_string())
+            })?;
+        }
+    }
+    let output = child.wait_with_output().map_err(|err| {
+        VibexError::process("git_apply_wait_failed", "failed to wait on git apply")
+            .with_diagnostic("error", err.to_string())
+    })?;
+    if !output.status.success() {
+        return Err(git_command_error(
+            "git_apply_patch_failed",
+            "git apply failed for selected hunk",
+            &output,
+        ));
     }
     status(workspace_id, root)
 }
@@ -7127,6 +7199,98 @@ mod tests {
                 .unwrap_or_default()
                 .contains("brand new")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_patch_stages_unstages_and_reverts_individual_hunks() {
+        let dir = temp_repo("apply-patch-hunks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut initial = String::new();
+        for i in 1..=20 {
+            initial.push_str(&format!("line {i}\n"));
+        }
+        init_repo_with_commit(&dir, "notes.txt", &initial, "initial");
+
+        let modified = initial
+            .replace("line 2\n", "line 2 edited\n")
+            .replace("line 19\n", "line 19 edited\n");
+        std::fs::write(dir.join("notes.txt"), &modified).unwrap();
+
+        let ws = WorkspaceId::new();
+        let full = diff(
+            &dir,
+            &GitDiffRequest {
+                workspace_id: ws.clone(),
+                path: "notes.txt".into(),
+                staged: false,
+            },
+        )
+        .unwrap();
+        let hunks: Vec<&str> = full.diff.split("\n@@ ").collect();
+        assert_eq!(hunks.len(), 3, "expected 2 hunks in diff: {}", full.diff);
+        let header = hunks[0];
+        let hunk1_patch = format!("{header}\n@@ {}\n", hunks[1]);
+        let hunk2_patch = format!("{header}\n@@ {}", hunks[2]);
+
+        // 1. Stage only hunk 1.
+        let after_stage = apply_patch(
+            ws.clone(),
+            &dir,
+            &GitApplyPatchRequest {
+                workspace_id: ws.clone(),
+                path: "notes.txt".into(),
+                patch: hunk1_patch.clone(),
+                mode: GitApplyPatchMode::Stage,
+            },
+        )
+        .unwrap();
+        assert_eq!(after_stage.staged_count, 1);
+        assert_eq!(after_stage.unstaged_count, 1);
+        let staged_diff = diff(
+            &dir,
+            &GitDiffRequest {
+                workspace_id: ws.clone(),
+                path: "notes.txt".into(),
+                staged: true,
+            },
+        )
+        .unwrap();
+        assert!(staged_diff.diff.contains("line 2 edited"));
+        assert!(!staged_diff.diff.contains("line 19 edited"));
+
+        // 2. Unstage hunk 1 -> index clean again.
+        let after_unstage = apply_patch(
+            ws.clone(),
+            &dir,
+            &GitApplyPatchRequest {
+                workspace_id: ws.clone(),
+                path: "notes.txt".into(),
+                patch: hunk1_patch,
+                mode: GitApplyPatchMode::Unstage,
+            },
+        )
+        .unwrap();
+        assert_eq!(after_unstage.staged_count, 0);
+        assert_eq!(after_unstage.unstaged_count, 1);
+
+        // 3. Revert only hunk 2 -> working tree keeps hunk 1 and restores line 19.
+        let _ = apply_patch(
+            ws.clone(),
+            &dir,
+            &GitApplyPatchRequest {
+                workspace_id: ws,
+                path: "notes.txt".into(),
+                patch: hunk2_patch,
+                mode: GitApplyPatchMode::Revert,
+            },
+        )
+        .unwrap();
+        let final_content = std::fs::read_to_string(dir.join("notes.txt")).unwrap();
+        assert!(final_content.contains("line 2 edited\n"));
+        assert!(final_content.contains("line 19\n"));
+        assert!(!final_content.contains("line 19 edited\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

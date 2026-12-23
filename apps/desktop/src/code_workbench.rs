@@ -1,4 +1,5 @@
 mod commit_message;
+mod diagnostics;
 mod diff_view;
 mod editor_commands;
 mod formatter;
@@ -6,11 +7,17 @@ mod git_stash;
 mod outline;
 mod trash;
 
+use diagnostics::{
+    EditorDiagnostic, compute_local_file_diagnostics, format_fix_diagnostics_prompt,
+    parse_command_diagnostics,
+};
 use diff_view::{
-    DiffAnnotationScope, DiffReviewAnnotation, DiffReviewCardSnapshot, LoadedConflictFile,
-    UpstreamDiffStateEntry, build_text_comparison_diff_file, conflict_resolution_progress,
-    extract_diff_range_excerpt, format_diff_line_range_label, format_diff_review_prompt,
-    is_combined_git_diff, parse_conflict_diff_file, parse_git_patch_files, resolve_all_conflicts,
+    DiffAnnotationScope, DiffFindMatch, DiffReviewAnnotation, DiffReviewCardSnapshot,
+    LoadedConflictFile, UpstreamDiffStateEntry, active_hunk_index, build_diff_find_highlights,
+    build_text_comparison_diff_file, collect_diff_find_matches, conflict_resolution_progress,
+    extract_diff_range_excerpt, extract_single_file_hunk_patches, format_blame_age,
+    format_diff_line_range_label, format_diff_review_prompt, is_combined_git_diff,
+    lookup_blame_line, parse_conflict_diff_file, parse_git_patch_files, resolve_all_conflicts,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +51,7 @@ use gpui::{
     WeakEntity, Window, canvas, deferred, div, img, list, point, prelude::*, px, relative,
     uniform_list,
 };
+use gpui_base::input::InputContextMenuCapabilities;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, IndexPath, Rope,
     RopeExt as _, Selectable as _, Sizable as _, Size, StyledExt as _, Theme, WindowExt as _,
@@ -54,7 +62,8 @@ use gpui_component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
     diff::{
         Diff as UpstreamDiff, DiffChangeIndicator, DiffConflictResolution, DiffEvent, DiffFile,
-        DiffHoverHighlight, DiffHunkSeparator, DiffLineRange, DiffMode, DiffState,
+        DiffHoverHighlight, DiffHunkSeparator, DiffInlineUnit, DiffLineRange, DiffMode, DiffSide,
+        DiffState,
     },
     empty::{
         Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
@@ -65,9 +74,10 @@ use gpui_component::{
         InputState, LineDecoration, LineDecorationCollection, LineDecorationProvider,
         OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
         Replace, Search, TabSize, TextDecoration, TextDecorationCollection, Textarea,
-        TextareaState,
+        TextareaState, default_context_menu,
     },
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+    native_menu::NativeMenu,
     notification::NotificationType,
     resizable::{h_resizable, resizable_panel, v_resizable},
     scroll::{ScrollableElement as _, ScrollbarAxis},
@@ -86,20 +96,20 @@ use vibex_core::{
     BrowserCaptureQuality, BrowserSessionId, BrowserTab, BrowserTabId, BrowserTabOwner,
     FileEncoding, FileEntryKind, FileLineEnding, FileMutationRequest, FilePreviewKind,
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
-    FileTreeRequest, FileWriteRequest, GitBranchSummary, GitChange, GitChangeKind,
-    GitCommitDetailRequest, GitCommitRequest, GitCommitSummary, GitDiffRequest, GitDiffResponse,
-    GitHistoryAuthor, GitHistoryRequest, GitManagedWorktreeStatus, GitMergeAction, GitMergeRequest,
-    GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRemoteActionKind,
-    GitRemoteActionRequest, GitRemoteSummary, GitStageRequest, GitStashAction,
-    GitStashDetailRequest, GitStashEntry, GitStashRequest, GitStatusSummary,
-    GitWorktreeArchiveRequest, GitWorktreeConflictFile, GitWorktreeConflictKind,
-    GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeConflictVersion,
-    GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
-    GitWorktreeMergePlan, GitWorktreeMergeRequest, GitWorktreeMergeStrategy,
-    GitWorktreeOperationRecord, GitWorktreeOperationRequest, GitWorktreeOperationStatus,
-    GitWorktreeReadinessRequest, GitWorktreeReadinessState, GitWorktreeRestoreRequest,
-    GitWorktreeRisk, GitWorktreeRiskKind, RequestId, TerminalId, TerminalSession, TerminalStatus,
-    VibexError, WorkspaceId, unix_timestamp_ms,
+    FileTreeRequest, FileWriteRequest, GitApplyPatchMode, GitApplyPatchRequest, GitBlameLine,
+    GitBlameRequest, GitBranchSummary, GitChange, GitChangeKind, GitCommitDetailRequest,
+    GitCommitRequest, GitCommitSummary, GitDiffRequest, GitDiffResponse, GitHistoryAuthor,
+    GitHistoryRequest, GitManagedWorktreeStatus, GitMergeAction, GitMergeRequest, GitPullStrategy,
+    GitRebaseAction, GitRebaseRequest, GitRemoteActionKind, GitRemoteActionRequest,
+    GitRemoteSummary, GitStageRequest, GitStashAction, GitStashDetailRequest, GitStashEntry,
+    GitStashRequest, GitStatusSummary, GitWorktreeArchiveRequest, GitWorktreeConflictFile,
+    GitWorktreeConflictKind, GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest,
+    GitWorktreeConflictVersion, GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest,
+    GitWorktreeLifecycleSnapshot, GitWorktreeMergePlan, GitWorktreeMergeRequest,
+    GitWorktreeMergeStrategy, GitWorktreeOperationRecord, GitWorktreeOperationRequest,
+    GitWorktreeOperationStatus, GitWorktreeReadinessRequest, GitWorktreeReadinessState,
+    GitWorktreeRestoreRequest, GitWorktreeRisk, GitWorktreeRiskKind, RequestId, TerminalId,
+    TerminalSession, TerminalStatus, VibexError, WorkspaceId, unix_timestamp_ms,
 };
 use vibex_desktop_model::{
     BoundedImageCache, BrowserUiState, ContentPreviewKind, DEFAULT_EDITOR_AUTOSAVE_DELAY_MS,
@@ -118,8 +128,9 @@ use vibex_desktop_runtime::validate_external_open_url;
 use vibex_terminal::TerminalManager;
 
 use crate::actions::{
-    FocusWorkspaceSearch, FormatActiveFile, GoToLineInEditor, OpenDocumentOutline, OpenQuickOpen,
-    SaveActiveFile, SendSelectionToChat, ToggleLineComment, ZoomEditorIn, ZoomEditorOut,
+    FixFileDiagnosticsWithAgent, FocusWorkspaceSearch, FormatActiveFile, GoToLineInEditor,
+    OpenDocumentOutline, OpenQuickOpen, RevealActiveFileInFiles, SaveActiveFile,
+    SendSelectionToChat, ToggleEditorGitBlame, ToggleLineComment, ZoomEditorIn, ZoomEditorOut,
     ZoomEditorReset,
 };
 use crate::app::{VibexWorkbench, session_search_keyword_highlight, session_search_match_ranges};
@@ -869,6 +880,17 @@ struct MarkdownPreviewState {
 /// rendered text, and the session goes away with the tab rather than following
 /// the reader into another file's find. The field keeps the reader's query, so
 /// reopening the bar over the same file resumes where they left off.
+/// The in-diff find bar for one Git Diff / Conflict / Commit / Stash tab.
+struct DiffFindState {
+    tab_id: String,
+    input: Entity<InputState>,
+    open: bool,
+    case_sensitive: bool,
+    matches: Vec<DiffFindMatch>,
+    current: usize,
+    _input_events: Subscription,
+}
+
 struct MarkdownFindState {
     /// The preview the bar searches, workspace-relative.
     path: String,
@@ -1195,6 +1217,8 @@ struct EditorBinding {
     selection_mirror: TextDecorationCollection,
     /// The find bar's hits, marked on the editor's scrollbar track.
     find_ruler: OverviewRulerDecorationCollection,
+    /// Compiler/linter/structural diagnostics marked on the editor's scrollbar track.
+    diagnostic_ruler: OverviewRulerDecorationCollection,
     /// Inline Git diff bars painted in the gutter for dirty hunks.
     git_gutter: GutterDecorationCollection,
     /// Transient highlight band painted on lines rewritten by an external agent/tool.
@@ -2434,11 +2458,17 @@ pub struct CodeWorkbench {
     file_tasks: BTreeMap<String, Task<()>>,
     diff_tasks: BTreeMap<GitSelectionKey, Task<()>>,
     conflict_diff_tasks: BTreeMap<String, Task<()>>,
+    blame_tasks: BTreeMap<String, Task<()>>,
     commit_detail_tasks: BTreeMap<String, Task<()>>,
     stash_detail_tasks: BTreeMap<String, Task<()>>,
     mutation_task: Option<Task<()>>,
     git_conflict_files: BTreeMap<String, LoadedConflictFile>,
     conflict_save_pending: BTreeSet<String>,
+    editor_blame_enabled: bool,
+    editor_blames: BTreeMap<String, Vec<GitBlameLine>>,
+    editor_command_diagnostics: BTreeMap<String, Vec<EditorDiagnostic>>,
+    editor_diagnostics_cache: BTreeMap<String, Vec<EditorDiagnostic>>,
+    editor_problems_panel_open: bool,
     lifecycle_snapshot: Option<GitWorktreeLifecycleSnapshot>,
     lifecycle_confirmation: Option<WorktreeLifecycleConfirmation>,
     lifecycle_confirmation_revision: u64,
@@ -2462,6 +2492,10 @@ pub struct CodeWorkbench {
     preview_stash_focus_requests: BTreeMap<String, u64>,
     diff_review_annotations: BTreeMap<String, Vec<DiffReviewAnnotation>>,
     next_diff_annotation_id: u64,
+    diff_context_expanded_tabs: BTreeSet<String>,
+    diff_char_inline_tabs: BTreeSet<String>,
+    diff_find_input: Entity<InputState>,
+    diff_find: Option<DiffFindState>,
     /// Commit hashes whose message body the reader expanded past the collapsed
     /// preview. A long body would otherwise push the patch off screen, so the
     /// three-line summary is the default and this is the opt-out.
@@ -2614,6 +2648,15 @@ impl CodeWorkbench {
                 ))
                 .submit_on_enter(true)
         });
+        let diff_find_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(locale::text(
+                    "Find in diff",
+                    "在 Diff 中查找",
+                    "在 Diff 中尋找",
+                ))
+                .submit_on_enter(true)
+        });
         // The editor's find bar keeps its fields for the workbench's lifetime:
         // a closed bar resumes the query the reader last typed, and the fields
         // are never re-created under a subscription.
@@ -2720,11 +2763,17 @@ impl CodeWorkbench {
             file_tasks: BTreeMap::new(),
             diff_tasks: BTreeMap::new(),
             conflict_diff_tasks: BTreeMap::new(),
+            blame_tasks: BTreeMap::new(),
             commit_detail_tasks: BTreeMap::new(),
             stash_detail_tasks: BTreeMap::new(),
             mutation_task: None,
             git_conflict_files: BTreeMap::new(),
             conflict_save_pending: BTreeSet::new(),
+            editor_blame_enabled: false,
+            editor_blames: BTreeMap::new(),
+            editor_command_diagnostics: BTreeMap::new(),
+            editor_diagnostics_cache: BTreeMap::new(),
+            editor_problems_panel_open: false,
             lifecycle_snapshot: None,
             lifecycle_confirmation: None,
             lifecycle_confirmation_revision: 0,
@@ -2748,6 +2797,10 @@ impl CodeWorkbench {
             preview_stash_focus_requests: BTreeMap::new(),
             diff_review_annotations: BTreeMap::new(),
             next_diff_annotation_id: 1,
+            diff_context_expanded_tabs: BTreeSet::new(),
+            diff_char_inline_tabs: BTreeSet::new(),
+            diff_find_input,
+            diff_find: None,
             commit_body_expanded: BTreeSet::new(),
             git_preview_errors: BTreeMap::new(),
             preview_tab_scrolls: BTreeMap::new(),
@@ -3340,7 +3393,8 @@ impl CodeWorkbench {
         true
     }
 
-    /// Opens the find bar for the file whose source editor sent the chord.
+    /// Opens the find bar for the file whose source editor sent the chord,
+    /// or opens the in-diff find bar when a Git Diff / Commit / Stash tab is active.
     pub(crate) fn open_root_editor_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_root_editor_find_with_replace(false, window, cx);
     }
@@ -3351,18 +3405,276 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.focused_editor_ungated(window, cx) else {
+        if let Some(input) = self.focused_editor_ungated(window, cx)
+            && let Some(path) = self
+                .editor_bindings
+                .iter()
+                .find(|(_, binding)| binding.input.entity_id() == input.entity_id())
+                .map(|(path, _)| path.clone())
+        {
+            self.open_editor_find(path, replace, window, cx);
             return;
-        };
-        let Some(path) = self
-            .editor_bindings
-            .iter()
-            .find(|(_, binding)| binding.input.entity_id() == input.entity_id())
-            .map(|(path, _)| path.clone())
+        }
+        if !replace && let Some(tab_id) = self.active_diff_tab_id() {
+            self.open_diff_find(tab_id, window, cx);
+        }
+    }
+
+    fn active_diff_tab_id(&self) -> Option<String> {
+        let tab_id = self.preview.active_tab_id(&self.preview.focused_pane_id)?;
+        let tab = self.preview.tabs.get(tab_id)?;
+        matches!(
+            tab.target,
+            PreviewTarget::GitDiff { .. }
+                | PreviewTarget::GitCommit { .. }
+                | PreviewTarget::GitStash { .. }
+        )
+        .then(|| tab_id.to_string())
+    }
+
+    fn diff_state_for_tab(&self, tab_id: &str) -> Option<Entity<DiffState>> {
+        self.preview_diff_states
+            .get(tab_id)
+            .or_else(|| self.preview_commit_diff_states.get(tab_id))
+            .or_else(|| self.preview_stash_diff_states.get(tab_id))
+            .map(|entry| entry.state.clone())
+    }
+
+    fn open_diff_find(&mut self, tab_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.diff_find_input.clone();
+        let reuse = self
+            .diff_find
+            .as_ref()
+            .is_some_and(|find| find.tab_id == tab_id);
+        if !reuse {
+            let input_events =
+                cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
+                    InputEvent::Change => this.sync_diff_find(true, cx),
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_diff_find(if *shift { -1 } else { 1 }, cx)
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                });
+            self.diff_find = Some(DiffFindState {
+                tab_id,
+                input: input.clone(),
+                open: true,
+                case_sensitive: false,
+                matches: Vec::new(),
+                current: 0,
+                _input_events: input_events,
+            });
+        } else if let Some(find) = self.diff_find.as_mut() {
+            find.open = true;
+        }
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            let len = input.value().len();
+            if len > 0 {
+                input.set_selected_range(0..len, cx);
+            }
+        });
+        self.sync_diff_find(true, cx);
+        cx.notify();
+    }
+
+    fn sync_diff_find(&mut self, scroll_to_current: bool, cx: &mut Context<Self>) {
+        let Some((tab_id, query, case_sensitive)) = self
+            .diff_find
+            .as_ref()
+            .filter(|find| find.open)
+            .map(|find| {
+                (
+                    find.tab_id.clone(),
+                    find.input.read(cx).value().to_string(),
+                    find.case_sensitive,
+                )
+            })
         else {
             return;
         };
-        self.open_editor_find(path, replace, window, cx);
+        let Some(diff_state) = self.diff_state_for_tab(&tab_id) else {
+            if let Some(find) = self.diff_find.as_mut() {
+                find.matches.clear();
+                find.current = 0;
+            }
+            cx.notify();
+            return;
+        };
+        let matches = collect_diff_find_matches(diff_state.read(cx), &query, case_sensitive);
+        let target_pos = if let Some(find) = self.diff_find.as_mut() {
+            find.matches = matches;
+            if find.matches.is_empty() {
+                find.current = 0;
+                None
+            } else {
+                find.current = find.current.min(find.matches.len() - 1);
+                Some(find.matches[find.current].position.clone())
+            }
+        } else {
+            None
+        };
+        if scroll_to_current && let Some(pos) = target_pos {
+            diff_state.update(cx, |state, cx| state.scroll_to_line(pos, cx));
+        }
+        cx.notify();
+    }
+
+    fn step_diff_find(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some((tab_id, target_pos)) = self
+            .diff_find
+            .as_mut()
+            .filter(|find| find.open && !find.matches.is_empty())
+            .map(|find| {
+                let len = find.matches.len() as isize;
+                let next = (find.current as isize + delta).rem_euclid(len) as usize;
+                find.current = next;
+                (find.tab_id.clone(), find.matches[next].position.clone())
+            })
+        else {
+            return;
+        };
+        if let Some(diff_state) = self.diff_state_for_tab(&tab_id) {
+            diff_state.update(cx, |state, cx| state.scroll_to_line(target_pos, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_diff_find_case_sensitive(&mut self, cx: &mut Context<Self>) {
+        if let Some(find) = self.diff_find.as_mut() {
+            find.case_sensitive = !find.case_sensitive;
+        }
+        self.sync_diff_find(true, cx);
+    }
+
+    fn close_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = if let Some(find) = self.diff_find.as_mut() {
+            find.open = false;
+            find.matches.clear();
+            find.current = 0;
+            Some(find.tab_id.clone())
+        } else {
+            None
+        };
+        if let Some(tab_id) = tab_id
+            && let Some(diff_state) = self.diff_state_for_tab(&tab_id)
+        {
+            let focus = diff_state.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn diff_find_owns_keyboard(&self, window: &Window, cx: &App) -> bool {
+        let Some(find) = self.diff_find.as_ref().filter(|find| find.open) else {
+            return false;
+        };
+        if find.input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        self.diff_state_for_tab(&find.tab_id)
+            .is_some_and(|state| state.read(cx).focus_handle(cx).is_focused(window))
+            || self.active_diff_tab_id().as_deref() == Some(find.tab_id.as_str())
+    }
+
+    fn toggle_diff_context_expanded(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let expanded = if self.diff_context_expanded_tabs.remove(tab_id) {
+            false
+        } else {
+            self.diff_context_expanded_tabs.insert(tab_id.to_string());
+            true
+        };
+        if let Some(state) = self.diff_state_for_tab(tab_id) {
+            state.update(cx, |state, cx| {
+                if expanded {
+                    state.expand_unchanged(cx);
+                } else {
+                    state.collapse_unchanged(cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn toggle_diff_inline_unit(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let char_mode = if self.diff_char_inline_tabs.remove(tab_id) {
+            false
+        } else {
+            self.diff_char_inline_tabs.insert(tab_id.to_string());
+            true
+        };
+        let unit = if char_mode {
+            DiffInlineUnit::Character
+        } else {
+            DiffInlineUnit::Word
+        };
+        if let Some(state) = self.diff_state_for_tab(tab_id) {
+            state.update(cx, |state, cx| state.set_inline_unit(Some(unit), cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_editor_git_blame(&mut self, cx: &mut Context<Self>) {
+        self.editor_blame_enabled = !self.editor_blame_enabled;
+        if self.editor_blame_enabled
+            && let Some(path) = self.active_preview_file_path()
+        {
+            self.load_editor_blame(&path, cx);
+        }
+        cx.notify();
+    }
+
+    fn reveal_active_file_in_files(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_preview_file_path()
+            && !is_local_external_path(&path)
+        {
+            self.reveal_file_in_right_rail(path, cx);
+        }
+    }
+
+    fn load_editor_blame(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.editor_blame_enabled
+            || !self.git_repository_available
+            || is_local_external_path(path)
+        {
+            return;
+        }
+        let Some(normalized) = normalized_relative_path(path) else {
+            return;
+        };
+        if self.editor_blames.contains_key(&normalized)
+            || self.blame_tasks.contains_key(&normalized)
+        {
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
+        let request = GitBlameRequest {
+            workspace_id: workspace.id,
+            path: normalized.clone(),
+            start_line: None,
+            end_line: None,
+        };
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { backend.git().git_blame(request).await });
+        let task_path = normalized.clone();
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
+                this.blame_tasks.remove(&task_path);
+                if let Ok(Ok(response)) = outcome {
+                    this.editor_blames.insert(task_path, response.lines);
+                    cx.notify();
+                }
+            });
+        });
+        self.blame_tasks.insert(normalized, task);
     }
 
     /// Opens the file's find bar, or moves the open one onto it.
@@ -4315,6 +4627,9 @@ impl CodeWorkbench {
         self.preview_stash_diff_states.clear();
         self.preview_stash_focus_requests.clear();
         self.diff_review_annotations.clear();
+        self.diff_context_expanded_tabs.clear();
+        self.diff_char_inline_tabs.clear();
+        self.diff_find = None;
         self.git_preview_errors.clear();
     }
 
@@ -4942,8 +5257,13 @@ impl CodeWorkbench {
         self.terminal_list_task = None;
         self.diff_tasks.clear();
         self.conflict_diff_tasks.clear();
+        self.blame_tasks.clear();
         self.git_conflict_files.clear();
         self.conflict_save_pending.clear();
+        self.editor_blames.clear();
+        self.editor_command_diagnostics.clear();
+        self.editor_diagnostics_cache.clear();
+        self.editor_problems_panel_open = false;
         self.commit_detail_tasks.clear();
         self.stash_detail_tasks.clear();
         self.mutation_task = None;
@@ -5116,8 +5436,13 @@ impl CodeWorkbench {
         self.branch_forge_revision = self.branch_forge_revision.wrapping_add(1);
         self.diff_tasks.clear();
         self.conflict_diff_tasks.clear();
+        self.blame_tasks.clear();
         self.git_conflict_files.clear();
         self.conflict_save_pending.clear();
+        self.editor_blames.clear();
+        self.editor_command_diagnostics.clear();
+        self.editor_diagnostics_cache.clear();
+        self.editor_problems_panel_open = false;
         self.commit_detail_tasks.clear();
         self.stash_detail_tasks.clear();
         self.file_tree.reset_workspace(workspace_id.clone());
@@ -6431,6 +6756,8 @@ impl CodeWorkbench {
                             if this.git.revision_epoch() != previous_epoch {
                                 this.git_conflict_files.clear();
                                 this.conflict_diff_tasks.clear();
+                                this.editor_blames.clear();
+                                this.blame_tasks.clear();
                             }
                             this.sync_git_status_snapshot();
                             this.file_tree.set_git_changes(&status.changes);
@@ -10214,6 +10541,9 @@ impl CodeWorkbench {
         let find_ruler = input.update(cx, |state, cx| {
             state.create_overview_ruler_decorations_collection(Vec::new(), cx)
         });
+        let diagnostic_ruler = input.update(cx, |state, cx| {
+            state.create_overview_ruler_decorations_collection(Vec::new(), cx)
+        });
         let git_gutter = input.update(cx, |state, cx| {
             state.create_gutter_decorations_collection(Vec::new(), cx)
         });
@@ -10312,6 +10642,7 @@ impl CodeWorkbench {
                 input: input.clone(),
                 selection_mirror,
                 find_ruler,
+                diagnostic_ruler,
                 git_gutter,
                 agent_edit_lines,
                 advanced_find_decorations,
@@ -11601,6 +11932,15 @@ impl CodeWorkbench {
         self.preview_commit_diff_states.remove(tab_id);
         self.preview_commit_focus_requests.remove(tab_id);
         self.diff_review_annotations.remove(tab_id);
+        self.diff_context_expanded_tabs.remove(tab_id);
+        self.diff_char_inline_tabs.remove(tab_id);
+        if self
+            .diff_find
+            .as_ref()
+            .is_some_and(|find| find.tab_id == tab_id)
+        {
+            self.diff_find = None;
+        }
         self.git_preview_errors.remove(tab_id);
         if let Some(terminal_id) = tab_id.strip_prefix("terminal:")
             && let Ok(terminal_id) = TerminalId::parse(terminal_id)
@@ -11992,6 +12332,8 @@ impl CodeWorkbench {
                     this.sync_editor_git_gutter(&task_path, cx);
                     this.git_conflict_files.remove(&task_path);
                     this.conflict_diff_tasks.remove(&task_path);
+                    this.editor_blames.remove(&task_path);
+                    this.blame_tasks.remove(&task_path);
                 }
                 // An autosave only closes the gap it was scheduled for: edits
                 // made while the write was in flight stay unsaved and either
@@ -13391,6 +13733,225 @@ impl CodeWorkbench {
         }
         binding.last_hunks = hunks;
         binding.git_gutter.set(decorations, cx);
+        self.sync_editor_diagnostics(path, cx);
+    }
+
+    /// Ingest compiler / linter output (e.g. from Agent command runs) into open
+    /// editors so errors and warnings show as inline squiggles + hover popovers.
+    pub(crate) fn ingest_command_diagnostics(&mut self, output: &str, cx: &mut Context<Self>) {
+        if output.trim().is_empty() {
+            return;
+        }
+        let parsed = parse_command_diagnostics(output, self.local_workspace_root.as_deref());
+        if parsed.is_empty() {
+            return;
+        }
+        let mut touched = Vec::new();
+        for (path, items) in parsed {
+            self.editor_command_diagnostics.insert(path.clone(), items);
+            if self.editor_bindings.contains_key(&path) {
+                touched.push(path);
+            }
+        }
+        for path in touched {
+            self.sync_editor_diagnostics(&path, cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_editor_diagnostics(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(content) = self
+            .editors
+            .buffers
+            .get(path)
+            .map(|buffer| buffer.content.clone())
+        else {
+            return;
+        };
+        let tree_populated = self.file_tree.visible_row_count() > 0;
+        let exists_check = |candidate: &str| {
+            self.file_tree.contains_path(candidate)
+                || self
+                    .local_workspace_root
+                    .as_ref()
+                    .is_some_and(|root| root.join(candidate).exists())
+        };
+        let mut combined = compute_local_file_diagnostics(
+            path,
+            &content,
+            (tree_populated || self.local_workspace_root.is_some())
+                .then_some(&exists_check as &dyn Fn(&str) -> bool),
+        );
+        if let Some(cmd_items) = self.editor_command_diagnostics.get(path) {
+            for item in cmd_items {
+                if !combined.contains(item) {
+                    combined.push(item.clone());
+                }
+            }
+        }
+        combined.sort_by_key(|item| (item.line, item.column));
+
+        let gpui_diags: Vec<_> = combined
+            .iter()
+            .map(|item| item.to_gpui_diagnostic(&content))
+            .collect();
+        let error_color = cx.theme().danger;
+        let warn_color = cx.theme().warning;
+        let info_color = cx.theme().info;
+        let mut ruler_marks = Vec::with_capacity(combined.len());
+        for item in &combined {
+            let start = byte_offset_for_line(&content, item.line.saturating_sub(1) as usize);
+            let end = start.saturating_add(1).min(content.len());
+            let color = match item.severity {
+                gpui_base::input::DiagnosticSeverity::Error => error_color,
+                gpui_base::input::DiagnosticSeverity::Warning => warn_color,
+                _ => info_color,
+            };
+            ruler_marks.push(
+                OverviewRulerDecoration::new(start..end)
+                    .with_color(color)
+                    .with_lane(OverviewRulerLane::Right),
+            );
+        }
+
+        if let Some(binding) = self.editor_bindings.get(path).cloned() {
+            binding.input.update(cx, |state, cx| {
+                let text = state.text().clone();
+                if let Some(set) = state.diagnostics_mut() {
+                    set.reset(&text);
+                    for diag in gpui_diags {
+                        set.push(diag);
+                    }
+                    cx.notify();
+                }
+            });
+            binding.diagnostic_ruler.set(ruler_marks, cx);
+        }
+
+        if combined.is_empty() {
+            self.editor_diagnostics_cache.remove(path);
+        } else {
+            self.editor_diagnostics_cache
+                .insert(path.to_string(), combined);
+        }
+    }
+
+    fn fix_file_diagnostics_with_agent(
+        &mut self,
+        path: String,
+        single_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(items) = self.editor_diagnostics_cache.get(&path) else {
+            return;
+        };
+        let selected: Vec<EditorDiagnostic> = match single_index {
+            Some(idx) => items.get(idx).cloned().into_iter().collect(),
+            None => items.clone(),
+        };
+        if selected.is_empty() {
+            return;
+        }
+        let content = self
+            .editors
+            .buffers
+            .get(&path)
+            .map(|b| b.content.clone())
+            .unwrap_or_default();
+        let language = self
+            .editors
+            .buffers
+            .get(&path)
+            .and_then(|b| b.language.as_deref())
+            .unwrap_or_else(|| language_for_path(&path));
+        let prompt = format_fix_diagnostics_prompt(&path, language, &content, &selected);
+        if prompt.is_empty() {
+            return;
+        }
+        let workspace_id = self.workspace.as_ref().map(|ws| ws.id.clone());
+        cx.emit(CodeWorkbenchEvent::SendDiffReviewToAgent {
+            workspace_id,
+            prompt,
+            auto_send: true,
+        });
+    }
+
+    fn apply_diff_hunk_patch(
+        &mut self,
+        path: String,
+        staged: bool,
+        patch: String,
+        mode: GitApplyPatchMode,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let request = GitApplyPatchRequest {
+            workspace_id: workspace.id,
+            path: path.clone(),
+            patch,
+            mode,
+        };
+        let git = backend.git().clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            git.git_apply_patch(MutationRequest::new(request)).await
+        });
+        let tab_id = git_diff_tab_id(&GitSelectionKey {
+            path: path.clone(),
+            staged,
+        });
+        self.mutation_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(status)) => {
+                        this.file_tree.set_git_changes(&status.changes);
+                        this.git.diffs.remove(&GitSelectionKey {
+                            path: path.clone(),
+                            staged: false,
+                        });
+                        this.git.diffs.remove(&GitSelectionKey {
+                            path: path.clone(),
+                            staged: true,
+                        });
+                        this.preview_diff_states.remove(&tab_id);
+                        this.load_diff(
+                            GitSelectionKey {
+                                path: path.clone(),
+                                staged,
+                            },
+                            cx,
+                        );
+                        this.refresh_git(cx);
+                        this.pending_note = Some(match mode {
+                            GitApplyPatchMode::Stage => {
+                                locale::text("Hunk staged", "已暂存当前块", "已暫存目前區塊")
+                                    .to_string()
+                            }
+                            GitApplyPatchMode::Unstage => locale::text(
+                                "Hunk unstaged",
+                                "已取消暂存当前块",
+                                "已取消暫存目前區塊",
+                            )
+                            .to_string(),
+                            GitApplyPatchMode::Revert => {
+                                locale::text("Hunk reverted", "已撤销当前块", "已還原目前區塊")
+                                    .to_string()
+                            }
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        this.pending_error = Some(format!("{}: {}", error.code, error.message));
+                    }
+                    Err(error) => {
+                        this.pending_error = Some(format!("hunk patch task failed: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub(crate) fn jump_editor_git_hunk(
@@ -20028,11 +20589,30 @@ impl CodeWorkbench {
                                             .font_family(self.code_font_family.clone())
                                             .text_size(px(f32::from(self.code_font_size)))
                                             .font_weight(code_font_weight(cx))
-                                            .child(
+                                            .child({
+                                                let cm_input = binding.input.clone();
+                                                let cm_blame = self.editor_blame_enabled;
+                                                let cm_external = is_local_external_path(&path);
+                                                let cm_has_diags = self
+                                                    .editor_diagnostics_cache
+                                                    .get(&path)
+                                                    .is_some_and(|items| !items.is_empty());
                                                 Editor::new(&binding.input)
                                                     .appearance(false)
                                                     .h_full()
                                                     .readonly(!editable)
+                                                    .context_menu(move |menu, _, cx| {
+                                                        build_editor_native_context_menu(
+                                                            menu,
+                                                            cm_input
+                                                                .read(cx)
+                                                                .context_menu_capabilities(),
+                                                            editable,
+                                                            cm_external,
+                                                            cm_blame,
+                                                            cm_has_diags,
+                                                        )
+                                                    })
                                                     .on_paste(move |clipboard, window, cx| {
                                                         paste_entity
                                                             .update(cx, |this, cx| {
@@ -20044,8 +20624,8 @@ impl CodeWorkbench {
                                                                 )
                                                             })
                                                             .unwrap_or(false)
-                                                    }),
-                                            ),
+                                                    })
+                                            }),
                                     ),
                             )
                             .child(
@@ -20753,6 +21333,7 @@ impl CodeWorkbench {
                     external_file,
                     cx,
                 ))
+                .children(self.render_editor_problems_panel(&path, cx))
                 .child(self.render_editor_status_bar(
                     &path,
                     cursor,
@@ -20771,6 +21352,9 @@ impl CodeWorkbench {
                     size,
                     cx,
                 ));
+            if self.editor_blame_enabled {
+                self.load_editor_blame(&path, cx);
+            }
             let element = match self
                 .goto_line
                 .as_ref()
@@ -21152,12 +21736,28 @@ impl CodeWorkbench {
             .child({
                 let paste_entity = cx.weak_entity();
                 let paste_path = path;
+                let cm_input = input.clone();
+                let cm_blame = self.editor_blame_enabled;
+                let cm_has_diags = self
+                    .editor_diagnostics_cache
+                    .get(&paste_path)
+                    .is_some_and(|items| !items.is_empty());
                 let is_markdown_source =
                     content_preview_kind_for_path(&paste_path) == ContentPreviewKind::Markdown;
                 let editor = Editor::new(&input)
                     .appearance(false)
                     .h_full()
-                    .readonly(!editable);
+                    .readonly(!editable)
+                    .context_menu(move |menu, _, cx| {
+                        build_editor_native_context_menu(
+                            menu,
+                            cm_input.read(cx).context_menu_capabilities(),
+                            editable,
+                            external_file,
+                            cm_blame,
+                            cm_has_diags,
+                        )
+                    });
                 if is_markdown_source && editable {
                     editor.on_paste(move |clipboard, window, cx| {
                         paste_entity
@@ -21252,7 +21852,136 @@ impl CodeWorkbench {
                                 .text_color(cx.theme().warning)
                                 .child(format!("{hunk_count} Δ")),
                         )
-                    }),
+                    })
+                    .when_some(
+                        self.editor_diagnostics_cache
+                            .get(path)
+                            .filter(|items| !items.is_empty()),
+                        |this, items| {
+                            let errors = items
+                                .iter()
+                                .filter(|d| {
+                                    d.severity == gpui_base::input::DiagnosticSeverity::Error
+                                })
+                                .count();
+                            let warnings = items.len().saturating_sub(errors);
+                            let label = match (errors, warnings) {
+                                (e, 0) => format!("✕ {e}"),
+                                (0, w) => format!("⚠ {w}"),
+                                (e, w) => format!("✕ {e}  ⚠ {w}"),
+                            };
+                            let problems_open = self.editor_problems_panel_open;
+                            this.child(
+                                Button::new(format!("editor-problems-toggle:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .selected(problems_open)
+                                    .text_xs()
+                                    .text_color(if errors > 0 {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().warning
+                                    })
+                                    .label(label)
+                                    .tooltip(locale::text(
+                                        "Toggle problems panel",
+                                        "展开 / 收起问题列表",
+                                        "展開 / 收起問題清單",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editor_problems_panel_open =
+                                            !this.editor_problems_panel_open;
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
+                    .when(
+                        self.git_repository_available && !is_local_external_path(path),
+                        |this| {
+                            let blame_enabled = self.editor_blame_enabled;
+                            let normalized = normalized_relative_path(path);
+                            let blame_line = normalized.as_deref().and_then(|norm| {
+                                self.editor_blames
+                                    .get(norm)
+                                    .and_then(|lines| {
+                                        lookup_blame_line(lines, cursor.line.saturating_add(1))
+                                    })
+                                    .cloned()
+                            });
+                            this.child(
+                                Button::new(format!("editor-blame-toggle:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .selected(blame_enabled)
+                                    .text_xs()
+                                    .text_color(if blame_enabled {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .label("Blame")
+                                    .tooltip(locale::text(
+                                        "Toggle Git Blame for active line",
+                                        "切换当前行 Git Blame",
+                                        "切換目前行 Git Blame",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_editor_git_blame(cx);
+                                    })),
+                            )
+                            .when_some(
+                                blame_enabled.then_some(blame_line).flatten(),
+                                |this, line| {
+                                    let age =
+                                        format_blame_age(line.authored_at_ms, unix_timestamp_ms());
+                                    let summary = truncate_label(&line.summary, 42);
+                                    let label = if age.is_empty() {
+                                        format!(
+                                            "{} · {} · {summary}",
+                                            line.author_name, line.short_hash
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · {age} · {} · {summary}",
+                                            line.author_name, line.short_hash
+                                        )
+                                    };
+                                    let commit_hash = line.commit_hash.clone();
+                                    let commit_subject = line.summary.clone();
+                                    this.child(
+                                        Button::new(format!(
+                                            "editor-blame-commit:{path}:{}",
+                                            line.short_hash
+                                        ))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .max_w(px(340.0))
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .label(label)
+                                        .tooltip(locale::text(
+                                            "Open commit diff",
+                                            "查看该提交 Diff",
+                                            "檢視該提交 Diff",
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_commit(
+                                                    commit_hash.clone(),
+                                                    commit_subject.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                },
+                            )
+                        },
+                    ),
             )
             .child(
                 h_flex()
@@ -22115,11 +22844,213 @@ impl CodeWorkbench {
         self.file_tasks.insert(format!("img-save:{path}"), task);
     }
 
+    fn render_editor_problems_panel(&self, path: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.editor_problems_panel_open {
+            return None;
+        }
+        let items = self
+            .editor_diagnostics_cache
+            .get(path)
+            .filter(|items| !items.is_empty())?;
+        let total = items.len();
+        let has_command_diags = self.editor_command_diagnostics.contains_key(path);
+        let fix_all_path = path.to_string();
+        let clear_path = path.to_string();
+        let row_path = path.to_string();
+        let rows: Vec<AnyElement> = items
+            .iter()
+            .enumerate()
+            .take(50)
+            .map(|(idx, diag)| {
+                let jump_path = row_path.clone();
+                let fix_path = row_path.clone();
+                let line = diag.line;
+                let col = diag.column;
+                let (badge, color) = match diag.severity {
+                    gpui_base::input::DiagnosticSeverity::Error => ("✕", cx.theme().danger),
+                    gpui_base::input::DiagnosticSeverity::Warning => ("⚠", cx.theme().warning),
+                    _ => ("ℹ", cx.theme().info),
+                };
+                let source_tag = match &diag.code {
+                    Some(code) => format!("{}[{code}]", diag.source),
+                    None => diag.source.to_string(),
+                };
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "editor-problem:{row_path}:{idx}"
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_file_search_result(
+                            FileSearchReveal {
+                                path: jump_path.clone(),
+                                query: String::new(),
+                                line,
+                                match_start: None,
+                                match_end: None,
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().flex_none().text_color(color).child(badge))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("L{line}:{col}")),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(source_tag),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(cx.theme().foreground)
+                                    .child(diag.message.clone()),
+                            ),
+                    )
+                    .child(
+                        Button::new(format!("editor-problem-fix:{row_path}:{idx}"))
+                            .xsmall()
+                            .ghost()
+                            .label(locale::text("Fix", "修复", "修復"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.fix_file_diagnostics_with_agent(
+                                    fix_path.clone(),
+                                    Some(idx),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            v_flex()
+                .id(SharedString::from(format!("editor-problems-panel:{path}")))
+                .flex_none()
+                .w_full()
+                .max_h(px(164.0))
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted.opacity(0.14))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .h(px(28.0))
+                        .px_2()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(format!(
+                                    "{} ({total})",
+                                    locale::text("Problems", "问题", "問題")
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new(format!("editor-problems-fix-all:{path}"))
+                                        .xsmall()
+                                        .primary()
+                                        .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                                        .label(locale::text(
+                                            "Fix with Agent",
+                                            "让 Agent 修复",
+                                            "讓 Agent 修復",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fix_file_diagnostics_with_agent(
+                                                fix_all_path.clone(),
+                                                None,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(has_command_diags, |this| {
+                                    this.child(
+                                        Button::new(format!("editor-problems-clear:{path}"))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(locale::text("Clear", "清空", "清空"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.editor_command_diagnostics.remove(&clear_path);
+                                                this.sync_editor_diagnostics(&clear_path, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new(format!("editor-problems-close:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .p_0()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.editor_problems_panel_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id(SharedString::from(format!("editor-problems-list:{path}")))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_1()
+                        .gap_0p5()
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn reconcile_upstream_diff_state(
         map: &mut BTreeMap<String, UpstreamDiffStateEntry>,
         tab_id: &str,
         revision: &str,
         initial_mode: DiffMode,
+        raw_single_file_diff: Option<&str>,
         build_files: impl FnOnce() -> Option<Vec<DiffFile>>,
         cx: &mut Context<Self>,
     ) -> Option<Entity<DiffState>> {
@@ -22129,8 +23060,14 @@ impl CodeWorkbench {
             return Some(entry.state.clone());
         }
         let files = build_files()?;
+        let hunk_patches = Arc::new(
+            raw_single_file_diff
+                .map(extract_single_file_hunk_patches)
+                .unwrap_or_default(),
+        );
         if let Some(entry) = map.get_mut(tab_id) {
             entry.revision = revision.to_string();
+            entry.hunk_patches = hunk_patches;
             entry.state.update(cx, |state, cx| {
                 state.set_files(files, cx);
                 state.set_mode(initial_mode, cx);
@@ -22138,13 +23075,15 @@ impl CodeWorkbench {
             return Some(entry.state.clone());
         }
         let state = cx.new(|cx| DiffState::new(files, cx).with_mode(initial_mode));
-        let subscription = cx.subscribe(&state, |_, _, event: &DiffEvent, cx| {
+        let track_scroll = raw_single_file_diff.is_some();
+        let subscription = cx.subscribe(&state, move |_, _, event: &DiffEvent, cx| {
             if matches!(
                 event,
                 DiffEvent::ConflictResolved(..)
                     | DiffEvent::FileCollapsed(..)
                     | DiffEvent::FileExpanded(..)
-            ) {
+            ) || (track_scroll && matches!(event, DiffEvent::Scrolled))
+            {
                 cx.notify();
             }
         });
@@ -22153,6 +23092,7 @@ impl CodeWorkbench {
             UpstreamDiffStateEntry {
                 revision: revision.to_string(),
                 state: state.clone(),
+                hunk_patches,
                 _subscription: subscription,
             },
         );
@@ -22468,6 +23408,188 @@ impl CodeWorkbench {
         )
     }
 
+    fn render_diff_find_bar(&self, tab_id: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        let find = self
+            .diff_find
+            .as_ref()
+            .filter(|find| find.open && find.tab_id == tab_id)?;
+        let query_empty = find.input.read(cx).value().is_empty();
+        let counter = if query_empty {
+            String::new()
+        } else if find.matches.is_empty() {
+            locale::text("No matches", "无匹配", "無相符").to_string()
+        } else {
+            format!("{} / {}", find.current + 1, find.matches.len())
+        };
+        let case_sensitive = find.case_sensitive;
+        Some(
+            h_flex()
+                .id(SharedString::from(format!("diff-find:{tab_id}")))
+                .flex_none()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted.opacity(0.35))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&find.input).small()),
+                )
+                .child(
+                    Button::new(format!("diff-find-case:{tab_id}"))
+                        .xsmall()
+                        .ghost()
+                        .compact()
+                        .selected(case_sensitive)
+                        .label("Aa")
+                        .tooltip(locale::text("Match case", "区分大小写", "區分大小寫"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_diff_find_case_sensitive(cx);
+                        })),
+                )
+                .when(!counter.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(counter),
+                    )
+                })
+                .child(
+                    Button::new(format!("diff-find-prev:{tab_id}"))
+                        .icon(Icon::new(IconName::ArrowUp))
+                        .ghost()
+                        .xsmall()
+                        .disabled(find.matches.is_empty())
+                        .tooltip(locale::text("Previous match", "上一个匹配", "上一個相符"))
+                        .on_click(cx.listener(|this, _, _, cx| this.step_diff_find(-1, cx))),
+                )
+                .child(
+                    Button::new(format!("diff-find-next:{tab_id}"))
+                        .icon(Icon::new(IconName::ArrowDown))
+                        .ghost()
+                        .xsmall()
+                        .disabled(find.matches.is_empty())
+                        .tooltip(locale::text("Next match", "下一个匹配", "下一個相符"))
+                        .on_click(cx.listener(|this, _, _, cx| this.step_diff_find(1, cx))),
+                )
+                .child(
+                    Button::new(format!("diff-find-close:{tab_id}"))
+                        .icon(Icon::new(IconName::Close))
+                        .ghost()
+                        .xsmall()
+                        .tooltip(locale::text("Close find", "关闭查找", "關閉尋找"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_diff_find(window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_diff_view_extra_toggles(&self, tab_id: &str, cx: &Context<Self>) -> AnyElement {
+        let find_open = self
+            .diff_find
+            .as_ref()
+            .is_some_and(|find| find.open && find.tab_id == tab_id);
+        let context_expanded = self.diff_context_expanded_tabs.contains(tab_id);
+        let char_inline = self.diff_char_inline_tabs.contains(tab_id);
+        let find_tab_id = tab_id.to_string();
+        let ctx_tab_id = tab_id.to_string();
+        let unit_tab_id = tab_id.to_string();
+        h_flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new(format!("diff-open-find:{tab_id}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .selected(find_open)
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .p_0()
+                    .icon(IconName::Search)
+                    .tooltip(locale::text(
+                        "Find in diff",
+                        "在 Diff 中查找",
+                        "在 Diff 中尋找",
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this
+                            .diff_find
+                            .as_ref()
+                            .is_some_and(|f| f.open && f.tab_id == find_tab_id)
+                        {
+                            this.close_diff_find(window, cx);
+                        } else {
+                            this.open_diff_find(find_tab_id.clone(), window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new(format!("diff-context-expand:{tab_id}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .selected(context_expanded)
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .p_0()
+                    .icon(if context_expanded {
+                        Icon::default()
+                            .path("icons/vibex/chevrons-down-up.svg")
+                            .size(px(13.0))
+                    } else {
+                        Icon::new(IconName::ChevronsUpDown).size(px(13.0))
+                    })
+                    .tooltip(if context_expanded {
+                        locale::text(
+                            "Collapse unchanged context",
+                            "折叠未变更上下文",
+                            "摺疊未變更上下文",
+                        )
+                    } else {
+                        locale::text(
+                            "Expand unchanged context",
+                            "展开全部上下文",
+                            "展開全部上下文",
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_diff_context_expanded(&ctx_tab_id, cx);
+                    })),
+            )
+            .child(
+                Button::new(format!("diff-inline-unit:{tab_id}"))
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .selected(char_inline)
+                    .label(if char_inline {
+                        locale::text("Char", "字符", "字元")
+                    } else {
+                        locale::text("Word", "词级", "詞級")
+                    })
+                    .tooltip(locale::text(
+                        "Toggle word / character inline diff",
+                        "切换词级 / 字符级行内对比",
+                        "切換詞級 / 字元級行內比對",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_diff_inline_unit(&unit_tab_id, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn attach_diff_review_annotations(
         &self,
         diff: UpstreamDiff,
@@ -22488,15 +23610,89 @@ impl CodeWorkbench {
                 card_map.insert(note.element_id(), note.snapshot());
             }
         }
+        let span_highlights = self
+            .diff_find
+            .as_ref()
+            .filter(|find| find.open && find.tab_id == tab_id && !find.matches.is_empty())
+            .map(|find| {
+                build_diff_find_highlights(
+                    &find.matches,
+                    find.current,
+                    cx.theme().warning.opacity(0.32),
+                    cx.theme().primary.opacity(0.75),
+                    cx.theme().primary_foreground,
+                )
+            })
+            .unwrap_or_default();
         let card_map = Rc::new(card_map);
         let add_entity = cx.weak_entity();
         let add_tab_id = tab_id.to_string();
         let add_diff_state = diff_state.clone();
         let render_entity = cx.weak_entity();
         let render_tab_id = tab_id.to_string();
+        let text_jump_entity = cx.weak_entity();
+        let line_jump_entity = cx.weak_entity();
 
         diff.annotations(annotations)
             .decorations(decorations)
+            .span_highlights(span_highlights)
+            .on_text_click(move |text_pos, event, window, cx| {
+                let jump = match event {
+                    gpui::ClickEvent::Mouse(mouse) => {
+                        mouse.down.click_count >= 2
+                            || mouse.up.modifiers.platform
+                            || mouse.up.modifiers.control
+                    }
+                    _ => false,
+                };
+                if !jump {
+                    return false;
+                }
+                let pos = text_pos.position();
+                let path = pos.path().to_string();
+                let line = pos.line() as u32;
+                let _ = text_jump_entity.update(cx, |this, cx| {
+                    this.open_file_search_result(
+                        FileSearchReveal {
+                            path,
+                            query: String::new(),
+                            line,
+                            match_start: None,
+                            match_end: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                true
+            })
+            .on_line_click(move |pos, event, window, cx| {
+                let jump = matches!(
+                    event,
+                    gpui::ClickEvent::Mouse(mouse)
+                        if mouse.down.click_count >= 2
+                            || mouse.up.modifiers.platform
+                            || mouse.up.modifiers.control
+                );
+                if !jump {
+                    return;
+                }
+                let path = pos.path().to_string();
+                let line = pos.line() as u32;
+                let _ = line_jump_entity.update(cx, |this, cx| {
+                    this.open_file_search_result(
+                        FileSearchReveal {
+                            path,
+                            query: String::new(),
+                            line,
+                            match_start: None,
+                            match_end: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            })
             .on_add_annotation(move |range, window, cx| {
                 let _ = add_entity.update(cx, |this, cx| {
                     this.open_diff_review_annotation(
@@ -22557,6 +23753,7 @@ impl CodeWorkbench {
                         tab_id,
                         &conflict_revision,
                         DiffMode::Unified,
+                        None,
                         move || Some(vec![file]),
                         cx,
                     );
@@ -22571,6 +23768,7 @@ impl CodeWorkbench {
                         tab_id,
                         &unchanged_rev,
                         DiffMode::Unified,
+                        None,
                         move || {
                             Some(vec![
                                 DiffFile::unchanged(file_path, &content).with_language(lang),
@@ -22589,6 +23787,7 @@ impl CodeWorkbench {
                         tab_id,
                         &fallback_rev,
                         DiffMode::Unified,
+                        None,
                         move || {
                             Some(vec![
                                 DiffFile::unchanged(file_path, &content).with_language(lang),
@@ -22812,6 +24011,7 @@ impl CodeWorkbench {
                             .items_center()
                             .gap_1()
                             .children(self.render_diff_review_toolbar_controls(tab_id, cx))
+                            .child(self.render_diff_view_extra_toggles(tab_id, cx))
                             .when(total_conflicts > 0, |this| {
                                 this.child(
                                     Button::new(format!("git-conflict-prev:{tab_id}"))
@@ -23008,6 +24208,7 @@ impl CodeWorkbench {
                 v_flex()
                     .flex_1()
                     .min_h_0()
+                    .children(self.render_diff_find_bar(tab_id, cx))
                     .child(render_truncated_alert(loaded.truncated, cx))
                     .children(notice_banner)
                     .child(div().relative().flex_1().min_h_0().size_full().child(body)),
@@ -23073,6 +24274,7 @@ impl CodeWorkbench {
                 tab_id,
                 &doc_revision,
                 target_mode,
+                (!truncated).then_some(raw_diff.as_ref()),
                 || {
                     parse_git_patch_files(&raw_diff, truncated, language_for_path)
                         .ok()
@@ -23229,6 +24431,21 @@ impl CodeWorkbench {
         let prev_list = fallback_list_state.clone();
         let next_hunks = fallback_hunk_indices;
         let next_list = fallback_list_state;
+        let active_hunk_action: Option<(usize, usize, String)> = (!truncated)
+            .then(|| {
+                let entry = self.preview_diff_states.get(tab_id)?;
+                if entry.hunk_patches.is_empty() {
+                    return None;
+                }
+                let state = entry.state.read(cx);
+                let top = state
+                    .top_visible_line(DiffSide::Modified)
+                    .or_else(|| state.top_visible_line(DiffSide::Original));
+                let idx = active_hunk_index(&entry.hunk_patches, top.as_ref());
+                let patch = entry.hunk_patches.get(idx)?.patch.clone();
+                Some((idx, entry.hunk_patches.len(), patch))
+            })
+            .flatten();
         let copy_patch_text = raw_diff;
         v_flex()
             .size_full()
@@ -23278,6 +24495,7 @@ impl CodeWorkbench {
                             .items_center()
                             .gap_1()
                             .children(self.render_diff_review_toolbar_controls(tab_id, cx))
+                            .child(self.render_diff_view_extra_toggles(tab_id, cx))
                             .when(has_hunks, |this| {
                                 this.child(
                                     Button::new(format!("git-diff-prev-hunk:{tab_id}"))
@@ -23419,6 +24637,78 @@ impl CodeWorkbench {
                                         })),
                                 )
                             })
+                            .when_some(
+                                active_hunk_action,
+                                |this, (hunk_idx, hunk_total, hunk_patch)| {
+                                    let hunk_stage_path = path.clone();
+                                    let hunk_stage_patch = hunk_patch.clone();
+                                    let hunk_revert_path = path.clone();
+                                    let hunk_revert_patch = hunk_patch;
+                                    this.when(hunk_total > 1, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("{}/{hunk_total}", hunk_idx + 1)),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(format!("git-diff-hunk-stage:{tab_id}"))
+                                            .xsmall()
+                                            .outline()
+                                            .label(if currently_staged {
+                                                locale::text(
+                                                    "Unstage Hunk",
+                                                    "取消暂存块",
+                                                    "取消暫存區塊",
+                                                )
+                                            } else {
+                                                locale::text("Stage Hunk", "暂存此块", "暫存此區塊")
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.apply_diff_hunk_patch(
+                                                    hunk_stage_path.clone(),
+                                                    currently_staged,
+                                                    hunk_stage_patch.clone(),
+                                                    if currently_staged {
+                                                        GitApplyPatchMode::Unstage
+                                                    } else {
+                                                        GitApplyPatchMode::Stage
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .when(
+                                        !currently_staged,
+                                        |this| {
+                                            this.child(
+                                                Button::new(format!(
+                                                    "git-diff-hunk-revert:{tab_id}"
+                                                ))
+                                                .xsmall()
+                                                .ghost()
+                                                .danger()
+                                                .label(locale::text(
+                                                    "Revert Hunk",
+                                                    "撤销此块",
+                                                    "還原此區塊",
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.apply_diff_hunk_patch(
+                                                        hunk_revert_path.clone(),
+                                                        false,
+                                                        hunk_revert_patch.clone(),
+                                                        GitApplyPatchMode::Revert,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        },
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new(format!("git-diff-stage-toggle:{tab_id}"))
                                     .xsmall()
@@ -23465,6 +24755,7 @@ impl CodeWorkbench {
                 v_flex()
                     .flex_1()
                     .min_h_0()
+                    .children(self.render_diff_find_bar(tab_id, cx))
                     .child(render_truncated_alert(truncated, cx))
                     .child(div().relative().flex_1().min_h_0().size_full().child(list)),
             )
@@ -23519,6 +24810,7 @@ impl CodeWorkbench {
                 tab_id,
                 rev,
                 target_mode,
+                None,
                 || {
                     parse_git_patch_files(raw_patch, truncated, language_for_path)
                         .ok()
@@ -23853,6 +25145,7 @@ impl CodeWorkbench {
                             ))
                             .child(div().flex_1())
                             .children(self.render_diff_review_toolbar_controls(tab_id, cx))
+                            .child(self.render_diff_view_extra_toggles(tab_id, cx))
                             .child(commit_view_toggle(
                                 format!("commit-split:{hash}"),
                                 Icon::default()
@@ -23909,6 +25202,7 @@ impl CodeWorkbench {
                 v_flex()
                     .flex_1()
                     .min_h_0()
+                    .children(self.render_diff_find_bar(tab_id, cx))
                     .child(render_truncated_alert(detail.patch_truncated, cx))
                     .child(div().relative().flex_1().min_h_0().size_full().child(list)),
             )
@@ -24025,6 +25319,7 @@ impl CodeWorkbench {
                 tab_id,
                 rev,
                 target_mode,
+                None,
                 || {
                     parse_git_patch_files(raw_patch, truncated, language_for_path)
                         .ok()
@@ -24282,6 +25577,7 @@ impl CodeWorkbench {
                             ))
                             .child(div().flex_1())
                             .children(self.render_diff_review_toolbar_controls(tab_id, cx))
+                            .child(self.render_diff_view_extra_toggles(tab_id, cx))
                             .child(commit_view_toggle(
                                 format!("stash-split:{oid}"),
                                 Icon::default()
@@ -24338,6 +25634,7 @@ impl CodeWorkbench {
                 v_flex()
                     .flex_1()
                     .min_h_0()
+                    .children(self.render_diff_find_bar(tab_id, cx))
                     .child(render_truncated_alert(detail.patch_truncated, cx))
                     .child(div().relative().flex_1().min_h_0().size_full().child(list)),
             )
@@ -24631,6 +25928,17 @@ impl Render for CodeWorkbench {
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.diff_review_annotations
             .retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.diff_context_expanded_tabs
+            .retain(|tab_id| tab_ids.contains(tab_id));
+        self.diff_char_inline_tabs
+            .retain(|tab_id| tab_ids.contains(tab_id));
+        if self
+            .diff_find
+            .as_ref()
+            .is_some_and(|find| !tab_ids.contains(&find.tab_id))
+        {
+            self.diff_find = None;
+        }
         self.git_preview_errors
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.diff_view_options
@@ -24682,6 +25990,17 @@ impl Render for CodeWorkbench {
             .on_action(cx.listener(|this, _: &SendSelectionToChat, _, cx| {
                 this.send_selection_to_chat(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleEditorGitBlame, _, cx| {
+                this.toggle_editor_git_blame(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RevealActiveFileInFiles, _, cx| {
+                this.reveal_active_file_in_files(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FixFileDiagnosticsWithAgent, _, cx| {
+                if let Some(path) = this.active_preview_file_path() {
+                    this.fix_file_diagnostics_with_agent(path, None, cx);
+                }
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     if this.conflict_diff.is_some() {
@@ -24714,8 +26033,21 @@ impl Render for CodeWorkbench {
                     cx.stop_propagation();
                     return;
                 }
+                if event.keystroke.key == "escape" && this.diff_find_owns_keyboard(window, cx) {
+                    this.close_diff_find(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 let modifiers = event.keystroke.modifiers;
                 if !(modifiers.control || modifiers.platform) || modifiers.alt {
+                    return;
+                }
+                if event.keystroke.key == "f"
+                    && !modifiers.shift
+                    && let Some(tab_id) = this.active_diff_tab_id()
+                {
+                    this.open_diff_find(tab_id, window, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 let active_is_terminal = this
@@ -36199,6 +37531,68 @@ fn format_editor_bytes(bytes: u64) -> String {
 /// The "locate the file" control every preview header carries on its action
 /// side: it opens the right rail on the selected session's Files tree and
 /// selects the path there.
+fn build_editor_native_context_menu(
+    menu: NativeMenu,
+    capabilities: InputContextMenuCapabilities,
+    editable: bool,
+    external_file: bool,
+    blame_enabled: bool,
+    has_diagnostics: bool,
+) -> NativeMenu {
+    let mut menu = default_context_menu(menu, capabilities)
+        .separator()
+        .menu_with_icon_disabled(
+            locale::text(
+                "Send selection to Chat",
+                "发送选中内容到对话",
+                "傳送選取內容到對話",
+            ),
+            Icon::default().path("icons/vibex/sparkles.svg"),
+            external_file,
+            Box::new(SendSelectionToChat),
+        );
+    if has_diagnostics {
+        menu = menu.menu_with_icon(
+            locale::text(
+                "Fix diagnostics with Agent",
+                "让 Agent 修复当前文件问题",
+                "讓 Agent 修復目前檔案問題",
+            ),
+            Icon::default().path("icons/vibex/sparkles.svg"),
+            Box::new(FixFileDiagnosticsWithAgent),
+        );
+    }
+    menu.menu_with_disabled(
+        locale::text("Format document", "格式化文档", "格式化文件"),
+        !editable,
+        Box::new(FormatActiveFile),
+    )
+    .menu_with_disabled(
+        locale::text("Toggle line comment", "切换行注释", "切換行註解"),
+        !editable,
+        Box::new(ToggleLineComment),
+    )
+    .separator()
+    .menu(
+        locale::text("Go to line", "跳转到行", "跳轉到行"),
+        Box::new(GoToLineInEditor),
+    )
+    .menu(
+        locale::text("Document outline", "文档大纲", "文件大綱"),
+        Box::new(OpenDocumentOutline),
+    )
+    .menu_with_check(
+        locale::text("Git Blame", "Git Blame", "Git Blame"),
+        blame_enabled,
+        Box::new(ToggleEditorGitBlame),
+    )
+    .menu_with_disabled(
+        locale::text("Reveal in Files", "在文件树中定位", "在檔案樹中定位"),
+        external_file,
+        Box::new(RevealActiveFileInFiles),
+    )
+}
+
 fn reveal_in_files_button(id: String, path: String, cx: &Context<CodeWorkbench>) -> AnyElement {
     Button::new(id)
         .small()

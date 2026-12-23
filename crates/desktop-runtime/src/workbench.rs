@@ -6,14 +6,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use vibex_core::{
     FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
-    FileTreeEntry, FileTreeRequest, FileWriteRequest, GitBlameRequest, GitBlameResponse,
-    GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchDeleteRequest,
-    GitBranchListResponse, GitBranchRenameRequest, GitCommitDetail, GitCommitDetailRequest,
-    GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
-    GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest, GitRebaseResult,
-    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStashAction, GitStashDetail,
-    GitStashDetailRequest, GitStashRequest, GitStashResult, GitStatusSummary, VibexError,
-    VibexResult, WorkspaceId, WorkspaceRecord,
+    FileTreeEntry, FileTreeRequest, FileWriteRequest, GitApplyPatchMode, GitApplyPatchRequest,
+    GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest, GitBranchCreateRequest,
+    GitBranchDeleteRequest, GitBranchListResponse, GitBranchRenameRequest, GitCommitDetail,
+    GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
+    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest,
+    GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
+    GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest, GitStashResult,
+    GitStatusSummary, VibexError, VibexResult, WorkspaceId, WorkspaceRecord,
 };
 use vibex_db::{GitSnapshotRepository, WorkspaceRepository, open_database};
 use vibex_fs::{
@@ -439,6 +439,19 @@ impl GitHandle {
         self.worktrees
             .assert_target_operation_fence(&request.workspace_id, "revert")?;
         self.stage_inner(request, GitStageOperation::Revert)
+    }
+
+    pub fn apply_patch(&self, request: &GitApplyPatchRequest) -> VibexResult<GitStatusSummary> {
+        let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
+        if request.mode == GitApplyPatchMode::Revert {
+            self.worktrees
+                .assert_target_operation_fence(&request.workspace_id, "revert")?;
+        }
+        let connection = open_database(&self.db_path)?;
+        let workspace = workspace_record(&connection, &request.workspace_id)?.1;
+        let status = vibex_git::apply_patch(workspace.id.clone(), &workspace.root_path, request)?;
+        persist_git_snapshot(&connection, &status)?;
+        Ok(status)
     }
 
     fn stage_inner(

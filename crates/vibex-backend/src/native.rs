@@ -2078,6 +2078,48 @@ impl GitBackend for NativeBackend {
         })
     }
 
+    fn git_blame(
+        &self,
+        request: vibex_core::GitBlameRequest,
+    ) -> BackendFuture<'_, vibex_core::GitBlameResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let git = runtime.git();
+            tokio::task::spawn_blocking(move || git.blame(&request))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "git_blame_task_failed",
+                        "the git blame task did not complete",
+                    )
+                })?
+                .map_err(Into::into)
+        })
+    }
+
+    fn git_apply_patch(
+        &self,
+        request: MutationRequest<vibex_core::GitApplyPatchRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let git = runtime.git();
+            let payload = request.payload;
+            tokio::task::spawn_blocking(move || git.apply_patch(&payload))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "git_apply_patch_task_failed",
+                        "the git apply patch task did not complete",
+                    )
+                })?
+                .map_err(Into::into)
+        })
+    }
+
     fn git_worktree_eligibility(
         &self,
         workspace_id: WorkspaceId,

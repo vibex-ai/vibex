@@ -101,6 +101,18 @@ pub struct ToggleLineComment;
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = vibex, no_json)]
+pub struct ToggleEditorGitBlame;
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct RevealActiveFileInFiles;
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct FixFileDiagnosticsWithAgent;
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
 pub struct FormatActiveFile;
 
 #[derive(Action, Clone, PartialEq)]

@@ -1,17 +1,18 @@
 //! Adapter helpers bridging Vibex Git patches and merge-conflict files into
 //! `gpui_component::diff::{Diff, DiffState, DiffFile}`.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{Context, ElementId, Entity, Hsla, Subscription};
 use gpui_component::{
     diff::{
         DiffAnnotation, DiffConflictResolution, DiffDecoration, DiffFile, DiffLinePosition,
-        DiffLineRange, DiffParseError, DiffParseOptions, DiffSide, DiffState,
+        DiffLineRange, DiffParseError, DiffParseOptions, DiffSide, DiffSpanHighlight, DiffState,
     },
     input::TextareaState,
 };
-use vibex_core::{FileEncoding, FileLineEnding};
+use vibex_core::{FileEncoding, FileLineEnding, GitBlameLine};
 
 /// Maximum excerpt length embedded per diff annotation in the Agent prompt so
 /// large multi-line selections stay concise and readable.
@@ -260,11 +261,284 @@ pub(super) fn format_diff_review_prompt(
     out.trim_end().to_string()
 }
 
+/// One search hit inside an upstream [`DiffState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DiffFindMatch {
+    pub(super) position: DiffLinePosition,
+    pub(super) span: Range<usize>,
+}
+
+/// Find every UTF-8 byte-range match of `query` across all files in `state`.
+///
+/// Caps total matches at 5,000 so searching a single character in a massive
+/// patch stays responsive on the UI thread.
+pub(super) fn collect_diff_find_matches(
+    state: &DiffState,
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<DiffFindMatch> {
+    const MAX_MATCHES: usize = 5_000;
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for file in state.files() {
+        for (position, line_text) in file.source_lines() {
+            let line = line_text.as_ref();
+            if case_sensitive {
+                for (start, matched) in line.match_indices(&needle) {
+                    matches.push(DiffFindMatch {
+                        position: position.clone(),
+                        span: start..(start + matched.len()),
+                    });
+                    if matches.len() >= MAX_MATCHES {
+                        return matches;
+                    }
+                }
+            } else {
+                // Map lowercase byte offsets back to original UTF-8 character
+                // boundaries safely (handles ASCII and multi-byte CJK/Unicode).
+                let lower = line.to_lowercase();
+                if lower.len() == line.len() {
+                    for (start, matched) in lower.match_indices(&needle) {
+                        let end = start + matched.len();
+                        if line.is_char_boundary(start) && line.is_char_boundary(end) {
+                            matches.push(DiffFindMatch {
+                                position: position.clone(),
+                                span: start..end,
+                            });
+                            if matches.len() >= MAX_MATCHES {
+                                return matches;
+                            }
+                        }
+                    }
+                } else {
+                    let orig_chars: Vec<(usize, char)> = line.char_indices().collect();
+                    let lower_chars: Vec<char> = needle.chars().collect();
+                    let lower_line: Vec<char> = orig_chars
+                        .iter()
+                        .map(|(_, ch)| ch.to_lowercase().next().unwrap_or(*ch))
+                        .collect();
+                    let n = lower_chars.len();
+                    if n > 0 && lower_line.len() >= n {
+                        let mut i = 0;
+                        while i + n <= lower_line.len() {
+                            if lower_line[i..i + n] == lower_chars[..] {
+                                let start = orig_chars[i].0;
+                                let end = orig_chars
+                                    .get(i + n)
+                                    .map_or(line.len(), |(byte_ix, _)| *byte_ix);
+                                matches.push(DiffFindMatch {
+                                    position: position.clone(),
+                                    span: start..end,
+                                });
+                                if matches.len() >= MAX_MATCHES {
+                                    return matches;
+                                }
+                                i += n;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    matches
+}
+
+/// Convert Diff search hits into upstream [`DiffSpanHighlight`]s, emphasizing
+/// the active match.
+pub(super) fn build_diff_find_highlights(
+    matches: &[DiffFindMatch],
+    current: usize,
+    match_bg: Hsla,
+    active_bg: Hsla,
+    active_fg: Hsla,
+) -> Vec<DiffSpanHighlight> {
+    matches
+        .iter()
+        .enumerate()
+        .map(|(ix, hit)| {
+            if ix == current {
+                DiffSpanHighlight::new(hit.position.clone(), hit.span.clone())
+                    .with_background(active_bg)
+                    .with_foreground(active_fg)
+            } else {
+                DiffSpanHighlight::new(hit.position.clone(), hit.span.clone())
+                    .with_background(match_bg)
+            }
+        })
+        .collect()
+}
+
+/// Look up the Git blame record for a 1-based editor line number.
+pub(super) fn lookup_blame_line(
+    lines: &[GitBlameLine],
+    one_based_line: u32,
+) -> Option<&GitBlameLine> {
+    lines
+        .binary_search_by_key(&one_based_line, |line| line.line_number)
+        .ok()
+        .map(|ix| &lines[ix])
+        .or_else(|| lines.iter().find(|line| line.line_number == one_based_line))
+}
+
+/// Format a compact relative age for a Git blame timestamp (e.g. `3d ago`).
+pub(super) fn format_blame_age(authored_at_ms: Option<i64>, now_ms: i64) -> String {
+    let Some(at_ms) = authored_at_ms else {
+        return String::new();
+    };
+    let delta_secs = ((now_ms - at_ms) / 1000).max(0);
+    if delta_secs < 60 {
+        "just now".to_string()
+    } else if delta_secs < 3_600 {
+        format!("{}m ago", delta_secs / 60)
+    } else if delta_secs < 86_400 {
+        format!("{}h ago", delta_secs / 3_600)
+    } else if delta_secs < 86_400 * 30 {
+        format!("{}d ago", delta_secs / 86_400)
+    } else if delta_secs < 86_400 * 365 {
+        format!("{}mo ago", delta_secs / (86_400 * 30))
+    } else {
+        format!("{}y ago", delta_secs / (86_400 * 365))
+    }
+}
+
+/// One self-contained single-hunk unified patch extracted from a single-file
+/// Git diff so it can be staged, unstaged, or reverted via `git apply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DiffHunkPatch {
+    pub(super) index: usize,
+    pub(super) original_start: usize,
+    pub(super) modified_start: usize,
+    pub(super) patch: String,
+}
+
+/// Split a single-file tracked unified diff into standalone `git apply`-ready
+/// single-hunk patches. Returns empty for untracked/new files, binary patches,
+/// or combined conflict diffs (`diff --cc`).
+pub(super) fn extract_single_file_hunk_patches(raw_diff: &str) -> Vec<DiffHunkPatch> {
+    if raw_diff.trim().is_empty() || is_combined_git_diff(raw_diff) {
+        return Vec::new();
+    }
+    let mut header_lines = Vec::new();
+    let mut hunk_starts = Vec::new();
+    let lines: Vec<&str> = raw_diff.split_inclusive('\n').collect();
+    let mut diff_header_count = 0usize;
+
+    for (ix, &line) in lines.iter().enumerate() {
+        let stripped = line.trim_end_matches(['\r', '\n']);
+        if stripped.starts_with("diff --git ") {
+            diff_header_count += 1;
+            if diff_header_count > 1 {
+                // Only extract hunk patches for single-file diffs.
+                return Vec::new();
+            }
+        }
+        if stripped.starts_with("Binary files ")
+            || stripped == "GIT binary patch"
+            || stripped.starts_with("new file mode ")
+            || stripped == "--- /dev/null"
+        {
+            return Vec::new();
+        }
+        if stripped.starts_with("@@ ") {
+            hunk_starts.push(ix);
+        } else if hunk_starts.is_empty() {
+            header_lines.push(line);
+        }
+    }
+
+    if hunk_starts.is_empty() {
+        return Vec::new();
+    }
+    let has_both_headers = header_lines.iter().any(|l| l.starts_with("--- "))
+        && header_lines.iter().any(|l| l.starts_with("+++ "));
+    if !has_both_headers {
+        return Vec::new();
+    }
+
+    let file_header: String = header_lines.into_iter().collect();
+    let mut out = Vec::with_capacity(hunk_starts.len());
+    for (hunk_idx, &start_ix) in hunk_starts.iter().enumerate() {
+        let end_ix = hunk_starts
+            .get(hunk_idx + 1)
+            .copied()
+            .unwrap_or(lines.len());
+        let header_line = lines[start_ix].trim_end_matches(['\r', '\n']);
+        let (orig_start, mod_start) = parse_hunk_starts(header_line).unwrap_or((1, 1));
+        let mut patch = String::with_capacity(file_header.len() + 256);
+        patch.push_str(&file_header);
+        for &line in &lines[start_ix..end_ix] {
+            patch.push_str(line);
+        }
+        if !patch.ends_with('\n') {
+            patch.push('\n');
+        }
+        out.push(DiffHunkPatch {
+            index: hunk_idx,
+            original_start: orig_start,
+            modified_start: mod_start,
+            patch,
+        });
+    }
+    out
+}
+
+fn parse_hunk_starts(header: &str) -> Option<(usize, usize)> {
+    let body = header.strip_prefix("@@ ")?;
+    let (ranges, _) = body.split_once(" @@")?;
+    let mut parts = ranges.split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let old_start = old.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
+/// Choose the hunk index closest to (at or preceding) the top visible diff line.
+pub(super) fn active_hunk_index(
+    hunks: &[DiffHunkPatch],
+    top_line: Option<&DiffLinePosition>,
+) -> usize {
+    if hunks.is_empty() {
+        return 0;
+    }
+    let Some(pos) = top_line else {
+        return 0;
+    };
+    let line = pos.line();
+    let mut best = 0usize;
+    for (ix, hunk) in hunks.iter().enumerate() {
+        let hunk_line = match pos.side() {
+            DiffSide::Original => hunk.original_start,
+            DiffSide::Modified => hunk.modified_start,
+        };
+        if hunk_line <= line.saturating_add(2) {
+            best = ix;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
 /// Retained upstream `DiffState` for one preview tab (Git diff, commit, stash,
 /// or conflict resolution surface).
 pub(super) struct UpstreamDiffStateEntry {
     pub(super) revision: String,
     pub(super) state: Entity<DiffState>,
+    pub(super) hunk_patches: Arc<Vec<DiffHunkPatch>>,
     pub(super) _subscription: Subscription,
 }
 
@@ -666,5 +940,101 @@ mod tests {
         assert!(batch.starts_with("Diff review comments:\n"));
         assert!(batch.contains("1. @src/lib.rs#L2-L3 [unstaged diff]"));
         assert!(batch.contains("2. @src/lib.rs#L2 (original) [commit d6fc152f]"));
+    }
+
+    #[gpui::test]
+    fn diff_find_matches_case_and_unicode_and_blame_lookup_finds_lines(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " // 查找 Hello world\n",
+            "-let hello = 1;\n",
+            "+let HELLO = 2;\n",
+            "+let 中文查找 = hello;\n",
+        );
+        let files = parse_git_patch_files(patch, false, test_language).expect("parse");
+        let state = cx.new(|cx| DiffState::new(files, cx));
+        cx.update(|cx| {
+            let guard = state.read(cx);
+            let insensitive = collect_diff_find_matches(guard, "hello", false);
+            assert_eq!(insensitive.len(), 4);
+            let sensitive = collect_diff_find_matches(guard, "HELLO", true);
+            assert_eq!(sensitive.len(), 1);
+            assert_eq!(sensitive[0].position.line(), 2);
+            let cjk = collect_diff_find_matches(guard, "查找", false);
+            assert_eq!(cjk.len(), 2);
+        });
+
+        let blame = vec![
+            GitBlameLine {
+                line_number: 1,
+                commit_hash: "aaaa1111".into(),
+                short_hash: "aaaa111".into(),
+                author_name: "Ada".into(),
+                authored_at_ms: Some(1_700_000_000_000),
+                summary: "init".into(),
+                content: "fn main() {}".into(),
+            },
+            GitBlameLine {
+                line_number: 5,
+                commit_hash: "bbbb2222".into(),
+                short_hash: "bbbb222".into(),
+                author_name: "Bob".into(),
+                authored_at_ms: Some(1_700_003_600_000),
+                summary: "fix".into(),
+                content: "    run();".into(),
+            },
+        ];
+        assert_eq!(
+            lookup_blame_line(&blame, 5).map(|l| l.author_name.as_str()),
+            Some("Bob")
+        );
+        assert!(lookup_blame_line(&blame, 3).is_none());
+        assert_eq!(
+            format_blame_age(Some(1_700_000_000_000), 1_700_007_200_000),
+            "2h ago"
+        );
+    }
+
+    #[test]
+    fn extracts_standalone_single_hunk_patches_and_selects_active_hunk() {
+        let two_hunk_diff = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " fn a() {\n",
+            "-    1\n",
+            "+    2\n",
+            " }\n",
+            "@@ -30,3 +30,3 @@\n",
+            " fn b() {\n",
+            "-    3\n",
+            "+    4\n",
+            " }\n",
+        );
+        let hunks = extract_single_file_hunk_patches(two_hunk_diff);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].modified_start, 1);
+        assert_eq!(hunks[1].modified_start, 30);
+        assert!(hunks[0].patch.contains("@@ -1,3 +1,3 @@"));
+        assert!(!hunks[0].patch.contains("@@ -30,3 +30,3 @@"));
+        assert!(hunks[1].patch.contains("--- a/src/lib.rs"));
+        assert!(hunks[1].patch.contains("@@ -30,3 +30,3 @@"));
+
+        let top_near_second = DiffLinePosition::new("src/lib.rs", DiffSide::Modified, 31);
+        assert_eq!(active_hunk_index(&hunks, Some(&top_near_second)), 1);
+        let top_near_first = DiffLinePosition::new("src/lib.rs", DiffSide::Modified, 2);
+        assert_eq!(active_hunk_index(&hunks, Some(&top_near_first)), 0);
+
+        // New untracked files should return no hunk patches (whole-file stage applies).
+        let untracked = "diff --git a/dev/null b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+hi\n";
+        assert!(extract_single_file_hunk_patches(untracked).is_empty());
     }
 }

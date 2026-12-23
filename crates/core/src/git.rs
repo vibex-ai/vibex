@@ -72,6 +72,23 @@ pub struct GitStageRequest {
     pub paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitApplyPatchMode {
+    Stage,
+    Unstage,
+    Revert,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitApplyPatchRequest {
+    pub workspace_id: WorkspaceId,
+    pub path: String,
+    pub patch: String,
+    pub mode: GitApplyPatchMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitCommitRequest {

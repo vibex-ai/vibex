@@ -53411,6 +53411,39 @@ impl VibexWorkbench {
             })
             .collect();
         let ui_surface_changed = !updated_ui_surface_ids.is_empty();
+        if self.selected_session_id.as_ref() == Some(session_id) {
+            for event in &events {
+                let diagnostic_output: Option<String> = match &event.item.payload {
+                    TimelinePayload::Command(command)
+                        if command.status != vibex_core::CommandStatus::Started =>
+                    {
+                        timeline_tool_detail::output(
+                            command.raw_extension.as_ref(),
+                            command.output_summary.as_deref(),
+                            command.exit_code,
+                        )
+                        .or_else(|| command.output_summary.clone())
+                    }
+                    TimelinePayload::ToolCall(tool)
+                        if matches!(
+                            tool.status,
+                            vibex_core::ToolCallStatus::Completed
+                                | vibex_core::ToolCallStatus::Failed
+                        ) =>
+                    {
+                        tool.output_summary.clone()
+                    }
+                    _ => None,
+                };
+                if let Some(output) = diagnostic_output
+                    && !output.trim().is_empty()
+                {
+                    self.code_workbench.update(cx, |workbench, cx| {
+                        workbench.ingest_command_diagnostics(&output, cx);
+                    });
+                }
+            }
+        }
 
         let previous_end_sequence = self.timeline.authoritative_end_sequence;
         let updates_existing_item = previous_end_sequence

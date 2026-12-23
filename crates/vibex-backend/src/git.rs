@@ -1,15 +1,16 @@
 use vibex_core::{
-    GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest, GitCommitRequest,
-    GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest, GitHistoryResponse,
-    GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest, GitRebaseResult,
-    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStashDetail,
-    GitStashDetailRequest, GitStashRequest, GitStashResult, GitStatusSummary,
-    GitWorktreeArchiveRequest, GitWorktreeAssistanceSessionRequest,
-    GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeCreateRequest,
-    GitWorktreeCreateResult, GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest,
-    GitWorktreeLifecycleSnapshot, GitWorktreeMergePlan, GitWorktreeMergeRequest,
-    GitWorktreeOperationRecord, GitWorktreeOperationRequest, GitWorktreeReadinessRecord,
-    GitWorktreeReadinessRequest, GitWorktreeRestoreRequest, WorkspaceId,
+    GitApplyPatchRequest, GitBlameRequest, GitBlameResponse, GitBranchListResponse,
+    GitCommitDetail, GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest,
+    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult,
+    GitProjectEligibility, GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest,
+    GitRemoteActionResult, GitStageRequest, GitStashDetail, GitStashDetailRequest, GitStashRequest,
+    GitStashResult, GitStatusSummary, GitWorktreeArchiveRequest,
+    GitWorktreeAssistanceSessionRequest, GitWorktreeConflictResolveRequest,
+    GitWorktreeConflictStageRequest, GitWorktreeCreateRequest, GitWorktreeCreateResult,
+    GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
+    GitWorktreeMergePlan, GitWorktreeMergeRequest, GitWorktreeOperationRecord,
+    GitWorktreeOperationRequest, GitWorktreeReadinessRecord, GitWorktreeReadinessRequest,
+    GitWorktreeRestoreRequest, WorkspaceId,
 };
 
 use crate::{BackendBound, BackendFuture, MutationRequest};
@@ -119,6 +120,19 @@ pub trait GitBackend: BackendBound {
         request: MutationRequest<GitStageRequest>,
     ) -> BackendFuture<'_, GitStatusSummary>;
 
+    fn git_apply_patch(
+        &self,
+        request: MutationRequest<GitApplyPatchRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_apply_patch_unavailable",
+                "Hunk patch application is unavailable on this backend",
+            ))
+        })
+    }
+
     fn commit(
         &self,
         request: MutationRequest<GitCommitRequest>,
@@ -136,6 +150,16 @@ pub trait GitBackend: BackendBound {
         &self,
         request: GitCommitDetailRequest,
     ) -> BackendFuture<'_, GitCommitDetail>;
+
+    fn git_blame(&self, request: GitBlameRequest) -> BackendFuture<'_, GitBlameResponse> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_blame_unavailable",
+                "Git blame is unavailable on this backend",
+            ))
+        })
+    }
 
     fn git_branch_list(
         &self,
