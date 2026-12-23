@@ -503,6 +503,27 @@ pub(crate) const PARENT_SESSION_ENV_KEYS: &[&str] = &[
     "CLAUDE_AGENT_SDK_VERSION",
 ];
 
+/// The `claude-agent-acp` variable that picks the SDK's thinking display mode.
+const CLAUDE_THINKING_DISPLAY_ENV: &str = "CLAUDE_CODE_THINKING_DISPLAY";
+const CLAUDE_THINKING_DISPLAY_SUMMARIZED: &str = "summarized";
+
+/// Whether no one has chosen a Claude thinking display mode for this launch:
+/// not the Profile overlay, not an explicit unset, not the user's environment.
+fn claude_thinking_display_unset(
+    env_overlays: &[(String, String)],
+    env_unsets: &[String],
+    user_environment_has: impl Fn(&str) -> bool,
+) -> bool {
+    let key = CLAUDE_THINKING_DISPLAY_ENV;
+    !env_overlays
+        .iter()
+        .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        && !env_unsets
+            .iter()
+            .any(|unset| unset.eq_ignore_ascii_case(key))
+        && !user_environment_has(key)
+}
+
 /// Extra environment injected into short-lived probe processes so ACP CLIs do
 /// not open interactive login browsers while Vibex lists models.
 pub(crate) const PROBE_ENV: &[(&str, &str)] = &[
@@ -550,6 +571,9 @@ struct AcpRpcFailure {
     code: String,
     message: String,
     data_kind: protocol::AcpRpcFailureDataKind,
+    /// A turn refused because an account usage limit was hit, with the reset
+    /// the Agent named (Claude's `-32003` with `data.errorKind: "rate_limit"`).
+    usage_limit: Option<protocol::AcpUsageLimitFailure>,
 }
 
 impl AcpRpcFailure {
@@ -558,6 +582,7 @@ impl AcpRpcFailure {
             code: "acp_process_exited".to_string(),
             message: "ACP agent process exited before responding".to_string(),
             data_kind: protocol::AcpRpcFailureDataKind::Other,
+            usage_limit: None,
         }
     }
 }
@@ -1826,7 +1851,8 @@ fn holds_background_command(state: &mut AcpAttachmentShared) -> bool {
     state
         .background_commands
         .retain(|(_, since)| since.elapsed() < ACP_BACKGROUND_COMMAND_MAX_HOLD);
-    !state.background_commands.is_empty()
+    let sdk_holds = state.claude_sdk_holds.holds(Instant::now());
+    !state.background_commands.is_empty() || sdk_holds
 }
 
 /// An Antigravity `agent_message_chunk` that matches a terminal error emitted
@@ -2588,7 +2614,7 @@ fn credential_shape_reason(message: &str) -> &'static str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProviderAccessFailureKind {
+pub(crate) enum ProviderAccessFailureKind {
     OutOfCredit,
     QuotaExceeded,
     RateLimit,
@@ -2692,12 +2718,14 @@ fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailu
         "usage limit exceeded",
         "free usage exceeded",
         "plan limit reached",
+        "you're out of extra usage",
         "额度已用尽",
         "额度不足",
         "配额已用尽",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || names_claude_subscription_limit(&lower)
     {
         return Some(ProviderAccessFailureKind::QuotaExceeded);
     }
@@ -2715,6 +2743,24 @@ fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailu
     }
 
     None
+}
+
+/// Claude Code's own wording for a subscription limit ("You've hit your
+/// session limit", "You've reached your weekly limit"). The opening alone also
+/// starts sentences about other things ("You've reached your max turns"), so a
+/// `limit` must follow it.
+fn names_claude_subscription_limit(lower: &str) -> bool {
+    [
+        "you've hit your",
+        "you have hit your",
+        "you've reached your",
+    ]
+    .iter()
+    .any(|opening| {
+        lower
+            .find(opening)
+            .is_some_and(|start| lower[start + opening.len()..].contains("limit"))
+    })
 }
 
 #[cfg(test)]
@@ -3909,6 +3955,10 @@ struct AcpAttachmentShared {
     /// Tool calls whose command the Agent sent to the background, oldest
     /// first, with when each was seen. See [`ACP_BACKGROUND_COMMAND_MAX_HOLD`].
     background_commands: VecDeque<(String, Instant)>,
+    /// Background work Claude Code reported over its SDK stream (task
+    /// lifecycle, scheduled wakeups). Bounded per entry; see
+    /// [`crate::claude_sdk::ClaudeBackgroundWorkHolds`].
+    claude_sdk_holds: crate::claude_sdk::ClaudeBackgroundWorkHolds,
 }
 
 struct AcpSessionAttachment {
@@ -5421,9 +5471,13 @@ impl AcpSessionAttachment {
         }
     }
 
+    /// Forgets the background work this attachment holds the process for:
+    /// backgrounded commands and the work Claude Code reported over its SDK
+    /// stream. Work that is still running announces itself again.
     fn clear_background_commands(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.background_commands.clear();
+            state.claude_sdk_holds.clear();
         }
     }
 
@@ -7041,7 +7095,16 @@ impl AcpSessionAttachment {
     }
 
     fn merge_prompt_response_usage_with_presence(&self, response: &Value) -> (bool, bool) {
-        let decoded = decode_prompt_response_usage(response);
+        let mut decoded = decode_prompt_response_usage(response);
+        // Only Claude's adapter documents its `model_usage` rows as covering
+        // the same scope as `usage`; other agents keep their main reading.
+        if self.process().agent_id.as_str() == CLAUDE_AGENT_ID
+            && let Some(usage) = decoded.usage.as_mut()
+            && let Some(all_models) =
+                decode_quota_model_usage_total(response, &mut decoded.diagnostics)
+        {
+            prefer_all_model_usage(&mut usage.cumulative, all_models);
+        }
         emit_usage_decode_diagnostics(&decoded.diagnostics);
         match decoded.usage {
             Some(usage) => (true, self.merge_and_publish_usage(usage, false)),
@@ -7167,6 +7230,7 @@ impl AcpSessionAttachment {
                     binding_id: self.binding_id.as_str().to_string(),
                     activation_generation: self.activation_generation(),
                 })
+                .saturating_add(state.claude_sdk_holds.task_count(Instant::now()))
                 .min(u32::MAX as usize) as u32,
             lease_counts: RuntimeLeaseRoleCounts::default(),
             usage: state.usage.clone(),
@@ -7483,6 +7547,7 @@ impl AcpSessionAttachment {
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
+            state.claude_sdk_holds.clear();
             state.active_terminal_ids.clear();
             agent_turn
         } else {
@@ -7512,6 +7577,7 @@ impl AcpSessionAttachment {
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
+            state.claude_sdk_holds.clear();
         }
     }
 
@@ -7588,6 +7654,9 @@ impl AcpSessionAttachment {
         self.observe_agent_turn_update(kind, update);
         if matches!(kind, "tool_call" | "tool_call_update") {
             self.observe_background_command(update);
+            if let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) {
+                self.observe_claude_scheduled_wakeup(update, tool_call_id);
+            }
         }
         // Any recognized session update proves the Adapter was alive during the
         // turn, even when it carries no model output (command confirmations,
@@ -7929,39 +7998,13 @@ impl AcpSessionAttachment {
     }
 
     fn handle_claude_extension(&self, method: &str, params: &Value) {
-        if method == "_claude/sdkMessage"
-            && let Some(message) = params.get("message").and_then(Value::as_object)
-            && message.get("type").and_then(Value::as_str) == Some("system")
-            && message.get("subtype").and_then(Value::as_str) == Some("api_retry")
-        {
-            let attempt = message
-                .get("attempt")
-                .or_else(|| message.get("retryAttempt"))
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            let max_attempts = message
-                .get("maxRetries")
-                .or_else(|| message.get("maxAttempts"))
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            let delay_ms = message
-                .get("retryDelayMs")
-                .or_else(|| message.get("delayMs"))
-                .and_then(Value::as_u64);
-            let reason = message
-                .get("error")
-                .or_else(|| message.get("message"))
-                .and_then(Value::as_str)
-                .map(bounded_session_content)
-                .filter(|value| !value.is_empty());
-            self.emit_retry_signal(AcpRetrySignal {
-                kind: RetryKind::ModelRequest,
-                phase: RetryPhase::Started,
-                attempt,
-                max_attempts,
-                delay_ms,
-                reason,
-            });
+        if method == "_claude/sdkMessage" {
+            if let Some(message) = params
+                .get("message")
+                .and_then(crate::claude_sdk::decode_sdk_system_message)
+            {
+                self.handle_claude_sdk_message(message);
+            }
             return;
         }
         let Some(event) = decode_claude_extension(method, params) else {
@@ -7987,6 +8030,115 @@ impl AcpSessionAttachment {
         let input = event.into_event_input(&process.compatibility_identity);
         for event in normalize_agent_event(AgentEventEnricherKind::Claude, &input) {
             self.emit_turn_event(AcpEvent::Canonical(event));
+        }
+    }
+
+    /// One message of the filtered SDK stream Vibex asks Claude for (see
+    /// `claude_session::CLAUDE_RAW_SDK_SYSTEM_SUBTYPES`).
+    fn handle_claude_sdk_message(&self, message: crate::claude_sdk::ClaudeSdkSystemMessage) {
+        use crate::claude_sdk::ClaudeSdkSystemMessage as Message;
+        match message {
+            Message::ApiRetry(retry) => {
+                // A retry is the turn still working, also on a turn the Agent
+                // started on its own, where nothing else may arrive meanwhile.
+                self.touch_active_turn_activity();
+                self.emit_retry_signal(AcpRetrySignal {
+                    kind: RetryKind::ModelRequest,
+                    phase: RetryPhase::Started,
+                    attempt: retry.attempt,
+                    max_attempts: retry.max_retries,
+                    delay_ms: retry.retry_delay_ms,
+                    reason: retry
+                        .reason
+                        .map(|reason| bounded_session_content(&reason))
+                        .filter(|reason| !reason.is_empty()),
+                });
+            }
+            Message::HookStarted(_) => {
+                // A hook that runs keeps the turn alive: a slow `Stop` hook
+                // must not read as a quiet turn that has ended.
+                self.touch_active_turn_activity();
+            }
+            Message::HookResponse(hook) => {
+                self.touch_active_turn_activity();
+                if hook.cancelled() {
+                    let message = format!("The {} was cancelled", hook.label());
+                    self.emit_session_state_event(AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Info,
+                        message: bounded_session_content(&message),
+                    });
+                } else if hook.failed() {
+                    let label = hook.label();
+                    let message = match (hook.exit_code, hook.detail()) {
+                        (Some(code), Some(detail)) => {
+                            format!("The {label} failed (exit {code}): {detail}")
+                        }
+                        (Some(code), None) => format!("The {label} failed (exit {code})"),
+                        (None, Some(detail)) => format!("The {label} failed: {detail}"),
+                        (None, None) => format!("The {label} failed"),
+                    };
+                    self.emit_session_state_event(AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Warning,
+                        message: bounded_session_content(&message),
+                    });
+                }
+            }
+            Message::Notification { text, priority } => {
+                let level = match priority.as_deref() {
+                    Some("high" | "immediate") => SystemNoticeLevel::Warning,
+                    _ => SystemNoticeLevel::Info,
+                };
+                let message = bounded_session_content(&text);
+                if !message.is_empty() {
+                    self.emit_session_state_event(AcpEvent::SystemNotice { level, message });
+                }
+            }
+            task_message => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.claude_sdk_holds.apply(&task_message, Instant::now());
+                }
+            }
+        }
+    }
+
+    /// Holds the process until a `ScheduleWakeup` Claude made has fired.
+    ///
+    /// A `/loop` wakeup is no task, so the task lifecycle never names it; the
+    /// tool call is the only sign. The call's `delaySeconds` says when it fires.
+    /// A call that fails (including one the user denied) or is cancelled
+    /// schedules nothing, so its hold is released.
+    fn observe_claude_scheduled_wakeup(&self, update: &Value, tool_call_id: &str) {
+        if self.process().agent_id.as_str() != CLAUDE_AGENT_ID {
+            return;
+        }
+        if matches!(
+            update.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled" | "canceled")
+        ) {
+            // A later update may not restate the tool name; the id is enough.
+            if let Ok(mut state) = self.state.lock() {
+                state.claude_sdk_holds.release_wakeup(tool_call_id);
+            }
+            return;
+        }
+        let is_wakeup = update
+            .pointer("/_meta/claudeCode/toolName")
+            .and_then(Value::as_str)
+            .or_else(|| update.get("title").and_then(Value::as_str))
+            == Some("ScheduleWakeup");
+        if !is_wakeup {
+            return;
+        }
+        let Some(delay) = update
+            .pointer("/rawInput/delaySeconds")
+            .and_then(claude_wakeup_delay)
+        else {
+            return;
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .claude_sdk_holds
+                .hold_wakeup(tool_call_id, delay, Instant::now());
         }
     }
 
@@ -9334,17 +9486,37 @@ impl AcpProcess {
                     .with_diagnostic("rpcMessage", rpc_message)
                     .with_diagnostic("stderrSummary", stderr_summary))
                 } else if method == AcpOperation::SessionPrompt.method()
-                    && let Some(failure_kind) = classify_provider_access_failure(&rpc_message)
+                    && let Some(failure_kind) = failure
+                        .usage_limit
+                        .as_ref()
+                        .map(|limit| limit.access_failure_kind(&failure.code))
+                        .or_else(|| classify_provider_access_failure(&rpc_message))
                 {
-                    Err(
-                        VibexError::provider("provider_access_unavailable", failure_kind.message())
-                            .with_recovery_hint(failure_kind.recovery_hint())
-                            .with_diagnostic("accessFailureKind", failure_kind.as_str())
-                            .with_diagnostic("method", method)
-                            .with_diagnostic("rpcCode", failure.code)
-                            .with_diagnostic("rpcMessage", rpc_message)
-                            .with_diagnostic("stderrSummary", stderr_summary),
-                    )
+                    let resets_at = failure
+                        .usage_limit
+                        .as_ref()
+                        .and_then(|limit| limit.resets_at.clone());
+                    // The reset rides in the message, which every surface and
+                    // the Bot's quota pause already read. It goes after a blank
+                    // line, the shape the timeline keeps for a detail behind a
+                    // known sentence, so the sentence is still translated.
+                    let message = match resets_at.as_deref() {
+                        Some(resets_at) => {
+                            format!("{}\n\nResets at {resets_at}", failure_kind.message())
+                        }
+                        None => failure_kind.message().to_string(),
+                    };
+                    let mut error = VibexError::provider("provider_access_unavailable", message)
+                        .with_recovery_hint(failure_kind.recovery_hint())
+                        .with_diagnostic("accessFailureKind", failure_kind.as_str())
+                        .with_diagnostic("method", method)
+                        .with_diagnostic("rpcCode", failure.code)
+                        .with_diagnostic("rpcMessage", rpc_message)
+                        .with_diagnostic("stderrSummary", stderr_summary);
+                    if let Some(resets_at) = resets_at {
+                        error = error.with_diagnostic("resetsAt", resets_at);
+                    }
+                    Err(error)
                 } else {
                     // §7.2 error taxonomy: `-32601` is a single-operation
                     // downgrade signal; callers inspect `protocolErrorKind`
@@ -9841,6 +10013,7 @@ impl AcpProcess {
             code: OPENCODE_MODEL_API_ERROR_CODE.to_string(),
             message: error.message,
             data_kind: protocol::AcpRpcFailureDataKind::Other,
+            usage_limit: None,
         }));
     }
 
@@ -9917,6 +10090,7 @@ impl AcpProcess {
                     .unwrap_or_else(|| "unknown".to_string()),
                 message: rpc_failure_message(error),
                 data_kind: protocol::classify_rpc_failure_data(error.get("data")),
+                usage_limit: protocol::classify_usage_limit_failure(error.get("data")),
             })
         } else {
             Ok(value.get("result").cloned().unwrap_or(Value::Null))
@@ -13945,6 +14119,7 @@ impl ActiveWorkGate for AcpRuntimeSwitchBridge {
                     state.active_turn = None;
                     state.tool_calls.clear();
                     state.background_commands.clear();
+                    state.claude_sdk_holds.clear();
                     agent_turn
                 } else {
                     None
@@ -17958,6 +18133,22 @@ impl AcpRuntimeClient {
             // Prefer the user's installed `zcode` CLI on PATH / login-shell
             // PATH, falling back to ZCode Desktop's bundled CLI when absent.
             command.env("ZCODE_BIN", zcode_bin);
+        }
+        if agent_id.as_str() == crate::registry::CLAUDE_AGENT_ID
+            && claude_thinking_display_unset(&env_overlays, env_unsets, |key| {
+                std::env::var_os(key).is_some()
+                    || vibex_config_switch::host_shell_env_var(key).is_some()
+            })
+        {
+            // Recent Claude models send empty thinking blocks unless a display
+            // mode is asked for. The adapter reads this variable into the SDK's
+            // `thinking.display` and keeps the user's `MAX_THINKING_TOKENS`, so
+            // asking for summaries changes what is shown, not how much Claude
+            // thinks. A value the user set anywhere wins.
+            command.env(
+                CLAUDE_THINKING_DISPLAY_ENV,
+                CLAUDE_THINKING_DISPLAY_SUMMARIZED,
+            );
         }
         // Retained for the filesystem host: an agent's native state home is
         // only knowable from the overlay it was launched with.
@@ -28203,6 +28394,130 @@ fn decode_prompt_response_usage(response: &Value) -> AcpUsageDecode {
     }
 }
 
+/// A `ScheduleWakeup` call's `delaySeconds`: a whole or fractional number of
+/// seconds that is finite and not negative, rounded up. Anything else is no
+/// delay at all rather than one that fires at once.
+fn claude_wakeup_delay(value: &Value) -> Option<Duration> {
+    if let Some(seconds) = value.as_u64() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let seconds = value.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+    // Too large for a `Duration` is still a wakeup; the hold caps it.
+    Some(Duration::try_from_secs_f64(seconds.ceil()).unwrap_or(Duration::MAX))
+}
+
+/// Most `_meta.quota.model_usage` rows read from one prompt response.
+const QUOTA_MODEL_USAGE_ROW_LIMIT: usize = 32;
+
+/// The sum of a prompt response's `_meta.quota.model_usage` rows.
+///
+/// A prompt response's `usage` counts the main agent loop only. Claude's
+/// adapter adds one `model_usage` row per model under `_meta.quota`, and those
+/// rows also count subagents, compaction and auxiliary calls, over the same
+/// scope (`claude-agent-acp` resets both together). `None` when the response
+/// carries no rows, or no row with a counter.
+///
+/// The sum is all or nothing: a row that is not an object with a
+/// `token_count`, a row without `totalTokens`, a counter that fails to decode,
+/// more rows than [`QUOTA_MODEL_USAGE_ROW_LIMIT`], or a sum past
+/// [`MAX_AGENT_USAGE_TOKEN_VALUE`] all give `None`, so a partial or
+/// out-of-range reading never replaces the main loop's. Why goes to
+/// `diagnostics`.
+fn decode_quota_model_usage_total(
+    response: &Value,
+    diagnostics: &mut Vec<AcpUsageDecodeDiagnostic>,
+) -> Option<AgentUsageTokenValues> {
+    const FIELD: &str = "_meta.quota.model_usage";
+    let rows = response.pointer("/_meta/quota/model_usage")?.as_array()?;
+    if rows.len() > QUOTA_MODEL_USAGE_ROW_LIMIT {
+        diagnostics.push(AcpUsageDecodeDiagnostic {
+            code: "acp_usage_rows_truncated",
+            field: FIELD,
+        });
+        return None;
+    }
+    let mut total = AgentUsageTokenValues::default();
+    for row in rows {
+        let Some(count) = row.get("token_count").filter(|count| count.is_object()) else {
+            diagnostics.push(AcpUsageDecodeDiagnostic {
+                code: "acp_usage_row_malformed",
+                field: FIELD,
+            });
+            return None;
+        };
+        for (slot, field, required) in [
+            (&mut total.input_tokens, "inputTokens", false),
+            (&mut total.output_tokens, "outputTokens", false),
+            (&mut total.cached_read_tokens, "cachedInputTokens", false),
+            (&mut total.cached_write_tokens, "cachedWriteTokens", false),
+            (&mut total.total_tokens, "totalTokens", true),
+        ] {
+            if count.get(field).is_none() && !required {
+                continue;
+            }
+            let value = bounded_usage_token(count, field, false, required, diagnostics)?;
+            let Some(sum) = slot
+                .unwrap_or(0)
+                .checked_add(value)
+                .filter(|sum| *sum <= MAX_AGENT_USAGE_TOKEN_VALUE)
+            else {
+                diagnostics.push(AcpUsageDecodeDiagnostic {
+                    code: "acp_usage_token_out_of_range",
+                    field,
+                });
+                return None;
+            };
+            *slot = Some(sum);
+        }
+    }
+    total.any_reported().then_some(total)
+}
+
+/// Takes the all-model counters when they cover more than the main loop's.
+///
+/// They are the accounting-grade figure, but only when they cover the main
+/// loop: the main loop must state its own total, and the all-model reading
+/// must be at least as large in the total and in every counter the main loop
+/// reported. Anything less means the rows are partial (an adapter that
+/// reported only some models, or a counter it left out), so the main-loop
+/// reading is kept whole rather than mixed.
+fn prefer_all_model_usage(
+    main_loop: &mut AgentUsageTokenValues,
+    all_models: AgentUsageTokenValues,
+) {
+    let (Some(main_total), Some(all_total)) = (main_loop.total_tokens, all_models.total_tokens)
+    else {
+        return;
+    };
+    if all_total <= main_total {
+        return;
+    }
+    let covers = |main: Option<u64>, all: Option<u64>| match (main, all) {
+        (Some(main), Some(all)) => all >= main,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    if !covers(main_loop.input_tokens, all_models.input_tokens)
+        || !covers(main_loop.output_tokens, all_models.output_tokens)
+        || !covers(main_loop.cached_read_tokens, all_models.cached_read_tokens)
+        || !covers(
+            main_loop.cached_write_tokens,
+            all_models.cached_write_tokens,
+        )
+    {
+        return;
+    }
+    main_loop.input_tokens = all_models.input_tokens.or(main_loop.input_tokens);
+    main_loop.output_tokens = all_models.output_tokens.or(main_loop.output_tokens);
+    main_loop.cached_read_tokens = all_models
+        .cached_read_tokens
+        .or(main_loop.cached_read_tokens);
+    main_loop.cached_write_tokens = all_models
+        .cached_write_tokens
+        .or(main_loop.cached_write_tokens);
+    main_loop.total_tokens = Some(all_total);
+}
+
 /// Reads an adapter's own declaration of what its `usage` counters cover.
 ///
 /// ACP reserves `_meta` for exactly this kind of extension, so an adapter that
@@ -29737,6 +30052,168 @@ mod tests {
         ] {
             assert_eq!(parse_pi_retry_announcement(invalid), None, "{invalid}");
         }
+    }
+
+    /// Claude Code's filtered SDK stream drives retries, hook and Claude Code
+    /// notices, and holds the process while background work is running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_sdk_stream_drives_retries_notices_and_background_holds() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "claude-sdk-stream",
+            Some(vibex_core::AgentId::parse(CLAUDE_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let payload = client.current_attachment(&session_id).unwrap().payload();
+        assert!(!payload.has_background_command_hold());
+        let sdk = |message: Value| {
+            payload.handle_claude_extension(
+                "_claude/sdkMessage",
+                &json!({ "sessionId": "mock-session-1", "message": message }),
+            );
+        };
+
+        payload.begin_turn(TurnSink::Buffer(Vec::new())).unwrap();
+        sdk(json!({
+            "type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 10,
+            "retry_delay_ms": 8_000, "error_status": 529, "error": "overloaded"
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "task_started", "task_id": "monitor-1",
+            "description": "watch the dev server", "task_type": "monitor",
+            "is_backgrounded": true
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "hook_response", "hook_id": "h1",
+            "hook_name": "lint", "hook_event": "PostToolUse", "output": "", "stdout": "",
+            "stderr": "eslint: 3 problems", "exit_code": 1, "outcome": "error"
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "hook_response", "hook_id": "h2",
+            "hook_name": "fmt", "hook_event": "Stop", "output": "", "stdout": "",
+            "stderr": "", "exit_code": 1, "outcome": "cancelled"
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "notification", "key": "update",
+            "text": "Claude Code has an update", "priority": "high"
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "wake-1",
+                "title": "ScheduleWakeup",
+                "kind": "other",
+                "status": "pending",
+                "rawInput": { "delaySeconds": 1_200, "prompt": "check again" },
+                "_meta": { "claudeCode": { "toolName": "ScheduleWakeup" } }
+            }
+        }));
+        let events = payload.finish_turn(false).unwrap();
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::Retry {
+                phase: RetryPhase::Started,
+                attempt: Some(2),
+                max_attempts: Some(10),
+                delay_ms: Some(8_000),
+                reason: Some(reason),
+                ..
+            } if reason == "overloaded (HTTP 529)"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Warning, message }
+                if message.contains("PostToolUse hook \"lint\" failed (exit 1)")
+                    && message.contains("eslint: 3 problems")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Warning, message }
+                if message == "Claude Code has an update"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Info, message }
+                if message == "The Stop hook \"fmt\" was cancelled"
+        )));
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AcpEvent::SystemNotice { message, .. } if message.contains("\"fmt\" failed")
+            )),
+            "a cancelled hook is not reported as failed"
+        );
+
+        // The monitor and the wakeup both hold the idle sweep off, without
+        // posing as confirmed work that would block a runtime switch.
+        assert!(payload.has_background_command_hold());
+        assert!(!payload.active_work_snapshot().background_work);
+        sdk(json!({
+            "type": "system", "subtype": "task_notification", "task_id": "monitor-1",
+            "status": "completed", "output_file": "/tmp/monitor-1", "summary": "done"
+        }));
+        assert!(
+            payload.has_background_command_hold(),
+            "the scheduled wakeup still holds"
+        );
+        // A wakeup call that fails (or is denied) schedules nothing; the
+        // update that says so need not restate the tool name.
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "wake-1",
+                "status": "failed"
+            }
+        }));
+        assert!(!payload.has_background_command_hold());
+
+        // A foreground subagent is the turn's own work: it neither holds the
+        // process nor counts as background work, even while it reports
+        // progress.
+        let background_count = || {
+            payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap()
+                .active_background_work_count
+        };
+        assert_eq!(background_count(), 0);
+        sdk(json!({
+            "type": "system", "subtype": "task_started", "task_id": "agent-1",
+            "description": "review the diff", "task_type": "local_agent",
+            "is_backgrounded": false
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "task_progress", "task_id": "agent-1",
+            "description": "review the diff", "last_tool_name": "Read"
+        }));
+        assert_eq!(background_count(), 0);
+        sdk(json!({
+            "type": "system", "subtype": "task_updated", "task_id": "agent-1",
+            "patch": { "is_backgrounded": true }
+        }));
+        assert_eq!(background_count(), 1, "moved to the background, it counts");
+
+        // Stopping the turn releases every hold the SDK stream set.
+        client.interrupt(&binding).await.unwrap();
+        assert!(!payload.has_background_command_hold());
+        assert_eq!(background_count(), 0);
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -32044,6 +32521,7 @@ mod tests {
                 code: "-32603".to_string(),
                 message: "Internal error: 1113 余额不足或无可用资源包,请充值。".to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -32072,6 +32550,288 @@ mod tests {
         }));
     }
 
+    /// Claude's `-32003` names the usage limit and when it resets; the turn
+    /// error keeps both instead of reading as a transport failure.
+    #[tokio::test]
+    async fn claude_usage_limit_failures_keep_the_reset_time() {
+        let process = test_process(
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(DisabledAcpTerminalHost),
+            false,
+            false,
+        );
+        let (response, receiver) = oneshot::channel();
+        let data = json!({
+            "poolId": "session",
+            "meterId": "five_hour",
+            "resetsAt": "2026-12-22T15:00:00Z",
+            "errorKind": "rate_limit",
+            "rateLimit": { "status": "rejected" }
+        });
+        response
+            .send(Err(AcpRpcFailure {
+                code: "-32003".to_string(),
+                message: "You've hit your session limit".to_string(),
+                data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: protocol::classify_usage_limit_failure(Some(&data)),
+            }))
+            .unwrap();
+
+        let error = match process
+            .finish_started_request(
+                AcpOperation::SessionPrompt.method(),
+                Duration::from_secs(1),
+                StartedAcpRequest {
+                    id: 1,
+                    prompt_session_id: None,
+                    stderr_sequence: 0,
+                    response: receiver,
+                    registration_release: None,
+                },
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a usage-limit failure must not return an ACP response"),
+        };
+
+        assert_eq!(error.code, "provider_access_unavailable");
+        assert_eq!(
+            error.message,
+            "The model provider rejected the request because the current quota limit was \
+             reached\n\nResets at 2026-12-22T15:00:00Z"
+        );
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "accessFailureKind" && diagnostic.value == "quota_exceeded"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "resetsAt" && diagnostic.value == "2026-12-22T15:00:00Z"
+        }));
+    }
+
+    #[test]
+    fn claude_wording_for_a_subscription_limit_is_a_quota_failure() {
+        for message in [
+            "You've hit your weekly limit · resets Mon 9am",
+            "You've reached your session limit",
+            "You're out of extra usage · resets 3pm",
+        ] {
+            assert_eq!(
+                classify_provider_access_failure(message),
+                Some(ProviderAccessFailureKind::QuotaExceeded),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            classify_provider_access_failure("You've reached your max turns"),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_turn_usage_counts_every_model_it_used() {
+        let response = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 100, "outputTokens": 50,
+                "cachedReadTokens": 1_000, "cachedWriteTokens": 0, "totalTokens": 1_150
+            },
+            "_meta": { "quota": {
+                "token_count": { "totalTokens": 1_150 },
+                "model_usage": [
+                    { "model": "claude-opus-5", "token_count": {
+                        "inputTokens": 100, "outputTokens": 50, "cachedInputTokens": 1_000,
+                        "cachedWriteTokens": 0, "totalTokens": 1_150 } },
+                    { "model": "claude-haiku-5", "token_count": {
+                        "inputTokens": 400, "outputTokens": 20, "cachedInputTokens": 0,
+                        "cachedWriteTokens": 30, "totalTokens": 450 } }
+                ]
+            } }
+        });
+        let mut main = decode_prompt_response_usage(&response)
+            .usage
+            .expect("the response reports usage")
+            .cumulative;
+        assert_eq!(main.total_tokens, Some(1_150));
+        let mut diagnostics = Vec::new();
+        let all = decode_quota_model_usage_total(&response, &mut diagnostics)
+            .expect("model rows are present");
+        assert!(diagnostics.is_empty());
+        prefer_all_model_usage(&mut main, all);
+        assert_eq!(main.total_tokens, Some(1_600));
+        assert_eq!(main.input_tokens, Some(500));
+        assert_eq!(main.output_tokens, Some(70));
+        assert_eq!(main.cached_read_tokens, Some(1_000));
+        assert_eq!(main.cached_write_tokens, Some(30));
+
+        // Partial rows never lower the main-loop reading.
+        let mut kept = AgentUsageTokenValues {
+            total_tokens: Some(2_000),
+            ..AgentUsageTokenValues::default()
+        };
+        prefer_all_model_usage(
+            &mut kept,
+            AgentUsageTokenValues {
+                total_tokens: Some(10),
+                ..AgentUsageTokenValues::default()
+            },
+        );
+        assert_eq!(kept.total_tokens, Some(2_000));
+        assert!(
+            decode_quota_model_usage_total(&json!({ "usage": {} }), &mut diagnostics).is_none()
+        );
+    }
+
+    /// The all-model reading replaces the main loop's only when it covers it:
+    /// a main loop with no total, or a counter the rows report lower or not
+    /// at all, keeps the main-loop reading whole.
+    #[test]
+    fn claude_all_model_usage_never_lowers_a_main_loop_counter() {
+        let main = AgentUsageTokenValues {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            cached_read_tokens: Some(1_000),
+            total_tokens: Some(1_150),
+            ..AgentUsageTokenValues::default()
+        };
+        let all = AgentUsageTokenValues {
+            input_tokens: Some(500),
+            output_tokens: Some(70),
+            cached_read_tokens: Some(1_000),
+            cached_write_tokens: Some(30),
+            total_tokens: Some(1_600),
+            ..AgentUsageTokenValues::default()
+        };
+        let kept = |main: AgentUsageTokenValues, all: AgentUsageTokenValues| {
+            let mut merged = main.clone();
+            prefer_all_model_usage(&mut merged, all);
+            assert_eq!(merged, main, "the main-loop reading is kept whole");
+        };
+
+        // No main-loop total: nothing to compare against.
+        kept(
+            AgentUsageTokenValues {
+                total_tokens: None,
+                ..main.clone()
+            },
+            all.clone(),
+        );
+        // A larger total, but one counter below the main loop's.
+        kept(
+            main.clone(),
+            AgentUsageTokenValues {
+                output_tokens: Some(49),
+                ..all.clone()
+            },
+        );
+        // A larger total, but a counter the main loop reported is missing.
+        kept(
+            main.clone(),
+            AgentUsageTokenValues {
+                cached_read_tokens: None,
+                ..all.clone()
+            },
+        );
+
+        let mut merged = main.clone();
+        prefer_all_model_usage(&mut merged, all.clone());
+        assert_eq!(merged, all);
+    }
+
+    /// A sum that would pass the storage bound, or rows that are partial, are
+    /// refused whole with a diagnostic, so the turn keeps its main-loop usage.
+    #[test]
+    fn claude_all_model_usage_is_refused_when_out_of_range_or_partial() {
+        let row = |total: Value| json!({ "model": "m", "token_count": { "totalTokens": total } });
+        let response = |rows: Vec<Value>| json!({ "_meta": { "quota": { "model_usage": rows } } });
+        let refused = |response: Value, code: &str| {
+            let mut diagnostics = Vec::new();
+            assert!(decode_quota_model_usage_total(&response, &mut diagnostics).is_none());
+            assert!(
+                diagnostics.iter().any(|diagnostic| diagnostic.code == code),
+                "expected {code}"
+            );
+        };
+
+        let half = MAX_AGENT_USAGE_TOKEN_VALUE / 2 + 1;
+        refused(
+            response(vec![row(json!(half)), row(json!(half))]),
+            "acp_usage_token_out_of_range",
+        );
+        refused(
+            response(vec![row(json!(10)), row(json!(-1))]),
+            "acp_usage_token_malformed",
+        );
+        refused(
+            response(vec![
+                row(json!(10)),
+                json!({ "model": "m", "token_count": { "inputTokens": 5 } }),
+            ]),
+            "acp_usage_field_missing",
+        );
+        refused(
+            response(vec![row(json!(10)), json!({ "model": "m" })]),
+            "acp_usage_row_malformed",
+        );
+        refused(
+            response(vec![row(json!(1)); QUOTA_MODEL_USAGE_ROW_LIMIT + 1]),
+            "acp_usage_rows_truncated",
+        );
+
+        let mut diagnostics = Vec::new();
+        let at_bound = decode_quota_model_usage_total(
+            &response(vec![
+                row(json!(MAX_AGENT_USAGE_TOKEN_VALUE - 1)),
+                row(json!(1)),
+            ]),
+            &mut diagnostics,
+        )
+        .expect("a sum at the bound is kept");
+        assert_eq!(at_bound.total_tokens, Some(MAX_AGENT_USAGE_TOKEN_VALUE));
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn claude_wakeup_delay_rejects_negative_and_non_numeric_values() {
+        assert_eq!(
+            claude_wakeup_delay(&json!(1_200)),
+            Some(Duration::from_secs(1_200))
+        );
+        assert_eq!(
+            claude_wakeup_delay(&json!(0.4)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(claude_wakeup_delay(&json!(1e300)), Some(Duration::MAX));
+        assert_eq!(claude_wakeup_delay(&json!(-5)), None);
+        assert_eq!(claude_wakeup_delay(&json!(-0.5)), None);
+        assert_eq!(claude_wakeup_delay(&json!("60")), None);
+    }
+
+    #[test]
+    fn claude_thinking_display_defaults_only_when_nobody_chose_one() {
+        let none = |_: &str| false;
+        assert!(claude_thinking_display_unset(&[], &[], none));
+        assert!(!claude_thinking_display_unset(
+            &[(
+                "CLAUDE_CODE_THINKING_DISPLAY".to_string(),
+                "omitted".to_string()
+            )],
+            &[],
+            none
+        ));
+        assert!(!claude_thinking_display_unset(
+            &[],
+            &["CLAUDE_CODE_THINKING_DISPLAY".to_string()],
+            none
+        ));
+        assert!(!claude_thinking_display_unset(&[], &[], |key| {
+            key == "CLAUDE_CODE_THINKING_DISPLAY"
+        }));
+    }
+
     #[tokio::test]
     async fn json_rpc_gateway_failures_keep_the_gateway_code() {
         let process = test_process(
@@ -32090,6 +32850,7 @@ mod tests {
                 message: r#"{"error":{"message":"Every Key serving `group/a` is cooling down after a failure.","type":"model_gateway_keys_cooling","code":"model_gateway_keys_cooling"}}"#
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -32138,6 +32899,7 @@ mod tests {
                 code: "-32000".to_string(),
                 message: "Authentication required: run `auggie login`".to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -32245,6 +33007,7 @@ mod tests {
                           DEEPSEEK_API_KEY to the raw key alone (the web Models page writes it)"
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -32324,6 +33087,7 @@ mod tests {
                           arguments:\n{\"title\": \"记录你的工作偏好\", \"spec\": version\": 1}"
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 

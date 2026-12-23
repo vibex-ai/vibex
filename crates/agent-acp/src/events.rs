@@ -1190,6 +1190,13 @@ pub fn parse_event_meta(value: Option<&Value>) -> BTreeMap<String, String> {
             break;
         }
         let normalized = normalized_kind(key);
+        // Claude Code nests its attribution and tool result under
+        // `_meta.claudeCode`; keep a bounded projection of it.
+        if normalized == "claude_code" {
+            crate::claude_meta::ClaudeCodeMeta::from_namespace(value)
+                .write_event_meta(&mut parsed, EVENT_META_LIMIT);
+            continue;
+        }
         // Antigravity carries MCP attribution under `_meta.mcp = {server, tool}`.
         if normalized == "mcp"
             && let Some(mcp) = value.as_object()
@@ -1220,8 +1227,12 @@ pub fn parse_event_meta(value: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 fn allowed_meta_key(key: &str) -> bool {
+    let normalized = normalized_kind(key);
+    if crate::claude_meta::is_claude_event_meta_key(&normalized) {
+        return true;
+    }
     matches!(
-        normalized_kind(key).as_str(),
+        normalized.as_str(),
         "exit_code"
             | "status"
             | "phase"
@@ -2935,5 +2946,66 @@ mod tests {
             &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &ambiguous)[0].event,
             CanonicalAgentEvent::ToolCall(_)
         ));
+    }
+
+    /// Claude Code's nested `_meta.claudeCode` reaches the event metadata as a
+    /// bounded projection: attribution and markers, never the tool's output.
+    #[test]
+    fn claude_code_meta_is_read_into_bounded_event_meta() {
+        let mut event = input("Read", json!({"file_path": "src/lib.rs"}));
+        event.meta = parse_event_meta(Some(&json!({
+            "claudeCode": {
+                "toolName": "Read",
+                "parentToolUseId": "toolu_agent",
+                "toolResponse": {
+                    "file": {"content": "fn secret_body() {}"},
+                    "backgroundTaskId": "bash_2"
+                }
+            },
+            "status": "completed"
+        })));
+        assert_eq!(
+            event
+                .meta
+                .get(crate::claude_meta::CLAUDE_TOOL_NAME_META_KEY)
+                .map(String::as_str),
+            Some("Read")
+        );
+        assert!(
+            event
+                .meta
+                .values()
+                .all(|value| !value.contains("secret_body"))
+        );
+
+        let extension = event.raw_extension().expect("the event carries metadata");
+        assert_eq!(
+            extension
+                .meta
+                .get(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY)
+                .map(String::as_str),
+            Some("toolu_agent")
+        );
+        assert_eq!(
+            extension
+                .meta
+                .get(crate::claude_meta::CLAUDE_BACKGROUND_TASK_ID_META_KEY)
+                .map(String::as_str),
+            Some("bash_2")
+        );
+        let parsed = crate::claude_meta::ClaudeCodeMeta::from_event_meta(&extension.meta);
+        assert_eq!(parsed.parent_tool_use_id.as_deref(), Some("toolu_agent"));
+
+        // A collapsed row still knows which subagent made it.
+        let summary = extension.into_summary();
+        assert_eq!(summary.meta.len(), 1);
+        assert!(!summary.carries_tool_detail());
+        assert_eq!(
+            summary
+                .meta
+                .get(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY)
+                .map(String::as_str),
+            Some("toolu_agent")
+        );
     }
 }

@@ -49,10 +49,52 @@ const CLAUDE_MODEL_ROUTING_ENV_PREFIX: &str = "ANTHROPIC_";
 
 const CLAUDE_DEFAULT_MODEL_KEY: &str = "ANTHROPIC_MODEL";
 
+/// The Claude Agent SDK system messages Vibex consumes, by `subtype`.
+///
+/// `claude-agent-acp` forwards an SDK message as a `_claude/sdkMessage`
+/// notification only when it matches one of these filters
+/// (`shouldEmitRawMessage`), so the list is the whole raw stream Vibex asks for:
+/// nothing it does not read crosses the pipe.
+///
+/// - `api_retry`: the "Retrying in Ns (k/n)" status the CLI shows.
+/// - `task_started`, `task_progress`, `task_updated`, `task_notification`,
+///   `background_tasks_changed`: the lifecycle of background commands,
+///   subagents, monitors and workflows. They keep the idle sweep away from a
+///   process whose background work is still running.
+/// - `hook_started`, `hook_response`: the user's own hooks, so a slow or
+///   failing hook is named instead of looking like a stall.
+/// - `notification`: Claude Code's own UI notices.
+pub(crate) const CLAUDE_RAW_SDK_SYSTEM_SUBTYPES: [&str; 9] = [
+    "api_retry",
+    "task_started",
+    "task_progress",
+    "task_updated",
+    "task_notification",
+    "background_tasks_changed",
+    "hook_started",
+    "hook_response",
+    "notification",
+];
+
+/// The `emitRawSDKMessages` filter list for [`CLAUDE_RAW_SDK_SYSTEM_SUBTYPES`].
+fn raw_sdk_message_filters() -> Value {
+    Value::Array(
+        CLAUDE_RAW_SDK_SYSTEM_SUBTYPES
+            .iter()
+            .map(|subtype| json!({ "type": "system", "subtype": subtype }))
+            .collect(),
+    )
+}
+
 /// Builds the `_meta` value attached to a Claude ACP session request.
 ///
-/// `None` means "send no `_meta` at all": the Agent is not Claude, or the
-/// Profile declares nothing this tier can carry.
+/// Every Claude session asks for the raw SDK messages Vibex consumes
+/// (`emitRawSDKMessages`, filtered) and for hook lifecycle events
+/// (`options.includeHookEvents`). An adapter that predates either key ignores
+/// it, so older and custom adapters keep working unchanged. The Profile's
+/// model routing rides in `options.settings.env` when it declares any.
+///
+/// `None` means "send no `_meta` at all": the Agent is not Claude.
 pub(crate) fn session_settings_meta(
     agent_id: &AgentId,
     config: &AcpProviderConfig,
@@ -94,16 +136,15 @@ pub(crate) fn session_settings_meta(
             Value::String(model.clone()),
         );
     }
-    if env.is_empty() {
-        return None;
+    let mut options = Map::new();
+    options.insert("includeHookEvents".to_string(), Value::Bool(true));
+    if !env.is_empty() {
+        options.insert("settings".to_string(), json!({ "env": Value::Object(env) }));
     }
     Some(json!({
         CLAUDE_SESSION_OPTIONS_NAMESPACE: {
-            "options": {
-                "settings": {
-                    "env": Value::Object(env),
-                }
-            }
+            "emitRawSDKMessages": raw_sdk_message_filters(),
+            "options": Value::Object(options),
         }
     }))
 }
@@ -413,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn other_agents_and_empty_profiles_send_no_meta() {
+    fn other_agents_send_no_meta() {
         let codex = AgentId::parse("codex").unwrap();
         assert!(
             session_settings_meta(
@@ -422,7 +463,38 @@ mod tests {
             )
             .is_none()
         );
-        assert!(session_settings_meta(&claude(), &config(Vec::new(), &[])).is_none());
+    }
+
+    /// An empty Profile still opts into the SDK stream, and carries no routing.
+    #[test]
+    fn every_claude_session_requests_the_filtered_sdk_stream() {
+        let meta = session_settings_meta(&claude(), &config(Vec::new(), &[]))
+            .expect("Claude sessions always carry the stream opt-in");
+        let namespace = &meta[CLAUDE_SESSION_OPTIONS_NAMESPACE];
+        let filters = namespace["emitRawSDKMessages"]
+            .as_array()
+            .expect("a filter list, never `true`");
+        assert_eq!(filters.len(), CLAUDE_RAW_SDK_SYSTEM_SUBTYPES.len());
+        for filter in filters {
+            assert_eq!(filter["type"], "system");
+            let subtype = filter["subtype"]
+                .as_str()
+                .expect("each filter names a subtype");
+            assert!(CLAUDE_RAW_SDK_SYSTEM_SUBTYPES.contains(&subtype));
+        }
+        assert_eq!(namespace["options"]["includeHookEvents"], Value::Bool(true));
+        assert!(namespace["options"].get("settings").is_none());
+    }
+
+    /// Routing and the stream opt-in share the one `claudeCode` namespace.
+    #[test]
+    fn routing_and_stream_opt_in_travel_together() {
+        let meta = session_settings_meta(&claude(), &config(Vec::new(), &["claude-opus-5"]))
+            .expect("configured models are projected");
+        let namespace = &meta[CLAUDE_SESSION_OPTIONS_NAMESPACE];
+        assert!(namespace["emitRawSDKMessages"].is_array());
+        assert_eq!(namespace["options"]["includeHookEvents"], Value::Bool(true));
+        assert!(projected_env(&meta).contains_key("ANTHROPIC_DEFAULT_OPUS_MODEL"));
     }
 
     /// The materialized endpoint and credential outrank the user's own file.

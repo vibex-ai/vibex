@@ -59,6 +59,8 @@ mod antigravity;
 mod auth;
 mod bridge_contract;
 mod claude;
+pub mod claude_meta;
+mod claude_sdk;
 mod claude_session;
 mod codex;
 mod dialect;
