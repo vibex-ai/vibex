@@ -428,6 +428,7 @@ impl RuntimeSidebarMirror {
                     root_path: project.root_path.clone(),
                     created_at_ms: 0,
                     updated_at_ms: 0,
+                    moved: None,
                 },
             );
         }

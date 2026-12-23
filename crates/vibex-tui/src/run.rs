@@ -7803,6 +7803,7 @@ mod tests {
                 root_path: "/old".into(),
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                moved: None,
             },
             workspace: vibex_core::WorkspaceRecord {
                 id: vibex_core::WorkspaceId::new(),
@@ -7846,6 +7847,7 @@ mod tests {
                 root_path: "/repo".into(),
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                moved: None,
             },
             workspace: vibex_core::WorkspaceRecord {
                 id: workspace_id.clone(),

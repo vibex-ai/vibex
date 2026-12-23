@@ -77185,6 +77185,7 @@ impl VibexWorkbench {
                 sidebar_project_default_appearance(&project)
             })
             .unwrap_or_default()
+                    moved: None,
     }
 
     fn default_sidebar_project_appearance_for_runtime(
@@ -77341,6 +77342,7 @@ impl VibexWorkbench {
             if project_record.is_temporary() {
                 SidebarProjectLogo::Sparkles
             } else {
+                moved: None,
                 sidebar_project_logo_for_new_project(&project.id, &project.name)
             }
         };
@@ -99163,6 +99165,7 @@ impl VibexWorkbench {
             .new_session_project_search
             .read(cx)
             .value()
+                                    moved: None,
             .trim()
             .to_lowercase();
         let project_groups = self.sidebar_workspace_groups(&project_query);
@@ -158474,6 +158477,7 @@ mod tests {
                             root_path: "/workspace/git-repo".to_string(),
                             created_at_ms: 1,
                             updated_at_ms: 1,
+                            moved: None,
                         },
                         WorkspaceRecord {
                             id: git_workspace_id.clone(),
@@ -158491,6 +158495,7 @@ mod tests {
                             root_path: "/workspace/plain-dir".to_string(),
                             created_at_ms: 2,
                             updated_at_ms: 2,
+                            moved: None,
                         },
                         WorkspaceRecord {
                             id: plain_workspace_id.clone(),
@@ -160963,6 +160968,7 @@ mod tests {
                 updated_at_ms: 1,
             };
             this.workspaces = vec![(project, workspace)];
+                moved: None,
             this.ui_state
                 .sidebar
                 .collapsed_project_ids
@@ -180095,6 +180101,7 @@ Intro paragraph.
         };
 
         for (locale, expected) in [
+            moved: None,
             (locale::ResolvedLocale::En, "Temporary session"),
             (locale::ResolvedLocale::ZhCn, "临时会话"),
             (locale::ResolvedLocale::ZhTw, "臨時會話"),
@@ -180102,6 +180109,7 @@ Intro paragraph.
             assert_eq!(project_display_name(locale, &temporary), expected);
             assert_eq!(project_display_name(locale, &checkout), "vibex");
         }
+            moved: None,
 
         assert_eq!(
             sidebar_project_default_appearance(&temporary),
@@ -183839,6 +183847,7 @@ Intro paragraph.
             updated_at_ms: 1,
         };
         let projects = vibex_desktop_model::sidebar_project_projections(
+            moved: None,
             &[(project, worktree)],
             &[],
             &BTreeMap::new(),
@@ -183916,6 +183925,7 @@ Intro paragraph.
             updated_at_ms: 1,
         };
 
+            moved: None,
         assert!(project_workspace_matches_search(&project, &workspace, ""));
         assert!(project_workspace_matches_search(
             &project, &workspace, "desktop"
@@ -189688,6 +189698,7 @@ mod route_picker_tests {
             ..temp_default_project
         };
         assert_eq!(
+            moved: None,
             project_display_name(locale::ResolvedLocale::En, &temp_renamed_project),
             "Scratchpad"
         );
@@ -189743,6 +189754,7 @@ mod route_picker_tests {
                 updated_at_ms: 1,
             };
             this.workspaces = vec![(project, workspace)];
+                moved: None,
             let make_session = |id: &VibexSessionId, title: &str| AgentSession {
                 id: id.clone(),
                 title: title.into(),
@@ -190599,6 +190611,7 @@ mod route_picker_tests {
                     updated_at_ms: 1,
                 },
             )];
+                    moved: None,
             this.sessions_loaded = true;
             this.selected_session_id = Some(focal_sess.clone());
 
@@ -193525,6 +193538,7 @@ mod route_picker_tests {
             );
             let mut mirrored_project_appearances = BTreeMap::new();
             mirrored_project_appearances.insert(
+                moved: None,
                 project_id.as_str().to_string(),
                 vibex_core::RemoteSidebarProjectAppearance {
                     logo: "rocket".to_string(),
@@ -194113,6 +194127,7 @@ mod route_picker_tests {
                 updated_at_ms: 1,
             };
             let make_session = |id: &VibexSessionId, title: &str| AgentSession {
+                moved: None,
                 id: id.clone(),
                 title: title.into(),
                 project_id: project_id.clone(),

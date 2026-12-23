@@ -22607,6 +22607,7 @@ mod optimistic_send_tests {
                 root_path: "/work".to_owned(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
+                moved: None,
             },
             workspace: vibex_core::WorkspaceRecord {
                 id: workspace_id.clone(),
@@ -22849,6 +22850,7 @@ mod optimistic_send_tests {
                 root_path: "/work".to_owned(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
+                moved: None,
             },
             workspace: vibex_core::WorkspaceRecord {
                 id: workspace_id.clone(),
@@ -23041,6 +23043,7 @@ mod optimistic_send_tests {
                 root_path: "/work".to_owned(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
+                moved: None,
             },
             workspace: vibex_core::WorkspaceRecord {
                 id: session.workspace_id.clone(),
@@ -26163,6 +26166,7 @@ mod terminal_lifecycle_tests {
                 root_path: "/work".to_owned(),
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                moved: None,
             },
             workspace: vibex_core::WorkspaceRecord {
                 id: workspace_id.clone(),
@@ -27954,6 +27958,7 @@ mod background_send_reconciliation_tests {
                 root_path: "/work".to_owned(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
+                moved: None,
             },
             workspace: WorkspaceRecord {
                 id: workspace_id.clone(),

@@ -338,6 +338,13 @@ pub struct ExportedCloneSession {
     /// back to [`SessionCloneBundle::source_workspace_root`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_workspace_root: Option<String>,
+    /// The sequence the source timeline ended at when this session was
+    /// exported, read before its items. Project Port move mode archives the
+    /// source session only while its timeline still ends here
+    /// (`archive_session_if_timeline_unchanged`). Bundles from older
+    /// runtimes leave it out, and such a session is never archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_end_sequence: Option<i64>,
 }
 
 impl fmt::Debug for ExportedCloneSession {
@@ -351,6 +358,7 @@ impl fmt::Debug for ExportedCloneSession {
             .field("timeline_item_count", &self.timeline_items.len())
             .field("native_artifact", &self.native_artifact)
             .field("native_artifact_omitted", &self.native_artifact_omitted)
+            .field("timeline_end_sequence", &self.timeline_end_sequence)
             .finish()
     }
 }
@@ -800,6 +808,7 @@ mod tests {
                     native_artifact: None,
                     native_artifact_omitted: false,
                     source_workspace_root: None,
+                    timeline_end_sequence: None,
                 },
                 mapped_runtime_selection: None,
             }],

@@ -232,6 +232,11 @@ fn export_bundle_blocking(
         let (provider_profile, provider_hint) =
             resolve_provider_hint_for_export(&conn, runtime_selection.as_ref())?;
 
+        // Read before the items: an item appended while they are read makes
+        // the recorded end older than the copy, so a move-mode archive of
+        // this session is refused rather than losing that item.
+        let timeline_end_sequence =
+            vibex_db::TimelineRepository::timeline_end_sequence(&conn, &session.id)?;
         let raw_timeline = SessionCloneRepository::export_timeline_entries(
             &conn,
             &session.id,
@@ -268,6 +273,7 @@ fn export_bundle_blocking(
             native_artifact,
             native_artifact_omitted,
             source_workspace_root: Some(session_workspace_root),
+            timeline_end_sequence: Some(timeline_end_sequence),
         });
     }
 
@@ -3126,6 +3132,7 @@ mod tests {
             }),
             native_artifact_omitted: false,
             source_workspace_root: Some("/src/app-feat".to_string()),
+            timeline_end_sequence: None,
         };
         let primary_target = dst_primary.to_string_lossy().into_owned();
         let worktree_target = dst_worktree.to_string_lossy().into_owned();
@@ -3396,6 +3403,15 @@ mod tests {
             exported.native_artifact,
             Some(NativeSessionCloneArtifact::CodexRollout { .. })
         ));
+        // Move mode archives the source only while its timeline still ends
+        // where the export saw it.
+        let source_end = vibex_db::TimelineRepository::timeline_end_sequence(
+            &vibex_db::open_database(manager_a.database_path()).unwrap(),
+            &created.id,
+        )
+        .unwrap();
+        assert!(source_end > 0);
+        assert_eq!(exported.timeline_end_sequence, Some(source_end));
         assert!(matches!(
             &exported.timeline_items[1].payload,
             TimelinePayload::AgentMessage(msg) if msg.is_final
@@ -3491,6 +3507,7 @@ mod tests {
             native_artifact: None,
             native_artifact_omitted: false,
             source_workspace_root: None,
+            timeline_end_sequence: None,
         };
 
         let result = manager
@@ -4030,6 +4047,7 @@ mod tests {
             }),
             native_artifact_omitted: false,
             source_workspace_root: None,
+            timeline_end_sequence: None,
         };
         let result = manager
             .import_session_clone_bundle(SessionCloneImportRequest {

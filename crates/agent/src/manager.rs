@@ -7793,6 +7793,35 @@ impl AgentManager {
         Ok(())
     }
 
+    /// Project Port move mode (#46): archives a ported source session only
+    /// while its timeline still ends where the export recorded and no turn is
+    /// running. Every other case is reported as an outcome, so the receiver
+    /// can tell the user which sessions stayed active, and a finalisation run
+    /// again after a crash finds the sessions it already archived.
+    pub async fn archive_session_for_port(
+        &self,
+        session_id: &VibexSessionId,
+        expected_end_sequence: i64,
+    ) -> VibexResult<vibex_core::project_port::ProjectPortArchiveOutcome> {
+        let conn = self.open_migrated()?;
+        let session = SessionRepository::get(&conn, session_id)?;
+        let runtime = session
+            .as_ref()
+            .and_then(|session| self.runtime_for_close(&conn, session));
+        let outcome =
+            SessionRepository::archive_for_port(&conn, session_id, expected_end_sequence)?;
+        if outcome != vibex_core::project_port::ProjectPortArchiveOutcome::Archived {
+            return Ok(outcome);
+        }
+        if let Some(archived) = self.client_session_snapshot(&conn, session_id)? {
+            self.publish_root_session_update(&conn, archived);
+        }
+        drop(conn);
+        // Terminal sessions never port, so there is no terminal to stop.
+        self.close_provider_session(runtime).await;
+        Ok(outcome)
+    }
+
     /// Restores an archived session to the active list.
     ///
     /// The runtime is not materialized here; the first message after a restore

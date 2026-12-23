@@ -13,14 +13,21 @@
 //! grant revision that started it; every other caller gets
 //! `snapshot_transfer_scope_denied`.
 //!
-//! See `docs/specs/runtime/workspace-snapshot-compute-port.md` §11.
+//! Move mode (#46 Phase 3, [`REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1`]) adds
+//! two finishing steps once the receiver verified the files and imported the
+//! sessions: each source session is archived only if its timeline still ends
+//! where the export saw it ([`ProjectPortArchiveSessionRequest`]), and the
+//! source project gets a reversible "moved" marker
+//! ([`ProjectPortSetMovedRequest`]). Nothing on the source is deleted.
+//!
+//! See `docs/specs/runtime/workspace-snapshot-compute-port.md` §11 and §12.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{VibexError, VibexResult};
-use crate::ids::ProjectId;
+use crate::ids::{ProjectId, VibexSessionId};
 use crate::workspace_snapshot::{
     SnapshotSelection, WORKSPACE_SNAPSHOT_CHUNK_BYTES, WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES,
 };
@@ -28,6 +35,15 @@ use crate::workspace_snapshot::{
 /// Advertised by a runtime whose gateway answers the Project Port RPCs.
 /// A client never sends them to a runtime without it.
 pub const REMOTE_CAPABILITY_PROJECT_PORT_V1: &str = "project_port.v1";
+
+/// Advertised by a runtime that can finish a Project Port in move mode: it
+/// archives a ported session only while its timeline is unchanged and keeps a
+/// "moved" marker on the project. A client offers move mode only to a source
+/// that advertises it; copying needs only [`REMOTE_CAPABILITY_PROJECT_PORT_V1`].
+pub const REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1: &str = "project_port.move.v1";
+
+/// Longest runtime label a "moved" marker keeps, in characters.
+pub const PROJECT_PORT_MOVED_LABEL_MAX_CHARS: usize = 128;
 
 /// Part id under which the manifest JSON is downloaded. Real part ids are
 /// `git-bundle` and `blob-pack-NNNN`, so this never collides; a manifest that
@@ -234,6 +250,95 @@ impl fmt::Debug for ProjectPortChunk {
     }
 }
 
+/// Archives one source session of a moved project, but only while its
+/// timeline still ends at `expected_end_sequence`, the end the export recorded
+/// (`ExportedCloneSession::timeline_end_sequence`). A session that gained an
+/// item since, or is running a turn, stays active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPortArchiveSessionRequest {
+    pub session_id: VibexSessionId,
+    pub expected_end_sequence: i64,
+}
+
+impl ProjectPortArchiveSessionRequest {
+    pub fn validate(&self) -> VibexResult<()> {
+        if self.expected_end_sequence < 0 {
+            return Err(VibexError::validation(
+                "port_end_sequence_invalid",
+                "the expected timeline end must not be negative",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What archiving one source session of a move did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPortArchiveOutcome {
+    /// The timeline was unchanged; the session is archived now.
+    Archived,
+    /// The session was archived already (a finalisation that is run again
+    /// after a crash, or the user archived it meanwhile).
+    AlreadyArchived,
+    /// The timeline gained items since the export (`port_source_changed`):
+    /// the session stays active, its copy on the receiver is kept.
+    SourceChanged,
+    /// A turn is running or waiting for input: the session stays active.
+    Busy,
+    /// The session is gone or deleted on the source.
+    NotFound,
+    /// An outcome this build does not know (newer source).
+    #[serde(other)]
+    Unknown,
+}
+
+impl ProjectPortArchiveOutcome {
+    /// Whether the session is archived on the source now.
+    pub fn is_archived(self) -> bool {
+        matches!(self, Self::Archived | Self::AlreadyArchived)
+    }
+
+    /// Whether running the finalisation again cannot change this outcome, so
+    /// it is recorded and never retried.
+    pub fn is_final(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+/// Sets or clears a project's "moved" marker. `moved_to` names the receiving
+/// runtime as the user knows it; `None` clears the marker, which shows the
+/// project in the default sidebar again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPortSetMovedRequest {
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+}
+
+impl ProjectPortSetMovedRequest {
+    /// Trims the label and rejects an empty, overlong or control-character
+    /// one; returns the label to store.
+    pub fn validated_label(&self) -> VibexResult<Option<String>> {
+        let Some(label) = self.moved_to.as_deref() else {
+            return Ok(None);
+        };
+        let label = label.trim();
+        if label.is_empty()
+            || label.chars().count() > PROJECT_PORT_MOVED_LABEL_MAX_CHARS
+            || label.chars().any(char::is_control)
+        {
+            return Err(VibexError::validation(
+                "port_moved_label_invalid",
+                "the moved-to label must be 1 to 128 printable characters",
+            ));
+        }
+        Ok(Some(label.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +436,64 @@ mod tests {
         for bad in ["", "../manifest", "Parts", "a/b", "a.b"] {
             assert!(request(bad).validate().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn move_requests_validate_and_unknown_outcomes_decode() {
+        let archive = ProjectPortArchiveSessionRequest {
+            session_id: VibexSessionId::new(),
+            expected_end_sequence: 0,
+        };
+        assert!(archive.validate().is_ok());
+        let negative = ProjectPortArchiveSessionRequest {
+            expected_end_sequence: -1,
+            ..archive.clone()
+        };
+        assert_eq!(
+            negative.validate().unwrap_err().code,
+            "port_end_sequence_invalid"
+        );
+        let json = serde_json::to_value(&archive).unwrap();
+        assert_eq!(json["expectedEndSequence"], 0);
+
+        let outcome: ProjectPortArchiveOutcome =
+            serde_json::from_str("\"archived_elsewhere\"").unwrap();
+        assert_eq!(outcome, ProjectPortArchiveOutcome::Unknown);
+        assert!(!outcome.is_final() && !outcome.is_archived());
+        assert!(ProjectPortArchiveOutcome::AlreadyArchived.is_archived());
+        assert!(!ProjectPortArchiveOutcome::SourceChanged.is_archived());
+        assert_eq!(
+            serde_json::to_value(ProjectPortArchiveOutcome::SourceChanged).unwrap(),
+            "source_changed"
+        );
+
+        let set = |moved_to: Option<&str>| ProjectPortSetMovedRequest {
+            project_id: ProjectId::new(),
+            moved_to: moved_to.map(str::to_string),
+        };
+        assert_eq!(set(None).validated_label().unwrap(), None);
+        assert_eq!(
+            set(Some("  Build box ")).validated_label().unwrap(),
+            Some("Build box".to_string())
+        );
+        for bad in [
+            "",
+            "   ",
+            "a\nb",
+            &"x".repeat(PROJECT_PORT_MOVED_LABEL_MAX_CHARS + 1),
+        ] {
+            assert_eq!(
+                set(Some(bad)).validated_label().unwrap_err().code,
+                "port_moved_label_invalid",
+                "{bad:?}"
+            );
+        }
+        // Clearing the marker sends no label at all.
+        assert!(
+            serde_json::to_value(set(None))
+                .unwrap()
+                .get("movedTo")
+                .is_none()
+        );
     }
 }

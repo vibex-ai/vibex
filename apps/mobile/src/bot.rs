@@ -6880,6 +6880,7 @@ mod tests {
                 root_path: "/home/user/.vibex/bots/nova/home".to_owned(),
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                moved: None,
             },
             workspace: WorkspaceRecord {
                 id: ws_id.clone(),

@@ -303,6 +303,7 @@ fn workspace_record(index: usize) -> (ProjectRecord, WorkspaceRecord) {
             root_path: format!("/paced-{index}"),
             created_at_ms: 1,
             updated_at_ms: 1,
+            moved: None,
         },
         WorkspaceRecord {
             id: WorkspaceId::parse(format!("workspace_paced_{index}")).unwrap(),

@@ -122,7 +122,7 @@ pub use runtime::{
     SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 113;
+pub const CURRENT_SCHEMA_VERSION: i64 = 114;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -2281,6 +2281,7 @@ impl WorkspaceRepository {
                     root_path: root_path.clone(),
                     created_at_ms: now,
                     updated_at_ms: now,
+                    moved: None,
                 };
                 conn.execute(
                     "
@@ -2431,7 +2432,7 @@ impl WorkspaceRepository {
                 SELECT
                     p.project_id, p.name, p.root_path, p.created_at_ms, p.updated_at_ms,
                     w.workspace_id, w.project_id, w.root_path, w.mode,
-                    w.created_at_ms, w.updated_at_ms
+                    w.created_at_ms, w.updated_at_ms, p.moved_to_label, p.moved_at_ms
                 FROM workspaces w
                 JOIN projects p ON p.project_id = w.project_id
                 WHERE p.deleted_at_ms IS NULL AND w.deleted_at_ms IS NULL
@@ -2451,6 +2452,7 @@ impl WorkspaceRepository {
                         root_path: row.get(2)?,
                         created_at_ms: row.get(3)?,
                         updated_at_ms: row.get(4)?,
+                        moved: project_moved_marker(row, 11)?,
                     },
                     WorkspaceRecord {
                         id: parse_id_sql(row.get(5)?, WorkspaceId::parse)?,
@@ -2486,7 +2488,7 @@ impl WorkspaceRepository {
             SELECT
                 p.project_id, p.name, p.root_path, p.created_at_ms, p.updated_at_ms,
                 w.workspace_id, w.project_id, w.root_path, w.mode,
-                w.created_at_ms, w.updated_at_ms
+                w.created_at_ms, w.updated_at_ms, p.moved_to_label, p.moved_at_ms
             FROM workspaces w
             JOIN projects p ON p.project_id = w.project_id
             WHERE w.workspace_id = ?1
@@ -2502,6 +2504,7 @@ impl WorkspaceRepository {
                         root_path: row.get(2)?,
                         created_at_ms: row.get(3)?,
                         updated_at_ms: row.get(4)?,
+                        moved: project_moved_marker(row, 11)?,
                     },
                     WorkspaceRecord {
                         id: parse_id_sql(row.get(5)?, WorkspaceId::parse)?,
@@ -2580,7 +2583,8 @@ impl WorkspaceRepository {
     ) -> VibexResult<Option<ProjectLookup>> {
         conn.query_row(
             "
-            SELECT project_id, name, root_path, created_at_ms, updated_at_ms, deleted_at_ms
+            SELECT project_id, name, root_path, created_at_ms, updated_at_ms,
+                moved_to_label, moved_at_ms, deleted_at_ms
             FROM projects
             WHERE root_path = ?1
             ",
@@ -2600,7 +2604,8 @@ impl WorkspaceRepository {
     ) -> VibexResult<Option<ProjectRecord>> {
         conn.query_row(
             "
-            SELECT project_id, name, root_path, created_at_ms, updated_at_ms
+            SELECT project_id, name, root_path, created_at_ms, updated_at_ms,
+                moved_to_label, moved_at_ms
             FROM projects
             WHERE project_id = ?1 AND deleted_at_ms IS NULL
             ",
@@ -2727,6 +2732,45 @@ impl WorkspaceRepository {
         project.name = trimmed.to_string();
         project.updated_at_ms = now;
         Ok(project)
+    }
+
+    /// Sets (`Some(label)`) or clears (`None`) the Project Port move marker.
+    /// Setting it again keeps the first move time, so finishing a move a
+    /// second time after a crash does not change when the project moved.
+    pub fn set_project_moved(
+        conn: &Connection,
+        project_id: &ProjectId,
+        moved_to: Option<&str>,
+    ) -> VibexResult<ProjectRecord> {
+        let now = unix_timestamp_ms();
+        let changed = conn
+            .execute(
+                "
+                UPDATE projects
+                SET moved_to_label = ?2,
+                    moved_at_ms = CASE
+                        WHEN ?2 IS NULL THEN NULL
+                        ELSE COALESCE(moved_at_ms, ?3)
+                    END,
+                    updated_at_ms = ?3
+                WHERE project_id = ?1 AND deleted_at_ms IS NULL
+                ",
+                params![project_id.as_str(), moved_to, now],
+            )
+            .map_err(storage_err(
+                "project_moved_update_failed",
+                "failed to update the project's move marker",
+            ))?;
+        if changed == 0 {
+            return Err(
+                VibexError::validation("project_not_found", "project was not found")
+                    .with_diagnostic("projectId", project_id.as_str()),
+            );
+        }
+        Self::get_project(conn, project_id)?.ok_or_else(|| {
+            VibexError::validation("project_not_found", "project was not found")
+                .with_diagnostic("projectId", project_id.as_str())
+        })
     }
 
     /// Soft-deletes the project, its workspaces and every live session in
@@ -3546,6 +3590,40 @@ impl SessionRepository {
             ));
         }
         Ok(())
+    }
+
+    /// The Project Port move-mode archive (#46): archives the session only
+    /// while its timeline still ends at `expected_end_sequence` and no turn is
+    /// running, and tells every other case apart instead of failing, so the
+    /// receiver can report it and a finalisation run again after a crash
+    /// treats an already archived session as done.
+    pub fn archive_for_port(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        expected_end_sequence: i64,
+    ) -> VibexResult<vibex_core::project_port::ProjectPortArchiveOutcome> {
+        use vibex_core::project_port::ProjectPortArchiveOutcome;
+        let Some(session) = Self::get(conn, session_id)? else {
+            return Ok(ProjectPortArchiveOutcome::NotFound);
+        };
+        if session.deleted_at_ms.is_some() {
+            return Ok(ProjectPortArchiveOutcome::NotFound);
+        }
+        if session.archived_at_ms.is_some() || session.state == AgentSessionState::Archived {
+            return Ok(ProjectPortArchiveOutcome::AlreadyArchived);
+        }
+        match Self::archive_if_timeline_unchanged(conn, session_id, expected_end_sequence) {
+            Ok(()) => Ok(ProjectPortArchiveOutcome::Archived),
+            Err(error) if error.code == "session_archive_source_changed" => {
+                let end = TimelineRepository::timeline_end_sequence(conn, session_id)?;
+                Ok(if end == expected_end_sequence {
+                    ProjectPortArchiveOutcome::Busy
+                } else {
+                    ProjectPortArchiveOutcome::SourceChanged
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn delete(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<()> {
@@ -13892,7 +13970,65 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_bot_peer_link_collaboration(conn, &mut applied)?;
     plugin::apply_plugin_system(conn, &mut applied)?;
     apply_forge_github_app_identity(conn, &mut applied)?;
+    // Recorded last; two nullable columns on `projects` that only Project
+    // Port move mode writes and nothing earlier in this list reads.
+    apply_project_moved_marker(conn, &mut applied)?;
     Ok(applied)
+}
+
+/// Adds the Project Port move marker (#46): a project another machine took
+/// over keeps its files and rows here, with the receiving runtime's label and
+/// the time it moved. Both columns are set or cleared together.
+fn apply_project_moved_marker(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+    const VERSION: i64 = 114;
+    const NAME: &str = "project_moved_marker";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start the project move marker migration transaction",
+    ))?;
+    // Column by column, so a rewound version row over an existing schema is
+    // safe to run again.
+    for (column, definition) in [
+        (
+            "moved_to_label",
+            "ALTER TABLE projects ADD COLUMN moved_to_label TEXT NULL",
+        ),
+        (
+            "moved_at_ms",
+            "ALTER TABLE projects ADD COLUMN moved_at_ms INTEGER NULL",
+        ),
+    ] {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = ?1",
+                params![column],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            tx.execute_batch(definition).map_err(storage_err(
+                "migration_apply_failed",
+                "failed to add the project move marker columns",
+            ))?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record the project move marker migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit the project move marker migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
 }
 
 /// Records side-chat ownership in `session_side_chats` so side chats stay
@@ -19134,13 +19270,30 @@ fn map_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
         root_path: row.get(2)?,
         created_at_ms: row.get(3)?,
         updated_at_ms: row.get(4)?,
+        moved: project_moved_marker(row, 5)?,
     })
+}
+
+/// The move marker stored in two nullable columns starting at `index`
+/// (`moved_to_label`, `moved_at_ms`); both are set or neither is.
+fn project_moved_marker(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<vibex_core::ProjectMovedMarker>> {
+    let label: Option<String> = row.get(index)?;
+    let moved_at_ms: Option<i64> = row.get(index + 1)?;
+    Ok(label.zip(moved_at_ms).map(
+        |(target_label, moved_at_ms)| vibex_core::ProjectMovedMarker {
+            target_label,
+            moved_at_ms,
+        },
+    ))
 }
 
 fn map_project_lookup(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectLookup> {
     Ok(ProjectLookup {
         record: map_project(row)?,
-        deleted_at_ms: row.get(5)?,
+        deleted_at_ms: row.get(7)?,
     })
 }
 
@@ -21340,6 +21493,7 @@ mod tests {
         // v46 gains that column from every later migration, so the fixture
         // needs it before the insert above can run.
         ensure_session_tools_column(&conn).unwrap();
+        ensure_project_moved_columns(&conn);
 
         let workspace_root = std::env::temp_dir().join(format!(
             "vibex-schema-v47-agent-default-usage-{}",
@@ -21537,6 +21691,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:project_moved_marker",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21734,6 +21889,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:project_moved_marker",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21787,6 +21943,7 @@ mod tests {
         }
         assert_eq!(current_schema_version(&conn).unwrap(), 31);
         ensure_session_tools_column(&conn).unwrap();
+        ensure_project_moved_columns(&conn);
 
         let workspace_root = std::env::temp_dir().join(format!(
             "vibex-schema-v32-upgrade-{}",
@@ -21916,6 +22073,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:project_moved_marker",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -22132,6 +22290,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:project_moved_marker",
             ]
         );
         assert_eq!(
@@ -23551,6 +23710,7 @@ mod tests {
                 .unwrap();
             transaction.commit().unwrap();
         }
+        ensure_project_moved_columns(&conn);
         let (project, workspace) = WorkspaceRepository::ensure(
             &conn,
             "/tmp/vibex-db-worktree-v33-legacy",
@@ -23676,6 +23836,7 @@ mod tests {
                 "111:bot_peer_link_collaboration",
                 "112_plugin_system_foundation",
                 "113:forge_github_app_identity",
+                "114:project_moved_marker",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
@@ -28468,6 +28629,218 @@ mod tests {
         cleanup_db(temp);
     }
 
+    /// Move mode archives a ported session only while its timeline is
+    /// unchanged and no turn runs; every other case is an outcome, not an
+    /// error, and running it again finds the session already archived.
+    #[test]
+    fn project_port_archive_tells_unchanged_changed_busy_and_rerun_apart() {
+        use vibex_core::project_port::ProjectPortArchiveOutcome;
+        let temp = temp_db_path("project-port-archive");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (_project, workspace) = WorkspaceRepository::ensure(
+            &conn,
+            "/tmp/vibex-db-project-port-archive",
+            WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let session = AgentSession {
+            id: VibexSessionId::new(),
+            title: "Ported".to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path,
+            workspace_mode: workspace.mode,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_message_at_ms: 1,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        TimelineRepository::insert_session_and_append_many(
+            &mut conn,
+            &session,
+            &[TimelineAppend {
+                source: TimelineSource::User,
+                payload: TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "exported".to_string(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+                timestamp_ms: Some(1),
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                full_detail_from: None,
+            }],
+        )
+        .unwrap();
+        let state = |conn: &Connection| {
+            SessionRepository::get(conn, &session.id)
+                .unwrap()
+                .unwrap()
+                .state
+        };
+
+        // The export saw the timeline end at 1; an item appended since (the
+        // archive CAS race) keeps the session active.
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            TimelineSource::System,
+            TimelinePayload::SystemNotice(SystemNoticePayload {
+                level: SystemNoticeLevel::Info,
+                message: "after export".to_string(),
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        assert_eq!(
+            SessionRepository::archive_for_port(&conn, &session.id, 1).unwrap(),
+            ProjectPortArchiveOutcome::SourceChanged
+        );
+        assert_eq!(state(&conn), AgentSessionState::Idle);
+
+        // A running turn at the recorded end is busy, not changed.
+        SessionRepository::update_state(&conn, &session.id, AgentSessionState::Running).unwrap();
+        assert_eq!(
+            SessionRepository::archive_for_port(&conn, &session.id, 2).unwrap(),
+            ProjectPortArchiveOutcome::Busy
+        );
+        assert_eq!(state(&conn), AgentSessionState::Running);
+
+        SessionRepository::update_state(&conn, &session.id, AgentSessionState::Idle).unwrap();
+        assert_eq!(
+            SessionRepository::archive_for_port(&conn, &session.id, 2).unwrap(),
+            ProjectPortArchiveOutcome::Archived
+        );
+        assert_eq!(state(&conn), AgentSessionState::Archived);
+        let archived_at = SessionRepository::get(&conn, &session.id)
+            .unwrap()
+            .unwrap()
+            .archived_at_ms;
+        assert!(archived_at.is_some());
+
+        // Finalising again after a crash: already done, nothing changes.
+        assert_eq!(
+            SessionRepository::archive_for_port(&conn, &session.id, 2).unwrap(),
+            ProjectPortArchiveOutcome::AlreadyArchived
+        );
+        assert_eq!(
+            SessionRepository::get(&conn, &session.id)
+                .unwrap()
+                .unwrap()
+                .archived_at_ms,
+            archived_at
+        );
+        assert_eq!(
+            SessionRepository::archive_for_port(&conn, &VibexSessionId::new(), 0).unwrap(),
+            ProjectPortArchiveOutcome::NotFound
+        );
+
+        cleanup_db(temp);
+    }
+
+    /// Migration 114 adds the move marker to an existing database without
+    /// touching its projects, survives a rewound version row, and the marker
+    /// round-trips through every project read.
+    #[test]
+    fn project_moved_marker_migrates_and_round_trips() {
+        let temp = temp_db_path("project-moved-marker");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (project, workspace) = WorkspaceRepository::ensure(
+            &conn,
+            "/tmp/vibex-db-project-moved-marker",
+            WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        assert_eq!(project.moved, None);
+
+        // A database from before migration 114.
+        conn.execute_batch(
+            "
+            ALTER TABLE projects DROP COLUMN moved_to_label;
+            ALTER TABLE projects DROP COLUMN moved_at_ms;
+            DELETE FROM schema_migrations WHERE version = 114;
+            ",
+        )
+        .unwrap();
+        let applied = apply_migrations(&mut conn).unwrap();
+        assert!(
+            applied.contains(&"114:project_moved_marker".to_string()),
+            "{applied:?}"
+        );
+        assert_eq!(
+            current_schema_version(&conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            WorkspaceRepository::get_project(&conn, &project.id)
+                .unwrap()
+                .unwrap(),
+            project
+        );
+        // A rewound version row over the new columns runs again cleanly.
+        conn.execute("DELETE FROM schema_migrations WHERE version = 114", [])
+            .unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let moved =
+            WorkspaceRepository::set_project_moved(&conn, &project.id, Some("Build box")).unwrap();
+        let marker = moved.moved.clone().expect("the marker is set");
+        assert_eq!(marker.target_label, "Build box");
+        assert!(moved.is_moved());
+        assert_eq!(
+            WorkspaceRepository::get_project(&conn, &project.id)
+                .unwrap()
+                .unwrap()
+                .moved,
+            Some(marker.clone())
+        );
+        let (listed, _) = WorkspaceRepository::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|(listed, _)| listed.id == project.id)
+            .unwrap();
+        assert_eq!(listed.moved, Some(marker.clone()));
+        assert_eq!(
+            WorkspaceRepository::get(&conn, &workspace.id)
+                .unwrap()
+                .unwrap()
+                .0
+                .moved,
+            Some(marker.clone())
+        );
+
+        // Setting it again keeps when the project first moved.
+        let again =
+            WorkspaceRepository::set_project_moved(&conn, &project.id, Some("Laptop")).unwrap();
+        let again = again.moved.unwrap();
+        assert_eq!(again.target_label, "Laptop");
+        assert_eq!(again.moved_at_ms, marker.moved_at_ms);
+
+        let cleared = WorkspaceRepository::set_project_moved(&conn, &project.id, None).unwrap();
+        assert_eq!(cleared.moved, None);
+        assert_eq!(
+            WorkspaceRepository::set_project_moved(&conn, &ProjectId::new(), None)
+                .unwrap_err()
+                .code,
+            "project_not_found"
+        );
+
+        cleanup_db(temp);
+    }
+
     #[test]
     fn unarchive_returns_a_session_to_the_active_list() {
         let temp = temp_db_path("session-unarchive");
@@ -30748,6 +31121,29 @@ mod tests {
             ))?;
         }
         Ok(())
+    }
+
+    /// Every project read selects the move marker (migration 114), so a
+    /// fixture frozen at an older version gains those columns before it
+    /// writes a project through the repository. Migration 114 adds only the
+    /// columns it finds missing.
+    fn ensure_project_moved_columns(conn: &Connection) {
+        for (name, definition) in [
+            ("moved_to_label", "moved_to_label TEXT NULL"),
+            ("moved_at_ms", "moved_at_ms INTEGER NULL"),
+        ] {
+            let present: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = ?1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if present == 0 {
+                conn.execute_batch(&format!("ALTER TABLE projects ADD COLUMN {definition}"))
+                    .unwrap();
+            }
+        }
     }
 
     fn temp_db_path(label: &str) -> PathBuf {

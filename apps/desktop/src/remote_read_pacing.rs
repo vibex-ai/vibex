@@ -675,6 +675,7 @@ mod tests {
                 root_path: format!("/{id}"),
                 created_at_ms: 1,
                 updated_at_ms,
+                moved: None,
             },
             WorkspaceRecord {
                 id: vibex_core::WorkspaceId::parse(format!("workspace_{id}")).unwrap(),

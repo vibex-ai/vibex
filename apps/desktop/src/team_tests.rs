@@ -286,6 +286,7 @@ fn fixture(
                     root_path: "/team-test".into(),
                     created_at_ms: 1,
                     updated_at_ms: 1,
+                    moved: None,
                 },
                 WorkspaceRecord {
                     id: session(0).workspace_id,
@@ -1144,6 +1145,7 @@ fn sidebar_authority_round_trip_preserves_order_and_folders_before_overview_load
                     root_path: "/tmp/local-b".to_string(),
                     created_at_ms: 2,
                     updated_at_ms: 2,
+                    moved: None,
                 },
                 WorkspaceRecord {
                     id: workspace_b,
@@ -1211,6 +1213,7 @@ fn sidebar_authority_round_trip_preserves_order_and_folders_before_overview_load
                     root_path: "/remote/repo".to_string(),
                     created_at_ms: 10,
                     updated_at_ms: 10,
+                    moved: None,
                 },
                 WorkspaceRecord {
                     id: remote_workspace,
@@ -6473,6 +6476,7 @@ fn new_chat_here_fills_the_empty_ad_hoc_pane_it_was_started_from(cx: &mut TestAp
                 root_path: "/other-test".into(),
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                moved: None,
             },
             WorkspaceRecord {
                 id: foreign.workspace_id.clone(),
@@ -7718,6 +7722,7 @@ fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext)
                     root_path: "/team-test".into(),
                     created_at_ms: 1,
                     updated_at_ms: 1,
+                    moved: None,
                 },
                 WorkspaceRecord {
                     id: session(0).workspace_id,

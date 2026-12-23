@@ -838,6 +838,6 @@ pub use vibex_use::{
 };
 pub use workbench::{WorkbenchPanel, WorkbenchTabKind};
 pub use workspace::{
-    OpenWorkspaceRequest, ProjectRecord, ProjectWorkspaceSummary, RenameProjectRequest,
-    WorkspaceAggregateStatus, WorkspaceMode, WorkspaceRecord,
+    OpenWorkspaceRequest, ProjectMovedMarker, ProjectRecord, ProjectWorkspaceSummary,
+    RenameProjectRequest, WorkspaceAggregateStatus, WorkspaceMode, WorkspaceRecord,
 };

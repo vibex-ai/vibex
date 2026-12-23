@@ -4591,6 +4591,7 @@ mod tests {
                     root_path: "/work/alpha".to_string(),
                     created_at_ms: 1,
                     updated_at_ms: 1,
+                    moved: None,
                 },
                 WorkspaceRecord {
                     id: WorkspaceId::parse("workspace_project_a").unwrap(),
@@ -4608,6 +4609,7 @@ mod tests {
                     root_path: "/work/beta".to_string(),
                     created_at_ms: 1,
                     updated_at_ms: 1,
+                    moved: None,
                 },
                 WorkspaceRecord {
                     id: WorkspaceId::parse("workspace_project_b").unwrap(),
@@ -4735,6 +4737,7 @@ mod tests {
             native_artifact: None,
             native_artifact_omitted: false,
             source_workspace_root: None,
+            timeline_end_sequence: None,
         }];
 
         let actions = compute_missing_provider_actions(&exported, &[], &[], &[], &[], &[], &[]);
@@ -5142,6 +5145,7 @@ mod tests {
                 }),
                 native_artifact_omitted: false,
                 source_workspace_root: None,
+                timeline_end_sequence: None,
             },
             mapped_runtime_selection: None,
         };

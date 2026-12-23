@@ -1504,6 +1504,7 @@ mod tests {
                 root_path: "/tmp/vibex/sessions".to_string(),
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                moved: None,
             },
             workspace: vibex_core::WorkspaceRecord {
                 id: WorkspaceId::new(),
@@ -1533,6 +1534,7 @@ mod tests {
                 root_path: "/home/reader/sessions".to_string(),
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                moved: None,
             },
             workspace: summary.workspace.clone(),
             git_branch: None,

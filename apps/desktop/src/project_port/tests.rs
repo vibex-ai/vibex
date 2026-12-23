@@ -111,6 +111,7 @@ fn exported(session: &AgentSession) -> ExportedCloneSession {
     }
 }
 
+        timeline_end_sequence: None,
 macro_rules! offline_methods {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {$ (
         fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $result> {
@@ -480,6 +481,7 @@ fn fixture(crafted_manifest: Option<Vec<u8>>) -> Fixture {
             session("session_port_other", &ProjectId::new(), false),
         ],
         crafted_manifest,
+            moved: None,
         chunk_reads: AtomicUsize::new(0),
         pause_after: Mutex::new(None),
         corrupt_once: AtomicBool::new(false),

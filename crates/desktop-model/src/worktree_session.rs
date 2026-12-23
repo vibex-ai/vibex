@@ -1147,6 +1147,7 @@ mod tests {
             root_path: "/repo".into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            moved: None,
         }
     }
 
@@ -1643,6 +1644,7 @@ mod tests {
             root_path: "/other".into(),
             created_at_ms: 2,
             updated_at_ms: 2,
+            moved: None,
         };
         let checkout_a = workspace(&project_a, WorkspaceMode::CurrentCheckout, "/repo");
         let checkout_b = workspace(&project_b, WorkspaceMode::CurrentCheckout, "/other");
@@ -1790,6 +1792,7 @@ mod tests {
             root_path: "/wt".into(),
             created_at_ms: 2,
             updated_at_ms: 2,
+            moved: None,
         };
         let mut duplicate_worktree =
             workspace(&duplicate_project, WorkspaceMode::VibexWorktree, "/wt");

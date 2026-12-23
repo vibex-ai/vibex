@@ -1525,6 +1525,7 @@ mod tests {
                     native_artifact: None,
                     native_artifact_omitted: false,
                     source_workspace_root: None,
+                    timeline_end_sequence: None,
                 }],
             })
         }
@@ -1870,6 +1871,7 @@ mod tests {
                     root_path: request.root_path.clone(),
                     created_at_ms: 1,
                     updated_at_ms: 1,
+                    moved: None,
                 },
                 vibex_core::WorkspaceRecord {
                     id: workspace_id,

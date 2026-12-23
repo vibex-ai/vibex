@@ -17,9 +17,29 @@ pub struct ProjectRecord {
     pub root_path: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Set when a Project Port in move mode handed this project to another
+    /// machine (#46). The project's files, Git data and native transcripts
+    /// stay where they are; the marker only hides the project from the default
+    /// sidebar and can be cleared again. Older clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<ProjectMovedMarker>,
+}
+
+/// Where and when a project was moved to (see [`ProjectRecord::moved`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMovedMarker {
+    /// The receiving runtime as the user knows it (its display label).
+    pub target_label: String,
+    pub moved_at_ms: i64,
 }
 
 impl ProjectRecord {
+    /// Whether a Project Port moved this project to another machine.
+    pub fn is_moved(&self) -> bool {
+        self.moved.is_some()
+    }
+
     /// Whether this row is the project a session with no project of its own
     /// runs in.
     ///
@@ -265,6 +285,7 @@ mod tests {
             root_path: root.into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            moved: None,
         }
     }
 
