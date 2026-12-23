@@ -1,7 +1,7 @@
 //! Mobile Bot sidebar strip, dedicated Bot chat floating header, and compact
 //! inline notice/offer cards rendered inside the mobile session screen.
 
-use std::rc::Rc;
+use std::{collections::HashSet, rc::Rc};
 
 use nsh_base::button;
 use nsh_core::{
@@ -68,6 +68,16 @@ pub type BotTopicLongPressCallback = Rc<dyn Fn(&BotDirectTopicView, f32)>;
 /// Callback invoked when the topics sheet requests renaming a topic (`bot_id, session_id, current_title`).
 pub type BotTopicRenameRequestCallback = Rc<dyn Fn(&str, &str, &str)>;
 
+/// Semantic emphasis for a Bot row's second-line status summary, aligned with
+/// Desktop `vibex-bot-ui`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BotSecondLineTone {
+    Warning,
+    Accent,
+    #[default]
+    Muted,
+}
+
 /// One direct conversation topic (the fixed main chat or a parallel side topic)
 /// belonging to a persistent Vibex Bot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +92,7 @@ pub struct BotDirectTopicView {
     pub unread_count: usize,
     pub pending_attention_count: usize,
     pub preview: Option<String>,
+    pub updated_at_ms: i64,
 }
 
 /// One compact Bot entry rendered inside the mobile sidebar drawer's `Bots` section.
@@ -91,11 +102,16 @@ pub struct BotSidebarRowView {
     pub name: String,
     pub avatar_svg: Option<String>,
     pub expression_label: String,
+    pub second_line: String,
+    pub second_line_tone: BotSecondLineTone,
+    pub activity_ts_ms: i64,
     pub active_workers: usize,
+    pub managed_session_count: usize,
     pub needs_you_count: usize,
     pub unread_count: usize,
     pub is_running: bool,
     pub is_paused: bool,
+    pub is_quota_limited: bool,
     pub active: bool,
     pub topics_supported: bool,
     pub topics: Vec<BotDirectTopicView>,
@@ -116,13 +132,17 @@ pub struct BotOfferCardView {
 pub struct BotChatBannerView {
     pub bot_id: String,
     pub bot_name: String,
+    pub bot_description: String,
     pub expression_label: String,
     pub is_paused: bool,
     pub authority_host_label: String,
     pub is_headless_server: bool,
     pub avatar_svg: Option<String>,
     pub active_worker_count: usize,
+    pub managed_session_count: usize,
+    pub managed_controlled_count: usize,
     pub needs_you_count: usize,
+    pub needs_you_preview_title: Option<String>,
     pub first_look_summary: Option<String>,
     pub quota_resume_caption: Option<String>,
     pub offers: Vec<BotOfferCardView>,
@@ -226,15 +246,169 @@ pub fn has_bot_chat_topic_bar(banner: &Option<BotChatBannerView>) -> bool {
 }
 
 /// Returns `true` when the active Bot chat has any genuinely actionable notice
-/// or inline offer card to render below the floating Bot header.
+/// or live work / needs-you summary strip to render below the floating Bot header.
 pub fn has_bot_chat_notices(banner: &Option<BotChatBannerView>) -> bool {
     banner.as_ref().is_some_and(|v| {
         v.active_topic_is_archived
             || v.is_paused
             || v.quota_resume_caption.is_some()
             || v.first_look_summary.is_some()
+            || v.needs_you_count > 0
+            || v.active_worker_count > 0
+            || v.managed_session_count > 0
             || !visible_bot_offers(&v.offers).is_empty()
     })
+}
+
+/// Maximum recent non-home subtopics shown before folding older (>24h inactive)
+/// subtopics in Full Bot Mode, aligned with Desktop `vibex-bot-ui`.
+const RECENT_ACTIVE_SUBTOPIC_LIMIT: usize = 4;
+/// Inactivity threshold (24 hours) for folding older subtopics beyond the top 4.
+const OLDER_SUBTOPIC_THRESHOLD_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Short relative timestamp (`now`/`刚刚`, `25m`, `19h`, `Yesterday`/`昨天`, `3d`),
+/// aligned with Desktop's `vibex-bot-ui::controls::format_short_relative_time`.
+pub fn format_short_relative_time(ts_ms: i64, now_ms: i64) -> String {
+    if ts_ms <= 0 || now_ms <= 0 {
+        return String::new();
+    }
+    let delta_secs = now_ms.saturating_sub(ts_ms).max(0) / 1000;
+    if delta_secs < 60 {
+        return copy::text("now", "刚刚", "剛剛").to_owned();
+    }
+    let mins = delta_secs / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return format!("{hours}h");
+    }
+    let days = hours / 24;
+    if days == 1 {
+        return copy::text("Yesterday", "昨天", "昨天").to_owned();
+    }
+    if days < 14 {
+        return format!("{days}d");
+    }
+    let weeks = days / 7;
+    format!("{weeks}w")
+}
+
+/// Highest-priority live state among a Bot's non-archived subtopics, surfaced
+/// beside the fold chevron when the Bot's topic sub-tree is collapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CollapsedSubtopicStatus {
+    None,
+    Running,
+    NeedsYou,
+}
+
+pub(crate) fn collapsed_subtopic_status(topics: &[BotDirectTopicView]) -> CollapsedSubtopicStatus {
+    let mut has_running = false;
+    for topic in topics {
+        if topic.is_archived {
+            continue;
+        }
+        if topic.pending_attention_count > 0 {
+            return CollapsedSubtopicStatus::NeedsYou;
+        }
+        if topic.is_running {
+            has_running = true;
+        }
+    }
+    if has_running {
+        CollapsedSubtopicStatus::Running
+    } else {
+        CollapsedSubtopicStatus::None
+    }
+}
+
+/// Splits non-home active subtopics into `(visible_recent, folded_older)` using
+/// Desktop's rule: keep the top 4 recent subtopics plus any active, urgent, or
+/// updated-within-24h topic visible; fold the rest behind a stable toggle.
+pub(crate) fn split_recent_and_older_topics(
+    active_subtopics: &[BotDirectTopicView],
+    now_ms: i64,
+) -> (Vec<BotDirectTopicView>, Vec<BotDirectTopicView>) {
+    if active_subtopics.len() <= RECENT_ACTIVE_SUBTOPIC_LIMIT {
+        return (active_subtopics.to_vec(), Vec::new());
+    }
+    let mut recent = Vec::with_capacity(active_subtopics.len());
+    let mut older = Vec::new();
+    for (idx, topic) in active_subtopics.iter().enumerate() {
+        let is_urgent = topic.pending_attention_count > 0 || topic.is_running;
+        let is_recent_time = topic.updated_at_ms > 0
+            && now_ms.saturating_sub(topic.updated_at_ms) <= OLDER_SUBTOPIC_THRESHOLD_MS;
+        if idx < RECENT_ACTIVE_SUBTOPIC_LIMIT || topic.is_active || is_urgent || is_recent_time {
+            recent.push(topic.clone());
+        } else {
+            older.push(topic.clone());
+        }
+    }
+    (recent, older)
+}
+
+/// Resolves whether a Bot's topic sub-tree should be expanded in Full Bot Mode.
+/// Explicit user toggles win; otherwise defaults open when the Bot is active or
+/// has active non-home subtopics.
+pub(crate) fn is_full_bot_topics_expanded(
+    row: &BotSidebarRowView,
+    expanded_set: &HashSet<String>,
+    collapsed_set: &HashSet<String>,
+) -> bool {
+    if !row.topics_supported {
+        return false;
+    }
+    if expanded_set.contains(&row.bot_id) {
+        return true;
+    }
+    if collapsed_set.contains(&row.bot_id) {
+        return false;
+    }
+    row.active || row.topics.iter().any(|t| !t.is_home && !t.is_archived)
+}
+
+/// Filters Bots in Full Bot Mode by the shared sidebar search query and the
+/// optional active/needs-attention funnel filter.
+pub(crate) fn filter_full_sidebar_bots(
+    bots: &[BotSidebarRowView],
+    query: &str,
+    attention_only: bool,
+) -> Vec<BotSidebarRowView> {
+    let needle = query.trim().to_lowercase();
+    bots.iter()
+        .filter(|row| {
+            if attention_only {
+                let busy_or_attention = row.needs_you_count > 0
+                    || row.unread_count > 0
+                    || row.is_running
+                    || row.active_workers > 0
+                    || row.managed_session_count > 0;
+                if !busy_or_attention {
+                    return false;
+                }
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            row.name.to_lowercase().contains(&needle)
+                || row.second_line.to_lowercase().contains(&needle)
+                || row.topics.iter().any(|topic| {
+                    bot_topic_display_title(topic)
+                        .to_lowercase()
+                        .contains(&needle)
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Returns `true` when either the topic bar or notice strip occupies space above
@@ -453,13 +627,51 @@ pub fn bot_chat_header(
                                 let on_open_needs_you = on_open_needs_you.clone();
                                 move || {
                                     let on_open_needs_you = on_open_needs_you.clone();
-                                    surface::round_button(
-                                        icon!("circle-question-mark"),
-                                        copy::text("Needs you", "待你确认", "待你確認"),
-                                        move || on_open_needs_you(),
-                                    )
-                                    .bg(theme::header_pane)
-                                    .shadow(theme::floating_pane_shadow())
+                                    view()
+                                        .relative()
+                                        .flex_shrink_0()
+                                        .child(
+                                            surface::round_button(
+                                                icon!("circle-question-mark"),
+                                                copy::text("Needs you", "待你确认", "待你確認"),
+                                                move || on_open_needs_you(),
+                                            )
+                                            .bg(theme::header_pane)
+                                            .shadow(theme::floating_pane_shadow()),
+                                        )
+                                        .child(
+                                            view()
+                                                .absolute()
+                                                .top(px(-2.0))
+                                                .right(px(-2.0))
+                                                .h(px(16.0))
+                                                .min_w(px(16.0))
+                                                .px(px(4.0))
+                                                .rounded_full()
+                                                .bg(theme::accent_yellow)
+                                                .items_center()
+                                                .justify_center()
+                                                .pointer_events(PointerEvents::None)
+                                                .child(
+                                                    text(move || {
+                                                        let count = global_needs_you_count
+                                                            .get()
+                                                            .max(banner.with(|b| {
+                                                                b.as_ref()
+                                                                    .map(|v| v.needs_you_count)
+                                                                    .unwrap_or(0)
+                                                            }));
+                                                        if count > 9 {
+                                                            "9+".to_owned()
+                                                        } else {
+                                                            count.to_string()
+                                                        }
+                                                    })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::primary_foreground),
+                                                ),
+                                        )
                                 }
                             },
                         ))
@@ -674,6 +886,7 @@ pub(crate) fn bot_chat_identity_overlay(
                                                             v.needs_you_count > 0
                                                                 || v.is_paused
                                                                 || v.active_worker_count > 0
+                                                                || v.managed_controlled_count > 0
                                                         })
                                                     })
                                                 },
@@ -693,8 +906,9 @@ pub(crate) fn bot_chat_identity_overlay(
                                                                     theme::text_muted()
                                                                 }
                                                                 Some(v)
-                                                                    if v.active_worker_count
-                                                                        > 0 =>
+                                                                    if v.active_worker_count > 0
+                                                                        || v.managed_controlled_count
+                                                                            > 0 =>
                                                                 {
                                                                     theme::accent_green()
                                                                 }
@@ -756,10 +970,33 @@ pub(crate) fn bot_chat_identity_overlay(
                             .top(px(108.0))
                             .left(px(theme::SPACING_XL))
                             .right(px(theme::SPACING_XL))
+                            .flex_col()
                             .items_center()
+                            .gap(px(4.0))
                             .pointer_events(PointerEvents::None)
                             .bind_translate_y(&subtitle_y)
                             .bind_opacity(&subtitle_opacity)
+                            .child(when(
+                                move || {
+                                    banner.with(|b| {
+                                        b.as_ref()
+                                            .is_some_and(|v| !v.bot_description.trim().is_empty())
+                                    })
+                                },
+                                move || {
+                                    text(move || {
+                                        banner.with(|b| {
+                                            b.as_ref()
+                                                .map(|v| v.bot_description.trim().to_owned())
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                    .truncate()
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_secondary)
+                                    .text_center()
+                                },
+                            ))
                             .child(
                                 text(copy::text(
                                     "Say hi to start a conversation.",
@@ -777,11 +1014,12 @@ pub(crate) fn bot_chat_identity_overlay(
 
 /// Compact in-chat direct-topic bar rendered below the floating Bot header
 /// whenever the user is viewing a side topic or the Bot has multiple active
-/// direct topics. Lets users see the active topic at a glance, open the topic
-/// switcher sheet, or start a new side topic in one tap.
+/// direct topics. Aligned with Desktop's floating topic pill (semantic status
+/// dot, inline rename trigger for side topics, topic switcher, and quick `+`).
 pub fn bot_chat_topic_bar(
     host: BotChatBannerHost,
     on_open_topics: Rc<dyn Fn()>,
+    on_request_rename: BotTopicRenameRequestCallback,
 ) -> impl IntoElement {
     let banner = host.banner;
     let busy = host.busy;
@@ -792,6 +1030,7 @@ pub fn bot_chat_topic_bar(
         move || {
             let on_open_topics = on_open_topics.clone();
             let on_create_topic = on_create_topic.clone();
+            let on_request_rename = on_request_rename.clone();
             view()
                 .test_id("mobile-bot-chat-topic-bar")
                 .w_full()
@@ -828,19 +1067,17 @@ pub fn bot_chat_topic_bar(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(dynamic(move || {
-                                    let is_home = banner.with(|b| {
-                                        b.as_ref().is_none_or(|v| v.active_topic_is_home)
-                                    });
-                                    svg(if is_home {
-                                        icon!("message-square")
-                                    } else {
-                                        icon!("hash")
-                                    })
-                                    .size(px(14.0))
-                                    .flex_shrink_0()
-                                    .text_color(theme::text_secondary)
-                                }))
+                                .child(view().size(px(6.5)).rounded_full().flex_shrink_0().bg(
+                                    move || {
+                                        banner.with(|b| match b.as_ref() {
+                                            Some(v) if v.active_topic_is_archived => {
+                                                theme::accent_yellow()
+                                            }
+                                            Some(v) if v.active_topic_is_home => theme::primary(),
+                                            _ => theme::accent_green(),
+                                        })
+                                    },
+                                ))
                                 .child(
                                     text(move || {
                                         banner.with(|b| {
@@ -880,7 +1117,7 @@ pub fn bot_chat_topic_bar(
                                     move || {
                                         surface::badge(
                                             copy::text("Archived", "已归档", "已封存"),
-                                            theme::text_muted,
+                                            theme::accent_yellow,
                                         )
                                     },
                                 )),
@@ -915,6 +1152,59 @@ pub fn bot_chat_topic_bar(
                                 ),
                         ),
                 )
+                .child(when(
+                    move || {
+                        banner.with(|b| {
+                            b.as_ref().is_some_and(|v| {
+                                !v.active_topic_is_home && v.active_session_id.is_some()
+                            })
+                        })
+                    },
+                    {
+                        let on_request_rename = on_request_rename.clone();
+                        move || {
+                            let on_request_rename = on_request_rename.clone();
+                            button()
+                                .test_id("mobile-bot-chat-rename-topic-button")
+                                .accessibility_label(copy::text(
+                                    "Edit topic name",
+                                    "编辑话题名",
+                                    "編輯話題名稱",
+                                ))
+                                .size(px(36.0))
+                                .flex_shrink_0()
+                                .rounded(px(14.0))
+                                .bg(theme::block_surface)
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.opacity(0.7))
+                                .disabled(move || busy.get())
+                                .on_press(move || {
+                                    if let Some((bot_id, session_id, title)) = banner
+                                        .with_untracked(|b| {
+                                            b.as_ref().and_then(|v| {
+                                                v.active_session_id.clone().map(|sid| {
+                                                    (
+                                                        v.bot_id.clone(),
+                                                        sid,
+                                                        v.active_topic_title.clone(),
+                                                    )
+                                                })
+                                            })
+                                        })
+                                    {
+                                        crate::motion::tick();
+                                        on_request_rename(&bot_id, &session_id, &title);
+                                    }
+                                })
+                                .child(
+                                    svg(icon!("pencil"))
+                                        .size(px(14.0))
+                                        .text_color(theme::text_secondary),
+                                )
+                        }
+                    },
+                ))
                 .child(
                     button()
                         .test_id("mobile-bot-chat-new-topic-button")
@@ -946,8 +1236,9 @@ pub fn bot_chat_topic_bar(
 }
 
 /// Compact floating inline notice cards rendered below the Bot chat header ONLY
-/// when there is actionable context (paused / quota notice, First Look checklist,
-/// or inline authorization offer cards). Completely hidden during normal chat.
+/// when there is actionable context (needs-you attention dock, active background
+/// workers / managed sessions pill, paused / quota notice, First Look checklist,
+/// or inline offer cards). Completely hidden during idle normal chat.
 pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
     let banner = host.banner;
     let busy = host.busy;
@@ -958,6 +1249,8 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
             let on_pause = host.on_toggle_pause.clone();
             let on_accept_offer = host.on_accept_offer.clone();
             let on_archive_topic = host.on_archive_topic.clone();
+            let on_open_needs_you = host.on_open_needs_you.clone();
+            let on_open_activity = host.on_open_activity.clone();
 
             view()
                 .w_full()
@@ -966,6 +1259,233 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                 .pt(px(theme::SPACING_XS))
                 .pb(px(theme::SPACING_XS))
                 .gap(px(theme::SPACING_XS))
+                // Compact Needs-you attention card aligned with Desktop's chat dock
+                .child(when(
+                    move || banner.with(|b| b.as_ref().is_some_and(|v| v.needs_you_count > 0)),
+                    {
+                        let on_open_needs_you = on_open_needs_you.clone();
+                        move || {
+                            let on_open_needs_you = on_open_needs_you.clone();
+                            let on_open_needs_you_btn = on_open_needs_you.clone();
+                            view()
+                                .test_id("mobile-bot-chat-needs-you-notice")
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(theme::SPACING_SM))
+                                .px(px(theme::SPACING_MD))
+                                .py(px(theme::SPACING_SM))
+                                .rounded(px(14.0))
+                                .bg(theme::accent_yellow().opacity(0.12))
+                                .child(
+                                    button()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(theme::SPACING_SM))
+                                        .active(|style| style.opacity(0.7))
+                                        .on_press(move || {
+                                            crate::motion::tick();
+                                            on_open_needs_you();
+                                        })
+                                        .child(
+                                            view()
+                                                .size(px(7.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(theme::accent_yellow),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                banner.with(|b| {
+                                                    let Some(v) = b.as_ref() else {
+                                                        return String::new();
+                                                    };
+                                                    if let Some(title) = v
+                                                        .needs_you_preview_title
+                                                        .as_deref()
+                                                        .filter(|s| !s.trim().is_empty())
+                                                    {
+                                                        if v.needs_you_count > 1 {
+                                                            copy::fill(
+                                                                "Needs you ({count}) · {title}",
+                                                                "待你确认 ({count}) · {title}",
+                                                                "待你確認 ({count}) · {title}",
+                                                                &[
+                                                                    (
+                                                                        "count",
+                                                                        v.needs_you_count
+                                                                            .to_string(),
+                                                                    ),
+                                                                    ("title", title.to_owned()),
+                                                                ],
+                                                            )
+                                                        } else {
+                                                            copy::fill(
+                                                                "Needs you · {title}",
+                                                                "待你确认 · {title}",
+                                                                "待你確認 · {title}",
+                                                                &[("title", title.to_owned())],
+                                                            )
+                                                        }
+                                                    } else {
+                                                        copy::fill(
+                                                            "{count} item(s) need you",
+                                                            "{count} 项待你确认",
+                                                            "{count} 項待你確認",
+                                                            &[(
+                                                                "count",
+                                                                v.needs_you_count.to_string(),
+                                                            )],
+                                                        )
+                                                    }
+                                                })
+                                            })
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(theme::font_caption()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::accent_yellow),
+                                        ),
+                                )
+                                .child(
+                                    action::tonal(
+                                        copy::text("Review", "查看", "檢視"),
+                                        move || {
+                                            crate::motion::tick();
+                                            on_open_needs_you_btn();
+                                        },
+                                    )
+                                    .test_id("mobile-bot-chat-needs-you-review")
+                                    .h(px(theme::SEGMENT_HEIGHT)),
+                                )
+                        }
+                    },
+                ))
+                // Compact active background work / managed sessions strip aligned with Desktop
+                .child(when(
+                    move || {
+                        banner.with(|b| {
+                            b.as_ref().is_some_and(|v| {
+                                v.active_worker_count > 0 || v.managed_session_count > 0
+                            })
+                        })
+                    },
+                    {
+                        let on_open_activity = on_open_activity.clone();
+                        move || {
+                            let on_open_activity = on_open_activity.clone();
+                            button()
+                                .test_id("mobile-bot-chat-live-work-notice")
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(theme::SPACING_SM))
+                                .px(px(theme::SPACING_MD))
+                                .py(px(7.0))
+                                .rounded(px(14.0))
+                                .bg(theme::block_surface)
+                                .active(|style| style.opacity(0.7))
+                                .on_press(move || {
+                                    if let Some(bot_id) = banner
+                                        .with_untracked(|b| b.as_ref().map(|v| v.bot_id.clone()))
+                                    {
+                                        crate::motion::tick();
+                                        on_open_activity(&bot_id);
+                                    }
+                                })
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(theme::SPACING_SM))
+                                        .child(
+                                            view()
+                                                .size(px(7.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(move || {
+                                                    banner.with(|b| {
+                                                        if b.as_ref().is_some_and(|v| {
+                                                            v.active_worker_count > 0
+                                                                || v.managed_controlled_count > 0
+                                                        }) {
+                                                            theme::accent_green()
+                                                        } else {
+                                                            theme::accent_yellow()
+                                                        }
+                                                    })
+                                                }),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                banner.with(|b| {
+                                                    let Some(v) = b.as_ref() else {
+                                                        return String::new();
+                                                    };
+                                                    match (
+                                                        v.active_worker_count,
+                                                        v.managed_session_count,
+                                                    ) {
+                                                        (w, m) if w > 0 && m > 0 => copy::fill(
+                                                            "Running {w} task(s) · {m} managed session(s)",
+                                                            "正在运行 {w} 个后台任务 · {m} 个托管会话",
+                                                            "正在執行 {w} 個背景任務 · {m} 個託管會話",
+                                                            &[
+                                                                ("w", w.to_string()),
+                                                                ("m", m.to_string()),
+                                                            ],
+                                                        ),
+                                                        (1, _) => copy::text(
+                                                            "Running 1 background task",
+                                                            "正在运行 1 个后台任务",
+                                                            "正在執行 1 個背景任務",
+                                                        )
+                                                        .to_owned(),
+                                                        (w, _) if w > 1 => copy::fill(
+                                                            "Running {w} background tasks",
+                                                            "正在运行 {w} 个后台任务",
+                                                            "正在執行 {w} 個背景任務",
+                                                            &[("w", w.to_string())],
+                                                        ),
+                                                        (_, 1) => copy::text(
+                                                            "1 managed session active",
+                                                            "1 个托管会话进行中",
+                                                            "1 個託管會話進行中",
+                                                        )
+                                                        .to_owned(),
+                                                        (_, m) if m > 1 => copy::fill(
+                                                            "{m} managed sessions active",
+                                                            "{m} 个托管会话进行中",
+                                                            "{m} 個託管會話進行中",
+                                                            &[("m", m.to_string())],
+                                                        ),
+                                                        _ => String::new(),
+                                                    }
+                                                })
+                                            })
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(theme::font_caption()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_secondary),
+                                        ),
+                                )
+                                .child(
+                                    svg(icon!("chevron-right"))
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme::text_muted),
+                                )
+                        }
+                    },
+                ))
                 // Archived direct-topic read-only notice with one-tap Restore
                 .child(when(
                     move || banner.with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived)),
@@ -2738,6 +3258,1070 @@ pub fn bot_sidebar_section(
     )
 }
 
+/// Desktop-inspired full-height vertical Bots list rendered when the mobile
+/// Projects section is collapsed down to the bottom dock.
+///
+/// Mirrors Desktop `vibex-bot-ui::sidebar::bot_row` & `topics`:
+/// - Full-width flat Bot rows with live avatar, name, relative timestamp,
+///   5-tier second-line status summary, leading pause mark, working dot, and
+///   strict attention-only avatar badge
+/// - Inline `+` quick new-topic trigger and right-edge fold chevron with
+///   collapsed subtopic status indicator
+/// - Indented direct-topic sub-trees with smart folding of older (> 24h) and
+///   archived subtopics, plus integrated search and active/attention filtering
+#[allow(clippy::too_many_arguments)]
+pub fn bot_sidebar_full_section(
+    bots: Signal<Vec<BotSidebarRowView>>,
+    needs_you_count: Signal<usize>,
+    query: Signal<String>,
+    render_avatar: Option<BotAvatarRenderer>,
+    on_select_bot: Rc<dyn Fn(&str)>,
+    on_long_press_bot: BotSidebarLongPressCallback,
+    on_open_needs_you: Rc<dyn Fn()>,
+    on_select_topic: BotSelectTopicCallback,
+    on_create_topic: BotCreateTopicCallback,
+    on_long_press_topic: BotTopicLongPressCallback,
+) -> impl IntoElement {
+    let attention_only = signal(false);
+    let expanded_bots: Signal<HashSet<String>> = signal(HashSet::new());
+    let collapsed_bots: Signal<HashSet<String>> = signal(HashSet::new());
+    let expanded_older_bots: Signal<HashSet<String>> = signal(HashSet::new());
+    let expanded_archived_bots: Signal<HashSet<String>> = signal(HashSet::new());
+    let clock_ms = signal(current_unix_ms());
+
+    spawn(async move {
+        loop {
+            nsh_core::element::timer(std::time::Duration::from_secs(30)).await;
+            clock_ms.set(current_unix_ms());
+        }
+    });
+
+    let filtered_bots = computed(move || {
+        let q = query.get();
+        let attn = attention_only.get();
+        bots.with(|items| filter_full_sidebar_bots(items, &q, attn))
+    });
+
+    view()
+        .test_id("mobile-sidebar-bots-full")
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .flex_col()
+        // Section header: Bots title + Needs-you pill + filter toggle
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .min_h(px(36.0))
+                .pl(px(theme::SPACING_XL + theme::SPACING_XS))
+                .pr(px(theme::SIDEBAR_LIST_PADDING))
+                .pt(px(theme::SPACING_XS))
+                .pb(px(4.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(copy::text("Bots", "Bot", "Bot"))
+                                .truncate()
+                                .text_size(px(theme::font_caption()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::sidebar_text_muted),
+                        )
+                        .child(
+                            text(move || bots.with(|items| items.len().to_string()))
+                                .text_size(px(theme::font_micro()))
+                                .text_color(theme::text_muted),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap(px(6.0))
+                        .child(when(move || needs_you_count.get() > 0, {
+                            let on_open_needs_you = on_open_needs_you.clone();
+                            move || {
+                                let on_open_needs_you = on_open_needs_you.clone();
+                                button()
+                                    .test_id("mobile-sidebar-bots-full-needs-you")
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .rounded_full()
+                                    .bg(theme::accent_yellow().opacity(0.16))
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|style| style.opacity(0.65))
+                                    .accessibility_label(copy::text(
+                                        "Needs you",
+                                        "待你确认",
+                                        "待你確認",
+                                    ))
+                                    .on_press(move || {
+                                        crate::motion::tick();
+                                        on_open_needs_you();
+                                    })
+                                    .child(
+                                        text(move || {
+                                            let count = needs_you_count.get().to_string();
+                                            copy::fill(
+                                                "Needs you · {count}",
+                                                "待你确认 · {count}",
+                                                "待你確認 · {count}",
+                                                &[("count", count)],
+                                            )
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_yellow),
+                                    )
+                            }
+                        }))
+                        .child(
+                            button()
+                                .test_id("mobile-sidebar-bots-filter")
+                                .accessibility_label(copy::text(
+                                    "Filter active or needs-attention Bots",
+                                    "筛选进行中或待确认 Bot",
+                                    "篩選進行中或待確認 Bot",
+                                ))
+                                .h(px(30.0))
+                                .min_w(px(30.0))
+                                .px(px(7.0))
+                                .flex_shrink_0()
+                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                .items_center()
+                                .justify_center()
+                                .bg(move || {
+                                    if attention_only.get() {
+                                        theme::tint(theme::primary())
+                                    } else {
+                                        transparent_black()
+                                    }
+                                })
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    attention_only.update(|v| *v = !*v);
+                                })
+                                .child(svg(icon!("funnel")).size(px(14.0)).text_color(move || {
+                                    if attention_only.get() {
+                                        theme::primary()
+                                    } else {
+                                        theme::text_secondary()
+                                    }
+                                })),
+                        ),
+                ),
+        )
+        // Full-height scrollable vertical Bot list
+        .child(
+            scroll().flex_1().min_h(px(0.0)).w_full().child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .px(px(theme::SIDEBAR_LIST_PADDING))
+                    .pt(px(2.0))
+                    .pb(px(theme::SPACING_LG))
+                    .gap(px(4.0))
+                    .child(when(
+                        move || filtered_bots.with(Vec::is_empty),
+                        move || {
+                            view()
+                                .w_full()
+                                .py(px(theme::SPACING_XL))
+                                .px(px(theme::SPACING_MD))
+                                .flex_col()
+                                .items_center()
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    text(copy::text(
+                                        "No matching Bots",
+                                        "没有匹配的 Bot",
+                                        "沒有符合的 Bot",
+                                    ))
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_muted),
+                                )
+                                .child(when(
+                                    move || {
+                                        attention_only.get() || !query.with(|q| q.trim().is_empty())
+                                    },
+                                    move || {
+                                        action::tonal(
+                                            copy::text("Show all", "显示全部", "顯示全部"),
+                                            move || {
+                                                attention_only.set(false);
+                                                query.set(String::new());
+                                            },
+                                        )
+                                        .h(px(theme::SEGMENT_HEIGHT))
+                                    },
+                                ))
+                        },
+                    ))
+                    .child(each(
+                        move || filtered_bots.get(),
+                        |row| row.bot_id.clone(),
+                        move |row, _| {
+                            full_sidebar_bot_entry(
+                                row,
+                                clock_ms,
+                                expanded_bots,
+                                collapsed_bots,
+                                expanded_older_bots,
+                                expanded_archived_bots,
+                                render_avatar.clone(),
+                                on_select_bot.clone(),
+                                on_long_press_bot.clone(),
+                                on_select_topic.clone(),
+                                on_create_topic.clone(),
+                                on_long_press_topic.clone(),
+                            )
+                        },
+                    )),
+            ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn full_sidebar_bot_entry(
+    row: ReadSignal<BotSidebarRowView>,
+    clock_ms: Signal<i64>,
+    expanded_bots: Signal<HashSet<String>>,
+    collapsed_bots: Signal<HashSet<String>>,
+    expanded_older_bots: Signal<HashSet<String>>,
+    expanded_archived_bots: Signal<HashSet<String>>,
+    render_avatar: Option<BotAvatarRenderer>,
+    on_select_bot: Rc<dyn Fn(&str)>,
+    on_long_press_bot: BotSidebarLongPressCallback,
+    on_select_topic: BotSelectTopicCallback,
+    on_create_topic: BotCreateTopicCallback,
+    on_long_press_topic: BotTopicLongPressCallback,
+) -> impl IntoElement {
+    let bot_id = row.with_untracked(|r| r.bot_id.clone());
+    let avatar_id = bot_id.clone();
+    let press_id = bot_id.clone();
+    let create_id = bot_id.clone();
+    let toggle_id = bot_id.clone();
+    let older_toggle_id = bot_id.clone();
+    let archived_toggle_id = bot_id.clone();
+    let row_test_id = format!("mobile-sidebar-full-bot-{bot_id}");
+    let new_topic_test_id = format!("mobile-sidebar-bot-new-topic-{bot_id}");
+    let topics_toggle_test_id = format!("mobile-sidebar-bot-topics-toggle-{bot_id}");
+    let unread_test_id = format!("mobile-sidebar-bot-unread-{bot_id}");
+    let row_label = row.with_untracked(|r| r.name.clone());
+
+    let topics_expanded = computed(move || {
+        expanded_bots.with(|exp| {
+            collapsed_bots.with(|col| row.with(|r| is_full_bot_topics_expanded(r, exp, col)))
+        })
+    });
+    let show_fold_toggle = computed(move || {
+        let expanded = topics_expanded.get();
+        row.with(|r| {
+            r.topics_supported
+                && (expanded
+                    || r.active
+                    || r.topics.iter().any(|t| !t.is_home)
+                    || r.active_workers > 0
+                    || r.managed_session_count > 0)
+        })
+    });
+    let collapsed_status = computed(move || {
+        if topics_expanded.get() {
+            CollapsedSubtopicStatus::None
+        } else {
+            row.with(|r| collapsed_subtopic_status(&r.topics))
+        }
+    });
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(2.0))
+        // Primary Desktop-style Bot row card
+        .child(
+            view()
+                .w_full()
+                .min_h(px(56.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(14.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .bg(move || {
+                    if row.with(|r| r.active) {
+                        theme::sidebar_selected_bg()
+                    } else {
+                        transparent_black()
+                    }
+                })
+                .style_when(
+                    move || row.with(|r| r.is_paused),
+                    |style| style.opacity(0.62),
+                )
+                .child(
+                    // Main tappable / long-pressable area: avatar + 2-line identity & status
+                    view()
+                        .test_id(&row_test_id)
+                        .role(AccessibilityRole::Button)
+                        .label(row_label)
+                        .focusable(true)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .active(|style| style.opacity(0.72))
+                        .on_press(move || {
+                            crate::motion::tick();
+                            on_select_bot(&press_id);
+                        })
+                        .on_long_press(move |event: &PressEvent| {
+                            crate::motion::tick();
+                            let snapshot = row.get_untracked();
+                            on_long_press_bot(&snapshot, event.page_position.y.0);
+                        })
+                        // Avatar slot: 40px live Bot avatar with attention/quota warning dot ONLY
+                        .child(
+                            view()
+                                .relative()
+                                .size(px(40.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .child(dynamic(move || {
+                                    let fallback_svg = row.with(|r| r.avatar_svg.clone());
+                                    render_bot_avatar(
+                                        &render_avatar,
+                                        &avatar_id,
+                                        fallback_svg.as_deref(),
+                                        40.0,
+                                        false,
+                                    )
+                                }))
+                                .child(when(
+                                    move || {
+                                        row.with(|r| r.needs_you_count > 0 || r.is_quota_limited)
+                                    },
+                                    move || {
+                                        view()
+                                            .absolute()
+                                            .right(px(-1.0))
+                                            .bottom(px(-1.0))
+                                            .size(px(9.0))
+                                            .rounded_full()
+                                            .bg(theme::accent_yellow)
+                                            .border(px(1.5))
+                                            .border_color(theme::sidebar_bg)
+                                            .pointer_events(PointerEvents::None)
+                                    },
+                                )),
+                        )
+                        // Center 2-line column: Name + relative time, 5-tier summary + live dot + unread pill
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text(move || row.with(|r| r.name.clone()))
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(theme::font_detail()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(when(
+                                            move || row.with(|r| r.activity_ts_ms > 0),
+                                            move || {
+                                                text(move || {
+                                                    let now = clock_ms.get();
+                                                    row.with(|r| {
+                                                        format_short_relative_time(
+                                                            r.activity_ts_ms,
+                                                            now,
+                                                        )
+                                                    })
+                                                })
+                                                .flex_shrink_0()
+                                                .text_size(px(theme::font_micro()))
+                                                .text_color(move || {
+                                                    if row.with(|r| {
+                                                        r.is_running || r.active_workers > 0
+                                                    }) {
+                                                        theme::primary()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }
+                                                })
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(when(
+                                                    move || row.with(|r| r.is_paused),
+                                                    move || {
+                                                        svg(icon!("pause"))
+                                                            .size(px(11.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme::text_muted)
+                                                    },
+                                                ))
+                                                .child(
+                                                    text(move || {
+                                                        row.with(|r| {
+                                                            if !r.second_line.trim().is_empty() {
+                                                                r.second_line.clone()
+                                                            } else if !r
+                                                                .expression_label
+                                                                .trim()
+                                                                .is_empty()
+                                                            {
+                                                                r.expression_label.clone()
+                                                            } else {
+                                                                copy::text(
+                                                                    "Ready to chat",
+                                                                    "随时可以对话",
+                                                                    "隨時可以對話",
+                                                                )
+                                                                .to_owned()
+                                                            }
+                                                        })
+                                                    })
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .text_size(px(theme::font_caption()))
+                                                    .style_when(
+                                                        move || {
+                                                            row.with(|r| {
+                                                                r.second_line_tone
+                                                                    != BotSecondLineTone::Muted
+                                                            })
+                                                        },
+                                                        |style| {
+                                                            style.font_weight(FontWeight::MEDIUM)
+                                                        },
+                                                    )
+                                                    .text_color(move || {
+                                                        row.with(|r| match r.second_line_tone {
+                                                            BotSecondLineTone::Warning => {
+                                                                theme::accent_yellow()
+                                                            }
+                                                            BotSecondLineTone::Accent => {
+                                                                theme::primary()
+                                                            }
+                                                            BotSecondLineTone::Muted => {
+                                                                theme::sidebar_text_muted()
+                                                            }
+                                                        })
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_shrink_0()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                // Trailing working dot (keeps avatar badge strictly for attention)
+                                                .child(when(
+                                                    move || {
+                                                        row.with(|r| {
+                                                            !r.is_paused
+                                                                && (r.is_running
+                                                                    || r.active_workers > 0)
+                                                        })
+                                                    },
+                                                    move || {
+                                                        view()
+                                                            .size(px(7.0))
+                                                            .rounded_full()
+                                                            .bg(theme::accent_green)
+                                                    },
+                                                ))
+                                                // Trailing green unread count badge
+                                                .child(when(
+                                                    move || row.with(|r| r.unread_count > 0),
+                                                    {
+                                                        let unread_test_id = unread_test_id.clone();
+                                                        move || {
+                                                            view()
+                                                                .test_id(&unread_test_id)
+                                                                .h(px(17.0))
+                                                                .min_w(px(17.0))
+                                                                .px(px(5.0))
+                                                                .rounded_full()
+                                                                .bg(theme::accent_green)
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    text(move || {
+                                                                        let count = row.with(|r| {
+                                                                            r.unread_count
+                                                                        });
+                                                                        if count > 99 {
+                                                                            "99+".to_owned()
+                                                                        } else {
+                                                                            count.to_string()
+                                                                        }
+                                                                    })
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(
+                                                                        theme::primary_foreground,
+                                                                    ),
+                                                                )
+                                                        }
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        ),
+                )
+                // Right action cluster: quick `+` new topic + fold chevron
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(when(
+                            move || {
+                                let expanded = topics_expanded.get();
+                                row.with(|r| r.topics_supported && (r.active || expanded))
+                            },
+                            {
+                                let on_create_topic = on_create_topic.clone();
+                                let create_id = create_id.clone();
+                                let new_topic_test_id = new_topic_test_id.clone();
+                                move || {
+                                    let on_create_topic = on_create_topic.clone();
+                                    let create_id = create_id.clone();
+                                    button()
+                                        .test_id(&new_topic_test_id)
+                                        .accessibility_label(copy::text(
+                                            "New topic",
+                                            "新建旁聊",
+                                            "新增旁聊",
+                                        ))
+                                        .size(px(30.0))
+                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                        .items_center()
+                                        .justify_center()
+                                        .active(|style| style.bg(theme::row_pressed_bg()))
+                                        .on_press(move || {
+                                            crate::motion::tick();
+                                            collapsed_bots.update(|s| {
+                                                s.remove(&create_id);
+                                            });
+                                            expanded_bots.update(|s| {
+                                                s.insert(create_id.clone());
+                                            });
+                                            on_create_topic(&create_id, None);
+                                        })
+                                        .child(
+                                            svg(icon!("plus"))
+                                                .size(px(14.0))
+                                                .text_color(theme::sidebar_text_muted),
+                                        )
+                                }
+                            },
+                        ))
+                        .child(when(move || show_fold_toggle.get(), {
+                            let toggle_id = toggle_id.clone();
+                            let topics_toggle_test_id = topics_toggle_test_id.clone();
+                            move || {
+                                let toggle_id = toggle_id.clone();
+                                button()
+                                    .test_id(&topics_toggle_test_id)
+                                    .accessibility_label(copy::text(
+                                        "Toggle Bot topics",
+                                        "展开或收起 Bot 话题",
+                                        "展開或收起 Bot 話題",
+                                    ))
+                                    .h(px(30.0))
+                                    .min_w(px(28.0))
+                                    .px(px(4.0))
+                                    .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(3.0))
+                                    .active(|style| style.bg(theme::row_pressed_bg()))
+                                    .on_press(move || {
+                                        crate::motion::tick();
+                                        let currently_open = topics_expanded.get_untracked();
+                                        if currently_open {
+                                            expanded_bots.update(|s| {
+                                                s.remove(&toggle_id);
+                                            });
+                                            collapsed_bots.update(|s| {
+                                                s.insert(toggle_id.clone());
+                                            });
+                                        } else {
+                                            collapsed_bots.update(|s| {
+                                                s.remove(&toggle_id);
+                                            });
+                                            expanded_bots.update(|s| {
+                                                s.insert(toggle_id.clone());
+                                            });
+                                        }
+                                    })
+                                    .child(when(
+                                        move || {
+                                            collapsed_status.get() != CollapsedSubtopicStatus::None
+                                        },
+                                        move || {
+                                            view().size(px(6.0)).rounded_full().bg(move || {
+                                                match collapsed_status.get() {
+                                                    CollapsedSubtopicStatus::NeedsYou => {
+                                                        theme::accent_yellow()
+                                                    }
+                                                    CollapsedSubtopicStatus::Running => {
+                                                        theme::accent_green()
+                                                    }
+                                                    CollapsedSubtopicStatus::None => {
+                                                        transparent_black()
+                                                    }
+                                                }
+                                            })
+                                        },
+                                    ))
+                                    .child(dynamic(move || {
+                                        svg(if topics_expanded.get() {
+                                            icon!("chevron-down")
+                                        } else {
+                                            icon!("chevron-right")
+                                        })
+                                        .size(px(14.0))
+                                        .text_color(theme::sidebar_text_muted)
+                                    }))
+                            }
+                        })),
+                ),
+        )
+        // Indented Desktop-style topic sub-tree when expanded
+        .child(when(
+            move || topics_expanded.get() && row.with(|r| !r.topics.is_empty()),
+            move || {
+                let on_select_topic = on_select_topic.clone();
+                let on_long_press_topic = on_long_press_topic.clone();
+                let older_toggle_id = older_toggle_id.clone();
+                let archived_toggle_id = archived_toggle_id.clone();
+                let partitioned = computed(move || {
+                    let now = clock_ms.get();
+                    row.with(|r| {
+                        let (active, archived) = partition_direct_topics(&r.topics);
+                        let mut main = None;
+                        let mut side = Vec::new();
+                        for topic in active {
+                            if topic.is_home && main.is_none() {
+                                main = Some(topic);
+                            } else {
+                                side.push(topic);
+                            }
+                        }
+                        let (recent_side, older_side) = split_recent_and_older_topics(&side, now);
+                        (main, recent_side, older_side, archived)
+                    })
+                });
+                let older_check_id = older_toggle_id.clone();
+                let older_is_open =
+                    computed(move || expanded_older_bots.with(|set| set.contains(&older_check_id)));
+                let archived_check_id = archived_toggle_id.clone();
+                let archived_is_open = computed(move || {
+                    expanded_archived_bots.with(|set| set.contains(&archived_check_id))
+                });
+
+                view()
+                    .w_full()
+                    .pl(px(22.0))
+                    .pr(px(4.0))
+                    .pb(px(4.0))
+                    .flex_col()
+                    .gap(px(2.0))
+                    // Main chat + recent active side topics
+                    .child(each(
+                        move || {
+                            partitioned.with(|(main, recent, _, _)| {
+                                let mut list = Vec::with_capacity(recent.len() + 1);
+                                if let Some(home) = main.clone() {
+                                    list.push(home);
+                                }
+                                list.extend(recent.iter().cloned());
+                                list
+                            })
+                        },
+                        |topic| topic.session_id.clone(),
+                        {
+                            let on_select_topic = on_select_topic.clone();
+                            let on_long_press_topic = on_long_press_topic.clone();
+                            move |topic, _| {
+                                full_sidebar_topic_row(
+                                    topic,
+                                    clock_ms,
+                                    on_select_topic.clone(),
+                                    on_long_press_topic.clone(),
+                                )
+                            }
+                        },
+                    ))
+                    // Folded older (>24h inactive) subtopics
+                    .child(when(
+                        move || partitioned.with(|(_, _, older, _)| !older.is_empty()),
+                        {
+                            let on_select_topic = on_select_topic.clone();
+                            let on_long_press_topic = on_long_press_topic.clone();
+                            let older_toggle_id = older_toggle_id.clone();
+                            move || {
+                                let on_select_topic = on_select_topic.clone();
+                                let on_long_press_topic = on_long_press_topic.clone();
+                                let older_toggle_id = older_toggle_id.clone();
+                                view()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(when(
+                                        move || older_is_open.get(),
+                                        move || {
+                                            let on_select_topic = on_select_topic.clone();
+                                            let on_long_press_topic = on_long_press_topic.clone();
+                                            view().w_full().flex_col().gap(px(2.0)).child(each(
+                                                move || {
+                                                    partitioned
+                                                        .with(|(_, _, older, _)| older.clone())
+                                                },
+                                                |topic| topic.session_id.clone(),
+                                                move |topic, _| {
+                                                    full_sidebar_topic_row(
+                                                        topic,
+                                                        clock_ms,
+                                                        on_select_topic.clone(),
+                                                        on_long_press_topic.clone(),
+                                                    )
+                                                },
+                                            ))
+                                        },
+                                    ))
+                                    .child(
+                                        button()
+                                            .w_full()
+                                            .h(px(30.0))
+                                            .px(px(theme::SIDEBAR_ROW_INSET))
+                                            .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .active(|style| style.bg(theme::row_pressed_bg()))
+                                            .on_press(move || {
+                                                crate::motion::tick();
+                                                expanded_older_bots.update(|set| {
+                                                    if !set.remove(&older_toggle_id) {
+                                                        set.insert(older_toggle_id.clone());
+                                                    }
+                                                });
+                                            })
+                                            .child(dynamic(move || {
+                                                svg(if older_is_open.get() {
+                                                    icon!("chevron-up")
+                                                } else {
+                                                    icon!("chevron-down")
+                                                })
+                                                .size(px(12.0))
+                                                .text_color(theme::text_muted)
+                                            }))
+                                            .child(
+                                                text(move || {
+                                                    let count = partitioned
+                                                        .with(|(_, _, older, _)| older.len());
+                                                    if older_is_open.get() {
+                                                        copy::text(
+                                                            "Hide earlier topics",
+                                                            "收起更早的话题",
+                                                            "收起更早的話題",
+                                                        )
+                                                        .to_owned()
+                                                    } else {
+                                                        copy::fill(
+                                                            "Show {count} earlier topics",
+                                                            "展开更早的 {count} 个话题",
+                                                            "展開更早的 {count} 個話題",
+                                                            &[("count", count.to_string())],
+                                                        )
+                                                    }
+                                                })
+                                                .truncate()
+                                                .text_size(px(theme::font_micro()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_muted),
+                                            ),
+                                    )
+                            }
+                        },
+                    ))
+                    // Folded archived subtopics
+                    .child(when(
+                        move || partitioned.with(|(_, _, _, archived)| !archived.is_empty()),
+                        {
+                            let on_select_topic = on_select_topic.clone();
+                            let on_long_press_topic = on_long_press_topic.clone();
+                            let archived_toggle_id = archived_toggle_id.clone();
+                            move || {
+                                let on_select_topic = on_select_topic.clone();
+                                let on_long_press_topic = on_long_press_topic.clone();
+                                let archived_toggle_id = archived_toggle_id.clone();
+                                view()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        button()
+                                            .w_full()
+                                            .h(px(30.0))
+                                            .px(px(theme::SIDEBAR_ROW_INSET))
+                                            .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .active(|style| style.bg(theme::row_pressed_bg()))
+                                            .on_press(move || {
+                                                crate::motion::tick();
+                                                expanded_archived_bots.update(|set| {
+                                                    if !set.remove(&archived_toggle_id) {
+                                                        set.insert(archived_toggle_id.clone());
+                                                    }
+                                                });
+                                            })
+                                            .child(dynamic(move || {
+                                                svg(if archived_is_open.get() {
+                                                    icon!("chevron-up")
+                                                } else {
+                                                    icon!("chevron-down")
+                                                })
+                                                .size(px(12.0))
+                                                .text_color(theme::text_muted)
+                                            }))
+                                            .child(
+                                                text(move || {
+                                                    let count = partitioned
+                                                        .with(|(_, _, _, archived)| archived.len());
+                                                    copy::fill(
+                                                        "Archived ({count})",
+                                                        "已归档 ({count})",
+                                                        "已封存 ({count})",
+                                                        &[("count", count.to_string())],
+                                                    )
+                                                })
+                                                .truncate()
+                                                .text_size(px(theme::font_micro()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_muted),
+                                            ),
+                                    )
+                                    .child(when(
+                                        move || archived_is_open.get(),
+                                        move || {
+                                            let on_select_topic = on_select_topic.clone();
+                                            let on_long_press_topic = on_long_press_topic.clone();
+                                            view().w_full().flex_col().gap(px(2.0)).child(each(
+                                                move || {
+                                                    partitioned.with(|(_, _, _, archived)| {
+                                                        archived.clone()
+                                                    })
+                                                },
+                                                |topic| topic.session_id.clone(),
+                                                move |topic, _| {
+                                                    full_sidebar_topic_row(
+                                                        topic,
+                                                        clock_ms,
+                                                        on_select_topic.clone(),
+                                                        on_long_press_topic.clone(),
+                                                    )
+                                                },
+                                            ))
+                                        },
+                                    ))
+                            }
+                        },
+                    ))
+            },
+        ))
+}
+
+fn full_sidebar_topic_row(
+    topic: ReadSignal<BotDirectTopicView>,
+    clock_ms: Signal<i64>,
+    on_select_topic: BotSelectTopicCallback,
+    on_long_press_topic: BotTopicLongPressCallback,
+) -> impl IntoElement {
+    let topic_bot_id = topic.with_untracked(|t| t.bot_id.clone());
+    let topic_session_id = topic.with_untracked(|t| t.session_id.clone());
+    let is_home = topic.with_untracked(|t| t.is_home);
+    let topic_label = topic.with_untracked(bot_topic_display_title);
+    let row_test_id = format!("mobile-sidebar-bot-topic-{topic_session_id}");
+
+    view()
+        .test_id(&row_test_id)
+        .role(AccessibilityRole::Button)
+        .label(topic_label)
+        .focusable(true)
+        .w_full()
+        .min_h(px(36.0))
+        .px(px(theme::SIDEBAR_ROW_INSET))
+        .py(px(6.0))
+        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+        .flex_row()
+        .items_center()
+        .gap(px(theme::SPACING_SM))
+        .bg(move || {
+            if topic.with(|t| t.is_active) {
+                theme::sidebar_selected_bg()
+            } else {
+                transparent_black()
+            }
+        })
+        .style_when(
+            move || topic.with(|t| t.is_archived),
+            |style| style.opacity(0.62),
+        )
+        .active(|style| style.bg(theme::row_pressed_bg()))
+        .on_press(move || {
+            crate::motion::tick();
+            on_select_topic(&topic_bot_id, &topic_session_id);
+        })
+        .on_long_press(move |event: &PressEvent| {
+            crate::motion::tick();
+            let snapshot = topic.get_untracked();
+            on_long_press_topic(&snapshot, event.page_position.y.0);
+        })
+        .child(
+            svg(if is_home {
+                icon!("message-square")
+            } else {
+                icon!("hash")
+            })
+            .size(px(14.0))
+            .flex_shrink_0()
+            .text_color(move || {
+                if topic.with(|t| t.is_active) {
+                    theme::foreground()
+                } else {
+                    theme::sidebar_text_muted()
+                }
+            }),
+        )
+        .child(
+            text(move || topic.with(bot_topic_display_title))
+                .truncate()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(theme::font_caption()))
+                .font_weight(FontWeight::MEDIUM)
+                .style_when(
+                    move || topic.with(|t| t.is_active),
+                    |style| style.font_weight(FontWeight::SEMIBOLD),
+                )
+                .text_color(move || {
+                    if topic.with(|t| t.is_active) {
+                        theme::foreground()
+                    } else {
+                        theme::sidebar_text_secondary()
+                    }
+                }),
+        )
+        .child(
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(when(
+                    move || topic.with(|t| !t.is_home && t.updated_at_ms > 0),
+                    move || {
+                        text(move || {
+                            let now = clock_ms.get();
+                            topic.with(|t| format_short_relative_time(t.updated_at_ms, now))
+                        })
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted)
+                    },
+                ))
+                .child(when(
+                    move || topic.with(|t| t.unread_count > 0),
+                    move || {
+                        view()
+                            .h(px(16.0))
+                            .min_w(px(16.0))
+                            .px(px(4.0))
+                            .rounded_full()
+                            .bg(theme::accent_green)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(move || {
+                                    let count = topic.with(|t| t.unread_count);
+                                    if count > 99 {
+                                        "99+".to_owned()
+                                    } else {
+                                        count.to_string()
+                                    }
+                                })
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::primary_foreground),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || topic.with(|t| t.pending_attention_count > 0 || t.is_running),
+                    move || {
+                        view().size(px(7.0)).rounded_full().bg(move || {
+                            if topic.with(|t| t.pending_attention_count > 0) {
+                                theme::accent_yellow()
+                            } else {
+                                theme::accent_green()
+                            }
+                        })
+                    },
+                )),
+        )
+}
+
 /// Corner radius for standalone Bot chat IM bubbles, matching Desktop `bot-ui`.
 const BOT_BUBBLE_RADIUS: f32 = 19.0;
 /// Subtle inner corner radius when adjacent bubbles share the same sender.
@@ -3042,13 +4626,17 @@ mod tests {
         BotChatBannerView {
             bot_id: "bot-1".to_string(),
             bot_name: "Nova".to_string(),
+            bot_description: String::new(),
             expression_label: "Idle".to_string(),
             is_paused: false,
             authority_host_label: "mac-mini".to_string(),
             is_headless_server: false,
             avatar_svg: None,
             active_worker_count: 0,
+            managed_session_count: 0,
+            managed_controlled_count: 0,
             needs_you_count: 0,
+            needs_you_preview_title: None,
             first_look_summary: None,
             quota_resume_caption: None,
             offers: Vec::new(),
@@ -3080,6 +4668,7 @@ mod tests {
             unread_count: 0,
             pending_attention_count: 0,
             preview: None,
+            updated_at_ms: 0,
         }
     }
 
@@ -3204,11 +4793,16 @@ mod tests {
             name: "Nova".to_string(),
             avatar_svg: None,
             expression_label: "Idle".to_string(),
+            second_line: "Ready to chat".to_string(),
+            second_line_tone: BotSecondLineTone::Muted,
+            activity_ts_ms: 0,
             active_workers: 0,
+            managed_session_count: 0,
             needs_you_count: 0,
             unread_count: 0,
             is_running: false,
             is_paused: false,
+            is_quota_limited: false,
             active: false,
             topics_supported: true,
             topics: vec![home.clone()],
@@ -3336,5 +4930,106 @@ mod tests {
         assert!((bot_hero_travel_y(48.0, 60.0, 660.0) - 280.0).abs() < 0.01);
         // Ultra-short landscape viewport with keyboard open clamps cleanly at 0 (never negative).
         assert_eq!(bot_hero_travel_y(48.0, 0.0, 120.0), 0.0);
+    }
+
+    #[test]
+    fn full_bot_sidebar_helpers_match_desktop_rules() {
+        let previous = copy::preference();
+        copy::set_preference(copy::LanguagePreference::English);
+        let now = 10 * 24 * 60 * 60 * 1000;
+        assert_eq!(format_short_relative_time(now - 20_000, now), "now");
+        assert_eq!(format_short_relative_time(now - 25 * 60_000, now), "25m");
+        assert_eq!(
+            format_short_relative_time(now - 19 * 60 * 60_000, now),
+            "19h"
+        );
+        assert_eq!(
+            format_short_relative_time(now - 30 * 60 * 60_000, now),
+            "Yesterday"
+        );
+        assert_eq!(
+            format_short_relative_time(now - 4 * 24 * 60 * 60_000, now),
+            "4d"
+        );
+
+        // Older (>24h) non-urgent subtopics beyond top 4 fold cleanly; active/urgent stay visible.
+        let mut subtopics: Vec<BotDirectTopicView> = (0..6)
+            .map(|idx| {
+                let mut t = sample_topic(
+                    &format!("s{idx}"),
+                    &format!("Topic {idx}"),
+                    false,
+                    false,
+                    false,
+                );
+                t.updated_at_ms = now - (idx as i64 + 2) * 24 * 60 * 60_000;
+                t
+            })
+            .collect();
+        subtopics[5].pending_attention_count = 1;
+        let (recent, older) = split_recent_and_older_topics(&subtopics, now);
+        assert_eq!(recent.len(), 5);
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].session_id, "s4");
+        assert_eq!(
+            collapsed_subtopic_status(&subtopics),
+            CollapsedSubtopicStatus::NeedsYou
+        );
+
+        let bot_a = BotSidebarRowView {
+            bot_id: "bot-a".to_string(),
+            name: "FangFang".to_string(),
+            avatar_svg: None,
+            expression_label: "Working".to_string(),
+            second_line: "Running 1 background task".to_string(),
+            second_line_tone: BotSecondLineTone::Accent,
+            activity_ts_ms: now - 25 * 60_000,
+            active_workers: 1,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: 0,
+            is_running: true,
+            is_paused: false,
+            is_quota_limited: false,
+            active: true,
+            topics_supported: true,
+            topics: vec![sample_topic("h1", "Main chat", true, false, true)],
+        };
+        let bot_b = BotSidebarRowView {
+            bot_id: "bot-b".to_string(),
+            name: "Tuanzi".to_string(),
+            avatar_svg: None,
+            expression_label: "Idle".to_string(),
+            second_line: "Persistent engineering Bot".to_string(),
+            second_line_tone: BotSecondLineTone::Muted,
+            activity_ts_ms: now - 19 * 60 * 60_000,
+            active_workers: 0,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: 0,
+            is_running: false,
+            is_paused: false,
+            is_quota_limited: false,
+            active: false,
+            topics_supported: true,
+            topics: vec![sample_topic("h2", "Main chat", true, false, false)],
+        };
+        let all = vec![bot_a.clone(), bot_b.clone()];
+        assert_eq!(filter_full_sidebar_bots(&all, "", true).len(), 1);
+        assert_eq!(
+            filter_full_sidebar_bots(&all, "engineering", false).len(),
+            1
+        );
+        assert_eq!(filter_full_sidebar_bots(&all, "fang", false).len(), 1);
+
+        let mut exp = HashSet::new();
+        let mut col = HashSet::new();
+        assert!(is_full_bot_topics_expanded(&bot_a, &exp, &col));
+        assert!(!is_full_bot_topics_expanded(&bot_b, &exp, &col));
+        col.insert("bot-a".to_owned());
+        exp.insert("bot-b".to_owned());
+        assert!(!is_full_bot_topics_expanded(&bot_a, &exp, &col));
+        assert!(is_full_bot_topics_expanded(&bot_b, &exp, &col));
+        copy::set_preference(previous);
     }
 }

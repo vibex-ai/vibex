@@ -1080,6 +1080,8 @@ pub struct BotSessionHost {
     pub needs_you_count: Signal<usize>,
     pub sidebar_collapsed: Signal<bool>,
     pub on_toggle_sidebar_collapsed: Action,
+    pub projects_collapsed: Signal<bool>,
+    pub on_toggle_projects_collapsed: Action,
     pub render_avatar: Option<crate::screens::bot_chat::BotAvatarRenderer>,
     pub on_select_bot: Rc<dyn Fn(&str)>,
     pub on_reorder_bot: crate::screens::bot_chat::BotReorderCallback,
@@ -1105,12 +1107,21 @@ impl BotSessionHost {
             Rc::new(|_, _, _| {});
         let noop_reorder: crate::screens::bot_chat::BotReorderCallback = Rc::new(|_, _| {});
         let sidebar_collapsed = signal(false);
+        let projects_collapsed = signal(false);
         Self {
             sidebar_bots: signal(Vec::new()),
             needs_you_count: signal(0),
             sidebar_collapsed,
             on_toggle_sidebar_collapsed: Rc::new(move || {
                 sidebar_collapsed.set(!sidebar_collapsed.get_untracked());
+            }),
+            projects_collapsed,
+            on_toggle_projects_collapsed: Rc::new(move || {
+                let next = !projects_collapsed.get_untracked();
+                projects_collapsed.set(next);
+                if next {
+                    sidebar_collapsed.set(false);
+                }
             }),
             render_avatar: None,
             on_select_bot: noop_str.clone(),
@@ -1919,6 +1930,16 @@ fn shell(
                             overlays.bot_topics.set(Some(bot_id));
                         }
                     });
+                    let on_request_rename: crate::screens::bot_chat::BotTopicRenameRequestCallback =
+                        Rc::new(move |bot_id: &str, session_id: &str, current_title: &str| {
+                            dismiss_keyboard();
+                            overlays
+                                .bot_topic_rename_draft
+                                .set(current_title.to_owned());
+                            overlays
+                                .bot_topic_rename
+                                .set(Some((bot_id.to_owned(), session_id.to_owned())));
+                        });
                     view()
                         .z_index(2)
                         .w_full()
@@ -1933,6 +1954,7 @@ fn shell(
                         .child(crate::screens::bot_chat::bot_chat_topic_bar(
                             bot_chat_host.clone(),
                             on_open_topics,
+                            on_request_rename,
                         ))
                 }
             }));
@@ -12457,8 +12479,18 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     )
                 }),
         )
-        // Persistent Vibex Bots above the project tree (hidden when none exist).
+        // Persistent Vibex Bots + Projects area:
+        // - Default split mode: collapsible horizontal Bots strip above Projects tree
+        // - Full Bot mode (when Projects is collapsed & Bots exist): Desktop-inspired
+        //   full-height vertical Bots list with Projects docked neatly at the bottom
         .child({
+            let sidebar_bots_sig = host.bot.sidebar_bots;
+            let raw_projects_collapsed = host.bot.projects_collapsed;
+            let on_toggle_projects = host.bot.on_toggle_projects_collapsed.clone();
+            let has_bots = computed(move || sidebar_bots_sig.with(|items| !items.is_empty()));
+            let projects_collapsed =
+                computed(move || raw_projects_collapsed.get() && has_bots.get());
+
             let on_select_bot = host.bot.on_select_bot.clone();
             let forge_open_bot = host.forge.open;
             let close_forge_bot = host.forge.on_close.clone();
@@ -12525,6 +12557,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 Rc::new(
                     move |row: &crate::screens::bot_chat::BotSidebarRowView, anchor_y: f32| {
                         dismiss_keyboard();
+                        let vertical_mode = projects_collapsed.get_untracked();
                         let (index, total) = bots_sig.with_untracked(|list| {
                             let idx = list
                                 .iter()
@@ -12539,8 +12572,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let detail_id = bot_id.clone();
                         let pause_id = bot_id.clone();
                         let fresh_id = bot_id.clone();
-                        let left_id = bot_id.clone();
-                        let right_id = bot_id.clone();
+                        let prev_id = bot_id.clone();
+                        let next_id = bot_id.clone();
                         let avatar_bot_id = bot_id.clone();
                         let avatar_svg = row.avatar_svg.clone();
                         let render_avatar = render_avatar.clone();
@@ -12551,8 +12584,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let on_open_activity = on_open_activity.clone();
                         let on_toggle_pause = on_toggle_pause.clone();
                         let on_start_fresh = on_start_fresh.clone();
-                        let on_reorder_left = on_reorder.clone();
-                        let on_reorder_right = on_reorder.clone();
+                        let on_reorder_prev = on_reorder.clone();
+                        let on_reorder_next = on_reorder.clone();
 
                         let raised = menu::MenuRow {
                             key: format!("bot:{bot_id}"),
@@ -12622,16 +12655,32 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             ))
                             .entry_if(index > 0, move || {
                                 MenuEntry::new(
-                                    icon!("chevron-left"),
-                                    copy::text("Move left", "向左移", "向左移"),
-                                    move || on_reorder_left(&left_id, -1),
+                                    if vertical_mode {
+                                        icon!("chevron-up")
+                                    } else {
+                                        icon!("chevron-left")
+                                    },
+                                    if vertical_mode {
+                                        copy::text("Move up", "上移", "上移")
+                                    } else {
+                                        copy::text("Move left", "向左移", "向左移")
+                                    },
+                                    move || on_reorder_prev(&prev_id, -1),
                                 )
                             })
                             .entry_if(index + 1 < total, move || {
                                 MenuEntry::new(
-                                    icon!("chevron-right"),
-                                    copy::text("Move right", "向右移", "向右移"),
-                                    move || on_reorder_right(&right_id, 1),
+                                    if vertical_mode {
+                                        icon!("chevron-down")
+                                    } else {
+                                        icon!("chevron-right")
+                                    },
+                                    if vertical_mode {
+                                        copy::text("Move down", "下移", "下移")
+                                    } else {
+                                        copy::text("Move right", "向右移", "向右移")
+                                    },
+                                    move || on_reorder_next(&next_id, 1),
                                 )
                             });
                         overlays.menu.set(Some(menu));
@@ -12737,219 +12786,543 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     },
                 )
             };
-            crate::screens::bot_chat::bot_sidebar_section(
-                host.bot.sidebar_bots,
-                host.bot.needs_you_count,
-                host.bot.sidebar_collapsed,
-                host.bot.on_toggle_sidebar_collapsed.clone(),
-                host.bot.render_avatar.clone(),
-                armed_menu_key,
-                on_dismiss_menu,
-                select_and_close,
-                on_long_press_bot,
-                host.bot.on_reorder_bot.clone(),
-                host.bot.on_open_needs_you.clone(),
-                select_topic_and_close,
-                create_topic_and_close,
-                on_long_press_topic,
-            )
-        })
-        // The tree's name, and the way to add to its top level.
-        .child({
-            let projects_row_y = signal(safe_area().top.0 + 160.0);
-            let root_menu_btn = root_menu.clone();
-            view()
-                .flex_shrink_0()
-                .pl(px(theme::SPACING_XL + theme::SPACING_XS))
-                .pr(px(theme::SIDEBAR_LIST_PADDING))
-                .pt(px(theme::SPACING_SM))
-                .pb(px(2.0))
-                .flex_row()
-                .items_center()
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    let y = bounds.origin.y.0;
-                    if y.is_finite() && y > 0.0 {
-                        projects_row_y.set(y);
-                    }
-                })
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h(px(32.0))
-                        .justify_center()
-                        .on_long_press({
-                            let root_menu = root_menu.clone();
-                            move |event: &PressEvent| {
-                                crate::motion::tick();
-                                root_menu(event.page_position.y.0, MenuSide::Leading)
-                            }
-                        })
-                        .child(
-                            text(copy::text("Projects", "项目", "專案"))
-                                .truncate()
-                                .text_size(px(theme::font_caption()))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::sidebar_text_muted),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(theme::SPACING_XS))
-                        .child({
-                            let reveal = host.sidebar.on_reveal_active.clone();
-                            button()
-                                .test_id("sidebar-locate-session")
-                                .accessibility_label(copy::text(
-                                    "Locate current session",
-                                    "定位当前会话",
-                                    "定位目前工作階段",
-                                ))
-                                .h(px(32.0))
-                                .min_w(px(32.0))
-                                .px(px(theme::SPACING_SM))
-                                .flex_shrink_0()
-                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                .items_center()
-                                .justify_center()
-                                .active(|style| style.bg(theme::row_pressed_bg()))
-                                .disabled(move || active.with(Option::is_none))
-                                .disabled_style(|style| style.opacity(0.4))
-                                .on_press(move || {
-                                    dismiss_keyboard();
-                                    query.set(String::new());
-                                    locate.set(active.get_untracked());
-                                    reveal();
-                                })
-                                .child(
-                                    svg(icon!("crosshair"))
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .text_color(theme::text_secondary),
-                                )
-                        })
-                        .child(
-                            button()
-                                .test_id("sidebar-session-filter")
-                                .accessibility_label(copy::text(
-                                    "Filter sessions",
-                                    "筛选会话",
-                                    "篩選會話",
-                                ))
-                                .h(px(32.0))
-                                .min_w(px(32.0))
-                                .px(px(theme::SPACING_SM))
-                                .flex_shrink_0()
-                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                .items_center()
-                                .justify_center()
-                                .bg(move || {
-                                    if session_filters.get().narrowed() {
-                                        theme::tint(theme::primary())
-                                    } else {
-                                        theme::primary().opacity(0.0)
-                                    }
-                                })
-                                .active(|style| style.bg(theme::row_pressed_bg()))
-                                .on_press(move || {
-                                    dismiss_keyboard();
-                                    filter_open.set(true);
-                                })
-                                .child(
-                                    svg(icon!("funnel"))
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .text_color(move || {
-                                            if session_filters.get().narrowed() {
-                                                theme::primary()
-                                            } else {
-                                                theme::text_secondary()
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .test_id("sidebar-more-options")
-                                .accessibility_label(copy::text(
-                                    "Sidebar options",
-                                    "侧栏选项",
-                                    "側欄選項",
-                                ))
-                                .h(px(32.0))
-                                .min_w(px(32.0))
-                                .px(px(theme::SPACING_SM))
-                                .flex_shrink_0()
-                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                .items_center()
-                                .justify_center()
-                                .active(|style| style.bg(theme::row_pressed_bg()))
-                                .on_press(move || {
-                                    dismiss_keyboard();
-                                    root_menu_btn(
-                                        projects_row_y.get_untracked(),
-                                        MenuSide::Trailing,
-                                    );
-                                })
-                                .child(
-                                    svg(icon!("ellipsis"))
-                                        .w(px(15.0))
-                                        .h(px(15.0))
-                                        .text_color(theme::text_secondary),
-                                ),
-                        )
-                        .child({
-                            let new_project = host.on_new_project.clone();
-                            drawer_text_action(
-                                Some(icon!("plus")),
-                                copy::text("New project", "新建项目", "新增專案"),
-                                move || new_project(),
-                            )
-                            .accessibility_label(copy::text("New project", "新建项目", "新增專案"))
-                        }),
-                )
-        })
-        // The rows run out under the foot rather than being cut by a rule, the
-        // way the transcript runs out under the conversation's header.
-        .child(
+
+            let bot_render_avatar = host.bot.render_avatar.clone();
+            let bot_needs_you = host.bot.needs_you_count;
+            let bot_collapsed = host.bot.sidebar_collapsed;
+            let bot_toggle_collapsed = host.bot.on_toggle_sidebar_collapsed.clone();
+            let bot_reorder = host.bot.on_reorder_bot.clone();
+            let bot_open_needs_you = host.bot.on_open_needs_you.clone();
+            let projects_sessions_sig = host.sessions;
+            let reveal_active_fn = host.sidebar.on_reveal_active.clone();
+            let new_project_split = host.on_new_project.clone();
+            let new_project_dock = host.on_new_project.clone();
+            let root_menu_split = root_menu.clone();
+            let toggle_projects_dock = on_toggle_projects.clone();
+            let toggle_projects_split = on_toggle_projects.clone();
+
             view()
                 .flex_1()
                 .min_h(px(0.0))
+                .w_full()
                 .flex_col()
-                .relative()
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    list.set(Some((bounds.origin.y.0, bounds.size.height.0)));
-                })
-                .child(tree::list(
-                    tree::TreeState {
-                        pager,
-                        rows,
-                        query,
-                        filters: session_filters,
-                        select_mode,
-                        selected,
-                        locate,
-                        drag,
-                        drag_collapse,
-                        menu: overlays.menu,
-                        shifts,
-                        list,
-                        list_offset,
-                        scroll_travel,
-                        auto_scroll,
-                        list_ref,
-                    },
-                    tree_actions,
-                ))
-                .child(edge_fade_between(
-                    false,
-                    theme::SPACING_LG,
-                    theme::page_adaptive,
-                    theme::page_clear_adaptive,
-                )),
-        )
+                .child(
+                    when(move || projects_collapsed.get(), {
+                        let bot_render_avatar = bot_render_avatar.clone();
+                        let select_and_close = select_and_close.clone();
+                        let on_long_press_bot = on_long_press_bot.clone();
+                        let bot_open_needs_you = bot_open_needs_you.clone();
+                        let select_topic_and_close = select_topic_and_close.clone();
+                        let create_topic_and_close = create_topic_and_close.clone();
+                        let on_long_press_topic = on_long_press_topic.clone();
+                        let toggle_projects_dock = toggle_projects_dock.clone();
+                        let new_project_dock = new_project_dock.clone();
+                        move || {
+                            let bot_render_avatar = bot_render_avatar.clone();
+                            let select_and_close = select_and_close.clone();
+                            let on_long_press_bot = on_long_press_bot.clone();
+                            let bot_open_needs_you = bot_open_needs_you.clone();
+                            let select_topic_and_close = select_topic_and_close.clone();
+                            let create_topic_and_close = create_topic_and_close.clone();
+                            let on_long_press_topic = on_long_press_topic.clone();
+                            let toggle_projects_dock = toggle_projects_dock.clone();
+                            let new_project_dock = new_project_dock.clone();
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .flex_col()
+                                // Full-height Desktop-style Bots list
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .w_full()
+                                        .flex_col()
+                                        .relative()
+                                        .child(crate::screens::bot_chat::bot_sidebar_full_section(
+                                            sidebar_bots_sig,
+                                            bot_needs_you,
+                                            query,
+                                            bot_render_avatar,
+                                            select_and_close,
+                                            on_long_press_bot,
+                                            bot_open_needs_you,
+                                            select_topic_and_close,
+                                            create_topic_and_close,
+                                            on_long_press_topic,
+                                        ))
+                                        .child(edge_fade_between(
+                                            false,
+                                            theme::SPACING_MD,
+                                            theme::page_adaptive,
+                                            theme::page_clear_adaptive,
+                                        )),
+                                )
+                                // Collapsed Projects bar docked cleanly to the bottom of the left screen
+                                .child(
+                                    view()
+                                        .test_id("mobile-sidebar-projects-dock")
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .px(px(theme::SIDEBAR_LIST_PADDING))
+                                        .pt(px(theme::SPACING_XS))
+                                        .pb(px(theme::SPACING_XS))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .h(px(44.0))
+                                                .pl(px(theme::SPACING_MD))
+                                                .pr(px(theme::SPACING_XS))
+                                                .rounded(px(14.0))
+                                                .bg(theme::block_surface)
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(theme::SPACING_XS))
+                                                .child(
+                                                    button()
+                                                        .test_id("mobile-sidebar-projects-toggle")
+                                                        .accessibility_label(copy::text(
+                                                            "Expand Projects",
+                                                            "展开项目栏",
+                                                            "展開專案欄",
+                                                        ))
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .h_full()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(theme::SPACING_SM))
+                                                        .active(|style| style.opacity(0.68))
+                                                        .on_press(move || {
+                                                            dismiss_keyboard();
+                                                            crate::motion::tick();
+                                                            toggle_projects_dock();
+                                                        })
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(theme::SPACING_SM))
+                                                                .child(
+                                                                    svg(icon!("folder"))
+                                                                        .size(px(15.0))
+                                                                        .flex_shrink_0()
+                                                                        .text_color(
+                                                                            theme::text_secondary,
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    text(copy::text(
+                                                                        "Projects",
+                                                                        "项目",
+                                                                        "專案",
+                                                                    ))
+                                                                    .text_size(px(
+                                                                        theme::font_caption(),
+                                                                    ))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(theme::foreground),
+                                                                )
+                                                                .child(
+                                                                    text(move || {
+                                                                        let project_count = rows
+                                                                            .with(|list| {
+                                                                                list.iter()
+                                                                                    .filter(|row| {
+                                                                                        row.kind
+                                                                                            == SidebarRowKind::Project
+                                                                                    })
+                                                                                    .count()
+                                                                            });
+                                                                        let session_count =
+                                                                            projects_sessions_sig
+                                                                                .with(Vec::len);
+                                                                        if project_count > 0 {
+                                                                            format!(
+                                                                                "{project_count} · {session_count}"
+                                                                            )
+                                                                        } else {
+                                                                            session_count
+                                                                                .to_string()
+                                                                        }
+                                                                    })
+                                                                    .truncate()
+                                                                    .text_size(px(
+                                                                        theme::font_micro(),
+                                                                    ))
+                                                                    .text_color(theme::text_muted),
+                                                                )
+                                                                .child(when(
+                                                                    move || {
+                                                                        projects_sessions_sig.with(
+                                                                            |list| {
+                                                                                list.iter().any(|s| {
+                                                                                    s.state
+                                                                                        == SessionState::Running
+                                                                                })
+                                                                            },
+                                                                        )
+                                                                    },
+                                                                    move || {
+                                                                        view()
+                                                                            .size(px(7.0))
+                                                                            .rounded_full()
+                                                                            .bg(theme::accent_green)
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            svg(icon!("chevron-up"))
+                                                                .size(px(14.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(theme::text_secondary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .test_id("mobile-sidebar-projects-dock-new")
+                                                        .accessibility_label(copy::text(
+                                                            "New project",
+                                                            "新建项目",
+                                                            "新增專案",
+                                                        ))
+                                                        .size(px(32.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .active(|style| {
+                                                            style.bg(theme::row_pressed_bg())
+                                                        })
+                                                        .on_press(move || {
+                                                            dismiss_keyboard();
+                                                            crate::motion::tick();
+                                                            new_project_dock();
+                                                        })
+                                                        .child(
+                                                            svg(icon!("plus"))
+                                                                .size(px(15.0))
+                                                                .text_color(theme::text_secondary),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                        }
+                    })
+                    .otherwise({
+                        let bot_render_avatar = bot_render_avatar.clone();
+                        let armed_menu_key = armed_menu_key.clone();
+                        let on_dismiss_menu = on_dismiss_menu.clone();
+                        let select_and_close = select_and_close.clone();
+                        let on_long_press_bot = on_long_press_bot.clone();
+                        let bot_reorder = bot_reorder.clone();
+                        let bot_open_needs_you = bot_open_needs_you.clone();
+                        let select_topic_and_close = select_topic_and_close.clone();
+                        let create_topic_and_close = create_topic_and_close.clone();
+                        let on_long_press_topic = on_long_press_topic.clone();
+                        let bot_toggle_collapsed = bot_toggle_collapsed.clone();
+                        let reveal_active_fn = reveal_active_fn.clone();
+                        let new_project_split = new_project_split.clone();
+                        let root_menu_split = root_menu_split.clone();
+                        let toggle_projects_split = toggle_projects_split.clone();
+                        let tree_actions = tree_actions.clone();
+                        move || {
+                            let projects_row_y = signal(safe_area().top.0 + 160.0);
+                            let root_menu_btn = root_menu_split.clone();
+                            let root_menu_label = root_menu_split.clone();
+                            let reveal = reveal_active_fn.clone();
+                            let new_project = new_project_split.clone();
+                            let toggle_projects = toggle_projects_split.clone();
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .flex_col()
+                                // Existing collapsible horizontal Bots strip above Projects
+                                .child(crate::screens::bot_chat::bot_sidebar_section(
+                                    sidebar_bots_sig,
+                                    bot_needs_you,
+                                    bot_collapsed,
+                                    bot_toggle_collapsed.clone(),
+                                    bot_render_avatar.clone(),
+                                    armed_menu_key.clone(),
+                                    on_dismiss_menu.clone(),
+                                    select_and_close.clone(),
+                                    on_long_press_bot.clone(),
+                                    bot_reorder.clone(),
+                                    bot_open_needs_you.clone(),
+                                    select_topic_and_close.clone(),
+                                    create_topic_and_close.clone(),
+                                    on_long_press_topic.clone(),
+                                ))
+                                // Projects section header with optional collapse toggle when Bots exist
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .pl(px(theme::SPACING_XL + theme::SPACING_XS))
+                                        .pr(px(theme::SIDEBAR_LIST_PADDING))
+                                        .pt(px(theme::SPACING_SM))
+                                        .pb(px(2.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .on_layout(move |bounds: &Bounds<Points>| {
+                                            let y = bounds.origin.y.0;
+                                            if y.is_finite() && y > 0.0 {
+                                                projects_row_y.set(y);
+                                            }
+                                        })
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .h(px(32.0))
+                                                .justify_center()
+                                                .on_long_press(move |event: &PressEvent| {
+                                                    crate::motion::tick();
+                                                    root_menu_label(
+                                                        event.page_position.y.0,
+                                                        MenuSide::Leading,
+                                                    )
+                                                })
+                                                .child(
+                                                    text(copy::text("Projects", "项目", "專案"))
+                                                        .truncate()
+                                                        .text_size(px(theme::font_caption()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::sidebar_text_muted),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(theme::SPACING_XS))
+                                                .child(
+                                                    button()
+                                                        .test_id("sidebar-locate-session")
+                                                        .accessibility_label(copy::text(
+                                                            "Locate current session",
+                                                            "定位当前会话",
+                                                            "定位目前工作階段",
+                                                        ))
+                                                        .h(px(32.0))
+                                                        .min_w(px(32.0))
+                                                        .px(px(theme::SPACING_SM))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .active(|style| {
+                                                            style.bg(theme::row_pressed_bg())
+                                                        })
+                                                        .disabled(move || active.with(Option::is_none))
+                                                        .disabled_style(|style| style.opacity(0.4))
+                                                        .on_press(move || {
+                                                            dismiss_keyboard();
+                                                            query.set(String::new());
+                                                            locate.set(active.get_untracked());
+                                                            reveal();
+                                                        })
+                                                        .child(
+                                                            svg(icon!("crosshair"))
+                                                                .w(px(14.0))
+                                                                .h(px(14.0))
+                                                                .text_color(theme::text_secondary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .test_id("sidebar-session-filter")
+                                                        .accessibility_label(copy::text(
+                                                            "Filter sessions",
+                                                            "筛选会话",
+                                                            "篩選會話",
+                                                        ))
+                                                        .h(px(32.0))
+                                                        .min_w(px(32.0))
+                                                        .px(px(theme::SPACING_SM))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(move || {
+                                                            if session_filters.get().narrowed() {
+                                                                theme::tint(theme::primary())
+                                                            } else {
+                                                                theme::primary().opacity(0.0)
+                                                            }
+                                                        })
+                                                        .active(|style| {
+                                                            style.bg(theme::row_pressed_bg())
+                                                        })
+                                                        .on_press(move || {
+                                                            dismiss_keyboard();
+                                                            filter_open.set(true);
+                                                        })
+                                                        .child(
+                                                            svg(icon!("funnel"))
+                                                                .w(px(14.0))
+                                                                .h(px(14.0))
+                                                                .text_color(move || {
+                                                                    if session_filters
+                                                                        .get()
+                                                                        .narrowed()
+                                                                    {
+                                                                        theme::primary()
+                                                                    } else {
+                                                                        theme::text_secondary()
+                                                                    }
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .test_id("sidebar-more-options")
+                                                        .accessibility_label(copy::text(
+                                                            "Sidebar options",
+                                                            "侧栏选项",
+                                                            "側欄選項",
+                                                        ))
+                                                        .h(px(32.0))
+                                                        .min_w(px(32.0))
+                                                        .px(px(theme::SPACING_SM))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .active(|style| {
+                                                            style.bg(theme::row_pressed_bg())
+                                                        })
+                                                        .on_press(move || {
+                                                            dismiss_keyboard();
+                                                            root_menu_btn(
+                                                                projects_row_y.get_untracked(),
+                                                                MenuSide::Trailing,
+                                                            );
+                                                        })
+                                                        .child(
+                                                            svg(icon!("ellipsis"))
+                                                                .w(px(15.0))
+                                                                .h(px(15.0))
+                                                                .text_color(theme::text_secondary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    drawer_text_action(
+                                                        Some(icon!("plus")),
+                                                        copy::text(
+                                                            "New project",
+                                                            "新建项目",
+                                                            "新增專案",
+                                                        ),
+                                                        move || new_project(),
+                                                    )
+                                                    .accessibility_label(copy::text(
+                                                        "New project",
+                                                        "新建项目",
+                                                        "新增專案",
+                                                    )),
+                                                )
+                                                .child(when(
+                                                    move || has_bots.get(),
+                                                    {
+                                                        let toggle_projects =
+                                                            toggle_projects.clone();
+                                                        move || {
+                                                            let toggle_projects =
+                                                                toggle_projects.clone();
+                                                            button()
+                                                                .test_id(
+                                                                    "mobile-sidebar-projects-toggle",
+                                                                )
+                                                                .accessibility_label(copy::text(
+                                                                    "Collapse Projects",
+                                                                    "收起项目栏",
+                                                                    "收起專案欄",
+                                                                ))
+                                                                .h(px(30.0))
+                                                                .min_w(px(30.0))
+                                                                .px(px(6.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(
+                                                                    theme::SIDEBAR_ROW_RADIUS,
+                                                                ))
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .active(|style| {
+                                                                    style.bg(
+                                                                        theme::row_pressed_bg(),
+                                                                    )
+                                                                })
+                                                                .on_press(move || {
+                                                                    dismiss_keyboard();
+                                                                    crate::motion::tick();
+                                                                    toggle_projects();
+                                                                })
+                                                                .child(
+                                                                    svg(icon!("chevron-down"))
+                                                                        .w(px(14.0))
+                                                                        .h(px(14.0))
+                                                                        .text_color(
+                                                                            theme::text_secondary,
+                                                                        ),
+                                                                )
+                                                        }
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                // Projects & sessions tree
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .flex_col()
+                                        .relative()
+                                        .on_layout(move |bounds: &Bounds<Points>| {
+                                            list.set(Some((
+                                                bounds.origin.y.0,
+                                                bounds.size.height.0,
+                                            )));
+                                        })
+                                        .child(tree::list(
+                                            tree::TreeState {
+                                                pager,
+                                                rows,
+                                                query,
+                                                filters: session_filters,
+                                                select_mode,
+                                                selected,
+                                                locate,
+                                                drag,
+                                                drag_collapse,
+                                                menu: overlays.menu,
+                                                shifts,
+                                                list,
+                                                list_offset,
+                                                scroll_travel,
+                                                auto_scroll,
+                                                list_ref,
+                                            },
+                                            tree_actions.clone(),
+                                        ))
+                                        .child(edge_fade_between(
+                                            false,
+                                            theme::SPACING_LG,
+                                            theme::page_adaptive,
+                                            theme::page_clear_adaptive,
+                                        )),
+                                )
+                        }
+                    }),
+                )
+        })
         // The foot: what the page is bound to, or what to do with the sessions
         // being selected.
         .child(

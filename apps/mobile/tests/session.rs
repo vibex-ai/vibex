@@ -5184,6 +5184,7 @@ fn BotShell() -> impl IntoElement {
         unread_count: 0,
         pending_attention_count: 1,
         preview: None,
+        updated_at_ms: 0,
     }];
     bot.sidebar_bots.set(vec![
         BotSidebarRowView {
@@ -5191,11 +5192,16 @@ fn BotShell() -> impl IntoElement {
             name: "Nova".to_owned(),
             avatar_svg: None,
             expression_label: "Working".to_owned(),
+            second_line: "Running 1 background task".to_owned(),
+            second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Accent,
+            activity_ts_ms: 0,
             active_workers: 1,
+            managed_session_count: 1,
             needs_you_count: 1,
             unread_count: 0,
             is_running: true,
             is_paused: false,
+            is_quota_limited: false,
             active: true,
             topics_supported: true,
             topics: nova_topics.clone(),
@@ -5205,11 +5211,16 @@ fn BotShell() -> impl IntoElement {
             name: "Echo".to_owned(),
             avatar_svg: None,
             expression_label: "Idle".to_owned(),
+            second_line: "Persistent engineering Bot".to_owned(),
+            second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Muted,
+            activity_ts_ms: 0,
             active_workers: 0,
+            managed_session_count: 0,
             needs_you_count: 0,
             unread_count: 3,
             is_running: false,
             is_paused: false,
+            is_quota_limited: false,
             active: false,
             topics_supported: true,
             topics: Vec::new(),
@@ -5219,13 +5230,17 @@ fn BotShell() -> impl IntoElement {
     bot.chat.banner.set(Some(BotChatBannerView {
         bot_id: "bot-nova".to_owned(),
         bot_name: "Nova".to_owned(),
+        bot_description: "Autonomous engineering partner".to_owned(),
         expression_label: "Working".to_owned(),
         is_paused: false,
         authority_host_label: "mac-mini".to_owned(),
         is_headless_server: true,
         avatar_svg: None,
         active_worker_count: 1,
+        managed_session_count: 1,
+        managed_controlled_count: 1,
         needs_you_count: 1,
+        needs_you_preview_title: Some("Approve release push".to_owned()),
         first_look_summary: Some("First Look checklist · 2/3".to_owned()),
         quota_resume_caption: None,
         offers: vec![BotOfferCardView {
@@ -5442,7 +5457,7 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     app.wait_for("Remember mobile conventions").unwrap();
     app.wait_for("Stay concise and verify tests.").unwrap();
     app.press("id:bot-detail-tab-computer").unwrap();
-    app.wait_for("Host & home workspace").unwrap();
+    app.wait_for("Host environment").unwrap();
     app.wait_for("Release branch triage").unwrap();
     app.wait_for("Fix mobile Bot banner").unwrap();
 
@@ -5523,6 +5538,7 @@ fn BotTopicsShell() -> impl IntoElement {
             unread_count: 0,
             pending_attention_count: 0,
             preview: None,
+            updated_at_ms: 0,
         },
         BotDirectTopicView {
             bot_id: "bot-nova".to_owned(),
@@ -5535,6 +5551,7 @@ fn BotTopicsShell() -> impl IntoElement {
             unread_count: 0,
             pending_attention_count: 0,
             preview: Some("Checking CI status".to_owned()),
+            updated_at_ms: 0,
         },
         BotDirectTopicView {
             bot_id: "bot-nova".to_owned(),
@@ -5547,6 +5564,7 @@ fn BotTopicsShell() -> impl IntoElement {
             unread_count: 0,
             pending_attention_count: 0,
             preview: None,
+            updated_at_ms: 0,
         },
     ];
 
@@ -5571,11 +5589,16 @@ fn BotTopicsShell() -> impl IntoElement {
                 name: "Nova".to_owned(),
                 avatar_svg: None,
                 expression_label: "Working".to_owned(),
+                second_line: "Checking CI status".to_owned(),
+                second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Muted,
+                activity_ts_ms: 0,
                 active_workers: 0,
+                managed_session_count: 0,
                 needs_you_count: 0,
                 unread_count: 0,
                 is_running: true,
                 is_paused: false,
+                is_quota_limited: false,
                 active: true,
                 topics_supported: true,
                 topics: topics.clone(),
@@ -5583,13 +5606,17 @@ fn BotTopicsShell() -> impl IntoElement {
             banner_sig.set(Some(BotChatBannerView {
                 bot_id: "bot-nova".to_owned(),
                 bot_name: "Nova".to_owned(),
+                bot_description: String::new(),
                 expression_label: "Working".to_owned(),
                 is_paused: false,
                 authority_host_label: "mac-mini".to_owned(),
                 is_headless_server: false,
                 avatar_svg: None,
                 active_worker_count: 0,
+                managed_session_count: 0,
+                managed_controlled_count: 0,
                 needs_you_count: 0,
+                needs_you_preview_title: None,
                 first_look_summary: None,
                 quota_resume_caption: None,
                 offers: Vec::new(),
@@ -5654,6 +5681,7 @@ fn BotTopicsShell() -> impl IntoElement {
                 unread_count: 0,
                 pending_attention_count: 0,
                 preview: None,
+                updated_at_ms: 0,
             });
             sync(next, new_sid);
         })
@@ -5792,13 +5820,17 @@ fn EmptyBotShell() -> impl IntoElement {
     bot.chat.banner.set(Some(BotChatBannerView {
         bot_id: "bot-nova".to_owned(),
         bot_name: "Nova".to_owned(),
+        bot_description: "Persistent engineering Bot".to_owned(),
         expression_label: "Idle".to_owned(),
         is_paused: false,
         authority_host_label: "mac-mini".to_owned(),
         is_headless_server: false,
         avatar_svg: None,
         active_worker_count: 0,
+        managed_session_count: 0,
+        managed_controlled_count: 0,
         needs_you_count: 0,
+        needs_you_preview_title: None,
         first_look_summary: None,
         quota_resume_caption: None,
         offers: Vec::new(),
@@ -7270,4 +7302,67 @@ fn loading_conversation_renders_native_skeleton_with_status_text() {
     let mut app = Headless::start(EngineConfig::new(Root::of::<LoadingSkeletonShell>())).unwrap();
     app.wait_for("id:conversation-loading-skeleton").unwrap();
     app.wait_for("Loading conversation…").unwrap();
+}
+
+#[test]
+fn collapsing_projects_docks_projects_to_bottom_and_expands_desktop_style_bot_sidebar() {
+    let mut config = EngineConfig::new(Root::of::<BotShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(900.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Desktop-synced in-chat Bot notices render live work + needs-you previews.
+    app.wait_for("id:mobile-bot-chat-needs-you-notice").unwrap();
+    app.wait_for("Needs you · Approve release push").unwrap();
+    app.wait_for("id:mobile-bot-chat-live-work-notice").unwrap();
+    app.wait_for("Running 1 task(s) · 1 managed session(s)")
+        .unwrap();
+
+    // 2. Open the left screen (Sessions drawer): starts in split mode with both Bots and Projects.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("id:mobile-sidebar-projects-toggle").unwrap();
+
+    // Collapse Bots first, then collapse Projects -> Bots auto-expands into Full Bot Mode,
+    // and Projects docks cleanly to the bottom of the left screen.
+    app.press("id:mobile-sidebar-bots-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-mini-bot-nova").unwrap();
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.wait_for("id:mobile-sidebar-projects-dock").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-nova").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-echo").unwrap();
+    app.wait_for("Running 1 background task").unwrap();
+    app.wait_for("Persistent engineering Bot").unwrap();
+
+    // 3. Per-Bot topic fold toggle collapses and re-expands Nova's direct topic sub-list.
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-nova-home")
+        .unwrap();
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-topic-sess-nova-home",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-nova-home")
+        .unwrap();
+
+    // 4. Filter toggle narrows Full Bot list to active/attention Bots only, then clears back.
+    app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-nova").unwrap();
+    app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-echo").unwrap();
+
+    // 5. Expanding from the bottom-docked Projects bar restores the normal split mode.
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-projects-dock",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("Projects").unwrap();
 }

@@ -709,21 +709,21 @@ fn segmented_tab_bar(
             active_tab,
             BotDetailTab::Details,
             "bot-detail-tab-details",
-            copy::text("Details", "详情", "詳情"),
+            copy::text("Activity", "动态", "動態"),
             move || needs_you.with(Vec::len),
         ))
         .child(tab_segment(
             active_tab,
             BotDetailTab::Library,
             "bot-detail-tab-library",
-            copy::text("Library", "知识库", "知識庫"),
+            copy::text("Library", "资料库", "資料庫"),
             || 0,
         ))
         .child(tab_segment(
             active_tab,
             BotDetailTab::Computer,
             "bot-detail-tab-computer",
-            copy::text("Computer", "电脑", "電腦"),
+            copy::text("Access", "权限与项目", "權限與專案"),
             move || workers.with(Vec::len) + managed_sessions.with(Vec::len),
         ))
 }

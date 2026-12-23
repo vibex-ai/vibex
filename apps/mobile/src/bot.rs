@@ -42,7 +42,7 @@ use vibex_mobile_ui::{
         },
         bot_chat::{
             BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotDirectTopicView,
-            BotSidebarRowView,
+            BotSecondLineTone, BotSidebarRowView,
         },
         needs_you_inbox::{NeedsYouCardView, NeedsYouInboxHost, SnoozePresetView},
         session::BotSessionHost,
@@ -59,6 +59,9 @@ const DEFAULT_SNOOZE_MS: i64 = 60 * 60 * 1000;
 const BOT_ORDER_KEY: &str = "vibex.mobile.bot_order.v1";
 /// Persistent storage key for whether the mobile sidebar Bots strip is collapsed.
 const BOT_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.bot_sidebar_collapsed.v1";
+/// Persistent storage key for whether the mobile sidebar Projects section is
+/// collapsed to the bottom dock so Bots expand to full height.
+const PROJECTS_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.projects_sidebar_collapsed.v1";
 
 /// Set of Bot-owned workspace and session ids excluded from the regular
 /// Projects/Sessions sidebar tree so Bot internals never leak into Projects.
@@ -158,6 +161,7 @@ pub(crate) struct BotController {
     // Sidebar + header signals
     sidebar_bots: Signal<Vec<BotSidebarRowView>>,
     sidebar_collapsed: Signal<bool>,
+    projects_collapsed: Signal<bool>,
     needs_you_count: Signal<usize>,
     // Active Bot chat banner signals
     chat_banner: Signal<Option<BotChatBannerView>>,
@@ -236,6 +240,7 @@ impl BotController {
             cache: Rc::new(RefCell::new(BotCache::default())),
             sidebar_bots: signal(Vec::new()),
             sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
+            projects_collapsed: signal(load_projects_sidebar_collapsed()),
             needs_you_count: signal(0),
             chat_banner: signal(None),
             chat_busy: signal(false),
@@ -2113,6 +2118,20 @@ impl BotController {
                     save_bot_sidebar_collapsed(next);
                 })
             },
+            projects_collapsed: self.projects_collapsed,
+            on_toggle_projects_collapsed: {
+                let projects_collapsed = self.projects_collapsed;
+                let bot_collapsed = self.sidebar_collapsed;
+                Rc::new(move || {
+                    let next = !projects_collapsed.get_untracked();
+                    projects_collapsed.set(next);
+                    save_projects_sidebar_collapsed(next);
+                    if next && bot_collapsed.get_untracked() {
+                        bot_collapsed.set(false);
+                        save_bot_sidebar_collapsed(false);
+                    }
+                })
+            },
             render_avatar: Some(avatar_renderer.clone()),
             on_select_bot: {
                 let controller = self.clone();
@@ -2802,6 +2821,19 @@ fn save_bot_sidebar_collapsed(collapsed: bool) {
     let _ = Storage::set_item(BOT_SIDEBAR_COLLAPSED_KEY, if collapsed { "1" } else { "0" });
 }
 
+fn load_projects_sidebar_collapsed() -> bool {
+    Storage::get_item(PROJECTS_SIDEBAR_COLLAPSED_KEY)
+        .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn save_projects_sidebar_collapsed(collapsed: bool) {
+    let _ = Storage::set_item(
+        PROJECTS_SIDEBAR_COLLAPSED_KEY,
+        if collapsed { "1" } else { "0" },
+    );
+}
+
 /// Applies the user's locally persisted horizontal ordering to `statuses`,
 /// appending any newly added Bots in their server order.
 pub(crate) fn apply_bot_order(
@@ -3067,6 +3099,7 @@ fn project_bot_direct_topics(
             },
             pending_attention_count: status.needs_you.len(),
             preview: None,
+            updated_at_ms: status.bot.updated_at_ms,
         }];
     }
 
@@ -3129,9 +3162,150 @@ fn project_bot_direct_topics(
                 unread_count,
                 pending_attention_count: topic.pending_attention_count as usize,
                 preview: topic.preview.clone(),
+                updated_at_ms: session
+                    .map(|s| s.updated_at_ms)
+                    .unwrap_or(topic.updated_at_ms)
+                    .max(topic.updated_at_ms),
             }
         })
         .collect()
+}
+
+/// Resolves Desktop `vibex-bot-ui`'s exact 5-tier second-line priority summary
+/// for a Bot row:
+/// 1. `Needs you · {title}` (Warning)
+/// 2. Running background workers or active managed project sessions (Accent)
+/// 3. Soonest pending watch (`Waiting · {title}`) (Muted)
+/// 4. Latest sanitized direct-topic preview (Muted)
+/// 5. Bot description or fallback `"Ready to chat"` (Muted)
+fn resolve_bot_second_line_summary(
+    status: &BotStatusSnapshot,
+    topics: &[BotDirectTopicView],
+    locale: vibex_ui::locale::Locale,
+) -> (String, BotSecondLineTone) {
+    if let Some(entry) = status.needs_you.first() {
+        let label = locale.text_filled(
+            "Needs you · {title}",
+            "待确认 · {title}",
+            "待確認 · {title}",
+            &[("title", entry.title.clone())],
+        );
+        return (label, BotSecondLineTone::Warning);
+    }
+
+    let worker_count = status.active_workers.len();
+    if worker_count > 0 {
+        let label = if worker_count == 1 {
+            locale
+                .text(
+                    "Running 1 background task",
+                    "正在运行 1 个后台任务",
+                    "正在執行 1 個背景任務",
+                )
+                .to_owned()
+        } else {
+            locale.text_filled(
+                "Running {count} background tasks",
+                "正在运行 {count} 个后台任务",
+                "正在執行 {count} 個背景任務",
+                &[("count", worker_count.to_string())],
+            )
+        };
+        return (label, BotSecondLineTone::Accent);
+    }
+
+    let active_managed = status
+        .managed_sessions
+        .iter()
+        .filter(|s| {
+            s.custody_state == BotManagedSessionState::Controlled
+                || matches!(
+                    s.session_state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+        })
+        .count();
+    if active_managed > 0 {
+        let label = if active_managed == 1 {
+            locale
+                .text(
+                    "1 managed session active",
+                    "1 个托管会话进行中",
+                    "1 個託管會話進行中",
+                )
+                .to_owned()
+        } else {
+            locale.text_filled(
+                "{count} managed sessions active",
+                "{count} 个托管会话进行中",
+                "{count} 個託管會話進行中",
+                &[("count", active_managed.to_string())],
+            )
+        };
+        return (label, BotSecondLineTone::Accent);
+    }
+
+    if let Some(wait) = status.pending_waits.iter().min_by_key(|w| w.due_at_ms) {
+        let wait_text = vibex_core::sanitize_bot_preview_text(&wait.prompt).unwrap_or_else(|| {
+            match wait.kind {
+                vibex_core::BotWaitKind::WatchPr => locale.text("PR watch", "PR 监听", "PR 監聽"),
+                vibex_core::BotWaitKind::CheckBack => {
+                    locale.text("Check back", "定时回查", "定時回查")
+                }
+                vibex_core::BotWaitKind::QuotaResume => {
+                    locale.text("Quota resume", "额度恢复", "額度恢復")
+                }
+            }
+            .to_owned()
+        });
+        let label = locale.text_filled(
+            "Waiting · {title}",
+            "等待中 · {title}",
+            "等待中 · {title}",
+            &[("title", wait_text)],
+        );
+        return (label, BotSecondLineTone::Muted);
+    }
+
+    let latest_preview = topics
+        .iter()
+        .filter(|t| !t.is_archived)
+        .max_by_key(|t| t.updated_at_ms)
+        .and_then(|t| t.preview.as_deref())
+        .and_then(vibex_core::sanitize_bot_preview_text);
+    let text = latest_preview
+        .or_else(|| {
+            let trimmed = status.bot.description.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .unwrap_or_else(|| {
+            locale
+                .text("Ready to chat", "随时可以对话", "隨時可以對話")
+                .to_owned()
+        });
+    (text, BotSecondLineTone::Muted)
+}
+
+fn bot_activity_timestamp_ms(
+    status: &BotStatusSnapshot,
+    topics: &[BotDirectTopicView],
+    session_to_bot: &BTreeMap<String, BotId>,
+    sessions: &[AgentSession],
+) -> i64 {
+    let mut latest = status.bot.updated_at_ms;
+    for topic in topics {
+        if !topic.is_archived {
+            latest = latest.max(topic.updated_at_ms);
+        }
+    }
+    for session in sessions {
+        if session_to_bot.get(session.id.as_str()) == Some(&status.bot.id)
+            || session.workspace_id == status.bot.home_workspace_id
+        {
+            latest = latest.max(session.updated_at_ms);
+        }
+    }
+    latest
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3216,17 +3390,33 @@ fn project_sidebar_rows(
                     || !status.active_workers.is_empty()
                     || any_session_running);
 
+            let (second_line, second_line_tone) =
+                resolve_bot_second_line_summary(status, &topics, locale);
+            let activity_ts_ms =
+                bot_activity_timestamp_ms(status, &topics, session_to_bot, sessions);
+            let managed_session_count = status
+                .managed_sessions
+                .iter()
+                .filter(|item| item.custody_state.is_active())
+                .count();
+            let is_quota_limited = status.quota_resume_at_ms.is_some() && !is_running;
+
             BotSidebarRowView {
                 bot_id: bot_id_str.to_owned(),
                 name: status.bot.name.clone(),
                 avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
                 expression_label: bot_expression_label_for_locale(status.expression, locale)
                     .to_owned(),
+                second_line,
+                second_line_tone,
+                activity_ts_ms,
                 active_workers: status.active_workers.len(),
+                managed_session_count,
                 needs_you_count: status.needs_you.len(),
                 unread_count,
                 is_running,
                 is_paused: status.bot.paused,
+                is_quota_limited,
                 active,
                 topics_supported,
                 topics,
@@ -3437,16 +3627,36 @@ fn project_chat_banner(
     } else {
         unarchived_topic_count.max(1)
     };
+    let managed_session_count = status
+        .managed_sessions
+        .iter()
+        .filter(|item| item.custody_state.is_active())
+        .count();
+    let managed_controlled_count = status
+        .managed_sessions
+        .iter()
+        .filter(|item| item.custody_state == BotManagedSessionState::Controlled)
+        .count();
+    let needs_you_preview_title = status
+        .needs_you
+        .first()
+        .map(|entry| entry.title.trim().to_owned())
+        .filter(|title| !title.is_empty());
+
     BotChatBannerView {
         bot_id: status.bot.id.as_str().to_owned(),
         bot_name: status.bot.name.clone(),
+        bot_description: status.bot.description.clone(),
         expression_label: bot_expression_label_for_locale(status.expression, locale).to_owned(),
         is_paused: status.bot.paused,
         authority_host_label: status.authority_host_label.clone(),
         is_headless_server: status.is_headless_server,
         avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
         active_worker_count: status.active_workers.len(),
+        managed_session_count,
+        managed_controlled_count,
         needs_you_count: status.needs_you.len(),
+        needs_you_preview_title,
         first_look_summary,
         quota_resume_caption,
         // Project authorization lives exclusively in Bot Detail -> Computer, never
