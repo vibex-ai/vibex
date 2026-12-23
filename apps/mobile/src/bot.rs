@@ -1559,7 +1559,11 @@ impl BotController {
         let Ok(parsed) = BotItemId::parse(item_id) else {
             return;
         };
-        self.activity_busy.set(true);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let removed_id = item_id.to_owned();
+        self.activity_items
+            .update(|items| items.retain(|item| item.id != removed_id));
+        self.activity_error.set(None);
         let controller = self.clone();
         let backend = self.bot_backend.clone();
         detach(async move {
@@ -1569,14 +1573,21 @@ impl BotController {
             if !controller.alive.get() {
                 return;
             }
-            controller.activity_busy.set(false);
             match result {
                 Ok(Ok(_)) => {
                     controller.refresh_activity();
                     controller.refresh_overview(None);
                 }
-                Ok(Err(err)) => controller.activity_error.set(Some(err.message.into())),
-                Err(err) => controller.activity_error.set(Some(err.to_string().into())),
+                Ok(Err(err)) => {
+                    controller.activity_error.set(Some(err.message.into()));
+                    controller.refresh_activity();
+                    controller.refresh_overview(None);
+                }
+                Err(err) => {
+                    controller.activity_error.set(Some(err.to_string().into()));
+                    controller.refresh_activity();
+                    controller.refresh_overview(None);
+                }
             }
         });
     }
@@ -1966,12 +1977,27 @@ impl BotController {
         });
     }
 
+    fn optimistically_hide_needs_you(&self, entry_id: &str) {
+        self.inbox_items
+            .update(|items| items.retain(|item| item.id != entry_id));
+        self.activity_needs_you
+            .update(|items| items.retain(|item| item.id != entry_id));
+        let remaining_count = {
+            let mut cache = self.cache.borrow_mut();
+            cache.needs_you.retain(|entry| entry.id != entry_id);
+            cache.needs_you_by_id.remove(entry_id);
+            cache.needs_you.len()
+        };
+        self.needs_you_count.set(remaining_count);
+    }
+
     fn snooze_needs_you(&self, entry_id: &str, until_ms: Option<i64>) {
         let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
             return;
         };
         let target_ms = until_ms.unwrap_or_else(|| now_utc_ms() + DEFAULT_SNOOZE_MS);
-        self.inbox_busy.set(true);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.optimistically_hide_needs_you(entry_id);
         self.inbox_error.set(None);
         let controller = self.clone();
         let bot_backend = self.bot_backend.clone();
@@ -1995,14 +2021,21 @@ impl BotController {
             if !controller.alive.get() {
                 return;
             }
-            controller.inbox_busy.set(false);
             match result {
                 Ok(Ok(())) => {
                     controller.refresh_inbox();
                     controller.refresh_overview(None);
                 }
-                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
-                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+                Ok(Err(err)) => {
+                    controller.inbox_error.set(Some(err.message.into()));
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Err(err) => {
+                    controller.inbox_error.set(Some(err.to_string().into()));
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
             }
         });
     }
@@ -2011,7 +2044,8 @@ impl BotController {
         let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
             return;
         };
-        self.inbox_busy.set(true);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.optimistically_hide_needs_you(entry_id);
         self.inbox_error.set(None);
         let controller = self.clone();
         let bot_backend = self.bot_backend.clone();
@@ -2045,14 +2079,21 @@ impl BotController {
             if !controller.alive.get() {
                 return;
             }
-            controller.inbox_busy.set(false);
             match result {
                 Ok(Ok(())) => {
                     controller.refresh_inbox();
                     controller.refresh_overview(None);
                 }
-                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
-                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+                Ok(Err(err)) => {
+                    controller.inbox_error.set(Some(err.message.into()));
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Err(err) => {
+                    controller.inbox_error.set(Some(err.to_string().into()));
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
             }
         });
     }

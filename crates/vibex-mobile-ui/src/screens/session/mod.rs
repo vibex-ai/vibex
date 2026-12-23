@@ -404,6 +404,9 @@ pub struct QueuedMessageView {
     pub text: String,
     pub attachment_count: usize,
     pub scheduled_at_ms: Option<i64>,
+    /// True while this row is an optimistic local placeholder awaiting the
+    /// desktop authority's assigned `message_id`.
+    pub pending: bool,
 }
 
 /// One prompt already sent, for the composer's history sheet.
@@ -3667,12 +3670,9 @@ fn timeline_view(
                 dynamic({
                     let on_refresh = on_refresh.clone();
                     move || match status.get() {
-                        ConversationState::Loading => empty_hint(copy::text(
-                            "Loading conversation…",
-                            "正在加载会话…",
-                            "正在載入工作階段…",
-                        ))
-                        .into_element(),
+                        ConversationState::Loading => {
+                            conversation_loading_skeleton().into_element()
+                        }
                         ConversationState::Ready if bot_chat_active.get() => {
                             // Rendered by `bot_chat_identity_overlay` so the centered
                             // Bot hero can spring smoothly into the top floating header.
@@ -4231,6 +4231,151 @@ pub(super) fn empty_hint(message: &'static str) -> impl IntoElement {
             .text_size(px(theme::font_detail()))
             .text_color(theme::text_muted),
     )
+}
+
+/// Calm native conversation skeleton shown while a cold session's transcript
+/// is loading, driven purely on the platform animation clock.
+fn conversation_loading_skeleton() -> impl IntoElement {
+    use nsh_core::element::{Animation, Timing};
+
+    const PULSE_LAP_MS: f32 = 1400.0;
+    const PULSE_STOPS: usize = 24;
+
+    let moving = !crate::motion::reduce_motion();
+    let phase = animated_value(0.0);
+    if moving {
+        Animation::timing(&phase, 1.0, Timing::new(PULSE_LAP_MS, Easing::Linear))
+            .looped(None)
+            .start();
+    }
+    let stops: Vec<f32> = (0..=PULSE_STOPS)
+        .map(|step| step as f32 / PULSE_STOPS as f32)
+        .collect();
+    let shimmer_bar = move |bar: View, offset: f32| -> View {
+        if moving {
+            let levels: Vec<f32> = stops
+                .iter()
+                .map(|&stop| {
+                    let p = (stop - offset).rem_euclid(1.0);
+                    let wave = 0.5 + 0.5 * (p * std::f32::consts::TAU).cos();
+                    0.38 + 0.46 * wave
+                })
+                .collect();
+            bar.bind_opacity(&phase.interpolate(&stops, &levels))
+        } else {
+            bar.opacity(0.6)
+        }
+    };
+
+    view()
+        .test_id("conversation-loading-skeleton")
+        .flex_1()
+        .w_full()
+        .px(px(theme::SPACING_LG))
+        .pt(px(84.0))
+        .pb(px(theme::SPACING_XL))
+        .flex_col()
+        .justify_between()
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(theme::SPACING_LG))
+                .child(
+                    view().w_full().flex_row().justify_end().child(shimmer_bar(
+                        view()
+                            .w(px(176.0))
+                            .h(px(34.0))
+                            .rounded(px(16.0))
+                            .bg(theme::fill),
+                        0.0,
+                    )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(theme::SPACING_SM))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(96.0))
+                                .h(px(14.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.12,
+                        ))
+                        .child(shimmer_bar(
+                            view().w_full().h(px(12.0)).rounded_full().bg(theme::fill),
+                            0.24,
+                        ))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(236.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.36,
+                        ))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(168.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.48,
+                        )),
+                )
+                .child(
+                    view().w_full().flex_row().justify_end().child(shimmer_bar(
+                        view()
+                            .w(px(132.0))
+                            .h(px(30.0))
+                            .rounded(px(16.0))
+                            .bg(theme::fill),
+                        0.60,
+                    )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(theme::SPACING_SM))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(210.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.72,
+                        ))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(144.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.84,
+                        )),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(theme::SPACING_SM))
+                .child(crate::ui::activity::spinner(14.0, theme::text_muted))
+                .child(
+                    text(copy::text(
+                        "Loading conversation…",
+                        "正在加载会话…",
+                        "正在載入工作階段…",
+                    ))
+                    .text_size(px(theme::font_detail()))
+                    .text_color(theme::text_muted),
+                ),
+        )
 }
 
 fn known_inline_entities(
@@ -8795,11 +8940,18 @@ fn queue_card(
                     .border_t_1()
                     .border_color(theme::hairline)
                     .style_when(move || dragging.get(), |style| style.bg(theme::fill()))
-                    .on_long_press(move || dragging.set(true))
+                    .on_long_press(move || {
+                        if !message.with_untracked(|item| item.pending) {
+                            dragging.set(true);
+                        }
+                    })
                     .on_pan_end({
                         let on_move = on_move.clone();
                         move |event: &PanEvent| {
-                            if !dragging.get_untracked() {
+                            if !dragging.get_untracked()
+                                || message.with_untracked(|item| item.pending)
+                            {
+                                dragging.set(false);
                                 return;
                             }
                             dragging.set(false);
@@ -8812,7 +8964,13 @@ fn queue_card(
                     })
                     .child(
                         button()
-                            .on_press(move || edit_text(message.get_untracked()))
+                            .disabled(move || message.with(|item| item.pending))
+                            .on_press(move || {
+                                let current = message.get_untracked();
+                                if !current.pending {
+                                    edit_text(current);
+                                }
+                            })
                             .w_full()
                             .min_w(px(0.0))
                             .pr(px(theme::SPACING_SM))
@@ -8844,6 +9002,30 @@ fn queue_card(
                             .w_full()
                             .flex_row()
                             .items_center()
+                            .gap(px(4.0))
+                            .child(when(
+                                move || message.with(|message| message.pending),
+                                move || {
+                                    view()
+                                        .test_id(&format!("queued-syncing-badge-{id}"))
+                                        .h(px(22.0))
+                                        .px(px(theme::SPACING_SM))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme::fill)
+                                        .child(crate::ui::activity::spinner(
+                                            10.0,
+                                            theme::text_muted,
+                                        ))
+                                        .child(
+                                            text(copy::text("Syncing…", "同步中…", "同步中…"))
+                                                .text_size(px(theme::font_micro()))
+                                                .text_color(theme::text_muted),
+                                        )
+                                },
+                            ))
                             .child(when(
                                 move || message.with(|message| message.scheduled_at_ms.is_some()),
                                 move || {
@@ -8855,8 +9037,12 @@ fn queue_card(
                                             "修改定时",
                                             "修改定時",
                                         ))
+                                        .disabled(move || message.with(|item| item.pending))
                                         .on_press(move || {
-                                            schedule_badge(message.get_untracked());
+                                            let current = message.get_untracked();
+                                            if !current.pending {
+                                                schedule_badge(current);
+                                            }
                                         })
                                         .h(px(22.0))
                                         .px(px(theme::SPACING_SM))
@@ -8894,7 +9080,17 @@ fn queue_card(
                                 row_action(
                                     icon!("pencil"),
                                     copy::text("Edit", "编辑", "編輯"),
-                                    move || edit_button(message.get_untracked()),
+                                    move || {
+                                        let current = message.get_untracked();
+                                        if !current.pending {
+                                            edit_button(current);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
                                 )
                                 .test_id(&format!("queued-edit-{id}")),
                             )
@@ -8902,7 +9098,17 @@ fn queue_card(
                                 button()
                                     .test_id(&format!("queued-schedule-{id}"))
                                     .accessibility_label(copy::text("Schedule", "定时", "定時"))
-                                    .on_press(move || schedule_button(message.get_untracked()))
+                                    .disabled(move || message.with(|item| item.pending))
+                                    .style_when(
+                                        move || message.with(|item| item.pending),
+                                        |style| style.opacity(0.35),
+                                    )
+                                    .on_press(move || {
+                                        let current = message.get_untracked();
+                                        if !current.pending {
+                                            schedule_button(current);
+                                        }
+                                    })
                                     .size(px(theme::CHIP_HEIGHT))
                                     .flex_shrink_0()
                                     .rounded_full()
@@ -8925,7 +9131,16 @@ fn queue_card(
                                 row_action(
                                     icon!("chevron-up"),
                                     copy::text("Move up", "上移", "上移"),
-                                    move || on_move(id, -1),
+                                    move || {
+                                        if !message.with_untracked(|item| item.pending) {
+                                            on_move(id, -1);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
                                 )
                             })
                             .child({
@@ -8933,19 +9148,50 @@ fn queue_card(
                                 row_action(
                                     icon!("chevron-down"),
                                     copy::text("Move down", "下移", "下移"),
-                                    move || on_move(id, 1),
+                                    move || {
+                                        if !message.with_untracked(|item| item.pending) {
+                                            on_move(id, 1);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
                                 )
                             })
-                            .child(row_action(
-                                icon!("send"),
-                                copy::text("Send now", "立即发送", "立即傳送"),
-                                move || send(id),
-                            ))
-                            .child(row_action(
-                                icon!("x"),
-                                copy::text("Remove", "移除", "移除"),
-                                move || remove(id),
-                            )),
+                            .child(
+                                row_action(
+                                    icon!("send"),
+                                    copy::text("Send now", "立即发送", "立即傳送"),
+                                    move || {
+                                        if !message.with_untracked(|item| item.pending) {
+                                            send(id);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
+                                ),
+                            )
+                            .child(
+                                row_action(
+                                    icon!("x"),
+                                    copy::text("Remove", "移除", "移除"),
+                                    move || {
+                                        if !message.with_untracked(|item| item.pending) {
+                                            remove(id);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
+                                ),
+                            ),
                     )
             },
         ))

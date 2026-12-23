@@ -171,7 +171,22 @@ const LIVE_TIMELINE_SAVE_DELAY: Duration = Duration::from_secs(5);
 const STREAMING_PUBLISH_COALESCE_DELAY: Duration = Duration::from_millis(33);
 
 /// Maximum sessions kept warm in memory across session switches.
-const SESSION_MEMORY_CACHE_LIMIT: usize = 24;
+const SESSION_MEMORY_CACHE_LIMIT: usize = 32;
+
+/// Starting synthetic `message_id` for optimistic queued/scheduled prompts
+/// before the desktop authority assigns a durable id.
+const OPTIMISTIC_QUEUED_ID_BASE: u64 = 1u64 << 62;
+
+/// Maximum recent non-active sessions pre-warmed in the background after the
+/// catalog syncs so tapping recent sessions opens immediately from cache.
+const TIMELINE_PREFETCH_LIMIT: usize = 4;
+
+/// Initial idle delay before background timeline pre-warming starts so cold
+/// opens and active-session reloads get full priority.
+const TIMELINE_PREFETCH_INITIAL_DELAY: Duration = Duration::from_millis(250);
+
+/// Gentle pacing gap between background timeline prefetch fetches.
+const TIMELINE_PREFETCH_PACE_DELAY: Duration = Duration::from_millis(160);
 
 /// Maximum workspaces whose file tree and Git state are kept warm in memory.
 const WORKSPACE_MEMORY_CACHE_LIMIT: usize = 8;
@@ -417,6 +432,159 @@ struct PendingUnknownSidebarSend {
     raw_attachments: Vec<AttachmentItem>,
     baseline_sequence: Option<i64>,
     kind: PendingSidebarSendKind,
+    optimistic_op_id: Option<u64>,
+}
+
+/// Returns true when `id` belongs to a local optimistic queued placeholder.
+fn is_optimistic_queued_id(id: u64) -> bool {
+    id >= OPTIMISTIC_QUEUED_ID_BASE
+}
+
+/// One in-flight optimistic pre-send queue mutation layered over the last
+/// authoritative `RemoteSidebarOrganizationSnapshot` until the desktop answers.
+#[derive(Clone, Debug)]
+struct OptimisticQueueOp {
+    op_id: u64,
+    session_id: String,
+    kind: OptimisticQueueOpKind,
+}
+
+#[derive(Clone, Debug)]
+enum OptimisticQueueOpKind {
+    Enqueue {
+        temp_id: u64,
+        text: String,
+        attachment_count: usize,
+        scheduled_at_ms: Option<i64>,
+    },
+    Remove {
+        message_id: u64,
+    },
+    Edit {
+        message_id: u64,
+        text: String,
+    },
+    Move {
+        message_id: u64,
+        before_message_id: Option<u64>,
+    },
+    SetSchedule {
+        message_id: u64,
+        scheduled_at_ms: Option<i64>,
+    },
+    ClearAll,
+    SetManual(bool),
+    SetPaused(bool),
+}
+
+/// Effective queue UI state after replaying in-flight optimistic queue ops over
+/// the latest authoritative sidebar snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffectiveQueueState {
+    items: Vec<QueuedMessageView>,
+    paused: bool,
+    manual: bool,
+    scheduled_message_id: Option<u64>,
+}
+
+fn apply_optimistic_queue_ops(
+    snapshot: &RemoteSidebarOrganizationSnapshot,
+    session_id: &str,
+    ops: &[OptimisticQueueOp],
+) -> EffectiveQueueState {
+    let mut items = queued_views(snapshot, session_id);
+    let mut paused = snapshot
+        .paused_queue_session_ids
+        .iter()
+        .any(|id| id == session_id);
+    let mut manual = snapshot
+        .manual_queue_session_ids
+        .iter()
+        .any(|id| id == session_id);
+
+    for op in ops.iter().filter(|op| op.session_id == session_id) {
+        match &op.kind {
+            OptimisticQueueOpKind::Enqueue {
+                temp_id,
+                text,
+                attachment_count,
+                scheduled_at_ms,
+            } => {
+                items.push(QueuedMessageView {
+                    id: *temp_id,
+                    text: text.clone(),
+                    attachment_count: *attachment_count,
+                    scheduled_at_ms: *scheduled_at_ms,
+                    pending: true,
+                });
+            }
+            OptimisticQueueOpKind::Remove { message_id } => {
+                items.retain(|item| item.id != *message_id);
+            }
+            OptimisticQueueOpKind::Edit { message_id, text } => {
+                if let Some(item) = items.iter_mut().find(|item| item.id == *message_id) {
+                    item.text = text.clone();
+                }
+            }
+            OptimisticQueueOpKind::Move {
+                message_id,
+                before_message_id,
+            } => {
+                if let Some(from) = items.iter().position(|item| item.id == *message_id) {
+                    let target = match before_message_id {
+                        Some(anchor) => items.iter().position(|item| item.id == *anchor),
+                        None => Some(items.len()),
+                    };
+                    if let Some(target) = target
+                        && target != from
+                    {
+                        let entry = items.remove(from);
+                        let insert_at = target.min(items.len());
+                        items.insert(insert_at, entry);
+                    }
+                }
+            }
+            OptimisticQueueOpKind::SetSchedule {
+                message_id,
+                scheduled_at_ms,
+            } => {
+                if let Some(item) = items.iter_mut().find(|item| item.id == *message_id) {
+                    item.scheduled_at_ms = *scheduled_at_ms;
+                }
+            }
+            OptimisticQueueOpKind::ClearAll => {
+                items.clear();
+            }
+            OptimisticQueueOpKind::SetManual(value) => {
+                manual = *value;
+            }
+            OptimisticQueueOpKind::SetPaused(value) => {
+                paused = *value;
+            }
+        }
+    }
+
+    let scheduled_message_id = items
+        .iter()
+        .filter_map(|item| item.scheduled_at_ms.map(|at| (at, item.id)))
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, id)| id);
+
+    EffectiveQueueState {
+        items,
+        paused,
+        manual,
+        scheduled_message_id,
+    }
+}
+
+/// Active optimistic state while `replace_message` is in flight (and while the
+/// authoritative post-replace full timeline page is loading).
+#[derive(Clone, Debug)]
+struct OptimisticReplaceState {
+    session_id: String,
+    cutoff_sequence: i64,
+    pending_token: u64,
 }
 
 /// A new-session creation whose `create_session` RPC ended with an unknown
@@ -948,6 +1116,25 @@ pub struct SessionService {
     reconciling_unknown: Rc<Cell<bool>>,
     reconcile_unknown_dirty: Rc<Cell<bool>>,
     reconcile_unknown_retry_scheduled: Rc<Cell<bool>>,
+    /// In-flight optimistic queue operations replayed on top of
+    /// `sidebar_snapshot` so queue mutations reflect immediately on frame 0 and
+    /// roll back cleanly on failure.
+    optimistic_queue_ops: Rc<RefCell<Vec<OptimisticQueueOp>>>,
+    optimistic_queue_seq: Rc<Cell<u64>>,
+    /// Cutoff sequence hidden while an in-flight `replace_message` swaps a
+    /// previous user turn for its optimistic replacement.
+    optimistic_replace: Rc<RefCell<Option<OptimisticReplaceState>>>,
+    /// Permission and question request ids optimistically dismissed while their
+    /// resolution RPC (or follow-up timeline reload) is in flight, preventing
+    /// concurrent live frames from flashing the answered card back on screen.
+    optimistically_resolved_requests: Rc<RefCell<BTreeSet<String>>>,
+    /// Session id currently processing an explicit stop/interrupt RPC so rapid
+    /// double-taps do not fire duplicate interrupt mutations.
+    interrupting_session: Rc<RefCell<Option<String>>>,
+    /// Single-flight background recent-session timeline pre-warming guard and
+    /// cancellation generation.
+    timeline_prefetch_running: Rc<Cell<bool>>,
+    timeline_prefetch_gen: Rc<Cell<u64>>,
 }
 
 type ActivityDetailsCache = BTreeMap<String, (i64, Vec<ActivityDetail>)>;
@@ -1347,6 +1534,13 @@ impl SessionService {
             reconciling_unknown: Rc::new(Cell::new(false)),
             reconcile_unknown_dirty: Rc::new(Cell::new(false)),
             reconcile_unknown_retry_scheduled: Rc::new(Cell::new(false)),
+            optimistic_queue_ops: Rc::new(RefCell::new(Vec::new())),
+            optimistic_queue_seq: Rc::new(Cell::new(0)),
+            optimistic_replace: Rc::new(RefCell::new(None)),
+            optimistically_resolved_requests: Rc::new(RefCell::new(BTreeSet::new())),
+            interrupting_session: Rc::new(RefCell::new(None)),
+            timeline_prefetch_running: Rc::new(Cell::new(false)),
+            timeline_prefetch_gen: Rc::new(Cell::new(0)),
         };
         Ok(service)
     }
@@ -1354,6 +1548,8 @@ impl SessionService {
     /// Stops the service's tasks when its runtime is replaced.
     pub fn shutdown(&self) {
         self.alive.set(false);
+        self.timeline_prefetch_gen
+            .set(self.timeline_prefetch_gen.get().wrapping_add(1));
         self.bots.reset();
         self.forge.reset();
         self.management.reset();
@@ -3325,6 +3521,7 @@ impl SessionService {
                     self.reconcile_unknown_mutations();
                 }
                 self.refresh_active_palettes();
+                self.schedule_recent_timeline_prefetch();
                 Ok(())
             }
             Ok(Err(error)) => {
@@ -4623,6 +4820,8 @@ impl SessionService {
         self.editable_sequence.set(0);
         self.editing.set(false);
         *self.edit_state.borrow_mut() = None;
+        *self.optimistic_replace.borrow_mut() = None;
+        self.optimistically_resolved_requests.borrow_mut().clear();
         self.sync_queue();
     }
 
@@ -4663,10 +4862,19 @@ impl SessionService {
         self.editing.set(false);
         self.clear_paused_turn_auto_continue(session_id.as_str());
         let (raw_draft, raw_attachments) = self.clear_composer_for_send();
+        crate::settings::haptic(nsh_core::Haptic::Selection);
         self.sending.set(true);
         self.error.set(None);
+        *self.optimistic_replace.borrow_mut() = Some(OptimisticReplaceState {
+            session_id: session_id.as_str().to_owned(),
+            cutoff_sequence: edit.user_sequence,
+            pending_token: 0,
+        });
         let (pending_token, baseline_sequence) =
             self.begin_existing_pending_turn(&session_id, &text, &[]);
+        if let Some(state) = self.optimistic_replace.borrow_mut().as_mut() {
+            state.pending_token = pending_token;
+        }
         let cached_selection = self
             .runtime_state
             .borrow()
@@ -4693,6 +4901,7 @@ impl SessionService {
                 Ok(Ok(selection)) => selection,
                 Ok(Err(error)) => {
                     service.sending.set(false);
+                    service.clear_optimistic_replace_for_token(pending_token);
                     service.finish_pending_turn(pending_token);
                     if !service.has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
                     {
@@ -4710,6 +4919,7 @@ impl SessionService {
                 }
                 Err(error) => {
                     service.sending.set(false);
+                    service.clear_optimistic_replace_for_token(pending_token);
                     service.finish_pending_turn(pending_token);
                     if !service.has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
                     {
@@ -4750,12 +4960,16 @@ impl SessionService {
             if is_active {
                 service.sending.set(false);
             }
-            service.finish_pending_turn(pending_token);
             match result {
                 Ok(Ok(_)) => {
+                    // Keep the optimistic replaced prompt visible without a
+                    // blank loading flash while the authoritative replaced
+                    // transcript loads; `apply_page_with_mode` clears both.
                     service.reload_full(&session_id);
                 }
                 Ok(Err(error)) => {
+                    service.clear_optimistic_replace_for_token(pending_token);
+                    service.finish_pending_turn(pending_token);
                     let has_authoritative_turn = service
                         .has_authoritative_turn_after(session_id.as_str(), baseline_sequence);
                     if is_unknown_mutation_error(&error)
@@ -4788,6 +5002,8 @@ impl SessionService {
                     service.fail(&error);
                 }
                 Err(error) => {
+                    service.clear_optimistic_replace_for_token(pending_token);
+                    service.finish_pending_turn(pending_token);
                     if !service.has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
                     {
                         if is_active {
@@ -4808,6 +5024,16 @@ impl SessionService {
                 }
             }
         });
+    }
+
+    fn clear_optimistic_replace_for_token(&self, token: u64) {
+        let mut slot = self.optimistic_replace.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|state| state.pending_token == token)
+        {
+            *slot = None;
+        }
     }
 
     /// Collects the session's earlier prompts and opens the history sheet.
@@ -6020,6 +6246,7 @@ impl SessionService {
         let Ok(session_id) = VibexSessionId::parse(active) else {
             return;
         };
+        crate::settings::haptic(nsh_core::Haptic::Selection);
         self.clear_paused_turn_auto_continue(session_id.as_str());
         let baseline_sequence = {
             let model = self.model.borrow();
@@ -6031,9 +6258,51 @@ impl SessionService {
                 None
             }
         };
+        let was_needs_continue = self.needs_continue.get_untracked();
+        let previous_agent_state = self
+            .session_states
+            .borrow()
+            .get(session_id.as_str())
+            .copied();
+        let mut previous_row_state = None;
+        self.needs_continue.set(false);
+        self.session_states
+            .borrow_mut()
+            .insert(session_id.as_str().to_owned(), AgentSessionState::Running);
+        self.sessions.update(|sessions| {
+            if let Some(row) = sessions
+                .iter_mut()
+                .find(|row| row.id == session_id.as_str())
+            {
+                previous_row_state = Some(row.state);
+                row.state = SessionState::Running;
+            }
+        });
+        self.publish();
         let service = self.clone();
         let backend = self.backend.clone();
-        spawn(async move {
+        let rollback = move |service: &SessionService, id: &str| {
+            if let Some(prev) = previous_agent_state {
+                service
+                    .session_states
+                    .borrow_mut()
+                    .insert(id.to_owned(), prev);
+            } else {
+                service.session_states.borrow_mut().remove(id);
+            }
+            if let Some(prev_row) = previous_row_state {
+                service.sessions.update(|sessions| {
+                    if let Some(row) = sessions.iter_mut().find(|row| row.id == id) {
+                        row.state = prev_row;
+                    }
+                });
+            }
+            if service.active.get_untracked().as_deref() == Some(id) {
+                service.needs_continue.set(was_needs_continue);
+                service.publish();
+            }
+        };
+        detach(async move {
             let request_session = session_id.clone();
             let result = crate::runtime::handle()
                 .spawn(async move {
@@ -6045,6 +6314,9 @@ impl SessionService {
                         .await
                 })
                 .await;
+            if !service.alive.get() {
+                return;
+            }
             match result {
                 Ok(Ok(_)) => service.reload(&session_id),
                 Ok(Err(error)) => {
@@ -6060,13 +6332,17 @@ impl SessionService {
                             error.message
                         );
                     } else {
+                        rollback(&service, session_id.as_str());
                         service.fail(&error);
                     }
                 }
-                Err(error) => service.fail(&BackendError::failed(
-                    "session_task_failed",
-                    format!("continuing the turn did not finish: {error}"),
-                )),
+                Err(error) => {
+                    rollback(&service, session_id.as_str());
+                    service.fail(&BackendError::failed(
+                        "session_task_failed",
+                        format!("continuing the turn did not finish: {error}"),
+                    ));
+                }
             }
         });
     }
@@ -6137,10 +6413,20 @@ impl SessionService {
         let Some(state) = self.runtime_state.borrow().clone() else {
             return;
         };
+        let previous_desired = state.desired.clone();
         let previous_agent_id = state.desired.agent_id.clone();
         let generation = self.runtime_generation.get().wrapping_add(1);
         self.runtime_generation.set(generation);
         self.runtime_busy.set(true);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        // Reflect the chosen model/reasoning/mode/feature on the composer chip
+        // immediately so closing the runtime sheet never flashes stale metadata;
+        // roll back to `previous_desired` if the authority rejects the change.
+        if let Some(catalog) = self.runtime_catalog.get_untracked() {
+            self.rebuild_runtime_views(&desired, &catalog);
+        } else {
+            self.rebuild_runtime_summary(&desired, &[]);
+        }
         let service = self.clone();
         let backend = self.backend.clone();
         // Choosing reasoning, mode, or an option closes the runtime sheet right
@@ -6187,11 +6473,25 @@ impl SessionService {
                     }
                     service.refresh_active_palettes();
                 }
-                Ok(Err(error)) => service.fail(&error),
-                Err(error) => service.fail(&BackendError::failed(
-                    "session_task_failed",
-                    format!("changing the runtime did not finish: {error}"),
-                )),
+                Ok(Err(error)) => {
+                    if let Some(catalog) = service.runtime_catalog.get_untracked() {
+                        service.rebuild_runtime_views(&previous_desired, &catalog);
+                    } else {
+                        service.rebuild_runtime_summary(&previous_desired, &[]);
+                    }
+                    service.fail(&error);
+                }
+                Err(error) => {
+                    if let Some(catalog) = service.runtime_catalog.get_untracked() {
+                        service.rebuild_runtime_views(&previous_desired, &catalog);
+                    } else {
+                        service.rebuild_runtime_summary(&previous_desired, &[]);
+                    }
+                    service.fail(&BackendError::failed(
+                        "session_task_failed",
+                        format!("changing the runtime did not finish: {error}"),
+                    ));
+                }
             }
         });
     }
@@ -6288,6 +6588,7 @@ impl SessionService {
         };
         self.clear_paused_turn_auto_continue(session_id.as_str());
         let composer_snapshot = if from_composer {
+            crate::settings::haptic(nsh_core::Haptic::Selection);
             Some(self.clear_composer_for_send())
         } else {
             self.armed_command.borrow_mut().take();
@@ -6443,7 +6744,18 @@ impl SessionService {
         let mentions = self.armed_mentions_for(&text);
         let due = unix_timestamp_ms() + (seconds as i64) * 1000;
         self.schedule_open.set(false);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
         let (raw_draft, raw_attachments) = self.clear_composer_for_send();
+        let temp_id = self.next_optimistic_queue_id();
+        let op_id = self.push_optimistic_queue_op(
+            active.clone(),
+            OptimisticQueueOpKind::Enqueue {
+                temp_id,
+                text: text.clone(),
+                attachment_count: attachments.len(),
+                scheduled_at_ms: Some(due),
+            },
+        );
         let service = self.clone();
         let web = self.web.clone();
         let session_id = active.clone();
@@ -6476,7 +6788,10 @@ impl SessionService {
                 scheduled_at_ms: due,
                 desired_runtime: None,
             };
-            if let Err(error) = service.submit_sidebar(mutation, None).await {
+            if let Err(error) = service
+                .submit_sidebar_with_op(mutation, None, Some(op_id))
+                .await
+            {
                 if !service.alive.get() {
                     return;
                 }
@@ -6488,8 +6803,10 @@ impl SessionService {
                         raw_attachments,
                         baseline_sequence,
                         kind: PendingSidebarSendKind::Scheduled,
+                        optimistic_op_id: Some(op_id),
                     });
                 } else {
+                    service.finish_optimistic_queue_op(op_id);
                     service.restore_composer_after_failed_send(&active, raw_draft, raw_attachments);
                     service.fail(&error);
                 }
@@ -6504,11 +6821,25 @@ impl SessionService {
         let Some(message_id) = *self.scheduled_message_id.borrow() else {
             return;
         };
+        if is_optimistic_queued_id(message_id) {
+            return;
+        }
         self.cancel_scheduled_send(&active, message_id);
     }
 
     /// Takes the deadline off one queued message, leaving it queued.
     fn cancel_scheduled_send(&self, session_id: &str, message_id: u64) {
+        if is_optimistic_queued_id(message_id) {
+            return;
+        }
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let op_id = self.push_optimistic_queue_op(
+            session_id.to_owned(),
+            OptimisticQueueOpKind::SetSchedule {
+                message_id,
+                scheduled_at_ms: None,
+            },
+        );
         let service = self.clone();
         let session_id = session_id.to_owned();
         detach(async move {
@@ -6517,7 +6848,11 @@ impl SessionService {
                 message_id,
                 scheduled_at_ms: None,
             };
-            if let Err(error) = service.submit_sidebar(mutation, None).await {
+            if let Err(error) = service
+                .submit_sidebar_with_op(mutation, None, Some(op_id))
+                .await
+            {
+                service.finish_optimistic_queue_op(op_id);
                 service.fail(&error);
             }
         });
@@ -6525,16 +6860,31 @@ impl SessionService {
 
     /// Moves one queued message's deadline to `seconds` from now.
     fn reschedule_scheduled_send(&self, session_id: &str, message_id: u64, seconds: u64) {
+        if is_optimistic_queued_id(message_id) {
+            return;
+        }
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let due = unix_timestamp_ms() + (seconds as i64) * 1000;
+        let op_id = self.push_optimistic_queue_op(
+            session_id.to_owned(),
+            OptimisticQueueOpKind::SetSchedule {
+                message_id,
+                scheduled_at_ms: Some(due),
+            },
+        );
         let service = self.clone();
         let session_id = session_id.to_owned();
-        let due = unix_timestamp_ms() + (seconds as i64) * 1000;
         detach(async move {
             let mutation = RemoteSidebarOrganizationMutation::SetScheduledSend {
                 session_id,
                 message_id,
                 scheduled_at_ms: Some(due),
             };
-            if let Err(error) = service.submit_sidebar(mutation, None).await {
+            if let Err(error) = service
+                .submit_sidebar_with_op(mutation, None, Some(op_id))
+                .await
+            {
+                service.finish_optimistic_queue_op(op_id);
                 service.fail(&error);
             }
         });
@@ -6641,6 +6991,39 @@ impl SessionService {
         }
     }
 
+    fn next_optimistic_queue_id(&self) -> u64 {
+        let next = self.optimistic_queue_seq.get().wrapping_add(1);
+        self.optimistic_queue_seq.set(next);
+        OPTIMISTIC_QUEUED_ID_BASE.saturating_add(next)
+    }
+
+    fn push_optimistic_queue_op(&self, session_id: String, kind: OptimisticQueueOpKind) -> u64 {
+        let op_id = self.optimistic_queue_seq.get().wrapping_add(1);
+        self.optimistic_queue_seq.set(op_id);
+        self.optimistic_queue_ops
+            .borrow_mut()
+            .push(OptimisticQueueOp {
+                op_id,
+                session_id,
+                kind,
+            });
+        self.sync_queue();
+        op_id
+    }
+
+    fn remove_optimistic_queue_op(&self, op_id: u64) -> bool {
+        let mut ops = self.optimistic_queue_ops.borrow_mut();
+        let before = ops.len();
+        ops.retain(|op| op.op_id != op_id);
+        ops.len() != before
+    }
+
+    fn finish_optimistic_queue_op(&self, op_id: u64) {
+        if self.remove_optimistic_queue_op(op_id) {
+            self.sync_queue();
+        }
+    }
+
     fn enqueue(
         &self,
         session: String,
@@ -6648,7 +7031,18 @@ impl SessionService {
         attachments: Vec<AttachmentItem>,
         mentions: Vec<VibexUseMention>,
     ) {
+        crate::settings::haptic(nsh_core::Haptic::Selection);
         let (raw_draft, raw_attachments) = self.clear_composer_for_send();
+        let temp_id = self.next_optimistic_queue_id();
+        let op_id = self.push_optimistic_queue_op(
+            session.clone(),
+            OptimisticQueueOpKind::Enqueue {
+                temp_id,
+                text: text.clone(),
+                attachment_count: attachments.len(),
+                scheduled_at_ms: None,
+            },
+        );
         let service = self.clone();
         let web = self.web.clone();
         let expected_text = text.clone();
@@ -6681,7 +7075,10 @@ impl SessionService {
                 mentions,
                 desired_runtime: None,
             };
-            if let Err(error) = service.submit_sidebar(mutation, None).await {
+            if let Err(error) = service
+                .submit_sidebar_with_op(mutation, None, Some(op_id))
+                .await
+            {
                 if !service.alive.get() {
                     return;
                 }
@@ -6693,8 +7090,10 @@ impl SessionService {
                         raw_attachments,
                         baseline_sequence,
                         kind: PendingSidebarSendKind::Queued,
+                        optimistic_op_id: Some(op_id),
                     });
                 } else {
+                    service.finish_optimistic_queue_op(op_id);
                     service.restore_composer_after_failed_send(
                         &session,
                         raw_draft,
@@ -6716,30 +7115,94 @@ impl SessionService {
             return;
         };
         let snapshot = self.sidebar_snapshot.borrow();
-        self.queued.set(queued_views(&snapshot, &active));
-        self.queue_paused
-            .set(snapshot.paused_queue_session_ids.contains(&active));
-        self.queue_manual
-            .set(snapshot.manual_queue_session_ids.contains(&active));
-        let schedule = snapshot
-            .scheduled_sends
-            .iter()
-            .find(|send| send.session_id == active);
-        self.scheduled.set(schedule.is_some());
-        *self.scheduled_message_id.borrow_mut() = schedule.map(|send| send.message_id);
+        let ops = self.optimistic_queue_ops.borrow();
+        let effective = apply_optimistic_queue_ops(&snapshot, &active, &ops);
+        let fallback_schedule = if effective.scheduled_message_id.is_none()
+            && !ops.iter().any(|op| {
+                op.session_id == active
+                    && matches!(
+                        op.kind,
+                        OptimisticQueueOpKind::ClearAll
+                            | OptimisticQueueOpKind::Remove { .. }
+                            | OptimisticQueueOpKind::SetSchedule { .. }
+                    )
+            }) {
+            snapshot
+                .scheduled_sends
+                .iter()
+                .find(|send| send.session_id == active)
+                .map(|send| send.message_id)
+        } else {
+            None
+        };
+        let scheduled_id = effective.scheduled_message_id.or(fallback_schedule);
+        self.queued.set(effective.items);
+        self.queue_paused.set(effective.paused);
+        self.queue_manual.set(effective.manual);
+        self.scheduled.set(scheduled_id.is_some());
+        *self.scheduled_message_id.borrow_mut() = scheduled_id;
     }
 
     fn send_queued(&self, id: u64) {
+        if is_optimistic_queued_id(id) {
+            return;
+        }
         let Some(active) = self.active.get_untracked() else {
             return;
         };
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::SendQueuedSendNow {
-            session_id: active,
-            message_id: id,
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let queued_text = self.queued.with_untracked(|items| {
+            items
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.text.clone())
+        });
+        let op_id = self.push_optimistic_queue_op(
+            active.clone(),
+            OptimisticQueueOpKind::Remove { message_id: id },
+        );
+        let pending_token = if !self.turn_live()
+            && let Some(text) = queued_text
+            && let Ok(session_id) = VibexSessionId::parse(active.as_str())
+        {
+            Some(self.begin_existing_pending_turn(&session_id, &text, &[]).0)
+        } else {
+            None
+        };
+        let service = self.clone();
+        let session_id_str = active.clone();
+        detach(async move {
+            let mutation = RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+                session_id: active,
+                message_id: id,
+            };
+            match service
+                .submit_sidebar_with_op(mutation, None, Some(op_id))
+                .await
+            {
+                Ok(()) => {
+                    if pending_token.is_some()
+                        && let Ok(session_id) = VibexSessionId::parse(session_id_str.as_str())
+                    {
+                        service.reload(&session_id);
+                    }
+                }
+                Err(error) => {
+                    service.finish_optimistic_queue_op(op_id);
+                    if let Some(token) = pending_token {
+                        service.finish_pending_turn(token);
+                        service.publish();
+                    }
+                    service.fail(&error);
+                }
+            }
         });
     }
 
     fn move_queued(&self, id: u64, delta: isize) {
+        if is_optimistic_queued_id(id) {
+            return;
+        }
         let Some(active) = self.active.get_untracked() else {
             return;
         };
@@ -6752,24 +7215,54 @@ impl SessionService {
             return;
         }
         let before = queued.get(target as usize).map(|message| message.id);
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::MoveQueuedSend {
-            session_id: active,
-            message_id: id,
-            before_message_id: before,
-        });
+        if before.is_some_and(is_optimistic_queued_id) {
+            return;
+        }
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let op_id = self.push_optimistic_queue_op(
+            active.clone(),
+            OptimisticQueueOpKind::Move {
+                message_id: id,
+                before_message_id: before,
+            },
+        );
+        self.sidebar_mutation_with_op(
+            RemoteSidebarOrganizationMutation::MoveQueuedSend {
+                session_id: active,
+                message_id: id,
+                before_message_id: before,
+            },
+            Some(op_id),
+            false,
+        );
     }
 
     fn remove_queued(&self, id: u64) {
+        if is_optimistic_queued_id(id) {
+            return;
+        }
         let Some(active) = self.active.get_untracked() else {
             return;
         };
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::RemoveQueuedSend {
-            session_id: active,
-            message_id: id,
-        });
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let op_id = self.push_optimistic_queue_op(
+            active.clone(),
+            OptimisticQueueOpKind::Remove { message_id: id },
+        );
+        self.sidebar_mutation_with_op(
+            RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                session_id: active,
+                message_id: id,
+            },
+            Some(op_id),
+            false,
+        );
     }
 
     fn edit_queued(&self, id: u64, text: String) {
+        if is_optimistic_queued_id(id) {
+            return;
+        }
         let Some(active) = self.active.get_untracked() else {
             return;
         };
@@ -6787,16 +7280,31 @@ impl SessionService {
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::SetQueuedSend {
-            session_id: active,
-            message_id: id,
-            text: trimmed,
-            attachments,
-            mentions,
-        });
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let op_id = self.push_optimistic_queue_op(
+            active.clone(),
+            OptimisticQueueOpKind::Edit {
+                message_id: id,
+                text: trimmed.clone(),
+            },
+        );
+        self.sidebar_mutation_with_op(
+            RemoteSidebarOrganizationMutation::SetQueuedSend {
+                session_id: active,
+                message_id: id,
+                text: trimmed,
+                attachments,
+                mentions,
+            },
+            Some(op_id),
+            false,
+        );
     }
 
     fn schedule_queued(&self, id: u64, delay_seconds: Option<u64>) {
+        if is_optimistic_queued_id(id) {
+            return;
+        }
         let Some(active) = self.active.get_untracked() else {
             return;
         };
@@ -6810,36 +7318,79 @@ impl SessionService {
         let Some(active) = self.active.get_untracked() else {
             return;
         };
-        for message in self.queued.get_untracked() {
-            self.sidebar_mutation(RemoteSidebarOrganizationMutation::RemoveQueuedSend {
-                session_id: active.clone(),
-                message_id: message.id,
-            });
+        let ids: Vec<u64> = self
+            .queued
+            .get_untracked()
+            .into_iter()
+            .filter(|message| !is_optimistic_queued_id(message.id))
+            .map(|message| message.id)
+            .collect();
+        if ids.is_empty() {
+            return;
         }
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let op_id = self.push_optimistic_queue_op(active.clone(), OptimisticQueueOpKind::ClearAll);
+        let service = self.clone();
+        detach(async move {
+            let last_index = ids.len().saturating_sub(1);
+            let mut failed = None;
+            for (index, message_id) in ids.into_iter().enumerate() {
+                let clear_op = (index == last_index).then_some(op_id);
+                let mutation = RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                    session_id: active.clone(),
+                    message_id,
+                };
+                if let Err(error) = service
+                    .submit_sidebar_with_op(mutation, None, clear_op)
+                    .await
+                {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = failed {
+                service.finish_optimistic_queue_op(op_id);
+                service.fail(&error);
+            } else {
+                service.finish_optimistic_queue_op(op_id);
+            }
+        });
     }
 
     fn toggle_queue_manual(&self) {
         let Some(active) = self.active.get_untracked() else {
             return;
         };
+        crate::settings::haptic(nsh_core::Haptic::Selection);
         let manual = !self.queue_manual.get_untracked();
-        self.queue_manual.set(manual);
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::SetQueueManual {
-            session_id: active,
-            manual,
-        });
+        let op_id =
+            self.push_optimistic_queue_op(active.clone(), OptimisticQueueOpKind::SetManual(manual));
+        self.sidebar_mutation_with_op(
+            RemoteSidebarOrganizationMutation::SetQueueManual {
+                session_id: active,
+                manual,
+            },
+            Some(op_id),
+            false,
+        );
     }
 
     fn toggle_queue_paused(&self) {
         let Some(active) = self.active.get_untracked() else {
             return;
         };
+        crate::settings::haptic(nsh_core::Haptic::Selection);
         let paused = !self.queue_paused.get_untracked();
-        self.queue_paused.set(paused);
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::SetQueuePaused {
-            session_id: active,
-            paused,
-        });
+        let op_id =
+            self.push_optimistic_queue_op(active.clone(), OptimisticQueueOpKind::SetPaused(paused));
+        self.sidebar_mutation_with_op(
+            RemoteSidebarOrganizationMutation::SetQueuePaused {
+                session_id: active,
+                paused,
+            },
+            Some(op_id),
+            false,
+        );
     }
 
     fn flush_queue(&self) {}
@@ -6889,6 +7440,7 @@ impl SessionService {
         };
         self.clear_paused_turn_auto_continue(session_id.as_str());
         let composer_snapshot = if from_composer {
+            crate::settings::haptic(nsh_core::Haptic::Selection);
             Some(self.clear_composer_for_send())
         } else {
             self.armed_command.borrow_mut().take();
@@ -7014,9 +7566,11 @@ impl SessionService {
                             .bots
                             .refresh_overview(Some(session_id.as_str().to_owned()));
                     }
-                    crate::settings::haptic(nsh_core::Haptic::Notification(
-                        nsh_core::HapticNotification::Success,
-                    ));
+                    if !from_composer {
+                        crate::settings::haptic(nsh_core::Haptic::Notification(
+                            nsh_core::HapticNotification::Success,
+                        ));
+                    }
                 }
                 Ok(SendAndRefetchOutcome::SendFailed {
                     error,
@@ -7244,6 +7798,20 @@ impl SessionService {
         }
         self.active_has_live_gap.set(live_tail_has_gap);
         self.has_older.set(effective_has_older);
+        let settled_replace_token = {
+            let mut slot = self.optimistic_replace.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|state| state.session_id == session_id.as_str())
+            {
+                slot.take().map(|state| state.pending_token)
+            } else {
+                None
+            }
+        };
+        if let Some(token) = settled_replace_token {
+            self.finish_pending_turn(token);
+        }
         self.publish();
         if cacheable && !live_tail_has_gap {
             self.save_cached_timeline(session_id, effective_has_older);
@@ -7911,28 +8479,54 @@ impl SessionService {
             .pending_turn
             .get_untracked()
             .filter(|pending| active.as_deref() == Some(pending.session_id.as_str()));
-        let model = self.model.borrow();
-        let pending_has_authoritative = pending_for_active.as_ref().is_some_and(|pending| {
-            model.items.iter().any(|item| {
-                is_authoritative_turn_item(item)
-                    && item.session_id.as_str() == pending.session_id
-                    && pending
-                        .baseline_sequence
-                        .is_none_or(|baseline| item.sequence > baseline)
-            })
+        let replace_cutoff = self
+            .optimistic_replace
+            .borrow()
+            .as_ref()
+            .filter(|state| active.as_deref() == Some(state.session_id.as_str()))
+            .map(|state| state.cutoff_sequence);
+        let model_guard = self.model.borrow();
+        let filtered_model = replace_cutoff.map(|cutoff| {
+            let mut filtered = TimelineModel::default();
+            if let Some(session_id) = model_guard.session_id.clone() {
+                let kept: Vec<_> = model_guard
+                    .items
+                    .iter()
+                    .filter(|item| item.sequence < cutoff)
+                    .cloned()
+                    .collect();
+                filtered.replace_authoritative_with_leading_turn_start(
+                    session_id,
+                    kept,
+                    model_guard.leading_turn_start,
+                );
+            }
+            filtered
         });
-        let pending_has_response = pending_for_active.as_ref().is_some_and(|pending| {
-            model.items.iter().any(|item| {
-                item.session_id.as_str() == pending.session_id
-                    && pending
-                        .baseline_sequence
-                        .is_none_or(|baseline| item.sequence > baseline)
-                    && matches!(
-                        item.payload,
-                        TimelinePayload::AgentMessage(_) | TimelinePayload::Error(_)
-                    )
-            })
-        });
+        let model: &TimelineModel = filtered_model.as_ref().unwrap_or(&model_guard);
+        let pending_has_authoritative = replace_cutoff.is_none()
+            && pending_for_active.as_ref().is_some_and(|pending| {
+                model.items.iter().any(|item| {
+                    is_authoritative_turn_item(item)
+                        && item.session_id.as_str() == pending.session_id
+                        && pending
+                            .baseline_sequence
+                            .is_none_or(|baseline| item.sequence > baseline)
+                })
+            });
+        let pending_has_response = replace_cutoff.is_none()
+            && pending_for_active.as_ref().is_some_and(|pending| {
+                model.items.iter().any(|item| {
+                    item.session_id.as_str() == pending.session_id
+                        && pending
+                            .baseline_sequence
+                            .is_none_or(|baseline| item.sequence > baseline)
+                        && matches!(
+                            item.payload,
+                            TimelinePayload::AgentMessage(_) | TimelinePayload::Error(_)
+                        )
+                })
+            });
         let live_state = matches!(
             state,
             Some(AgentSessionState::Running | AgentSessionState::Initializing)
@@ -7963,7 +8557,7 @@ impl SessionService {
                 item_id: SharedString::from(prediction.item_id),
                 text: SharedString::from(prediction.text),
             });
-            drop(model);
+            drop(model_guard);
             self.commit_published_timeline(active, entries, None, None, predicted_input, false, 0);
             return;
         }
@@ -8291,7 +8885,7 @@ impl SessionService {
                     .flatten()
             })
             .unwrap_or(0);
-        drop(model);
+        drop(model_guard);
         self.commit_published_timeline(
             active,
             entries,
@@ -8710,6 +9304,10 @@ impl SessionService {
             // it was projected from. Read the resolutions first, or this phone
             // keeps drawing a form the runtime has already taken.
             let answered = answered_requests(&model.items);
+            self.optimistically_resolved_requests
+                .borrow_mut()
+                .retain(|id| !answered.contains(id.as_str()));
+            let optimistic_resolved = self.optimistically_resolved_requests.borrow();
             // The requests the live turn is still waiting on, from the shared
             // projection. Anything older belongs to a turn the session has
             // already moved past.
@@ -8721,7 +9319,8 @@ impl SessionService {
                             && request.status == PermissionRequestStatus::Pending
                             && request.session_id.as_str() == active
                             && live.contains(request.id.as_str())
-                            && !answered.contains(request.id.as_str()) =>
+                            && !answered.contains(request.id.as_str())
+                            && !optimistic_resolved.contains(request.id.as_str()) =>
                     {
                         pending = Some(permission_pending(request));
                     }
@@ -8730,7 +9329,8 @@ impl SessionService {
                             && request.status == ElicitationRequestStatus::Pending
                             && request.session_id.as_str() == active
                             && live.contains(request.id.as_str())
-                            && !answered.contains(request.id.as_str()) =>
+                            && !answered.contains(request.id.as_str())
+                            && !optimistic_resolved.contains(request.id.as_str()) =>
                     {
                         question = Some(pending_question(request));
                         question_request = Some(request.clone());
@@ -9147,11 +9747,18 @@ impl SessionService {
             return;
         };
         let resolution = permission_resolution(session_id.clone(), request_id.clone(), option);
+        let request_id_str = request_id.as_str().to_owned();
+        let previous_pending = self.pending.get_untracked();
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.optimistically_resolved_requests
+            .borrow_mut()
+            .insert(request_id_str.clone());
+        self.pending.set(None);
         self.resolving.set(true);
         self.error.set(None);
         let service = self.clone();
         let backend = self.backend.clone();
-        spawn(async move {
+        detach(async move {
             let request_session = session_id.clone();
             let request_request = request_id.clone();
             let result = crate::runtime::handle()
@@ -9165,23 +9772,50 @@ impl SessionService {
                         .await
                 })
                 .await;
+            if !service.alive.get() {
+                return;
+            }
             let is_active = service.active.get_untracked().as_deref() == Some(session_id.as_str());
             if is_active {
                 service.resolving.set(false);
             }
             match result {
                 Ok(Ok(_)) => {
-                    if is_active {
-                        service.pending.set(None);
-                    }
                     service.reload(&session_id);
-                    crate::settings::haptic(nsh_core::Haptic::Selection);
                 }
-                Ok(Err(error)) => service.fail(&error),
-                Err(error) => service.fail(&BackendError::failed(
-                    "session_task_failed",
-                    format!("resolving the permission did not finish: {error}"),
-                )),
+                Ok(Err(error)) if card_is_gone(&error) => {
+                    service.error.set(None);
+                    service.reload(&session_id);
+                }
+                Ok(Err(error)) => {
+                    service
+                        .optimistically_resolved_requests
+                        .borrow_mut()
+                        .remove(&request_id_str);
+                    if is_active {
+                        service.refresh_pending();
+                        if service.pending.get_untracked().is_none() {
+                            service.pending.set(previous_pending);
+                        }
+                    }
+                    service.fail(&error);
+                }
+                Err(error) => {
+                    service
+                        .optimistically_resolved_requests
+                        .borrow_mut()
+                        .remove(&request_id_str);
+                    if is_active {
+                        service.refresh_pending();
+                        if service.pending.get_untracked().is_none() {
+                            service.pending.set(previous_pending);
+                        }
+                    }
+                    service.fail(&BackendError::failed(
+                        "session_task_failed",
+                        format!("resolving the permission did not finish: {error}"),
+                    ));
+                }
             }
         });
     }
@@ -9213,11 +9847,19 @@ impl SessionService {
                 }
             },
         };
+        let request_id_str = request_id.as_str().to_owned();
+        let previous_question = self.question.get_untracked();
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.optimistically_resolved_requests
+            .borrow_mut()
+            .insert(request_id_str.clone());
+        self.question.set(None);
+        *self.question_request.borrow_mut() = None;
         self.resolving.set(true);
         self.error.set(None);
         let service = self.clone();
         let backend = self.backend.clone();
-        spawn(async move {
+        detach(async move {
             let request_session = session_id.clone();
             let request_request = request_id.clone();
             let result = crate::runtime::handle()
@@ -9238,18 +9880,16 @@ impl SessionService {
                         .await
                 })
                 .await;
+            if !service.alive.get() {
+                return;
+            }
             let is_active = service.active.get_untracked().as_deref() == Some(session_id.as_str());
             if is_active {
                 service.resolving.set(false);
             }
             match result {
                 Ok(Ok(_)) => {
-                    if is_active {
-                        service.question.set(None);
-                        *service.question_request.borrow_mut() = None;
-                    }
                     service.reload(&session_id);
-                    crate::settings::haptic(nsh_core::Haptic::Selection);
                 }
                 Ok(Err(error)) => {
                     // A card the runtime no longer holds can never be
@@ -9260,20 +9900,40 @@ impl SessionService {
                     // retired here and the transcript is re-read for the
                     // authoritative state.
                     if card_is_gone(&error) {
-                        if is_active {
-                            service.question.set(None);
-                            *service.question_request.borrow_mut() = None;
-                        }
                         service.error.set(None);
                         service.reload(&session_id);
                     } else {
+                        service
+                            .optimistically_resolved_requests
+                            .borrow_mut()
+                            .remove(&request_id_str);
+                        if is_active {
+                            service.refresh_pending();
+                            if service.question.get_untracked().is_none() {
+                                service.question.set(previous_question);
+                                *service.question_request.borrow_mut() = Some(request);
+                            }
+                        }
                         service.fail(&error);
                     }
                 }
-                Err(error) => service.fail(&BackendError::failed(
-                    "session_task_failed",
-                    format!("resolving the question did not finish: {error}"),
-                )),
+                Err(error) => {
+                    service
+                        .optimistically_resolved_requests
+                        .borrow_mut()
+                        .remove(&request_id_str);
+                    if is_active {
+                        service.refresh_pending();
+                        if service.question.get_untracked().is_none() {
+                            service.question.set(previous_question);
+                            *service.question_request.borrow_mut() = Some(request);
+                        }
+                    }
+                    service.fail(&BackendError::failed(
+                        "session_task_failed",
+                        format!("resolving the question did not finish: {error}"),
+                    ));
+                }
             }
         });
     }
@@ -10002,15 +10662,39 @@ impl SessionService {
         let Ok(session_id) = VibexSessionId::parse(active) else {
             return;
         };
+        if self.interrupting_session.borrow().as_deref() == Some(session_id.as_str()) {
+            return;
+        }
+        *self.interrupting_session.borrow_mut() = Some(session_id.as_str().to_owned());
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.auto_continue_armed.set(false);
         // Match desktop's Stop semantics: hold back auto-continue for the turn
         // the user explicitly stopped without disabling the setting itself.
         self.pause_next_auto_continue(session_id.as_str());
         let service = self.clone();
         let backend = self.backend.clone();
+        let guard_slot = self.interrupting_session.clone();
+        let guard_id = session_id.as_str().to_owned();
         // Detach from the Stop button's `dynamic` branch owner so typing a
         // draft or receiving a state flip while the stop RPC is in flight
         // cannot cancel it.
         detach(async move {
+            struct ClearInterrupting {
+                slot: Rc<RefCell<Option<String>>>,
+                id: String,
+            }
+            impl Drop for ClearInterrupting {
+                fn drop(&mut self) {
+                    let mut slot = self.slot.borrow_mut();
+                    if slot.as_deref() == Some(self.id.as_str()) {
+                        *slot = None;
+                    }
+                }
+            }
+            let _guard = ClearInterrupting {
+                slot: guard_slot,
+                id: guard_id,
+            };
             let result = crate::runtime::handle()
                 .spawn(async move {
                     backend
@@ -10018,9 +10702,11 @@ impl SessionService {
                         .await
                 })
                 .await;
+            if !service.alive.get() {
+                return;
+            }
             match result {
                 Ok(Ok(true)) => {
-                    crate::settings::haptic(nsh_core::Haptic::Selection);
                     service.refresh();
                 }
                 Ok(Ok(false)) => {}
@@ -10181,6 +10867,31 @@ impl SessionService {
         if title.is_empty() {
             return;
         }
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let previous_summary_title = self.sessions.with_untracked(|sessions| {
+            sessions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.title.clone())
+        });
+        let previous_record_title = self.session_records.with_untracked(|sessions| {
+            sessions
+                .iter()
+                .find(|s| s.id.as_str() == id)
+                .map(|s| s.title.clone())
+        });
+        let optimistic_title = title.clone();
+        self.sessions.update(|sessions| {
+            if let Some(existing) = sessions.iter_mut().find(|s| s.id == id) {
+                existing.title = optimistic_title.clone();
+            }
+        });
+        self.session_records.update(|sessions| {
+            if let Some(existing) = sessions.iter_mut().find(|s| s.id.as_str() == id) {
+                existing.title = optimistic_title.clone();
+            }
+        });
+        self.session_actions.set(None);
         self.session_busy.set(true);
         let service = self.clone();
         let backend = self.backend.clone();
@@ -10195,6 +10906,9 @@ impl SessionService {
                         .await
                 })
                 .await;
+            if !service.alive.get() {
+                return;
+            }
             service.session_busy.set(false);
             match result {
                 Ok(Ok(session)) => {
@@ -10207,22 +10921,65 @@ impl SessionService {
                             *existing = row;
                         }
                     });
-                    service.session_actions.set(None);
                 }
-                Ok(Err(error)) => service.fail(&error),
-                Err(error) => service.fail(&BackendError::failed(
-                    "session_rename_task_failed",
-                    format!("renaming the session did not finish: {error}"),
-                )),
+                Ok(Err(error)) => {
+                    if let Some(prev) = previous_summary_title {
+                        service.sessions.update(|sessions| {
+                            if let Some(existing) = sessions.iter_mut().find(|s| s.id == id) {
+                                existing.title = prev;
+                            }
+                        });
+                    }
+                    if let Some(prev) = previous_record_title {
+                        service.session_records.update(|sessions| {
+                            if let Some(existing) =
+                                sessions.iter_mut().find(|s| s.id.as_str() == id)
+                            {
+                                existing.title = prev;
+                            }
+                        });
+                    }
+                    service.fail(&error);
+                }
+                Err(error) => {
+                    if let Some(prev) = previous_summary_title {
+                        service.sessions.update(|sessions| {
+                            if let Some(existing) = sessions.iter_mut().find(|s| s.id == id) {
+                                existing.title = prev;
+                            }
+                        });
+                    }
+                    if let Some(prev) = previous_record_title {
+                        service.session_records.update(|sessions| {
+                            if let Some(existing) =
+                                sessions.iter_mut().find(|s| s.id.as_str() == id)
+                            {
+                                existing.title = prev;
+                            }
+                        });
+                    }
+                    service.fail(&BackendError::failed(
+                        "session_rename_task_failed",
+                        format!("renaming the session did not finish: {error}"),
+                    ));
+                }
             }
         });
     }
 
     fn archive_sessions(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        crate::settings::haptic(nsh_core::Haptic::Selection);
         let ids = ids.to_vec();
+        for id in &ids {
+            self.drop_session(id);
+        }
         let service = self.clone();
         let backend = self.backend.clone();
-        spawn(async move {
+        detach(async move {
+            let mut any_failed = false;
             for id in ids {
                 let Ok(session_id) = VibexSessionId::parse(id.as_str()) else {
                     continue;
@@ -10233,14 +10990,26 @@ impl SessionService {
                         async move { call.archive_session(MutationRequest::new(session_id)).await },
                     )
                     .await;
-                match result {
-                    Ok(Ok(())) => service.drop_session(&id),
-                    Ok(Err(error)) => service.fail(&error),
-                    Err(error) => service.fail(&BackendError::failed(
-                        "session_archive_task_failed",
-                        format!("archiving the session did not finish: {error}"),
-                    )),
+                if !service.alive.get() {
+                    return;
                 }
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        any_failed = true;
+                        service.fail(&error);
+                    }
+                    Err(error) => {
+                        any_failed = true;
+                        service.fail(&BackendError::failed(
+                            "session_archive_task_failed",
+                            format!("archiving the session did not finish: {error}"),
+                        ));
+                    }
+                }
+            }
+            if any_failed {
+                service.reload_sessions().await;
             }
         });
     }
@@ -10280,10 +11049,18 @@ impl SessionService {
     }
 
     fn delete_sessions(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        crate::settings::haptic(nsh_core::Haptic::Selection);
         let ids = ids.to_vec();
+        for id in &ids {
+            self.drop_session(id);
+        }
         let service = self.clone();
         let backend = self.backend.clone();
         detach(async move {
+            let mut any_failed = false;
             for id in ids {
                 let Ok(session_id) = VibexSessionId::parse(id.as_str()) else {
                     continue;
@@ -10294,14 +11071,26 @@ impl SessionService {
                         async move { call.delete_session(MutationRequest::new(session_id)).await },
                     )
                     .await;
-                match result {
-                    Ok(Ok(())) => service.drop_session(&id),
-                    Ok(Err(error)) => service.fail(&error),
-                    Err(error) => service.fail(&BackendError::failed(
-                        "session_delete_task_failed",
-                        format!("deleting the session did not finish: {error}"),
-                    )),
+                if !service.alive.get() {
+                    return;
                 }
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        any_failed = true;
+                        service.fail(&error);
+                    }
+                    Err(error) => {
+                        any_failed = true;
+                        service.fail(&BackendError::failed(
+                            "session_delete_task_failed",
+                            format!("deleting the session did not finish: {error}"),
+                        ));
+                    }
+                }
+            }
+            if any_failed {
+                service.reload_sessions().await;
             }
         });
     }
@@ -10423,6 +11212,15 @@ impl SessionService {
         mutation: RemoteSidebarOrganizationMutation,
         revision: Option<u64>,
     ) -> Result<(), BackendError> {
+        self.submit_sidebar_with_op(mutation, revision, None).await
+    }
+
+    async fn submit_sidebar_with_op(
+        &self,
+        mutation: RemoteSidebarOrganizationMutation,
+        revision: Option<u64>,
+        optimistic_op_id: Option<u64>,
+    ) -> Result<(), BackendError> {
         let _sync = self.sidebar_sync.lock().await;
         let backend = self.sidebar_backend.clone();
         let snapshot = crate::runtime::handle()
@@ -10435,6 +11233,11 @@ impl SessionService {
             .map_err(|error| {
                 BackendError::failed("session_sidebar_task_failed", error.to_string())
             })??;
+        // Remove the settled optimistic queue op right before applying the
+        // authoritative snapshot so there is zero duplicate-row flicker.
+        if let Some(op_id) = optimistic_op_id {
+            self.remove_optimistic_queue_op(op_id);
+        }
         self.apply_sidebar(snapshot);
         Ok(())
     }
@@ -10443,7 +11246,24 @@ impl SessionService {
         if !self.alive.get() {
             return;
         }
-        let mut view = SidebarOrganizationView::from_remote(&snapshot);
+        self.project_sidebar_snapshot(&snapshot, true);
+        *self.sidebar_snapshot.borrow_mut() = snapshot;
+        self.sync_queue();
+        self.persist_pins();
+    }
+
+    fn reproject_sidebar_snapshot(&self) {
+        let snapshot = self.sidebar_snapshot.borrow().clone();
+        self.project_sidebar_snapshot(&snapshot, false);
+        self.sync_queue();
+    }
+
+    fn project_sidebar_snapshot(
+        &self,
+        snapshot: &RemoteSidebarOrganizationSnapshot,
+        authoritative: bool,
+    ) {
+        let mut view = SidebarOrganizationView::from_remote(snapshot);
         self.sidebar_collapsed.borrow().apply_to_view(&mut view);
         let detailed = self
             .sidebar_mode_pending
@@ -10482,7 +11302,7 @@ impl SessionService {
         let side_chat_ids = view.side_chat_session_ids.clone();
         let side_chat_parents = view.side_chat_parents.clone();
         self.sidebar_view.set(view);
-        if !side_chat_ids.is_empty() || !side_chat_parents.is_empty() {
+        if authoritative && (!side_chat_ids.is_empty() || !side_chat_parents.is_empty()) {
             self.sessions.update(|sessions| {
                 sessions.retain(|session| {
                     !side_chat_ids.contains(&session.id)
@@ -10516,9 +11336,11 @@ impl SessionService {
         self.new_filing_choices.set(filing_choices);
         self.pinned.set(snapshot.pinned_session_ids.clone());
         self.unread.set(snapshot.unread_session_ids.clone());
-        self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
-        self.bots.sync_sessions_and_unread();
-        self.forge.set_feature_enabled(snapshot.repo_hub_enabled);
+        if authoritative {
+            self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
+            self.bots.sync_sessions_and_unread();
+            self.forge.set_feature_enabled(snapshot.repo_hub_enabled);
+        }
         let mut auto = snapshot
             .auto_continue_session_ids
             .iter()
@@ -10607,9 +11429,6 @@ impl SessionService {
         }
         drop(local_collapsed);
         self.sidebar_sections.set(sections);
-        *self.sidebar_snapshot.borrow_mut() = snapshot;
-        self.sync_queue();
-        self.persist_pins();
     }
 
     /// Gives a session being made its row in the drawer, before it exists.
@@ -11279,21 +12098,56 @@ impl SessionService {
         }
     }
 
+    fn optimistic_sidebar_mutation(
+        &self,
+        mutation: RemoteSidebarOrganizationMutation,
+        patch: impl FnOnce(&mut RemoteSidebarOrganizationSnapshot),
+    ) {
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let mut optimistic = self.sidebar_snapshot.borrow().clone();
+        patch(&mut optimistic);
+        self.project_sidebar_snapshot(&optimistic, false);
+        self.sidebar_mutation_with_op(mutation, None, true);
+    }
+
     fn rename_folder(&self, id: &str, name: &str) {
         let name = name.trim().to_owned();
         if name.is_empty() {
             return;
         }
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::RenameFolder {
-            folder_id: id.to_owned(),
-            name,
-        });
+        let folder_id = id.to_owned();
+        let next_name = name.clone();
+        self.optimistic_sidebar_mutation(
+            RemoteSidebarOrganizationMutation::RenameFolder {
+                folder_id: folder_id.clone(),
+                name,
+            },
+            move |snapshot| {
+                if let Some(folder) = snapshot.folders.iter_mut().find(|f| f.id == folder_id) {
+                    folder.name = next_name;
+                }
+            },
+        );
     }
 
     fn delete_folder(&self, id: &str) {
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::DeleteFolder {
-            folder_id: id.to_owned(),
-        });
+        let folder_id = id.to_owned();
+        self.optimistic_sidebar_mutation(
+            RemoteSidebarOrganizationMutation::DeleteFolder {
+                folder_id: folder_id.clone(),
+            },
+            move |snapshot| {
+                snapshot.folders.retain(|f| f.id != folder_id);
+                snapshot.placements.retain(|p| {
+                    !(p.item.kind == RemoteSidebarItemKind::Folder && p.item.id == folder_id)
+                });
+                for placement in &mut snapshot.placements {
+                    if placement.parent_folder_id.as_deref() == Some(folder_id.as_str()) {
+                        placement.parent_folder_id = None;
+                    }
+                }
+            },
+        );
     }
 
     fn move_session_to_folder(&self, id: &str, folder: Option<&str>) {
@@ -11314,7 +12168,27 @@ impl SessionService {
             project_id: None,
         };
         self.move_open.set(None);
-        self.sidebar_mutation(mutation);
+        let session_id = id.to_owned();
+        let next_folder = folder.map(ToOwned::to_owned);
+        self.optimistic_sidebar_mutation(mutation, move |snapshot| {
+            if let Some(placement) = snapshot
+                .placements
+                .iter_mut()
+                .find(|p| p.item.kind == RemoteSidebarItemKind::Session && p.item.id == session_id)
+            {
+                placement.parent_folder_id = next_folder;
+            } else if next_folder.is_some() {
+                snapshot
+                    .placements
+                    .push(vibex_core::RemoteSidebarPlacement {
+                        item: vibex_core::RemoteSidebarItemRef {
+                            kind: RemoteSidebarItemKind::Session,
+                            id: session_id,
+                        },
+                        parent_folder_id: next_folder,
+                    });
+            }
+        });
     }
 
     fn rename_group(&self, id: &str, name: &str) {
@@ -11322,24 +12196,49 @@ impl SessionService {
         if name.is_empty() {
             return;
         }
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::RenameGroup {
-            group_id: id.to_owned(),
-            name,
-        });
+        let group_id = id.to_owned();
+        let next_name = name.clone();
+        self.optimistic_sidebar_mutation(
+            RemoteSidebarOrganizationMutation::RenameGroup {
+                group_id: group_id.clone(),
+                name,
+            },
+            move |snapshot| {
+                if let Some(group) = snapshot.groups.iter_mut().find(|g| g.id == group_id) {
+                    group.name = next_name;
+                }
+            },
+        );
     }
 
     fn set_group_pinned(&self, id: &str, pinned: bool) {
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::SetGroupPinned {
-            group_id: id.to_owned(),
-            pinned,
-        });
+        let group_id = id.to_owned();
+        self.optimistic_sidebar_mutation(
+            RemoteSidebarOrganizationMutation::SetGroupPinned {
+                group_id: group_id.clone(),
+                pinned,
+            },
+            move |snapshot| {
+                if let Some(group) = snapshot.groups.iter_mut().find(|g| g.id == group_id) {
+                    group.pinned = pinned;
+                }
+            },
+        );
     }
 
     fn set_group_auto_continue(&self, id: &str, enabled: bool) {
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::SetGroupAutoContinue {
-            group_id: id.to_owned(),
-            enabled,
-        });
+        let group_id = id.to_owned();
+        self.optimistic_sidebar_mutation(
+            RemoteSidebarOrganizationMutation::SetGroupAutoContinue {
+                group_id: group_id.clone(),
+                enabled,
+            },
+            move |snapshot| {
+                if let Some(group) = snapshot.groups.iter_mut().find(|g| g.id == group_id) {
+                    group.auto_continue = Some(enabled);
+                }
+            },
+        );
     }
 
     fn set_group_members(&self, id: &str, members: &[String]) {
@@ -11350,9 +12249,18 @@ impl SessionService {
     }
 
     fn delete_group(&self, id: &str) {
-        self.sidebar_mutation(RemoteSidebarOrganizationMutation::DeleteGroup {
-            group_id: id.to_owned(),
-        });
+        let group_id = id.to_owned();
+        self.optimistic_sidebar_mutation(
+            RemoteSidebarOrganizationMutation::DeleteGroup {
+                group_id: group_id.clone(),
+            },
+            move |snapshot| {
+                snapshot.groups.retain(|g| g.id != group_id);
+                snapshot.placements.retain(|p| {
+                    !(p.item.kind == RemoteSidebarItemKind::Group && p.item.id == group_id)
+                });
+            },
+        );
     }
 
     fn create_group(&self, name: &str, members: &[String]) {
@@ -11381,7 +12289,22 @@ impl SessionService {
     }
 
     fn sidebar_mutation(&self, mutation: RemoteSidebarOrganizationMutation) {
-        self.sidebar_mutation_attempt(mutation, 1, None);
+        self.sidebar_mutation_attempt_with_op(mutation, 1, None, None, false);
+    }
+
+    fn sidebar_mutation_with_op(
+        &self,
+        mutation: RemoteSidebarOrganizationMutation,
+        optimistic_op_id: Option<u64>,
+        rollback_sidebar_view: bool,
+    ) {
+        self.sidebar_mutation_attempt_with_op(
+            mutation,
+            1,
+            None,
+            optimistic_op_id,
+            rollback_sidebar_view,
+        );
     }
 
     fn sidebar_mutation_attempt(
@@ -11389,6 +12312,17 @@ impl SessionService {
         mutation: RemoteSidebarOrganizationMutation,
         retries: u8,
         done: Option<Rc<dyn Fn()>>,
+    ) {
+        self.sidebar_mutation_attempt_with_op(mutation, retries, done, None, false);
+    }
+
+    fn sidebar_mutation_attempt_with_op(
+        &self,
+        mutation: RemoteSidebarOrganizationMutation,
+        retries: u8,
+        done: Option<Rc<dyn Fn()>>,
+        optimistic_op_id: Option<u64>,
+        rollback_sidebar_view: bool,
     ) {
         let revision = matches!(
             mutation,
@@ -11401,7 +12335,10 @@ impl SessionService {
         // owner is cancelled with it before its first poll.
         Owner::detached().run(move || {
             spawn(async move {
-                match service.submit_sidebar(mutation.clone(), revision).await {
+                match service
+                    .submit_sidebar_with_op(mutation.clone(), revision, optimistic_op_id)
+                    .await
+                {
                     Ok(()) => {
                         if let Some(done) = done.as_ref() {
                             done();
@@ -11413,12 +12350,32 @@ impl SessionService {
                                 || error.code.contains("stale_revision")) =>
                     {
                         if service.reload_sidebar().await.is_ok() {
-                            service.sidebar_mutation_attempt(mutation, retries - 1, done);
+                            service.sidebar_mutation_attempt_with_op(
+                                mutation,
+                                retries - 1,
+                                done,
+                                optimistic_op_id,
+                                rollback_sidebar_view,
+                            );
                         } else {
+                            if let Some(op_id) = optimistic_op_id {
+                                service.finish_optimistic_queue_op(op_id);
+                            }
+                            if rollback_sidebar_view {
+                                service.reproject_sidebar_snapshot();
+                            }
                             service.fail(&error);
                         }
                     }
-                    Err(error) => service.fail(&error),
+                    Err(error) => {
+                        if let Some(op_id) = optimistic_op_id {
+                            service.finish_optimistic_queue_op(op_id);
+                        }
+                        if rollback_sidebar_view {
+                            service.reproject_sidebar_snapshot();
+                        }
+                        service.fail(&error);
+                    }
                 }
             });
         });
@@ -11432,7 +12389,9 @@ impl SessionService {
         let Ok(session_id) = VibexSessionId::parse(id.as_str()) else {
             return;
         };
-        self.session_busy.set(true);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.session_actions.set(None);
+        self.drop_session(&id);
         let service = self.clone();
         let backend = self.backend.clone();
         detach(async move {
@@ -11443,17 +12402,22 @@ impl SessionService {
                         .await
                 })
                 .await;
-            service.session_busy.set(false);
+            if !service.alive.get() {
+                return;
+            }
             match result {
-                Ok(Ok(())) => {
-                    service.drop_session(&id);
-                    service.session_actions.set(None);
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    service.fail(&error);
+                    service.reload_sessions().await;
                 }
-                Ok(Err(error)) => service.fail(&error),
-                Err(error) => service.fail(&BackendError::failed(
-                    "session_archive_task_failed",
-                    format!("archiving the session did not finish: {error}"),
-                )),
+                Err(error) => {
+                    service.fail(&BackendError::failed(
+                        "session_archive_task_failed",
+                        format!("archiving the session did not finish: {error}"),
+                    ));
+                    service.reload_sessions().await;
+                }
             }
         });
     }
@@ -11466,10 +12430,12 @@ impl SessionService {
         let Ok(session_id) = VibexSessionId::parse(id.as_str()) else {
             return;
         };
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.session_actions.set(None);
+        self.drop_session(&id);
         let service = self.clone();
         let backend = self.backend.clone();
         detach(async move {
-            service.session_busy.set(true);
             let result = crate::runtime::handle()
                 .spawn(async move {
                     backend
@@ -11477,17 +12443,22 @@ impl SessionService {
                         .await
                 })
                 .await;
-            service.session_busy.set(false);
+            if !service.alive.get() {
+                return;
+            }
             match result {
-                Ok(Ok(())) => {
-                    service.drop_session(&id);
-                    service.session_actions.set(None);
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    service.fail(&error);
+                    service.reload_sessions().await;
                 }
-                Ok(Err(error)) => service.fail(&error),
-                Err(error) => service.fail(&BackendError::failed(
-                    "session_delete_task_failed",
-                    format!("deleting the session did not finish: {error}"),
-                )),
+                Err(error) => {
+                    service.fail(&BackendError::failed(
+                        "session_delete_task_failed",
+                        format!("deleting the session did not finish: {error}"),
+                    ));
+                    service.reload_sessions().await;
+                }
             }
         });
     }
@@ -12422,6 +13393,9 @@ impl SessionService {
                                 &self.sidebar_snapshot.borrow(),
                                 &entry,
                             ) {
+                                if let Some(op_id) = entry.optimistic_op_id {
+                                    self.finish_optimistic_queue_op(op_id);
+                                }
                                 continue;
                             }
                             if self.has_matching_user_message_after(
@@ -12429,6 +13403,9 @@ impl SessionService {
                                 entry.baseline_sequence,
                                 &entry.text,
                             ) {
+                                if let Some(op_id) = entry.optimistic_op_id {
+                                    self.finish_optimistic_queue_op(op_id);
+                                }
                                 continue;
                             }
                             // The queued/scheduled message may have been accepted
@@ -12472,6 +13449,9 @@ impl SessionService {
                                             self.apply_timeline_outcome(&session_id, outcome);
                                         }
                                         if dispatched {
+                                            if let Some(op_id) = entry.optimistic_op_id {
+                                                self.finish_optimistic_queue_op(op_id);
+                                            }
                                             continue;
                                         }
                                     }
@@ -12486,15 +13466,24 @@ impl SessionService {
                                             error.code,
                                             error.message
                                         );
+                                        if let Some(op_id) = entry.optimistic_op_id {
+                                            self.finish_optimistic_queue_op(op_id);
+                                        }
                                         continue;
                                     }
                                     Err(error) => {
                                         log::warn!(
                                             "dropping unknown sidebar send reconcile after timeline task join error: {error}"
                                         );
+                                        if let Some(op_id) = entry.optimistic_op_id {
+                                            self.finish_optimistic_queue_op(op_id);
+                                        }
                                         continue;
                                     }
                                 }
+                            }
+                            if let Some(op_id) = entry.optimistic_op_id {
+                                self.finish_optimistic_queue_op(op_id);
                             }
                             self.restore_composer_after_failed_send(
                                 &entry.session_id,
@@ -12514,6 +13503,11 @@ impl SessionService {
                             error.code,
                             error.message
                         );
+                        for entry in &sidebar_sends {
+                            if let Some(op_id) = entry.optimistic_op_id {
+                                self.finish_optimistic_queue_op(op_id);
+                            }
+                        }
                     }
                 }
             }
@@ -16071,7 +17065,11 @@ impl SessionService {
         self.reload_dirty.set(false);
         self.reload_full_pending.set(false);
         let has_cached = !self.model.borrow().items.is_empty();
-        if mode == TimelineReloadMode::Full || !has_cached {
+        let has_pending_turn = self
+            .pending_turn
+            .get_untracked()
+            .is_some_and(|pending| pending.session_id == session_id.as_str());
+        if (mode == TimelineReloadMode::Full || !has_cached) && !has_pending_turn {
             self.conversation.set(ConversationState::Loading);
         }
         let service = self.clone();
@@ -16153,6 +17151,7 @@ impl SessionService {
                             error.code,
                             error.message
                         );
+                        service.clear_optimistic_replace_for_session(session_id.as_str());
                         if retry_queued {
                             if !has_visible_items {
                                 service.conversation.set(ConversationState::Loading);
@@ -16176,6 +17175,7 @@ impl SessionService {
                             pass_mode,
                             OPEN_TIMEOUT
                         );
+                        service.clear_optimistic_replace_for_session(session_id.as_str());
                         if retry_queued {
                             if !has_visible_items {
                                 service.conversation.set(ConversationState::Loading);
@@ -16195,6 +17195,7 @@ impl SessionService {
                         }
                     }
                     Err(error) => {
+                        service.clear_optimistic_replace_for_session(session_id.as_str());
                         if retry_queued {
                             if !has_visible_items {
                                 service.conversation.set(ConversationState::Loading);
@@ -16219,6 +17220,214 @@ impl SessionService {
                 };
             }
         });
+    }
+
+    fn clear_optimistic_replace_for_session(&self, session_id: &str) {
+        let settled_token = {
+            let mut slot = self.optimistic_replace.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|state| state.session_id == session_id)
+            {
+                slot.take().map(|state| state.pending_token)
+            } else {
+                None
+            }
+        };
+        if let Some(token) = settled_token {
+            self.finish_pending_turn(token);
+            self.publish();
+        }
+    }
+
+    /// Low-priority, single-flight pre-warming of the most recent non-active
+    /// sessions so opening a recent conversation from the sidebar renders
+    /// immediately from memory instead of blocking on a cold network round-trip.
+    fn schedule_recent_timeline_prefetch(&self) {
+        if !self.alive.get()
+            || !self.foreground.get()
+            || self.connection.get_untracked() != ConnectionState::Online
+            || self.timeline_prefetch_running.get()
+        {
+            return;
+        }
+        let active = self.active.get_untracked();
+        let candidates: Vec<(VibexSessionId, i64)> = {
+            let cache = self.session_cache.borrow();
+            let mut eligible: Vec<(VibexSessionId, i64)> =
+                self.session_records.with_untracked(|sessions| {
+                    sessions
+                        .iter()
+                        .filter(|session| {
+                            active.as_deref() != Some(session.id.as_str())
+                                && !session.is_terminal()
+                                && !self.is_side_chat_session(session.id.as_str())
+                                && !cache.get(session.id.as_str()).is_some_and(|entry| {
+                                    entry.synced_updated_at_ms == Some(session.updated_at_ms)
+                                        && !entry.needs_authoritative_refetch
+                                })
+                        })
+                        .map(|session| (session.id.clone(), session.updated_at_ms))
+                        .collect()
+                });
+            eligible.sort_by_key(|a| std::cmp::Reverse(a.1));
+            eligible.truncate(TIMELINE_PREFETCH_LIMIT);
+            eligible
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        self.timeline_prefetch_running.set(true);
+        let generation = self.timeline_prefetch_gen.get().wrapping_add(1);
+        self.timeline_prefetch_gen.set(generation);
+        let service = self.clone();
+        detach(async move {
+            struct ClearPrefetchRunning(Rc<Cell<bool>>);
+            impl Drop for ClearPrefetchRunning {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _guard = ClearPrefetchRunning(service.timeline_prefetch_running.clone());
+            timer(TIMELINE_PREFETCH_INITIAL_DELAY).await;
+            for (session_id, updated_at_ms) in candidates {
+                if !service.alive.get()
+                    || !service.foreground.get()
+                    || service.timeline_prefetch_gen.get() != generation
+                    || service.connection.get_untracked() != ConnectionState::Online
+                {
+                    break;
+                }
+                // Never compete with an active session load or outgoing send.
+                if service.reload_in_flight.borrow().is_some()
+                    || service.sending.get_untracked()
+                    || service.active.get_untracked().as_deref() == Some(session_id.as_str())
+                {
+                    timer(TIMELINE_PREFETCH_PACE_DELAY).await;
+                    continue;
+                }
+                let already_warm = service
+                    .session_cache
+                    .borrow()
+                    .get(session_id.as_str())
+                    .is_some_and(|entry| {
+                        entry.synced_updated_at_ms == Some(updated_at_ms)
+                            && !entry.needs_authoritative_refetch
+                    });
+                if already_warm {
+                    continue;
+                }
+                // Promote a fresh on-disk window directly into memory without
+                // spending a remote RPC when the session has not changed.
+                if let Some(disk_cached) = service
+                    .remote_cache
+                    .as_ref()
+                    .and_then(|cache| cache.load_timeline::<CachedTimeline>(session_id.as_str()))
+                    .filter(|cached| {
+                        cached.saved_at_ms >= updated_at_ms && !cached.items.is_empty()
+                    })
+                {
+                    service.store_prefetched_timeline(
+                        &session_id,
+                        updated_at_ms,
+                        disk_cached.has_older,
+                        disk_cached.leading_turn_start,
+                        disk_cached.items,
+                        false,
+                    );
+                    continue;
+                }
+                let backend = service.backend.clone();
+                let fetch_id = session_id.clone();
+                let fetched = crate::runtime::handle()
+                    .spawn(async move {
+                        tokio::time::timeout(
+                            OPEN_TIMEOUT,
+                            fetch_timeline_incremental_or_full(backend, fetch_id, None),
+                        )
+                        .await
+                    })
+                    .await;
+                if !service.alive.get() || service.timeline_prefetch_gen.get() != generation {
+                    break;
+                }
+                if let Ok(Ok(Ok(TimelineFetchOutcome::Full(page)))) = fetched
+                    && page.omitted.is_none()
+                    && service.active.get_untracked().as_deref() != Some(session_id.as_str())
+                {
+                    service.store_prefetched_timeline(
+                        &session_id,
+                        updated_at_ms,
+                        page.has_older,
+                        page.leading_turn_start,
+                        page.items,
+                        true,
+                    );
+                }
+                timer(TIMELINE_PREFETCH_PACE_DELAY).await;
+            }
+        });
+    }
+
+    fn store_prefetched_timeline(
+        &self,
+        session_id: &VibexSessionId,
+        updated_at_ms: i64,
+        has_older: bool,
+        leading_turn_start: Option<vibex_core::TimelineTurnStart>,
+        items: Vec<vibex_core::TimelineItem>,
+        persist_to_disk: bool,
+    ) {
+        if persist_to_disk
+            && let Some(last_seq) = items.last().map(|item| item.sequence)
+            && let Some(disk) = self.remote_cache.as_ref()
+        {
+            let key = self.cache_key(session_id);
+            let fingerprint = (last_seq, items.len(), has_older);
+            if self.disk_timeline_fingerprints.borrow().get(&key).copied() != Some(fingerprint)
+                && disk
+                    .save_timeline(
+                        session_id.as_str(),
+                        &CachedTimeline {
+                            saved_at_ms: unix_timestamp_ms().max(updated_at_ms),
+                            has_older,
+                            leading_turn_start,
+                            items: items.clone(),
+                        },
+                    )
+                    .is_ok()
+            {
+                self.disk_timeline_fingerprints
+                    .borrow_mut()
+                    .insert(key, fingerprint);
+            }
+        }
+        let mut cache = self.session_cache.borrow_mut();
+        let entry = cache
+            .entry(session_id.as_str().to_owned())
+            .or_insert_with(|| CachedSessionState {
+                touched_at_ms: unix_timestamp_ms(),
+                has_older,
+                leading_turn_start,
+                items: Vec::new(),
+                needs_authoritative_refetch: false,
+                has_live_gap: false,
+                synced_updated_at_ms: Some(updated_at_ms),
+                row_details: BTreeMap::new(),
+                expanded_rows: BTreeSet::new(),
+                turn_disclosures: BTreeMap::new(),
+                runtime_state: None,
+                runtime_stale: false,
+                token_usage: None,
+            });
+        entry.touched_at_ms = unix_timestamp_ms();
+        entry.has_older = has_older;
+        entry.leading_turn_start = leading_turn_start;
+        entry.items = items;
+        entry.needs_authoritative_refetch = false;
+        entry.has_live_gap = false;
+        entry.synced_updated_at_ms = Some(updated_at_ms);
+        evict_oldest_entries(&mut cache, SESSION_MEMORY_CACHE_LIMIT, |e| e.touched_at_ms);
     }
 
     fn fail(&self, error: &BackendError) {
@@ -17605,6 +18814,7 @@ fn queued_views(
             text: message.text.clone(),
             attachment_count: message.attachments.len(),
             scheduled_at_ms: message.scheduled_at_ms,
+            pending: false,
         })
         .collect()
 }
@@ -25851,6 +27061,7 @@ mod background_send_reconciliation_tests {
             raw_attachments: Vec::new(),
             baseline_sequence: None,
             kind: PendingSidebarSendKind::Queued,
+            optimistic_op_id: None,
         };
         let scheduled_entry = PendingUnknownSidebarSend {
             session_id: "sess_1".to_owned(),
@@ -25859,6 +27070,7 @@ mod background_send_reconciliation_tests {
             raw_attachments: Vec::new(),
             baseline_sequence: None,
             kind: PendingSidebarSendKind::Scheduled,
+            optimistic_op_id: None,
         };
         let mismatched_scheduled = PendingUnknownSidebarSend {
             kind: PendingSidebarSendKind::Scheduled,
@@ -26691,6 +27903,7 @@ mod background_send_reconciliation_tests {
                 raw_attachments: Vec::new(),
                 baseline_sequence: None,
                 kind: PendingSidebarSendKind::Queued,
+                optimistic_op_id: None,
             });
 
         let check_service = service.clone();
@@ -28520,5 +29733,531 @@ mod background_send_reconciliation_tests {
         let mut app = Headless::start(EngineConfig::new(Root::of::<LiveScopeRetryView>())).unwrap();
         app.wait_for_within("live-scope-retry-ok", Duration::from_secs(20))
             .unwrap();
+    }
+
+    #[test]
+    fn optimistic_queue_ops_overlay_reconcile_and_rollback() {
+        use super::{
+            OPTIMISTIC_QUEUED_ID_BASE, OptimisticQueueOp, OptimisticQueueOpKind,
+            apply_optimistic_queue_ops,
+        };
+
+        let mut snapshot = RemoteSidebarOrganizationSnapshot::default();
+        snapshot.queued_sends.push(vibex_core::RemoteQueuedSend {
+            message_id: 10,
+            session_id: "s1".to_owned(),
+            text: "first".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            scheduled_at_ms: None,
+            desired_runtime: None,
+        });
+        snapshot.queued_sends.push(vibex_core::RemoteQueuedSend {
+            message_id: 20,
+            session_id: "s1".to_owned(),
+            text: "second".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            scheduled_at_ms: None,
+            desired_runtime: None,
+        });
+
+        let ops = vec![
+            OptimisticQueueOp {
+                op_id: 1,
+                session_id: "s1".to_owned(),
+                kind: OptimisticQueueOpKind::Edit {
+                    message_id: 10,
+                    text: "first edited".to_owned(),
+                },
+            },
+            OptimisticQueueOp {
+                op_id: 2,
+                session_id: "s1".to_owned(),
+                kind: OptimisticQueueOpKind::Move {
+                    message_id: 20,
+                    before_message_id: Some(10),
+                },
+            },
+            OptimisticQueueOp {
+                op_id: 3,
+                session_id: "s1".to_owned(),
+                kind: OptimisticQueueOpKind::Enqueue {
+                    temp_id: OPTIMISTIC_QUEUED_ID_BASE + 1,
+                    text: "third scheduled".to_owned(),
+                    attachment_count: 1,
+                    scheduled_at_ms: Some(90_000),
+                },
+            },
+            OptimisticQueueOp {
+                op_id: 4,
+                session_id: "s1".to_owned(),
+                kind: OptimisticQueueOpKind::SetPaused(true),
+            },
+            OptimisticQueueOp {
+                op_id: 5,
+                session_id: "s1".to_owned(),
+                kind: OptimisticQueueOpKind::SetManual(true),
+            },
+        ];
+
+        let effective = apply_optimistic_queue_ops(&snapshot, "s1", &ops);
+        assert_eq!(effective.items.len(), 3);
+        assert_eq!(effective.items[0].id, 20);
+        assert_eq!(effective.items[1].id, 10);
+        assert_eq!(effective.items[1].text, "first edited");
+        assert!(!effective.items[1].pending);
+        assert_eq!(effective.items[2].id, OPTIMISTIC_QUEUED_ID_BASE + 1);
+        assert!(effective.items[2].pending);
+        assert_eq!(effective.items[2].attachment_count, 1);
+        assert_eq!(
+            effective.scheduled_message_id,
+            Some(OPTIMISTIC_QUEUED_ID_BASE + 1)
+        );
+        assert!(effective.paused);
+        assert!(effective.manual);
+
+        // Clearing removes everything immediately; rolling back restores exact snapshot.
+        let mut cleared_ops = ops.clone();
+        cleared_ops.push(OptimisticQueueOp {
+            op_id: 6,
+            session_id: "s1".to_owned(),
+            kind: OptimisticQueueOpKind::ClearAll,
+        });
+        let cleared = apply_optimistic_queue_ops(&snapshot, "s1", &cleared_ops);
+        assert!(cleared.items.is_empty());
+        assert_eq!(cleared.scheduled_message_id, None);
+
+        let rolled_back = apply_optimistic_queue_ops(&snapshot, "s1", &[]);
+        assert_eq!(rolled_back.items.len(), 2);
+        assert_eq!(rolled_back.items[0].id, 10);
+        assert_eq!(rolled_back.items[0].text, "first");
+        assert!(!rolled_back.paused);
+        assert!(!rolled_back.manual);
+    }
+
+    struct GatedQueueSidebarBackend {
+        responses: Arc<
+            Mutex<std::collections::VecDeque<BackendResult<RemoteSidebarOrganizationSnapshot>>>,
+        >,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl SidebarBackend for GatedQueueSidebarBackend {
+        fn sidebar_organization(&self) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            Box::pin(async { Ok(RemoteSidebarOrganizationSnapshot::default()) })
+        }
+
+        fn mutate_sidebar_organization(
+            &self,
+            _mutation: RemoteSidebarOrganizationMutation,
+            _expected_revision: Option<u64>,
+        ) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            let responses = self.responses.clone();
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(RemoteSidebarOrganizationSnapshot::default()))
+            })
+        }
+    }
+
+    #[component]
+    fn OptimisticQueueLifecycleView() -> impl IntoElement {
+        use super::is_optimistic_queued_id;
+
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (mut service, session_id, _) = build_service_with_session(Arc::new(backend));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut ack_snapshot = RemoteSidebarOrganizationSnapshot {
+            revision: 2,
+            ..Default::default()
+        };
+        ack_snapshot
+            .queued_sends
+            .push(vibex_core::RemoteQueuedSend {
+                message_id: 42,
+                session_id: session_id.as_str().to_owned(),
+                text: "Ship optimistic".to_owned(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                scheduled_at_ms: None,
+                desired_runtime: None,
+            });
+        let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            Ok(ack_snapshot),
+            Err(BackendError::failed("queue_rejected", "desktop rejected")),
+        ])));
+        service.sidebar_backend = Arc::new(GatedQueueSidebarBackend {
+            responses,
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        service
+            .session_states
+            .borrow_mut()
+            .insert(session_id.as_str().to_owned(), AgentSessionState::Running);
+
+        let check = service.clone();
+        spawn(async move {
+            let outcome: Result<(), String> = async {
+                // 1. Enqueue while RPC is gated: must appear IMMEDIATELY as pending.
+                check.draft.set("Ship optimistic".to_owned());
+                check.send("Ship optimistic");
+                let immediate = check.queued.get_untracked();
+                if immediate.len() != 1
+                    || immediate[0].text != "Ship optimistic"
+                    || !immediate[0].pending
+                    || !is_optimistic_queued_id(immediate[0].id)
+                    || !check.draft.get_untracked().is_empty()
+                {
+                    return Err(format!(
+                        "immediate optimistic enqueue failed: {immediate:?}"
+                    ));
+                }
+
+                // 2. Release ACK: must reconcile cleanly to authoritative id=42 with zero duplicates.
+                entered.notified().await;
+                release.notify_one();
+                for _ in 0..100 {
+                    let q = check.queued.get_untracked();
+                    if q.len() == 1 && q[0].id == 42 && !q[0].pending {
+                        break;
+                    }
+                    timer(Duration::from_millis(10)).await;
+                }
+                let reconciled = check.queued.get_untracked();
+                if reconciled.len() != 1 || reconciled[0].id != 42 || reconciled[0].pending {
+                    return Err(format!("reconciled queue mismatch: {reconciled:?}"));
+                }
+
+                // 3. Enqueue a second message whose RPC rejects: shows immediately, then rolls back + restores draft.
+                check.draft.set("Will fail".to_owned());
+                check.send("Will fail");
+                let during_fail = check.queued.get_untracked();
+                if during_fail.len() != 2 || !during_fail[1].pending {
+                    return Err(format!("second optimistic enqueue failed: {during_fail:?}"));
+                }
+                entered.notified().await;
+                release.notify_one();
+                for _ in 0..100 {
+                    if check.queued.get_untracked().len() == 1
+                        && check.draft.get_untracked() == "Will fail"
+                    {
+                        break;
+                    }
+                    timer(Duration::from_millis(10)).await;
+                }
+                let rolled_back = check.queued.get_untracked();
+                if rolled_back.len() != 1
+                    || rolled_back[0].id != 42
+                    || check.draft.get_untracked() != "Will fail"
+                {
+                    return Err(format!(
+                        "rollback mismatch: queued={rolled_back:?} draft={:?}",
+                        check.draft.get_untracked()
+                    ));
+                }
+                Ok(())
+            }
+            .await;
+            check.shutdown();
+            status.set(match outcome {
+                Ok(()) => "optimistic-queue-ok".to_owned(),
+                Err(error) => format!("optimistic-queue-failed {error}"),
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn optimistic_enqueue_appears_immediately_reconciles_and_rolls_back_on_error() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<OptimisticQueueLifecycleView>())).unwrap();
+        app.wait_for("optimistic-queue-ok").unwrap();
+    }
+
+    #[component]
+    fn OptimisticSessionMutationsRollbackView() -> impl IntoElement {
+        use std::collections::BTreeMap;
+        use vibex_core::{
+            PermissionRequest, PermissionRequestStatus, PermissionResponseKind,
+            PermissionResponseOption, PermissionRiskCategory, RequestId,
+            SessionRuntimeSelectionStatus,
+        };
+        use vibex_mobile_ui::screens::session::{PermissionChoice, PermissionOption};
+
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        let request_id = RequestId::new();
+        let permission_payload = TimelinePayload::PermissionRequest(PermissionRequest {
+            id: request_id.clone(),
+            session_id: session_id.clone(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: PermissionRiskCategory::Command,
+            title: "Run cargo test".to_owned(),
+            details: Vec::new(),
+            allowed_responses: vec![
+                PermissionResponseKind::Approve,
+                PermissionResponseKind::Deny,
+            ],
+            response_options: vec![PermissionResponseOption {
+                option_id: "allow".to_owned(),
+                label: "Allow once".to_owned(),
+                response: PermissionResponseKind::Approve,
+            }],
+            status: PermissionRequestStatus::Pending,
+            requested_at_ms: 1,
+            expires_at_ms: None,
+        });
+        let permission_item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: 1,
+            timestamp_ms: 1,
+            source: TimelineSource::Agent,
+            kind: permission_payload.kind(),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: Default::default(),
+            payload: permission_payload,
+        };
+        service
+            .model
+            .borrow_mut()
+            .replace_authoritative(session_id.clone(), vec![permission_item]);
+        service.refresh_pending();
+
+        let original_selection = SessionRuntimeSelection {
+            agent_id: AgentId::parse("claude").unwrap(),
+            auth_source: vibex_core::RuntimeAuthSource::AgentAccount {
+                auth_context_id: vibex_core::AgentAuthContextId::new(),
+            },
+            model: vibex_core::RuntimeModelSelection::explicit("claude-sonnet"),
+            reasoning_effort: None,
+            mode_id: None,
+            config_values: BTreeMap::new(),
+        };
+        let next_selection = SessionRuntimeSelection {
+            model: vibex_core::RuntimeModelSelection::explicit("claude-opus"),
+            ..original_selection.clone()
+        };
+        service
+            .runtime_state
+            .replace(Some(AgentSessionRuntimeSelectionState {
+                desired: original_selection.clone(),
+                effective: original_selection.clone(),
+                status: SessionRuntimeSelectionStatus::Ready,
+                session_revision: 1,
+                selection_revision: 1,
+                current_binding_id: None,
+                activation_generation: 1,
+                pending_switch_id: None,
+                actionable_error: None,
+            }));
+        service.rebuild_runtime_summary(&original_selection, &[]);
+
+        let check = service.clone();
+        spawn(async move {
+            let outcome: Result<(), String> = async {
+                // 1. Optimistic rename updates title & closes sheet immediately, then rolls back on unsupported RPC error.
+                let original_title = check.sessions.get_untracked()[0].title.clone();
+                check
+                    .session_actions
+                    .set(Some(session_id.as_str().to_owned()));
+                check.session_rename.set("Instant Title".to_owned());
+                check.rename_open_session();
+                if check.session_actions.get_untracked().is_some()
+                    || check.sessions.get_untracked()[0].title != "Instant Title"
+                {
+                    return Err("rename did not apply optimistically".to_owned());
+                }
+                for _ in 0..100 {
+                    if !check.session_busy.get_untracked()
+                        && check.sessions.get_untracked()[0].title == original_title
+                    {
+                        break;
+                    }
+                    timer(Duration::from_millis(10)).await;
+                }
+                if check.sessions.get_untracked()[0].title != original_title {
+                    return Err("rename did not roll back on error".to_owned());
+                }
+
+                // 2. Optimistic runtime switch updates summary chip immediately, then rolls back on error.
+                check.apply_selection(next_selection);
+                let optimistic_model = check
+                    .runtime_summary
+                    .get_untracked()
+                    .map(|summary| summary.model);
+                if optimistic_model.as_deref() != Some("claude-opus") {
+                    return Err(format!(
+                        "runtime selection did not update optimistically: {optimistic_model:?}"
+                    ));
+                }
+                for _ in 0..100 {
+                    if !check.runtime_busy.get_untracked() {
+                        break;
+                    }
+                    timer(Duration::from_millis(10)).await;
+                }
+                let rolled_back_model = check
+                    .runtime_summary
+                    .get_untracked()
+                    .map(|summary| summary.model);
+                if rolled_back_model.as_deref() != Some("claude-sonnet") {
+                    return Err(format!(
+                        "runtime selection did not roll back: {rolled_back_model:?}"
+                    ));
+                }
+
+                // 3. Optimistic permission dismissal hides card immediately and survives refresh_pending() mid-flight,
+                //    then restores cleanly when the RPC fails with a real error.
+                if check.pending.get_untracked().is_none() {
+                    return Err("expected initial pending permission".to_owned());
+                }
+                check.resolve_permission(
+                    request_id.as_str(),
+                    &PermissionOption {
+                        id: "allow".to_owned(),
+                        label: "Allow once".to_owned(),
+                        choice: PermissionChoice::Allow,
+                        provider_id: Some("allow".to_owned()),
+                    },
+                );
+                if check.pending.get_untracked().is_some() {
+                    return Err("permission card did not dismiss optimistically".to_owned());
+                }
+                check.refresh_pending();
+                if check.pending.get_untracked().is_some() {
+                    return Err(
+                        "refresh_pending flashed optimistically dismissed card back".to_owned()
+                    );
+                }
+                for _ in 0..100 {
+                    if !check.resolving.get_untracked() && check.pending.get_untracked().is_some() {
+                        break;
+                    }
+                    timer(Duration::from_millis(10)).await;
+                }
+                if check.pending.get_untracked().is_none() {
+                    return Err("permission card did not restore after RPC failure".to_owned());
+                }
+                Ok(())
+            }
+            .await;
+            check.shutdown();
+            status.set(match outcome {
+                Ok(()) => "optimistic-mutations-ok".to_owned(),
+                Err(error) => format!("optimistic-mutations-failed {error}"),
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn optimistic_rename_runtime_and_permission_update_immediately_and_roll_back_on_error() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            OptimisticSessionMutationsRollbackView,
+        >()))
+        .unwrap();
+        app.wait_for("optimistic-mutations-ok").unwrap();
+    }
+
+    #[component]
+    fn BackgroundTimelinePrefetchView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let recent_id = VibexSessionId::new();
+        let prefetched_page = TimelinePage {
+            items: vec![make_user_timeline_item(&recent_id, 1, "prefetched hello")],
+            start_sequence: Some(1),
+            end_sequence: Some(1),
+            ..empty_timeline_page(recent_id.clone())
+        };
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            fetch_results: vec![Ok(prefetched_page)],
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (service, active_id, workspace) = build_service_with_session(Arc::new(backend));
+        let mut recent_session = make_session(
+            recent_id.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        recent_session.updated_at_ms = 5_000;
+        service.session_records.update(|records| {
+            records.push(recent_session);
+        });
+        service.connection.set(ConnectionState::Online);
+        service.foreground.set(true);
+        service.schedule_recent_timeline_prefetch();
+
+        let check = service.clone();
+        spawn(async move {
+            for _ in 0..100 {
+                if check
+                    .session_cache
+                    .borrow()
+                    .contains_key(recent_id.as_str())
+                {
+                    break;
+                }
+                timer(Duration::from_millis(20)).await;
+            }
+            let cached_recent = check
+                .session_cache
+                .borrow()
+                .get(recent_id.as_str())
+                .cloned();
+            let cached_active = check
+                .session_cache
+                .borrow()
+                .contains_key(active_id.as_str());
+            let fetch_calls = backend_state.lock().unwrap().fetch_calls;
+            let ok = cached_recent.as_ref().is_some_and(|entry| {
+                entry.items.len() == 1 && entry.synced_updated_at_ms == Some(5_000)
+            }) && !cached_active
+                && fetch_calls == 1;
+            check.shutdown();
+            status.set(if ok {
+                "prefetch-ok".to_owned()
+            } else {
+                format!(
+                    "prefetch-failed cached_recent={} cached_active={cached_active} fetch_calls={fetch_calls}",
+                    cached_recent.is_some()
+                )
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn background_prefetch_warms_recent_non_active_sessions_without_touching_active() {
+        let mut app = Headless::start(EngineConfig::new(
+            Root::of::<BackgroundTimelinePrefetchView>(),
+        ))
+        .unwrap();
+        app.wait_for("prefetch-ok").unwrap();
     }
 }

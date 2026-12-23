@@ -537,6 +537,7 @@ fn RuntimeShell() -> impl IntoElement {
         text: "Hold this".to_owned(),
         attachment_count: 1,
         scheduled_at_ms: None,
+        pending: false,
     }]);
     let runtime_open = signal(false);
     let close = runtime_open;
@@ -6084,6 +6085,7 @@ fn QueuedEditScheduleShell() -> impl IntoElement {
         text: "Hold this".to_owned(),
         attachment_count: 0,
         scheduled_at_ms: None,
+        pending: false,
     }]);
     let sent = signal(Vec::<String>::new());
     host.queued = queued;
@@ -7201,4 +7203,71 @@ fn entering_sessions_with_tall_rows_always_lands_at_exact_bottom() {
         app.scroll("id:transcript", px(100.0)).is_ok(),
         "manual scroll-up must remain away from the bottom after a live update"
     );
+}
+
+#[component]
+fn PendingQueuedMessageShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let queued = signal(vec![QueuedMessageView {
+        id: 99,
+        text: "Queued optimistically".to_owned(),
+        attachment_count: 0,
+        scheduled_at_ms: None,
+        pending: true,
+    }]);
+    host.queued = queued;
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            nsh_base::button()
+                .test_id("settle-queued")
+                .on_press(move || {
+                    queued.update(|items| {
+                        for item in items.iter_mut() {
+                            item.pending = false;
+                        }
+                    });
+                })
+                .child(text("Settle")),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn pending_queued_message_renders_syncing_badge_and_disables_row_actions() {
+    let mut app =
+        Headless::start(EngineConfig::new(Root::of::<PendingQueuedMessageShell>())).unwrap();
+    app.wait_for("Queued optimistically").unwrap();
+    app.wait_for("Syncing…").unwrap();
+    app.wait_for("id:queued-syncing-badge-99").unwrap();
+
+    // Pressing Edit on a pending optimistic item must be ignored while syncing.
+    let _ = app.press("id:queued-edit-99");
+    assert!(!app.screen().shows("Editing queued message"));
+
+    // Once the desktop authority acknowledges, Syncing disappears and Edit works.
+    app.press("id:settle-queued").unwrap();
+    app.wait_for_gone(
+        "id:queued-syncing-badge-99",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("id:queued-edit-99").unwrap();
+    app.wait_for("Editing queued message").unwrap();
+}
+
+#[component]
+fn LoadingSkeletonShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    host.timeline = signal(Vec::new());
+    host.conversation = signal(ConversationState::Loading);
+    session::session(host)
+}
+
+#[test]
+fn loading_conversation_renders_native_skeleton_with_status_text() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<LoadingSkeletonShell>())).unwrap();
+    app.wait_for("id:conversation-loading-skeleton").unwrap();
+    app.wait_for("Loading conversation…").unwrap();
 }
