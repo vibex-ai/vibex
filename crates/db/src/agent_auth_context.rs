@@ -192,11 +192,12 @@ impl AgentAuthContextRepository {
     /// `AgentAuthContext`.
     ///
     /// When `promote_to_authenticated` is `true` and the current status is
-    /// `Unverified`, transitions the context to `Authenticated` with
-    /// `LocalConfigFastPath` without bumping `revision`. When already
-    /// `Authenticated`, enriches structured display fields without changing
-    /// status or revision. Never overrides an explicit `AuthenticationRequired`
-    /// state (such as after user logout or an explicit auth failure).
+    /// `Unverified` or transiently `Unavailable`, transitions the context to
+    /// `Authenticated` with `LocalConfigFastPath` without bumping `revision`.
+    /// When already `Authenticated`, enriches structured display fields
+    /// without changing status or revision. Never overrides an explicit
+    /// `AuthenticationRequired` state (such as after user logout or an
+    /// explicit auth failure) or an in-progress `Verifying` state.
     pub fn apply_local_discovery(
         conn: &Connection,
         auth_context_id: &AgentAuthContextId,
@@ -222,24 +223,26 @@ impl AgentAuthContextRepository {
             return Ok(Some(current));
         }
         let now = unix_timestamp_ms();
-        let next_status =
-            if promote_to_authenticated && current.status == AgentAuthContextStatus::Unverified {
-                AgentAuthContextStatus::Authenticated
-            } else {
-                current.status
-            };
-        let next_verification_source =
-            if promote_to_authenticated && current.status == AgentAuthContextStatus::Unverified {
-                Some(AgentAuthVerificationSource::LocalConfigFastPath)
-            } else {
-                current.verification_source
-            };
-        let next_verified_at_ms =
-            if promote_to_authenticated && current.status == AgentAuthContextStatus::Unverified {
-                Some(now)
-            } else {
-                current.last_verified_at_ms
-            };
+        let should_promote = promote_to_authenticated
+            && matches!(
+                current.status,
+                AgentAuthContextStatus::Unverified | AgentAuthContextStatus::Unavailable
+            );
+        let next_status = if should_promote {
+            AgentAuthContextStatus::Authenticated
+        } else {
+            current.status
+        };
+        let next_verification_source = if should_promote {
+            Some(AgentAuthVerificationSource::LocalConfigFastPath)
+        } else {
+            current.verification_source
+        };
+        let next_verified_at_ms = if should_promote {
+            Some(now)
+        } else {
+            current.last_verified_at_ms
+        };
         let next_hint = metadata
             .account_hint
             .as_deref()
@@ -1425,6 +1428,102 @@ mod tests {
             .is_none(),
             "second promotion on already authenticated context is a no-op"
         );
+    }
+
+    #[test]
+    fn local_discovery_recovers_unavailable_context_without_overriding_verifying() {
+        let connection = migrated_connection();
+        let opencode = AgentId::parse("opencode").unwrap();
+        let initial = AgentAuthContextRepository::ensure_default(&connection, &opencode).unwrap();
+        let unavailable = AgentAuthContextRepository::compare_and_set(
+            &connection,
+            &initial.id,
+            initial.revision,
+            AgentAuthContextStatus::Unavailable,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(unavailable.status, AgentAuthContextStatus::Unavailable);
+        assert_eq!(unavailable.revision, initial.revision + 1);
+        assert_eq!(unavailable.verification_source, None);
+        assert_eq!(unavailable.last_verified_at_ms, None);
+
+        let metadata = AgentAuthContextMetadataUpdate {
+            account_hint: Some("OpenCode (bai, ephone)".to_string()),
+            account_kind: Some(AgentAccountKind::ApiKey),
+            plan_label: Some("OpenCode (bai, ephone)".to_string()),
+            plan_tier: None,
+            account_email: None,
+            sign_in_expires_at_ms: None,
+            authenticated_via_method: Some("local_opencode_auth".to_string()),
+        };
+
+        // Metadata-only update without promotion keeps Unavailable intact.
+        let metadata_only = AgentAuthContextRepository::apply_local_discovery(
+            &connection,
+            &unavailable.id,
+            unavailable.revision,
+            false,
+            &metadata,
+        )
+        .unwrap()
+        .expect("metadata-only discovery should update context");
+        assert_eq!(metadata_only.status, AgentAuthContextStatus::Unavailable);
+        assert_eq!(metadata_only.revision, unavailable.revision);
+        assert_eq!(
+            metadata_only.plan_label.as_deref(),
+            Some("OpenCode (bai, ephone)")
+        );
+
+        // Positive local credential detection recovers Unavailable -> Authenticated
+        // without bumping revision so any waiting session fence remains consistent.
+        let recovered = AgentAuthContextRepository::apply_local_discovery(
+            &connection,
+            &unavailable.id,
+            unavailable.revision,
+            true,
+            &metadata,
+        )
+        .unwrap()
+        .expect("local discovery should recover unavailable context");
+        assert_eq!(recovered.status, AgentAuthContextStatus::Authenticated);
+        assert_eq!(recovered.revision, unavailable.revision);
+        assert_eq!(
+            recovered.verification_source,
+            Some(AgentAuthVerificationSource::LocalConfigFastPath)
+        );
+        assert!(recovered.last_verified_at_ms.is_some());
+        assert_eq!(
+            recovered.authenticated_via_method.as_deref(),
+            Some("local_opencode_auth")
+        );
+
+        // An active interactive verification must never be overwritten.
+        let verifying = AgentAuthContextRepository::compare_and_set(
+            &connection,
+            &recovered.id,
+            recovered.revision,
+            AgentAuthContextStatus::Verifying,
+            recovered.account_hint.as_deref(),
+            recovered.authenticated_via_method.as_deref(),
+            None,
+            true,
+        )
+        .unwrap();
+        let untouched = AgentAuthContextRepository::apply_local_discovery(
+            &connection,
+            &verifying.id,
+            verifying.revision,
+            true,
+            &metadata,
+        )
+        .unwrap()
+        .expect("verifying context should be returned unchanged");
+        assert_eq!(untouched.status, AgentAuthContextStatus::Verifying);
+        assert_eq!(untouched.revision, verifying.revision);
     }
 
     #[test]

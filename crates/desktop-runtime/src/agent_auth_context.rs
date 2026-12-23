@@ -268,7 +268,11 @@ impl AgentAuthContextService {
             return Ok(None);
         };
 
+        let mut seeded_catalog = false;
         if updated.status == AgentAuthContextStatus::Authenticated {
+            if current.status != AgentAuthContextStatus::Authenticated {
+                self.catalog_refresh_cooldown.clear_context(&updated.id);
+            }
             let existing_usable = AgentAuthModelCatalogRepository::latest_usable(
                 &conn,
                 &updated.id,
@@ -287,6 +291,12 @@ impl AgentAuthContextService {
                         host_env,
                     );
                 let has_lightweight = !lightweight_models.is_empty();
+                let previous_at_fingerprint = AgentAuthModelCatalogRepository::get(
+                    &conn,
+                    &updated.id,
+                    updated.revision,
+                    &fingerprint,
+                )?;
                 let provisional = AgentAuthModelCatalogSnapshot {
                     auth_context_id: updated.id.clone(),
                     auth_context_revision: updated.revision,
@@ -307,11 +317,18 @@ impl AgentAuthContextService {
                     last_attempt_at_ms: now,
                     last_error_code: None,
                 };
-                let _ = AgentAuthModelCatalogRepository::upsert(&conn, &provisional);
+                let catalog_changed = previous_at_fingerprint.as_ref().is_none_or(|prev| {
+                    prev.status != provisional.status || prev.models != provisional.models
+                });
+                if AgentAuthModelCatalogRepository::upsert(&conn, &provisional).is_ok()
+                    && catalog_changed
+                {
+                    seeded_catalog = true;
+                }
             }
         }
 
-        if updated != current {
+        if updated != current || seeded_catalog {
             self.notify_changed(&updated);
         }
         Ok(Some(updated))
@@ -2267,5 +2284,110 @@ mod tests {
         cooldown.clear_context(&context_id);
         assert!(!cooldown.is_cooling_down_at(&key_v2_fp, t0 + Duration::from_secs(6)));
         assert!(cooldown.is_cooling_down_at(&other_key, t0 + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn tier0_local_discovery_recovers_unavailable_opencode_context_and_seeds_models() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        drop(conn);
+
+        let provider_config = ProviderConfigService::new(&db_path);
+        let acp_runtime = Arc::new(AcpRuntimeClient::new(provider_config.clone()));
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let auth_catalog = Arc::new(AgentAuthCatalogService::new(
+            manager.clone(),
+            provider_config.clone(),
+        ));
+        let service = AgentAuthContextService::new(
+            db_path.clone(),
+            manager,
+            acp_runtime,
+            Arc::new(vibex_agent_acp::DisabledAcpTerminalHost),
+            auth_catalog,
+            provider_config,
+        )
+        .expect("auth context service");
+
+        let opencode = vibex_core::AgentId::parse("opencode").expect("opencode");
+        let initial = service.ensure_default(&opencode).expect("ensure default");
+        let conn = open_database(&db_path).expect("open db");
+        let unavailable = AgentAuthContextRepository::compare_and_set(
+            &conn,
+            &initial.id,
+            initial.revision,
+            AgentAuthContextStatus::Unavailable,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("mark unavailable");
+        drop(conn);
+
+        let home = dir.path().join("home");
+        let data_dir = home.join(".local").join("share").join("opencode");
+        let config_dir = home.join(".config").join("opencode");
+        std::fs::create_dir_all(&data_dir).expect("create opencode data dir");
+        std::fs::create_dir_all(&config_dir).expect("create opencode config dir");
+        std::fs::write(
+            data_dir.join("auth.json"),
+            r#"{"bai":{"type":"api","key":"sk-test-local"}}"#,
+        )
+        .expect("write auth.json");
+        std::fs::write(
+            config_dir.join("opencode.json"),
+            r#"{
+                "model": "bai/deepseek-v4.1-flash",
+                "provider": {
+                    "bai": {
+                        "models": {
+                            "deepseek-v4.1-flash": {}
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("write opencode.json");
+
+        let host_env = crate::shell_env::HostShellEnvSnapshot {
+            source: vibex_core::ShellEnvSource::LoginShell,
+            search_paths: Vec::new(),
+            vars: BTreeMap::new(),
+        };
+        let mut changes = service.subscribe_changes();
+        let recovered = service
+            .apply_tier0_local_discovery_with_home(&opencode, &home, &host_env)
+            .expect("tier0 discovery")
+            .expect("opencode context should recover");
+
+        assert_eq!(recovered.status, AgentAuthContextStatus::Authenticated);
+        assert_eq!(recovered.revision, unavailable.revision);
+        assert_eq!(
+            recovered.verification_source,
+            Some(vibex_core::AgentAuthVerificationSource::LocalConfigFastPath)
+        );
+        assert_eq!(recovered.plan_label.as_deref(), Some("OpenCode (bai)"));
+
+        let conn = open_database(&db_path).expect("open db");
+        let snapshots =
+            AgentAuthModelCatalogRepository::list_current(&conn, std::slice::from_ref(&recovered))
+                .expect("query catalog");
+        let catalog = select_agent_account_catalog_snapshot(&snapshots, None)
+            .expect("provisional lightweight catalog should be seeded");
+        assert_eq!(catalog.status, AgentAuthModelCatalogStatus::Available);
+        assert!(
+            catalog
+                .models
+                .iter()
+                .any(|model| model.model_id == "bai/deepseek-v4.1-flash")
+        );
+        let event = changes
+            .try_recv()
+            .expect("recovery must broadcast context change");
+        assert_eq!(event.agent_id, opencode);
+        assert_eq!(event.auth_context_id, recovered.id);
     }
 }

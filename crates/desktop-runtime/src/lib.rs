@@ -278,6 +278,7 @@ fn log_startup_stage_end(stage: &str, started: Instant, error: Option<&VibexErro
 enum ProviderProfileMutationEvent {
     Saved(ProviderProfileId),
     Deleted(ProviderProfileId),
+    AgentRuntimeChanged(vibex_core::AgentId),
 }
 
 struct DesktopProviderProfileChangeListener {
@@ -299,6 +300,14 @@ impl ProviderProfileChangeListener for DesktopProviderProfileChangeListener {
         let _ = self.sender.send(ProviderProfileMutationEvent::Deleted(
             provider_profile_id.clone(),
         ));
+    }
+
+    fn on_agent_config_updated(&self, agent_id: &vibex_core::AgentId) {
+        let _ = self
+            .sender
+            .send(ProviderProfileMutationEvent::AgentRuntimeChanged(
+                agent_id.clone(),
+            ));
     }
 }
 
@@ -1058,6 +1067,12 @@ impl AgentHandle {
     /// model catalog is keyed by. Re-discover it here so the next new session
     /// does not have to fail once before the catalog catches up.
     pub(crate) async fn refresh_agent_model_catalog(&self, agent_id: &vibex_core::AgentId) {
+        if !cfg!(test) {
+            let host_env = shell_env::host_shell_env_snapshot();
+            let _ = self
+                .auth_contexts
+                .apply_tier0_local_discovery(agent_id, &host_env);
+        }
         if let Err(error) = self
             .auth_contexts
             .refresh_agent_model_catalog(agent_id)
@@ -5159,7 +5174,11 @@ impl DesktopRuntime {
                         } else {
                             context
                         };
-                        if context.status != vibex_core::AgentAuthContextStatus::Unverified {
+                        if !matches!(
+                            context.status,
+                            vibex_core::AgentAuthContextStatus::Unverified
+                                | vibex_core::AgentAuthContextStatus::Unavailable
+                        ) {
                             continue;
                         }
                         if let Err(error) = auth_contexts
@@ -5986,8 +6005,13 @@ impl DesktopRuntime {
         let runtime_option_events = self.events.clone();
         let runtime_option_gateway = self.remote.gateway.clone();
         let runtime_catalog = self.agent.runtime_catalog();
-        let (model_probe_sender, mut model_probe_receiver) =
-            mpsc::unbounded_channel::<BTreeMap<ProviderProfileId, bool>>();
+        let provider_config = self.providers.service();
+        let auth_contexts = self.agent.auth_contexts();
+        let skip_host_discovery = cfg!(test) || self.config.is_isolated_test();
+        let (model_probe_sender, mut model_probe_receiver) = mpsc::unbounded_channel::<(
+            BTreeMap<ProviderProfileId, bool>,
+            BTreeSet<vibex_core::AgentId>,
+        )>();
         tasks.push(tokio::spawn(async move {
             while let Some(first) = receiver.recv().await {
                 let mut changes = vec![first];
@@ -5995,6 +6019,7 @@ impl DesktopRuntime {
                     changes.push(change);
                 }
                 let mut latest_changes = BTreeMap::new();
+                let mut changed_agent_ids = BTreeSet::new();
                 for change in changes {
                     match change {
                         ProviderProfileMutationEvent::Saved(provider_profile_id) => {
@@ -6003,9 +6028,12 @@ impl DesktopRuntime {
                         ProviderProfileMutationEvent::Deleted(provider_profile_id) => {
                             latest_changes.insert(provider_profile_id, false);
                         }
+                        ProviderProfileMutationEvent::AgentRuntimeChanged(agent_id) => {
+                            changed_agent_ids.insert(agent_id);
+                        }
                     }
                 }
-                if !latest_changes.is_empty() {
+                if !latest_changes.is_empty() || !changed_agent_ids.is_empty() {
                     let provider_profile_ids = latest_changes.keys().cloned().collect();
                     let _ = profile_events.send(DesktopEvent::ProviderConfigChanged(
                         ProviderConfigChangedEvent {
@@ -6021,11 +6049,12 @@ impl DesktopRuntime {
                         );
                     }
                 }
-                let _ = model_probe_sender.send(latest_changes);
+                let _ = model_probe_sender.send((latest_changes, changed_agent_ids));
             }
         }));
         tasks.push(tokio::spawn(async move {
-            while let Some(latest_changes) = model_probe_receiver.recv().await {
+            while let Some((latest_changes, changed_agent_ids)) = model_probe_receiver.recv().await
+            {
                 let mut probed_profile_ids = BTreeSet::new();
                 for (provider_profile_id, saved) in latest_changes {
                     if !saved {
@@ -6068,7 +6097,29 @@ impl DesktopRuntime {
                         }
                     }
                 }
-                if !probed_profile_ids.is_empty() {
+                let mut agent_runtime_options_changed = false;
+                if !changed_agent_ids.is_empty() {
+                    if !skip_host_discovery {
+                        let host_env = shell_env::host_shell_env_snapshot();
+                        let home = agent_local_account::resolve_user_home(&host_env);
+                        for agent_id in &changed_agent_ids {
+                            let _ = reconcile_agent_account_after_runtime_change(
+                                &provider_config,
+                                &auth_contexts,
+                                agent_id,
+                                home.as_deref(),
+                                &host_env,
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                    // Switching an Agent's launch preference (local <-> managed)
+                    // or command changes the active runtime fingerprint even when
+                    // a cached catalog already exists for the target binary.
+                    agent_runtime_options_changed = true;
+                }
+                if !probed_profile_ids.is_empty() || agent_runtime_options_changed {
                     let _ = runtime_option_events.send(DesktopEvent::ProviderConfigChanged(
                         ProviderConfigChangedEvent {
                             provider_profile_ids: probed_profile_ids.into_iter().collect(),
@@ -7428,6 +7479,116 @@ impl Drop for DesktopRuntime {
     }
 }
 
+async fn reconcile_agent_account_after_runtime_change(
+    provider_config: &ProviderConfigService,
+    auth_contexts: &AgentAuthContextService,
+    agent_id: &AgentId,
+    home: Option<&Path>,
+    host_env: &shell_env::HostShellEnvSnapshot,
+    allow_verify: bool,
+) -> bool {
+    if !auth_contexts.supports_agent_account(agent_id) {
+        return false;
+    }
+    let agent = match provider_config.list_agents_cached(vibex_core::AgentListRequest {
+        include_disabled: true,
+    }) {
+        Ok(response) => response
+            .agents
+            .into_iter()
+            .find(|entry| entry.id == *agent_id),
+        Err(error) => {
+            tracing::warn!(
+                target: "vibex_desktop",
+                agent_id = %agent_id,
+                error_code = %error.code,
+                "Agent snapshot lookup failed during runtime preference reconciliation"
+            );
+            return false;
+        }
+    };
+    let Some(agent) = agent.filter(|entry| entry.added && entry.enabled) else {
+        return false;
+    };
+    let mut context = match auth_contexts.ensure_default(agent_id) {
+        Ok(context) => context,
+        Err(error) => {
+            tracing::warn!(
+                target: "vibex_desktop",
+                agent_id = %agent_id,
+                error_code = %error.code,
+                "Agent default authentication context lookup failed after runtime change"
+            );
+            return false;
+        }
+    };
+    let initial_status = context.status;
+    let mut changed = false;
+    if let Some(home_dir) = home {
+        match auth_contexts.apply_tier0_local_discovery_with_home(agent_id, home_dir, host_env) {
+            Ok(Some(updated)) => {
+                if updated != context {
+                    changed = true;
+                }
+                context = updated;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    agent_id = %agent_id,
+                    error_code = %error.code,
+                    "Tier-0 local credential reconciliation failed after runtime change"
+                );
+            }
+        }
+    }
+    if allow_verify
+        && agent.installed
+        && matches!(
+            context.status,
+            vibex_core::AgentAuthContextStatus::Unverified
+                | vibex_core::AgentAuthContextStatus::Unavailable
+        )
+    {
+        match auth_contexts
+            .verify(vibex_core::AgentAuthContextVerifyRequest {
+                auth_context_id: context.id.clone(),
+                expected_context_revision: context.revision,
+                operation_id: None,
+            })
+            .await
+        {
+            Ok(_) => return true,
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    agent_id = %agent_id,
+                    error_code = %error.code,
+                    "Agent authentication verification failed after runtime change"
+                );
+                return changed || initial_status != context.status;
+            }
+        }
+    }
+    if context.status == vibex_core::AgentAuthContextStatus::Authenticated {
+        match auth_contexts.refresh_agent_model_catalog(agent_id).await {
+            Ok(refreshed) => {
+                changed |= refreshed > 0;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    agent_id = %agent_id,
+                    error_code = %error.code,
+                    "Agent account model catalog refresh failed after runtime change"
+                );
+            }
+        }
+    }
+    changed
+}
+
 fn collect_eligible_background_quota_agents(
     provider_config: &ProviderConfigService,
     auth_contexts: &AgentAuthContextService,
@@ -7748,9 +7909,8 @@ mod tests {
         assert!(bootstrap.contains("agent.installed"));
         assert!(bootstrap.contains("auth_contexts.supports_agent_account(&agent.id)"));
         assert!(bootstrap.contains("auth_contexts.ensure_default(&agent.id)"));
-        assert!(
-            bootstrap.contains("context.status != vibex_core::AgentAuthContextStatus::Unverified")
-        );
+        assert!(bootstrap.contains("vibex_core::AgentAuthContextStatus::Unverified"));
+        assert!(bootstrap.contains("vibex_core::AgentAuthContextStatus::Unavailable"));
         assert!(
             bootstrap.find("auth_contexts.ensure_default(&agent.id)")
                 < bootstrap.find("auth_contexts.refresh_incomplete_model_catalogs().await")
@@ -8212,6 +8372,204 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(deleted.provider_profile_ids, vec![profile.id]);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switching_agent_program_preference_publishes_profile_and_runtime_option_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let config = DesktopRuntimeConfig::isolated_test(home.path());
+        let opencode = vibex_core::AgentId::parse("opencode").unwrap();
+        ProviderConfigService::new(&config.database_path)
+            .update_agent_config(vibex_core::AgentUpdateConfigRequest {
+                agent_id: opencode.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: Some(vibex_core::AgentProgramPreference::PreferManaged),
+            })
+            .unwrap();
+        let runtime = DesktopRuntime::start(config).await.unwrap();
+        let mut events = runtime.subscribe();
+
+        runtime
+            .management()
+            .providers()
+            .management()
+            .update_agent_config(vibex_core::AgentUpdateConfigRequest {
+                agent_id: opencode,
+                added: None,
+                enabled: None,
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: Some(vibex_core::AgentProgramPreference::PreferUser),
+            })
+            .unwrap();
+
+        let (saw_profiles, saw_runtime_options) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let mut profiles = false;
+                let mut runtime_options = false;
+                while !(profiles && runtime_options) {
+                    if let DesktopEvent::ProviderConfigChanged(event) = events.recv().await.unwrap()
+                    {
+                        match event.phase {
+                            ProviderConfigChangePhase::ProfilesChanged => profiles = true,
+                            ProviderConfigChangePhase::RuntimeOptionsChanged => {
+                                runtime_options = true;
+                            }
+                        }
+                    }
+                }
+                (profiles, runtime_options)
+            })
+            .await
+            .unwrap();
+        assert!(saw_profiles);
+        assert!(saw_runtime_options);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_agent_account_after_runtime_change_recovers_unavailable_and_respects_logout()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_home = dir.path().join("runtime");
+        let user_home = dir.path().join("user-home");
+        let opencode_data = user_home.join(".local").join("share").join("opencode");
+        let opencode_cfg = user_home.join(".config").join("opencode");
+        std::fs::create_dir_all(&opencode_data).unwrap();
+        std::fs::create_dir_all(&opencode_cfg).unwrap();
+        std::fs::write(
+            opencode_data.join("auth.json"),
+            r#"{"bai":{"type":"api","key":"sk-test-local"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            opencode_cfg.join("opencode.json"),
+            r#"{"model":"bai/deepseek-v4.1-flash"}"#,
+        )
+        .unwrap();
+
+        let config = DesktopRuntimeConfig::isolated_test(&runtime_home);
+        let runtime = DesktopRuntime::start(config.clone()).await.unwrap();
+        let provider_config = runtime.providers().service();
+        let auth_contexts = runtime.agent().auth_contexts();
+        let opencode = vibex_core::AgentId::parse("opencode").unwrap();
+
+        // Point opencode at a missing binary so background catalog discovery
+        // fails fast without spawning any real host CLI while Tier-0 recovery
+        // still promotes Unavailable -> Authenticated and seeds opencode.json models.
+        provider_config
+            .update_agent_config(vibex_core::AgentUpdateConfigRequest {
+                agent_id: opencode.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: Some(vibex_core::AgentCommandConfig {
+                    command: dir
+                        .path()
+                        .join("missing-opencode-binary")
+                        .to_string_lossy()
+                        .into_owned(),
+                    args: vec!["acp".to_string()],
+                }),
+                env: None,
+                params: None,
+                program_preference: Some(vibex_core::AgentProgramPreference::CustomCommand),
+            })
+            .unwrap();
+
+        let initial = auth_contexts.ensure_default(&opencode).unwrap();
+        let conn = open_database(&config.database_path).unwrap();
+        let unavailable = AgentAuthContextRepository::compare_and_set(
+            &conn,
+            &initial.id,
+            initial.revision,
+            AgentAuthContextStatus::Unavailable,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        drop(conn);
+
+        let host_env = shell_env::HostShellEnvSnapshot {
+            source: vibex_core::ShellEnvSource::LoginShell,
+            search_paths: Vec::new(),
+            vars: BTreeMap::new(),
+        };
+        let changed = reconcile_agent_account_after_runtime_change(
+            &provider_config,
+            &auth_contexts,
+            &opencode,
+            Some(&user_home),
+            &host_env,
+            false,
+        )
+        .await;
+        assert!(changed);
+
+        let recovered = auth_contexts.get(&unavailable.id).unwrap();
+        assert_eq!(recovered.status, AgentAuthContextStatus::Authenticated);
+        assert_eq!(recovered.revision, unavailable.revision);
+
+        let conn = open_database(&config.database_path).unwrap();
+        let snapshots =
+            AgentAuthModelCatalogRepository::list_current(&conn, std::slice::from_ref(&recovered))
+                .unwrap();
+        let seeded = snapshots
+            .first()
+            .expect("runtime change reconciliation should seed lightweight models");
+        assert!(
+            seeded
+                .models
+                .iter()
+                .any(|model| model.model_id == "bai/deepseek-v4.1-flash")
+        );
+
+        // Explicit logout (`AuthenticationRequired`) must stay untouched on
+        // subsequent runtime-preference changes.
+        let logged_out = AgentAuthContextRepository::compare_and_set(
+            &conn,
+            &recovered.id,
+            recovered.revision,
+            AgentAuthContextStatus::AuthenticationRequired,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        drop(conn);
+
+        let after_logout = reconcile_agent_account_after_runtime_change(
+            &provider_config,
+            &auth_contexts,
+            &opencode,
+            Some(&user_home),
+            &host_env,
+            false,
+        )
+        .await;
+        assert!(!after_logout);
+        assert_eq!(
+            auth_contexts.get(&logged_out.id).unwrap().status,
+            AgentAuthContextStatus::AuthenticationRequired
+        );
+
         runtime.shutdown().await.unwrap();
     }
 

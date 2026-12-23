@@ -131,6 +131,8 @@ pub trait ProviderProfileChangeListener: Send + Sync {
     );
 
     fn on_provider_profile_deleted(&self, _provider_profile_id: &ProviderProfileId) {}
+
+    fn on_agent_config_updated(&self, _agent_id: &AgentId) {}
 }
 
 /// A built-in Agent whose user-installed CLI or ACP binary was discovered on
@@ -227,6 +229,12 @@ impl ProviderConfigService {
     fn notify_profile_deleted(&self, provider_profile_id: &ProviderProfileId) {
         for listener in &self.profile_change_listeners {
             listener.on_provider_profile_deleted(provider_profile_id);
+        }
+    }
+
+    fn notify_agent_config_updated(&self, agent_id: &AgentId) {
+        for listener in &self.profile_change_listeners {
+            listener.on_agent_config_updated(agent_id);
         }
     }
 
@@ -657,6 +665,10 @@ impl ProviderConfigService {
                 .as_ref()
                 .is_none_or(|config| config.deleted_at_ms.is_none())
         });
+        let was_active = existing
+            .as_ref()
+            .is_some_and(|config| config.deleted_at_ms.is_none() && config.enabled);
+        let previous_command = existing.as_ref().and_then(|config| config.command.clone());
         let previous_preference = existing
             .as_ref()
             .map(|config| config.program_preference)
@@ -786,6 +798,17 @@ impl ProviderConfigService {
         drop(conn);
         for profile in &reconciled_profiles {
             self.notify_profile_saved(profile);
+        }
+        let runtime_config_changed = reconcile_profiles
+            && added
+            && config.enabled
+            && definition.runtime_kind == AgentRuntimeKind::Acp
+            && (!was_active
+                || request.program_preference.is_some()
+                || program_preference != previous_preference
+                || config.command != previous_command);
+        if runtime_config_changed {
+            self.notify_agent_config_updated(&config.agent_id);
         }
         Ok(snapshot)
     }
@@ -10787,6 +10810,7 @@ mod tests {
     struct RecordingProfileListener {
         calls: Mutex<Vec<(String, i64)>>,
         deleted_calls: Mutex<Vec<String>>,
+        agent_config_calls: Mutex<Vec<String>>,
     }
 
     impl ProviderProfileChangeListener for RecordingProfileListener {
@@ -10807,6 +10831,97 @@ mod tests {
                 .unwrap()
                 .push(provider_profile_id.as_str().to_string());
         }
+
+        fn on_agent_config_updated(&self, agent_id: &AgentId) {
+            self.agent_config_calls
+                .lock()
+                .unwrap()
+                .push(agent_id.as_str().to_string());
+        }
+    }
+
+    #[test]
+    fn agent_config_listener_fires_on_program_preference_change_and_skips_order_only_edits() {
+        let dir = tempdir().unwrap();
+        let listener = Arc::new(RecordingProfileListener::default());
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"))
+            .with_profile_change_listener(listener.clone());
+        let opencode = AgentId::parse("opencode").unwrap();
+
+        // Initial activation triggers one runtime-config notification.
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: opencode.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: None,
+            })
+            .unwrap();
+        assert_eq!(
+            *listener.agent_config_calls.lock().unwrap(),
+            vec!["opencode".to_string()]
+        );
+
+        // Pure presentation/order edits must not trigger runtime re-alignment.
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: opencode.clone(),
+                added: None,
+                enabled: None,
+                label_override: Some("OpenCode Local".to_string()),
+                description_override: None,
+                order_index: Some(99),
+                command: None,
+                env: None,
+                params: None,
+                program_preference: None,
+            })
+            .unwrap();
+        assert_eq!(listener.agent_config_calls.lock().unwrap().len(), 1);
+
+        // Switching between managed and local preference must notify listeners.
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: opencode.clone(),
+                added: None,
+                enabled: None,
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: Some(AgentProgramPreference::PreferManaged),
+            })
+            .unwrap();
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: opencode,
+                added: None,
+                enabled: None,
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: Some(AgentProgramPreference::PreferUser),
+            })
+            .unwrap();
+        assert_eq!(
+            *listener.agent_config_calls.lock().unwrap(),
+            vec![
+                "opencode".to_string(),
+                "opencode".to_string(),
+                "opencode".to_string(),
+            ]
+        );
     }
 
     #[test]

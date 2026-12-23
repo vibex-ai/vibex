@@ -28,7 +28,7 @@ pub(crate) fn is_wake_clock_jump(previous_wall_ms: i64, now_wall_ms: i64) -> boo
 /// Summary of state changes applied during a Tier-0 readiness self-check pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentReadinessSelfCheckReport {
-    /// Agents promoted from `Unverified` to `Authenticated` via fresh local credentials.
+    /// Agents promoted from `Unverified` or `Unavailable` to `Authenticated` via fresh local credentials.
     pub promoted_agents: Vec<AgentId>,
     /// Already-authenticated Agents whose local account metadata (email, plan, expiry) changed.
     pub metadata_updated_agents: Vec<AgentId>,
@@ -48,8 +48,8 @@ impl AgentReadinessSelfCheckReport {
 /// enabled Agents that support agent-account authentication.
 ///
 /// 1. Detects newly valid local CLI logins (e.g. after running `claude login`
-///    or `codex login` in an external terminal) and promotes `Unverified`
-///    contexts to `Authenticated`.
+///    or `codex login` in an external terminal) and promotes `Unverified` or
+///    transiently `Unavailable` contexts to `Authenticated`.
 /// 2. Refreshes changed metadata (plan tier, account email, renewed expiry) on
 ///    already-authenticated contexts.
 /// 3. Detects expired `sign_in_expires_at_ms` tokens when local credentials no
@@ -104,9 +104,12 @@ pub(crate) fn reconcile_agent_readiness_with_home(
                 .is_some_and(|exp| exp <= now_ms);
 
         if local_token_valid {
-            let needs_promotion = existing
-                .as_ref()
-                .is_none_or(|ctx| ctx.status == AgentAuthContextStatus::Unverified);
+            let needs_promotion = existing.as_ref().is_none_or(|ctx| {
+                matches!(
+                    ctx.status,
+                    AgentAuthContextStatus::Unverified | AgentAuthContextStatus::Unavailable
+                )
+            });
             let metadata_changed = existing
                 .as_ref()
                 .is_some_and(|ctx| metadata_differs(ctx, &detection));
@@ -484,6 +487,143 @@ experimental_bearer_token = "tok-1"
         assert_eq!(
             ctx.account_hint.as_deref(),
             Some("magpie (magpie.corp.internal)")
+        );
+    }
+
+    #[test]
+    fn recovers_unavailable_context_via_local_credentials_without_overriding_logout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        drop(conn);
+
+        let home = dir.path().join("home");
+        let opencode_data = home.join(".local").join("share").join("opencode");
+        let opencode_cfg = home.join(".config").join("opencode");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&opencode_data).expect("opencode data");
+        fs::create_dir_all(&opencode_cfg).expect("opencode cfg");
+        fs::create_dir_all(&claude_dir).expect("claude dir");
+
+        fs::write(
+            opencode_data.join("auth.json"),
+            r#"{"bai":{"type":"api","key":"sk-local-opencode"}}"#,
+        )
+        .expect("write opencode auth");
+        fs::write(
+            opencode_cfg.join("opencode.json"),
+            r#"{"model":"bai/deepseek-v4.1-flash"}"#,
+        )
+        .expect("write opencode config");
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-valid","expiresAt":1700010000000}}"#,
+        )
+        .expect("write claude creds");
+
+        let provider_config = ProviderConfigService::new(&db_path);
+        let acp_runtime = Arc::new(AcpRuntimeClient::new(provider_config.clone()));
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let auth_catalog = Arc::new(AgentAuthCatalogService::new(
+            manager.clone(),
+            provider_config.clone(),
+        ));
+        let auth_contexts = AgentAuthContextService::new(
+            db_path.clone(),
+            manager,
+            acp_runtime,
+            Arc::new(DisabledAcpTerminalHost),
+            auth_catalog,
+            provider_config.clone(),
+        )
+        .expect("auth_contexts");
+
+        let opencode = AgentId::parse("opencode").expect("opencode");
+        let claude = AgentId::parse("claude").expect("claude");
+        provider_config
+            .auto_register_discovered_builtin_agent(&opencode)
+            .expect("register opencode");
+        provider_config
+            .auto_register_discovered_builtin_agent(&claude)
+            .expect("register claude");
+
+        // Simulate a stale transient failure (`Unavailable`) on OpenCode and an
+        // explicit logout (`AuthenticationRequired`) on Claude.
+        let opencode_ctx = auth_contexts
+            .ensure_default(&opencode)
+            .expect("opencode default");
+        let claude_ctx = auth_contexts
+            .ensure_default(&claude)
+            .expect("claude default");
+        let conn = open_database(&db_path).expect("open db");
+        let unavailable = AgentAuthContextRepository::compare_and_set(
+            &conn,
+            &opencode_ctx.id,
+            opencode_ctx.revision,
+            AgentAuthContextStatus::Unavailable,
+            Some("OpenCode (bai)"),
+            Some("local_opencode_auth"),
+            None,
+            true,
+        )
+        .expect("mark opencode unavailable");
+        AgentAuthContextRepository::compare_and_set(
+            &conn,
+            &claude_ctx.id,
+            claude_ctx.revision,
+            AgentAuthContextStatus::AuthenticationRequired,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("mark claude logged out");
+        drop(conn);
+
+        let env = test_host_env();
+        let report = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_000_000_000,
+        )
+        .expect("reconcile readiness");
+
+        assert_eq!(report.promoted_agents, vec![opencode.clone()]);
+        let contexts = auth_contexts.list().expect("list contexts");
+        let recovered = contexts
+            .iter()
+            .find(|ctx| ctx.agent_id == opencode)
+            .expect("opencode ctx");
+        assert_eq!(recovered.status, AgentAuthContextStatus::Authenticated);
+        assert_eq!(recovered.revision, unavailable.revision);
+
+        let claude_after = contexts
+            .iter()
+            .find(|ctx| ctx.agent_id == claude)
+            .expect("claude ctx");
+        assert_eq!(
+            claude_after.status,
+            AgentAuthContextStatus::AuthenticationRequired
+        );
+
+        let conn = open_database(&db_path).expect("open db");
+        let snapshots = vibex_db::AgentAuthModelCatalogRepository::list_current(
+            &conn,
+            std::slice::from_ref(recovered),
+        )
+        .expect("query catalog");
+        let catalog = snapshots
+            .first()
+            .expect("recovered opencode context should have a seeded model catalog");
+        assert!(
+            catalog
+                .models
+                .iter()
+                .any(|model| model.model_id == "bai/deepseek-v4.1-flash")
         );
     }
 }
