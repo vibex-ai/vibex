@@ -2,12 +2,64 @@
 
 use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
-use vibex_core::ScheduledTaskSchedule;
+use vibex_core::{BotRecord, ScheduledTaskSchedule};
+use vibex_ui::bot_avatar::{
+    PresetAvatarSpec, gallery_preset_for_avatar, gallery_presets, is_generic_bot_description,
+    preset_bot_bio_for_locale,
+};
 
 use crate::{
     bridge::BotSpaceLocale,
     theme::{SpaceTheme, contrast_fg},
 };
+
+fn locale_tag(locale: BotSpaceLocale) -> &'static str {
+    match locale {
+        BotSpaceLocale::ZhCn => "zh-CN",
+        BotSpaceLocale::ZhTw => "zh-TW",
+        _ => "en",
+    }
+}
+
+/// Returns the tailored localized bio for a curated preset Bot avatar.
+pub fn preset_bot_bio(preset: &PresetAvatarSpec, locale: BotSpaceLocale) -> &'static str {
+    preset_bot_bio_for_locale(preset, locale_tag(locale))
+}
+
+/// Resolves the user-facing bio for a Bot.
+///
+/// - Custom user-written descriptions and template descriptions are preserved verbatim.
+/// - Blank or legacy `"Persistent engineering Bot"` descriptions automatically resolve
+///   to the matching preset silhouette's tailored bio in `locale` (or a sample-name
+///   match / Orb fallback for non-silhouette avatars).
+/// - If a Bot was created via a non-localized API with an English preset bio verbatim,
+///   localize it to `locale` so Chinese/English users both see natural copy.
+pub fn resolved_bot_description(bot: &BotRecord, locale: BotSpaceLocale) -> String {
+    let trimmed = bot.description.trim();
+    if !is_generic_bot_description(trimmed) {
+        if let Some(matched_preset) = gallery_presets()
+            .into_iter()
+            .find(|p| trimmed == p.bio_en || trimmed == p.bio_zh_cn || trimmed == p.bio_zh_tw)
+        {
+            return preset_bot_bio(&matched_preset, locale).to_string();
+        }
+        return trimmed.to_string();
+    }
+
+    let name_trimmed = bot.name.trim();
+    let preset = gallery_preset_for_avatar(&bot.avatar)
+        .or_else(|| {
+            gallery_presets().into_iter().find(|p| {
+                p.sample_names_zh.contains(&name_trimmed)
+                    || p.sample_names_en
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(name_trimmed))
+            })
+        })
+        .or_else(|| gallery_presets().into_iter().next())
+        .expect("gallery_presets must be non-empty");
+    preset_bot_bio(&preset, locale).to_string()
+}
 
 /// Spring-animated native-style toggle switch.
 pub fn toggle_switch(

@@ -113,6 +113,24 @@ pub enum SidebarContextTarget {
     BlankArea,
 }
 
+/// Identifies the currently hovered row in the Bot sidebar so right-side hover
+/// action buttons stay stably visible across live snapshot rebuilds of the
+/// sidebar scroll body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarHoveredRow {
+    Bot(BotId),
+    MirroredBot {
+        runtime_id: String,
+        bot_id: BotId,
+    },
+    Topic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    Group(String),
+    RuntimeSection(String),
+}
+
 /// Floating context menu placement and confirmation state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidebarContextMenuState {
@@ -180,6 +198,7 @@ pub struct BotSidebarSignals {
     pub runtime_drop_target: Signal<Option<RuntimeSectionDropTarget>>,
     pub suppress_next_click: Signal<bool>,
     pub context_menu: Signal<Option<SidebarContextMenuState>>,
+    pub hovered_row: Signal<Option<SidebarHoveredRow>>,
     pub sidebar_size: Signal<(f32, f32)>,
     pub hover_seq: Signal<u64>,
 }
@@ -232,6 +251,7 @@ impl BotSidebarSignals {
             runtime_drop_target: signal(None),
             suppress_next_click: signal(false),
             context_menu: signal(None),
+            hovered_row: signal(None),
             sidebar_size: signal((260.0_f32, 680.0_f32)),
             hover_seq: signal(0u64),
         }
@@ -338,6 +358,34 @@ impl BotSidebarSignals {
         self.selected_bot_ids.set(Vec::new());
         self.batch_group_picker_open.set(false);
         self.batch_delete_armed.set(false);
+    }
+
+    pub(crate) fn set_hovered_row(&self, row: SidebarHoveredRow) {
+        if self
+            .hovered_row
+            .with_untracked(|cur| cur.as_ref() != Some(&row))
+        {
+            self.hovered_row.set(Some(row));
+        }
+    }
+
+    pub(crate) fn clear_hovered_row_if(&self, row: &SidebarHoveredRow) {
+        if self
+            .hovered_row
+            .with_untracked(|cur| cur.as_ref() == Some(row))
+        {
+            self.hovered_row.set(None);
+        }
+    }
+
+    pub(crate) fn clear_hovered_row(&self) {
+        if self.hovered_row.with_untracked(Option::is_some) {
+            self.hovered_row.set(None);
+        }
+    }
+
+    pub(crate) fn is_row_hovered(&self, row: &SidebarHoveredRow) -> bool {
+        self.hovered_row.with(|cur| cur.as_ref() == Some(row))
     }
 
     pub(crate) fn cancel_drag(&self) {
@@ -1035,6 +1083,7 @@ pub fn render_sidebar_root(
     let b_drop = bridge.clone();
     let b_drag_hover = bridge.clone();
     let b_scroll_hover = bridge.clone();
+    let b_root_leave = bridge.clone();
     let b_blank_ctx = bridge.clone();
     let b_dismiss_main = bridge;
 
@@ -1143,6 +1192,10 @@ pub fn render_sidebar_root(
         .w_full()
         .h_full()
         .bg(move || theme_memo.get().sidebar_bg)
+        .on_mouse_leave(move |_ev: &MouseEvent| {
+            signals.clear_hovered_row();
+            hover_card::schedule_hover_clear(signals, &b_root_leave);
+        })
         .on_press_down(move |_ev: &PressEvent| {
             b_dismiss_main.dismiss_overlays(OverlayDismissScope::Main);
         })
@@ -1189,6 +1242,7 @@ pub fn render_sidebar_root(
                     let dy = cy - payload.start_y;
                     if (dx * dx + dy * dy).sqrt() >= DRAG_ACTIVATION_PX {
                         hover_card::clear_hover_immediately(signals, &b_drag_hover);
+                        signals.clear_hovered_row();
                         signals.close_menus();
                         signals.suppress_next_click.set(true);
                         signals.drag_active.set(true);
@@ -1209,6 +1263,7 @@ pub fn render_sidebar_root(
                     let dy = cy - payload.start_y;
                     if (dx * dx + dy * dy).sqrt() >= DRAG_ACTIVATION_PX {
                         hover_card::clear_hover_immediately(signals, &b_drag_hover);
+                        signals.clear_hovered_row();
                         signals.close_menus();
                         signals.suppress_next_click.set(true);
                         signals.runtime_drag_active.set(true);
@@ -1249,14 +1304,20 @@ pub fn render_sidebar_root(
                 }
             }
         })
-        .child(header::render_sidebar_header(
-            snapshot, theme_memo, b_header, signals,
-        ))
+        .child(
+            view()
+                .w_full()
+                .on_mouse_enter(move |_ev: &MouseEvent| signals.clear_hovered_row())
+                .child(header::render_sidebar_header(
+                    snapshot, theme_memo, b_header, signals,
+                )),
+        )
         .child(
             scroll()
                 .flex_1()
                 .min_h(px(0.0))
                 .on_scroll(move |_ev: &ScrollEvent| {
+                    signals.clear_hovered_row();
                     hover_card::clear_hover_immediately(signals, &b_scroll_hover);
                 })
                 .child(scroll_body),
@@ -3378,5 +3439,132 @@ mod tests {
         );
         assert_eq!(topics::format_work_section_count(3, 4), "3/4");
         assert_eq!(topics::format_work_section_count(2, 2), "2");
+    }
+
+    #[test]
+    fn archiving_last_subtopic_stays_expanded_when_bot_was_pinned_open() {
+        let bot = BotId::parse("bot_archive_keep_open").unwrap();
+        let main_sid = VibexSessionId::parse("session_main").unwrap();
+        let sub_sid = VibexSessionId::parse("session_sub").unwrap();
+
+        let after_archive = vec![
+            make_topic("session_main", "Main", true, None),
+            make_topic("session_sub", "Archived topic", false, Some(2_000)),
+        ];
+
+        // Without explicit expansion, dropping from 2 -> 1 active topic collapses.
+        let empty = HashSet::new();
+        assert!(!is_bot_topics_expanded(
+            &bot,
+            &after_archive,
+            Some(&main_sid),
+            &empty,
+            &empty
+        ));
+
+        // Recording expansion before archive keeps the topic tree (and Archived drawer) open.
+        let mut expanded = HashSet::new();
+        expanded.insert(bot.clone());
+        assert!(is_bot_topics_expanded(
+            &bot,
+            &after_archive,
+            Some(&main_sid),
+            &expanded,
+            &empty
+        ));
+        assert!(is_bot_topics_expanded(
+            &bot,
+            &after_archive,
+            Some(&sub_sid),
+            &expanded,
+            &empty
+        ));
+    }
+
+    #[test]
+    fn sidebar_hovered_row_persists_and_clears_only_matching_row() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use nsh_core::{
+            AttributedText, Core, Points, Size, TextEngine, TextLayout,
+            element::{Root, component},
+        };
+
+        struct DummyTextEngine;
+        impl TextEngine for DummyTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 7.0),
+                    height: Points(14.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        static VERIFIED: AtomicBool = AtomicBool::new(false);
+
+        #[component]
+        fn HoverHarness() -> impl IntoElement {
+            let bot_a = BotId::parse("bot_hover_a").unwrap();
+            let bot_b = BotId::parse("bot_hover_b").unwrap();
+            let sid_1 = VibexSessionId::parse("session_hover_1").unwrap();
+            let signals = BotSidebarSignals::new();
+
+            let key_a = SidebarHoveredRow::Bot(bot_a.clone());
+            let key_b = SidebarHoveredRow::Bot(bot_b);
+            let key_topic = SidebarHoveredRow::Topic {
+                bot_id: bot_a,
+                session_id: sid_1,
+            };
+
+            signals.set_hovered_row(key_a.clone());
+            assert!(signals.is_row_hovered(&key_a));
+            assert!(!signals.is_row_hovered(&key_b));
+
+            // Moving directly from row A to row B and receiving a delayed leave from A must not clobber B.
+            signals.set_hovered_row(key_b.clone());
+            signals.clear_hovered_row_if(&key_a);
+            assert!(signals.is_row_hovered(&key_b));
+
+            // Moving to a topic row replaces the Bot row cleanly.
+            signals.set_hovered_row(key_topic.clone());
+            assert!(signals.is_row_hovered(&key_topic));
+            assert!(!signals.is_row_hovered(&key_b));
+
+            signals.clear_hovered_row_if(&key_topic);
+            assert!(!signals.is_row_hovered(&key_topic));
+            VERIFIED.store(true, Ordering::SeqCst);
+            view()
+        }
+
+        VERIFIED.store(false, Ordering::SeqCst);
+        let mut core = Core::new(
+            DummyTextEngine,
+            Size {
+                width: Points(240.0),
+                height: Points(400.0),
+            },
+        );
+        let root = Root::new::<HoverHarness>(|| ());
+        core.mount_root(&root);
+        let _ = core.commit();
+        assert!(VERIFIED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn bot_second_line_replaces_legacy_generic_description_with_preset_bio() {
+        let mut status = make_bot_status("orb", "团子", 1_000);
+        status.bot.description = "Persistent engineering Bot".to_string();
+        let (txt, tone) = resolve_bot_second_line_summary(&status, None, BotSpaceLocale::ZhCn);
+        assert_eq!(tone, BotSecondLineTone::Muted);
+        assert!(!txt.is_empty());
+        assert_ne!(txt, "Persistent engineering Bot");
+        assert_ne!(txt, "随时可以对话");
     }
 }

@@ -5,20 +5,20 @@ use std::sync::Arc;
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
-use vibex_core::{BotMemoryScope, BotStatusSnapshot};
+use vibex_core::{BotAvatarColor, BotMemoryScope, BotStatusSnapshot};
 
 use crate::{
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
     controls::{badge_pill, format_bytes, icon_btn, pill_button},
     icons,
-    theme::{SpaceTheme, bot_palette, with_alpha},
+    theme::{SpaceTheme, bot_palette, mix_hsla, with_alpha},
 };
 
 use super::{
     BotInspectorRoute, BotInspectorSignals, BotSettingsPage,
     primitives::{
-        card_box, card_section_header, card_section_static_header, clean_journal_summary,
-        expand_list_toggle_btn, humanize_memory_journal_action,
+        card_box, card_section_header, clean_journal_summary, expand_list_toggle_btn,
+        humanize_memory_journal_action,
     },
 };
 
@@ -31,7 +31,6 @@ pub(crate) fn render_bot_library_tab(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
-    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
 
     let mem = snap.direct_memory.as_ref();
     let lines = mem.map(|m| m.global_lines).unwrap_or(0);
@@ -66,20 +65,34 @@ pub(crate) fn render_bot_library_tab(
         ],
     );
 
-    // 1. Core Memory & Persona documents (flat, clean rows)
-    let mut memory_row_block = view()
+    // 1. Long-term Memory (`MEMORY.md`) — dedicated warm amber-tinted card block
+    let memory_accent = bot_palette(BotAvatarColor::Amber, theme.dark).accent;
+    let memory_bg = mix_hsla(
+        theme.surface_card,
+        memory_accent,
+        if theme.dark { 0.12 } else { 0.085 },
+    );
+    let memory_border = with_alpha(memory_accent, if theme.dark { 0.28 } else { 0.24 });
+    let memory_badge_bg = with_alpha(memory_accent, if theme.dark { 0.20 } else { 0.15 });
+    let memory_hover_bg = with_alpha(memory_accent, if theme.dark { 0.18 } else { 0.12 });
+    let memory_track_bg = with_alpha(memory_accent, if theme.dark { 0.22 } else { 0.16 });
+
+    let mut memory_card = view()
         .w_full()
-        .px(px(6.0))
-        .py(px(6.0))
-        .rounded(px(9.0))
-        .gap(px(6.0))
+        .min_w(px(0.0))
+        .p(px(13.0))
+        .rounded(px(14.0))
+        .bg(memory_bg)
+        .border_1()
+        .border_color(memory_border)
+        .gap(px(9.0))
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     button()
                         .on_press(move || {
@@ -89,27 +102,52 @@ pub(crate) fn render_bot_library_tab(
                         .min_w(px(0.0))
                         .flex_row()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(9.0))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.84))
                         .child(
-                            svg(icons::book_open())
-                                .size(px(14.0))
+                            view()
+                                .size(px(28.0))
                                 .flex_shrink_0()
-                                .text_color(pal.accent),
+                                .rounded(px(8.0))
+                                .bg(memory_badge_bg)
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg(icons::book_open())
+                                        .size(px(14.5))
+                                        .text_color(memory_accent),
+                                ),
                         )
                         .child(
-                            text(locale.tr("Long-term Memory", "长期记忆", "長期記憶"))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .child(
-                            text("MEMORY.md")
-                                .flex_shrink_0()
-                                .text_size(px(10.5))
-                                .text_color(theme.fg_muted),
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(1.5))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text(locale.tr(
+                                                "Long-term Memory",
+                                                "长期记忆",
+                                                "長期記憶",
+                                            ))
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    text("MEMORY.md")
+                                        .text_size(px(10.5))
+                                        .text_color(theme.fg_muted)
+                                        .truncate(),
+                                ),
                         ),
                 )
                 .child(
@@ -117,13 +155,13 @@ pub(crate) fn render_bot_library_tab(
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(3.0))
                         .child(icon_btn(
                             icons::sparkles(),
                             24.0,
                             12.5,
                             theme.fg_secondary,
-                            theme.surface_hover,
+                            memory_hover_bg,
                             None,
                             move || b_tidy.send(BotSpaceCommand::RunTidyUp(bid_tidy.clone())),
                         ))
@@ -132,7 +170,7 @@ pub(crate) fn render_bot_library_tab(
                             24.0,
                             12.5,
                             theme.fg_secondary,
-                            theme.surface_hover,
+                            memory_hover_bg,
                             None,
                             move || b_mem.send(BotSpaceCommand::OpenGlobalMemory(bid_mem.clone())),
                         )),
@@ -141,16 +179,16 @@ pub(crate) fn render_bot_library_tab(
         .child(
             view()
                 .w_full()
-                .h(px(4.0))
+                .h(px(4.5))
                 .rounded_full()
-                .bg(theme.pill_track)
+                .bg(memory_track_bg)
                 .overflow_hidden()
                 .child(
                     view()
                         .h_full()
                         .w(percentage(fill_ratio))
                         .rounded_full()
-                        .bg(pal.accent),
+                        .bg(memory_accent),
                 ),
         )
         .child(
@@ -162,32 +200,61 @@ pub(crate) fn render_bot_library_tab(
                 .gap(px(6.0))
                 .child(
                     text(capacity_caption)
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_size(px(11.0))
-                        .text_color(theme.fg_muted),
+                        .text_color(theme.fg_secondary)
+                        .truncate(),
                 )
                 .child(
-                    button()
-                        .on_press(move || sig.forget_open.set(!sig.forget_open.get()))
-                        .px(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover))
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
                         .child(
-                            text(if forget_open {
-                                locale.tr("Hide forget", "收起遗忘", "收合遺忘")
-                            } else {
-                                locale.tr("Forget keyword", "按关键词遗忘", "按關鍵詞遺忘")
-                            })
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
+                            button()
+                                .on_press(move || sig.forget_open.set(!sig.forget_open.get()))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(memory_hover_bg))
+                                .child(
+                                    text(if forget_open {
+                                        locale.tr("Hide forget", "收起遗忘", "收合遺忘")
+                                    } else {
+                                        locale.tr("Forget keyword", "按关键词遗忘", "按關鍵詞遺忘")
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg_secondary),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    sig.route.set(BotInspectorRoute::SettingsSubpage(
+                                        BotSettingsPage::MemoryMaintenance,
+                                    ));
+                                })
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(memory_hover_bg))
+                                .child(
+                                    text(locale.tr("Consolidate", "历史整理", "歷史整理"))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_secondary),
+                                ),
                         ),
                 ),
         );
 
     if forget_open {
-        memory_row_block = memory_row_block.child(
+        memory_card = memory_card.child(
             view()
                 .w_full()
                 .flex_row()
@@ -245,93 +312,120 @@ pub(crate) fn render_bot_library_tab(
         );
     }
 
+    // 2. Personality & Principles (`SOUL.md`) — dedicated cool indigo-tinted card block
     let has_drift = mem.is_some_and(|m| m.soul_drift.is_some());
-    let soul_row = button()
+    let soul_accent = bot_palette(BotAvatarColor::Indigo, theme.dark).accent;
+    let soul_bg = mix_hsla(
+        theme.surface_card,
+        soul_accent,
+        if theme.dark { 0.13 } else { 0.08 },
+    );
+    let soul_hover_bg = mix_hsla(
+        theme.surface_card,
+        soul_accent,
+        if theme.dark { 0.18 } else { 0.125 },
+    );
+    let soul_border = with_alpha(soul_accent, if theme.dark { 0.28 } else { 0.23 });
+    let soul_badge_bg = with_alpha(soul_accent, if theme.dark { 0.22 } else { 0.15 });
+
+    let soul_card = button()
         .on_press(move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())))
         .w_full()
-        .px(px(6.0))
-        .py(px(7.0))
-        .rounded(px(8.0))
+        .min_w(px(0.0))
+        .p(px(13.0))
+        .rounded(px(14.0))
+        .bg(soul_bg)
+        .border_1()
+        .border_color(soul_border)
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(px(9.0))
         .cursor_pointer()
         .transition_colors()
         .duration(120.0)
-        .hover(move |s| s.bg(theme.surface_hover))
+        .hover(move |s| s.bg(soul_hover_bg))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
                 .items_center()
-                .gap(px(7.0))
+                .gap(px(9.0))
                 .child(
-                    svg(icons::sparkles())
-                        .size(px(14.0))
+                    view()
+                        .size(px(28.0))
                         .flex_shrink_0()
-                        .text_color(pal.accent),
+                        .rounded(px(8.0))
+                        .bg(soul_badge_bg)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg(icons::sparkles())
+                                .size(px(14.5))
+                                .text_color(soul_accent),
+                        ),
                 )
                 .child(
-                    text(locale.tr("Personality & Principles", "性格与原则", "性格與原則"))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .truncate(),
-                )
-                .child(
-                    text("SOUL.md")
-                        .flex_shrink_0()
-                        .text_size(px(10.5))
-                        .text_color(theme.fg_muted),
-                )
-                .child(when(
-                    move || has_drift,
-                    move || {
-                        badge_pill(
-                            locale.tr("Drifted", "有差异", "有差異"),
-                            with_alpha(theme.warning, 0.14),
-                            theme.warning,
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text(locale.tr(
+                                        "Personality & Principles",
+                                        "性格与原则",
+                                        "性格與原則",
+                                    ))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                                )
+                                .child(
+                                    text("SOUL.md")
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.fg_muted),
+                                )
+                                .child(when(
+                                    move || has_drift,
+                                    move || {
+                                        badge_pill(
+                                            locale.tr("Drifted", "有差异", "有差異"),
+                                            with_alpha(theme.warning, 0.14),
+                                            theme.warning,
+                                        )
+                                    },
+                                )),
                         )
-                    },
-                )),
+                        .child(
+                            text(locale.tr(
+                                "Defines tone, boundaries, and collaboration principles",
+                                "定义 Bot 的语气风格、行为边界与协作原则",
+                                "定義 Bot 的語氣風格、行為邊界與協作原則",
+                            ))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_secondary)
+                            .truncate(),
+                        ),
+                ),
         )
         .child(
             svg(icons::chevron_right())
-                .size(px(13.0))
+                .size(px(14.0))
                 .flex_shrink_0()
-                .text_color(theme.fg_muted),
+                .text_color(with_alpha(
+                    soul_accent,
+                    if theme.dark { 0.85 } else { 0.78 },
+                )),
         );
-
-    let core_docs_section = card_box(theme)
-        .child(card_section_static_header(
-            locale.tr("Core Memory", "核心记忆", "核心記憶"),
-            None,
-            Some(
-                button()
-                    .on_press(move || {
-                        sig.route.set(BotInspectorRoute::SettingsSubpage(
-                            BotSettingsPage::MemoryMaintenance,
-                        ));
-                    })
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .child(
-                        text(locale.tr("Consolidate", "历史整理", "歷史整理"))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
-                    )
-                    .into_element(),
-            ),
-            theme,
-        ))
-        .child(memory_row_block)
-        .child(soul_row);
 
     // 2. Topic Notes (flat collapsible section)
     let topic_count = mem.map(|m| m.topic_files.len()).unwrap_or(0);
@@ -586,7 +680,8 @@ pub(crate) fn render_bot_library_tab(
         .w_full()
         .p(px(14.0))
         .gap(px(12.0))
-        .child(core_docs_section)
+        .child(memory_card)
+        .child(soul_card)
         .child(topics_section)
         .child(files_section);
 

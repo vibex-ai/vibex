@@ -277,6 +277,7 @@ fn render_favorite_tile(
             }
         })
         .on_mouse_enter(move |ev: &MouseEvent| {
+            signals.clear_hovered_row();
             let tile_center_y =
                 ev.page_position.y.0 - ev.position.y.0 + tile_height.get_untracked() * 0.5;
             schedule_hover_preview(signals, &b_enter, hover_target.clone(), tile_center_y);

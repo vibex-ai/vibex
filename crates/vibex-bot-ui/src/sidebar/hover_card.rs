@@ -338,15 +338,7 @@ fn render_bot_hover_card_body(
         .bot_previews
         .get(&bot.id)
         .and_then(|p| vibex_core::sanitize_bot_preview_text(p))
-        .or_else(|| {
-            let trimmed = bot.description.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        .unwrap_or_else(|| {
-            locale
-                .tr("Ready to chat", "随时可以对话", "隨時可以對話")
-                .to_string()
-        });
+        .unwrap_or_else(|| crate::controls::resolved_bot_description(bot, locale));
     let clamped_preview = if full_preview.chars().count() > 140 {
         format!("{}…", full_preview.chars().take(140).collect::<String>())
     } else {

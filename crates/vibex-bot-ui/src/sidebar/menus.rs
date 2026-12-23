@@ -949,6 +949,9 @@ pub(crate) fn render_context_menu_overlay(
                         false,
                         theme,
                         move || {
+                            // Keep the Bot's topic tree open after archiving or restoring so
+                            // dropping from 2 -> 1 active topic never auto-collapses the tree.
+                            signals.expand_bot_topics(&bid_arch);
                             b_arch.send(BotSpaceCommand::ArchiveDirectTopic {
                                 bot_id: bid_arch.clone(),
                                 session_id: sid_arch.clone(),
@@ -977,6 +980,7 @@ pub(crate) fn render_context_menu_overlay(
                             theme,
                             move || {
                                 if delete_armed {
+                                    signals.expand_bot_topics(&bid_del);
                                     b_del.send(BotSpaceCommand::DeleteDirectTopic {
                                         bot_id: bid_del.clone(),
                                         session_id: sid_del.clone(),

@@ -3402,16 +3402,16 @@ impl BotService {
         }
 
         let template_spec = request.template_id.map(bot_template_spec);
+        let avatar = request
+            .avatar
+            .or_else(|| template_spec.map(|spec| spec.default_avatar()))
+            .unwrap_or_default();
         let description = request
             .description
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty())
             .or_else(|| template_spec.map(|spec| spec.short_description.to_string()))
-            .unwrap_or_else(|| "Persistent engineering Bot".to_string());
-        let avatar = request
-            .avatar
-            .or_else(|| template_spec.map(|spec| spec.default_avatar()))
-            .unwrap_or_default();
+            .unwrap_or_else(|| default_bot_description_for_avatar(&avatar).to_string());
         let reply_style = request
             .reply_style
             .or_else(|| template_spec.map(|spec| spec.default_reply_style))
@@ -15385,6 +15385,62 @@ fn build_fallback_initial_greeting(
         format!(
             "Hey! I'm {name}, all settled in{repo_clause}. {role_clause}. What would you like to tackle first?"
         )
+    }
+}
+
+fn default_bot_description_for_avatar(avatar: &vibex_core::BotAvatar) -> &'static str {
+    let silhouette_id = match &avatar.kind {
+        vibex_core::BotAvatarKind::Silhouette { spec } => spec.id.as_str(),
+        vibex_core::BotAvatarKind::Emoji { .. } | vibex_core::BotAvatarKind::CustomImage { .. } => {
+            "preset-orb"
+        }
+    };
+    match silhouette_id {
+        "preset-capsule" => {
+            "A nimble, fast-moving helper built for quick turnarounds, concise answers, and unblocking daily work."
+        }
+        "preset-kitty" => {
+            "A sharp-eyed observer who catches subtle edge cases, reviews details carefully, and spots hidden clues."
+        }
+        "preset-puppy" => {
+            "An upbeat, dependable teammate who stays on top of follow-ups and enthusiastically tackles tasks alongside you."
+        }
+        "preset-cloud" => {
+            "A calm, clear-headed thinker who distills messy information into structured plans and peaceful focus."
+        }
+        "preset-sprout" => {
+            "An energetic builder who loves turning early sketches and rough ideas into working prototypes."
+        }
+        "preset-star" => {
+            "A bright creative spark for brainstorming, exploring fresh angles, and breaking through stubborn blocks."
+        }
+        "preset-cube" => {
+            "A methodical engineering partner focused on clean architecture, focused fixes, and verifiable execution."
+        }
+        "preset-heart" => {
+            "A thoughtful personal companion who remembers preferences, keeps gentle check-ins, and cares about the details."
+        }
+        "preset-ghost" => {
+            "A curious night-owl explorer who dives deep into docs, traces tricky threads, and distills research notes."
+        }
+        "preset-drop" => {
+            "A fluid, adaptable generalist who glides smoothly between writing, coding, and daily workflow automation."
+        }
+        "preset-clover" => {
+            "A steady guardian for builds, CI checks, and release hygiene—quietly keeping every pipeline green."
+        }
+        "preset-crown" => {
+            "A composed coordinator who aligns priorities, orchestrates fellow Bots, and keeps multi-step goals on track."
+        }
+        "preset-mug" => {
+            "A cozy deskmate who summarizes updates, prepares morning briefings, and keeps your day running smoothly."
+        }
+        "preset-gem" => {
+            "A razor-sharp analyst who cuts straight through noise, compares trade-offs objectively, and delivers crisp conclusions."
+        }
+        _ => {
+            "A warm, steady companion who keeps your ideas organized, tracks tasks reliably, and remembers key context."
+        }
     }
 }
 

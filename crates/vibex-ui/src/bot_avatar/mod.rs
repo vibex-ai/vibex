@@ -28,9 +28,10 @@ pub use render::{
 };
 pub use spec::{
     AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, BotSilhouetteBodyJson, BotSilhouetteJson,
-    MIN_EYE_EDGE_CLEARANCE, PresetAvatarSpec, ValidatedSilhouette, gallery_presets,
-    gallery_silhouette_by_id, gallery_silhouettes, parse_silhouette_json, to_silhouette_json,
-    validate_silhouette,
+    LEGACY_DEFAULT_BOT_DESCRIPTION, MIN_EYE_EDGE_CLEARANCE, PresetAvatarSpec, ValidatedSilhouette,
+    default_bot_description_for_avatar, gallery_preset_by_id, gallery_preset_for_avatar,
+    gallery_presets, gallery_silhouette_by_id, gallery_silhouettes, is_generic_bot_description,
+    parse_silhouette_json, preset_bot_bio_for_locale, to_silhouette_json, validate_silhouette,
 };
 pub use volume::{
     AvatarVolume, DEFAULT_AVATAR_DEPTH, EyeAnchor, EyePlane, EyeShape, PartSlice, SliceFillRule,
@@ -1015,5 +1016,58 @@ mod tests {
                 .any(|p| p.default_color == BotAvatarColor::Monochrome),
             "Opening Create Bot carousel lineup should include a theme-adaptive black/white preset"
         );
+    }
+
+    #[test]
+    fn every_gallery_preset_has_unique_localized_bios() {
+        let presets = gallery_presets();
+        assert_eq!(presets.len(), 15);
+        let mut seen_en = std::collections::HashSet::new();
+        let mut seen_zh_cn = std::collections::HashSet::new();
+        let mut seen_zh_tw = std::collections::HashSet::new();
+
+        for preset in &presets {
+            assert!(!is_generic_bot_description(preset.bio_en));
+            assert!(!is_generic_bot_description(preset.bio_zh_cn));
+            assert!(!is_generic_bot_description(preset.bio_zh_tw));
+            assert!(
+                seen_en.insert(preset.bio_en),
+                "duplicate bio_en on {}",
+                preset.spec.id
+            );
+            assert!(
+                seen_zh_cn.insert(preset.bio_zh_cn),
+                "duplicate bio_zh_cn on {}",
+                preset.spec.id
+            );
+            assert!(
+                seen_zh_tw.insert(preset.bio_zh_tw),
+                "duplicate bio_zh_tw on {}",
+                preset.spec.id
+            );
+
+            let avatar = BotAvatar {
+                kind: BotAvatarKind::Silhouette {
+                    spec: preset.spec.clone(),
+                },
+                tile_color: preset.default_color,
+                outfit: None,
+                revision: 1,
+            };
+            assert_eq!(
+                default_bot_description_for_avatar(&avatar, "en"),
+                preset.bio_en
+            );
+            assert_eq!(
+                default_bot_description_for_avatar(&avatar, "zh-CN"),
+                preset.bio_zh_cn
+            );
+            assert_eq!(
+                default_bot_description_for_avatar(&avatar, "zh-TW"),
+                preset.bio_zh_tw
+            );
+        }
+        assert!(is_generic_bot_description(LEGACY_DEFAULT_BOT_DESCRIPTION));
+        assert!(is_generic_bot_description("   "));
     }
 }

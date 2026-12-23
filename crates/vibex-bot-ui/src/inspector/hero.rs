@@ -19,7 +19,7 @@ use vibex_core::{
 use crate::{
     avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live},
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
-    controls::{badge_pill, icon_btn, segmented_tabs},
+    controls::{badge_pill, icon_btn, resolved_bot_description, segmented_tabs},
     icons,
     theme::{SpaceTheme, with_alpha},
 };
@@ -183,12 +183,13 @@ pub(crate) fn render_scrollable_bot_hero(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
 
+    let resolved_desc = resolved_bot_description(bot, locale);
     let name_editing = sig.hero_name_editing.get();
     let name_and_status: AnyElement = if name_editing {
         let bid_submit = bot.id.clone();
         let bid_save = bot.id.clone();
-        let desc_submit = bot.description.clone();
-        let desc_save = bot.description.clone();
+        let desc_submit = resolved_desc.clone();
+        let desc_save = resolved_desc.clone();
         let tile_color = bot.avatar.tile_color;
         let reply_style = bot.reply_style;
         let autonomy_preset = bot.autonomy_preset;
@@ -342,15 +343,14 @@ pub(crate) fn render_scrollable_bot_hero(
         );
     }
 
-    if !bot.description.trim().is_empty() {
+    if !resolved_desc.trim().is_empty() {
         identity_block = identity_block.child(
-            text(bot.description.clone())
+            text(resolved_desc)
                 .w_full()
-                .px(px(8.0))
+                .px(px(10.0))
                 .text_center()
                 .text_size(px(12.0))
-                .text_color(theme.fg_muted)
-                .truncate(),
+                .text_color(theme.fg_muted),
         );
     }
 

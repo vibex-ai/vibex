@@ -358,7 +358,13 @@ impl BotInspectorSignals {
             self.runtime_picker.reset();
             self.profile_edit_open.set(false);
             self.profile_name.set(status.bot.name.clone());
-            self.profile_desc.set(status.bot.description.clone());
+            let initial_desc =
+                if vibex_ui::bot_avatar::is_generic_bot_description(&status.bot.description) {
+                    String::new()
+                } else {
+                    status.bot.description.clone()
+                };
+            self.profile_desc.set(initial_desc);
             self.sync_avatar_fields(&status.bot.avatar);
             self.profile_json_open.set(false);
             self.profile_color_picker_open.set(false);
@@ -2745,5 +2751,110 @@ mod tests {
             }
             other => panic!("expected instant UpdateBotProfile, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hero_resolves_tailored_bio_for_legacy_default_description_and_preserves_custom() {
+        let home_sid = VibexSessionId::parse("session_hero_bio").unwrap();
+        let mut status = make_bot_status(home_sid);
+        status.bot.name = "团子".to_string();
+        status.bot.description = "Persistent engineering Bot".to_string();
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+
+        let snap_legacy = snap.clone();
+        let status_legacy = status.clone();
+        let bridge_legacy = bridge.clone();
+        let mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
+            Some(view().w(px(340.0)).h(px(720.0)).child(render_bot_inspector(
+                &snap_legacy,
+                &status_legacy,
+                theme,
+                bridge_legacy,
+                sig,
+                clock,
+            )))
+        })
+        .unwrap();
+        let texts = mounted.all_texts();
+        assert!(
+            !texts.iter().any(|t| t == "Persistent engineering Bot"),
+            "legacy generic description must not leak to Hero UI: {texts:?}"
+        );
+        let expected_orb_bio = crate::controls::resolved_bot_description(&status.bot, snap.locale);
+        assert!(
+            texts.iter().any(|t| t == &expected_orb_bio),
+            "expected tailored preset bio `{expected_orb_bio}`, got: {texts:?}"
+        );
+
+        // Custom descriptions are preserved verbatim.
+        status.bot.description = "负责整理发布说明与回归清单".to_string();
+        assert_eq!(
+            crate::controls::resolved_bot_description(&status.bot, BotSpaceLocale::ZhCn),
+            "负责整理发布说明与回归清单"
+        );
+    }
+
+    #[test]
+    fn library_tab_renders_separate_memory_and_soul_colored_cards_with_actions() {
+        let home_sid = VibexSessionId::parse("session_lib_split").unwrap();
+        let status = make_bot_status(home_sid);
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, mut cmd_rx) = BotSpaceBridge::new(snap.clone());
+
+        let snap_c = snap;
+        let status_c = status.clone();
+        let bridge_c = bridge;
+        let mut mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            Some(
+                view()
+                    .w(px(340.0))
+                    .h(px(720.0))
+                    .child(library::render_bot_library_tab(
+                        &snap_c, &status_c, theme, bridge_c, sig,
+                    )),
+            )
+        })
+        .unwrap();
+        let texts = mounted.all_texts();
+        for expected in [
+            "长期记忆",
+            "MEMORY.md",
+            "按关键词遗忘",
+            "历史整理",
+            "性格与原则",
+            "SOUL.md",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "expected `{expected}` in split Library cards, got: {texts:?}"
+            );
+        }
+
+        mounted.press_text("性格与原则");
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(BotSpaceCommand::OpenSoulDoc(bid)) if bid == status.bot.id
+        ));
+
+        mounted.press_text("长期记忆");
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(BotSpaceCommand::OpenGlobalMemory(bid)) if bid == status.bot.id
+        ));
     }
 }

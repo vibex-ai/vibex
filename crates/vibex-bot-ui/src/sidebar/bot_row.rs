@@ -31,7 +31,7 @@ use crate::{
 
 use super::{
     BotDragPayload, BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget,
-    bot_activity_timestamp_ms, drag_payload_bot_ids,
+    SidebarHoveredRow, bot_activity_timestamp_ms, drag_payload_bot_ids,
     hover_card::{clear_hover_immediately, schedule_hover_clear, schedule_hover_preview},
     is_bot_topics_expanded, render_inline_tag_pill, section_bot_activity_timestamp_ms,
     select_bot_range, toggle_bot_selection,
@@ -147,7 +147,10 @@ pub fn resolve_bot_second_line_summary(
             if trimmed.is_empty() {
                 None
             } else {
-                Some(trimmed.to_string())
+                Some(crate::controls::resolved_bot_description(
+                    &status.bot,
+                    locale,
+                ))
             }
         })
         .unwrap_or_else(|| {
@@ -368,7 +371,12 @@ pub(crate) fn render_bot_row(
         CollapsedSubtopicStatus::None
     };
 
-    let row_hovered = signal(false);
+    let hover_key = SidebarHoveredRow::Bot(s.bot.id.clone());
+    let hover_key_memo = hover_key.clone();
+    let hover_key_enter = hover_key.clone();
+    let hover_key_move = hover_key.clone();
+    let hover_key_leave = hover_key;
+    let row_hovered = computed(move || signals.is_row_hovered(&hover_key_memo));
     let row_height = signal(54.0_f32);
     let bot_id_press = s.bot.id.clone();
     let bot_id_down = s.bot.id.clone();
@@ -401,7 +409,7 @@ pub(crate) fn render_bot_row(
             }
         })
         .on_mouse_enter(move |ev: &MouseEvent| {
-            row_hovered.set(true);
+            signals.set_hovered_row(hover_key_enter.clone());
             let row_center_y =
                 ev.page_position.y.0 - ev.position.y.0 + row_height.get_untracked() * 0.5;
             schedule_hover_preview(
@@ -411,8 +419,11 @@ pub(crate) fn render_bot_row(
                 row_center_y,
             );
         })
+        .on_mouse_move(move |_ev: &MouseEvent| {
+            signals.set_hovered_row(hover_key_move.clone());
+        })
         .on_mouse_leave(move |_ev: &MouseEvent| {
-            row_hovered.set(false);
+            signals.clear_hovered_row_if(&hover_key_leave);
             schedule_hover_clear(signals, &b_hover_leave);
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
@@ -466,7 +477,7 @@ pub(crate) fn render_bot_row(
             });
             if is_highlighted {
                 row_bg
-            } else if is_search_highlighted || is_ctx {
+            } else if is_search_highlighted || is_ctx || row_hovered.get() {
                 theme.surface_hover
             } else {
                 Hsla::transparent_black()
@@ -1004,6 +1015,7 @@ pub(crate) fn render_room_row(
             }
         })
         .on_mouse_enter(move |ev: &MouseEvent| {
+            signals.clear_hovered_row();
             let row_center_y =
                 ev.page_position.y.0 - ev.position.y.0 + room_row_height.get_untracked() * 0.5;
             schedule_hover_preview(
@@ -1252,7 +1264,15 @@ pub(crate) fn render_mirrored_bot_row(
     } else {
         CollapsedSubtopicStatus::None
     };
-    let row_hovered = signal(false);
+    let hover_key = SidebarHoveredRow::MirroredBot {
+        runtime_id: runtime_id.to_string(),
+        bot_id: s.bot.id.clone(),
+    };
+    let hover_key_memo = hover_key.clone();
+    let hover_key_enter = hover_key.clone();
+    let hover_key_move = hover_key.clone();
+    let hover_key_leave = hover_key;
+    let row_hovered = computed(move || signals.is_row_hovered(&hover_key_memo));
 
     let title_row = view()
         .w_full()
@@ -1404,8 +1424,9 @@ pub(crate) fn render_mirrored_bot_row(
     let btn_hover_bg = theme.surface_hover;
     let mut row = view()
         .relative()
-        .on_mouse_enter(move |_ev: &MouseEvent| row_hovered.set(true))
-        .on_mouse_leave(move |_ev: &MouseEvent| row_hovered.set(false))
+        .on_mouse_enter(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_enter.clone()))
+        .on_mouse_move(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_move.clone()))
+        .on_mouse_leave(move |_ev: &MouseEvent| signals.clear_hovered_row_if(&hover_key_leave))
         .w_full()
         .px(px(9.0))
         .py(px(7.0))
@@ -1416,10 +1437,12 @@ pub(crate) fn render_mirrored_bot_row(
         } else {
             Hsla::transparent_black()
         })
-        .bg(if is_search_highlighted {
-            theme.surface_hover
-        } else {
-            Hsla::transparent_black()
+        .bg(move || {
+            if is_search_highlighted || row_hovered.get() {
+                theme.surface_hover
+            } else {
+                Hsla::transparent_black()
+            }
         })
         .flex_row()
         .items_center()

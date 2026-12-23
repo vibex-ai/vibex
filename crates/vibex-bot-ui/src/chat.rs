@@ -4361,7 +4361,7 @@ fn direct_stream_memo(
     let empty_hero = is_initial_empty.then(|| DirectEmptyHeroMemo {
         avatar: bot.avatar.clone(),
         expression: status.expression,
-        description: bot.description.clone(),
+        description: crate::controls::resolved_bot_description(bot, snap.locale),
     });
 
     let trailing_stream_start = direct_trailing_streaming_start(&entries);
@@ -16654,17 +16654,10 @@ pub fn render_new_group_composer(
                                 .truncate(),
                         )
                         .child(
-                            text(
-                                if st.bot.description.trim().is_empty() {
-                                    locale.tr("Specialist Bot", "专属 Bot", "專屬 Bot")
-                                } else {
-                                    st.bot.description.as_str()
-                                }
-                                .to_string(),
-                            )
-                            .text_size(px(11.5))
-                            .text_color(theme.fg_muted)
-                            .truncate(),
+                            text(crate::controls::resolved_bot_description(&st.bot, locale))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
                         ),
                 )
                 .child(

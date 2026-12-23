@@ -3391,6 +3391,66 @@ impl VibexWorkbench {
         let target_bot_id = bot_id.clone();
         let target_sid = session_id.clone();
         self.bot_shell.action_error = None;
+
+        // Apply the archive/restore transition optimistically so the sidebar
+        // moves the topic immediately without waiting for a full refresh pass
+        // or racing live session snapshots.
+        let optimistic_ts = archived.then(vibex_core::unix_timestamp_ms);
+        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == target_sid) {
+            existing.archived_at_ms = optimistic_ts;
+        }
+        if let Some(topics) = self.bot_shell.home_sessions_by_bot.get_mut(&target_bot_id)
+            && let Some(t) = topics.iter_mut().find(|t| t.session_id == target_sid)
+        {
+            t.archived_at_ms = optimistic_ts;
+        }
+        if let Some(t) = self
+            .bot_shell
+            .selected_home_sessions
+            .iter_mut()
+            .find(|t| t.session_id == target_sid)
+        {
+            t.archived_at_ms = optimistic_ts;
+        }
+        if archived {
+            let scope_key = self
+                .bot_shell
+                .direct_scope_key_for_bot(&target_bot_id, Some(&target_sid));
+            self.bot_shell.composer_queue.remove(&scope_key);
+            self.bot_shell.composer_queue_paused.remove(&scope_key);
+            self.bot_shell.clear_queue_steer_for_scope(&scope_key);
+            self.bot_shell.selected_btw_by_session.remove(&target_sid);
+            self.bot_shell.btw_tasks.remove(&target_sid);
+            self.bot_shell
+                .mark_topic_session_read(&target_bot_id, &target_sid);
+            if self.bot_shell.selected_session_by_bot.get(&target_bot_id) == Some(&target_sid) {
+                self.bot_shell
+                    .selected_session_by_bot
+                    .remove(&target_bot_id);
+                let viewing_target_bot = self.bot_shell.bot_mode
+                    && self.bot_shell.space_target.as_ref()
+                        == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
+                if viewing_target_bot {
+                    if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+                        host.bridge.clear_active_bubble_selection();
+                    }
+                    if let Some(home_sid) = self
+                        .bot_shell
+                        .bots
+                        .iter()
+                        .find(|b| b.id == target_bot_id)
+                        .and_then(|b| b.home_session_id.clone())
+                    {
+                        self.bot_shell
+                            .mark_topic_session_read(&target_bot_id, &home_sid);
+                        self.select_session(home_sid, cx);
+                    }
+                }
+            }
+        }
+        self.notify_sidebar_surface(cx);
+        cx.notify();
+
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .bot()
@@ -3424,44 +3484,6 @@ impl VibexWorkbench {
                             t.archived_at_ms = session.archived_at_ms;
                             t.updated_at_ms = session.updated_at_ms;
                         }
-                        if archived {
-                            let scope_key = this
-                                .bot_shell
-                                .direct_scope_key_for_bot(&target_bot_id, Some(&target_sid));
-                            this.bot_shell.composer_queue.remove(&scope_key);
-                            this.bot_shell.composer_queue_paused.remove(&scope_key);
-                            this.bot_shell.clear_queue_steer_for_scope(&scope_key);
-                            this.bot_shell.selected_btw_by_session.remove(&target_sid);
-                            this.bot_shell.btw_tasks.remove(&target_sid);
-                            this.bot_shell
-                                .mark_topic_session_read(&target_bot_id, &target_sid);
-                            if this.bot_shell.selected_session_by_bot.get(&target_bot_id)
-                                == Some(&target_sid)
-                            {
-                                this.bot_shell
-                                    .selected_session_by_bot
-                                    .remove(&target_bot_id);
-                                let viewing_target_bot = this.bot_shell.bot_mode
-                                    && this.bot_shell.space_target.as_ref()
-                                        == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
-                                if viewing_target_bot {
-                                    if let Some(host) = this.bot_shell.nsh_host.as_ref() {
-                                        host.bridge.clear_active_bubble_selection();
-                                    }
-                                    if let Some(home_sid) = this
-                                        .bot_shell
-                                        .bots
-                                        .iter()
-                                        .find(|b| b.id == target_bot_id)
-                                        .and_then(|b| b.home_session_id.clone())
-                                    {
-                                        this.bot_shell
-                                            .mark_topic_session_read(&target_bot_id, &home_sid);
-                                        this.select_session(home_sid, cx);
-                                    }
-                                }
-                            }
-                        }
                         this.bot_shell.invalidate_in_flight_snapshot_sync();
                         this.refresh_bots_snapshot(cx);
                         if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
@@ -3470,9 +3492,13 @@ impl VibexWorkbench {
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
                     }
                     Err(err) => {
                         this.bot_shell.action_error = Some(err.to_string());
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
                     }
                 }
                 cx.notify();
@@ -3492,6 +3518,59 @@ impl VibexWorkbench {
         let target_bot_id = bot_id.clone();
         let target_sid = session_id.clone();
         self.bot_shell.action_error = None;
+
+        // Optimistically detach the deleted topic and switch back to the Bot's
+        // home topic before the backend broadcasts `SessionsRemoved`, keeping
+        // the user firmly in Bots mode with zero blank-timeline flash.
+        self.sessions.retain(|s| s.id != target_sid);
+        if let Some(topics) = self.bot_shell.home_sessions_by_bot.get_mut(&target_bot_id) {
+            topics.retain(|t| t.session_id != target_sid);
+        }
+        self.bot_shell
+            .selected_home_sessions
+            .retain(|t| t.session_id != target_sid);
+        let scope_key = self
+            .bot_shell
+            .direct_scope_key_for_bot(&target_bot_id, Some(&target_sid));
+        self.bot_shell.composer_queue.remove(&scope_key);
+        self.bot_shell.composer_queue_paused.remove(&scope_key);
+        self.bot_shell.clear_queue_steer_for_scope(&scope_key);
+        self.bot_shell.selected_btw_by_session.remove(&target_sid);
+        self.bot_shell.btw_tasks.remove(&target_sid);
+        self.bot_shell
+            .mark_topic_session_read(&target_bot_id, &target_sid);
+        let was_selected_for_bot =
+            self.bot_shell.selected_session_by_bot.get(&target_bot_id) == Some(&target_sid);
+        let was_selected_globally = self.selected_session_id.as_ref() == Some(&target_sid);
+        if was_selected_for_bot {
+            self.bot_shell
+                .selected_session_by_bot
+                .remove(&target_bot_id);
+        }
+        if was_selected_for_bot || was_selected_globally {
+            let viewing_target_bot = self.bot_shell.bot_mode
+                && self.bot_shell.space_target.as_ref()
+                    == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
+            if viewing_target_bot {
+                if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+                    host.bridge.clear_active_bubble_selection();
+                }
+                if let Some(home_sid) = self
+                    .bot_shell
+                    .bots
+                    .iter()
+                    .find(|b| b.id == target_bot_id)
+                    .and_then(|b| b.home_session_id.clone())
+                {
+                    self.bot_shell
+                        .mark_topic_session_read(&target_bot_id, &home_sid);
+                    self.select_session(home_sid, cx);
+                }
+            }
+        }
+        self.notify_sidebar_surface(cx);
+        cx.notify();
+
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().delete_direct_topic(bot_id, session_id).await
         });
@@ -3500,51 +3579,6 @@ impl VibexWorkbench {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Ok(_)) => {
-                        this.sessions.retain(|s| s.id != target_sid);
-                        if let Some(topics) =
-                            this.bot_shell.home_sessions_by_bot.get_mut(&target_bot_id)
-                        {
-                            topics.retain(|t| t.session_id != target_sid);
-                        }
-                        this.bot_shell
-                            .selected_home_sessions
-                            .retain(|t| t.session_id != target_sid);
-                        let scope_key = this
-                            .bot_shell
-                            .direct_scope_key_for_bot(&target_bot_id, Some(&target_sid));
-                        this.bot_shell.composer_queue.remove(&scope_key);
-                        this.bot_shell.composer_queue_paused.remove(&scope_key);
-                        this.bot_shell.clear_queue_steer_for_scope(&scope_key);
-                        this.bot_shell.selected_btw_by_session.remove(&target_sid);
-                        this.bot_shell.btw_tasks.remove(&target_sid);
-                        this.bot_shell
-                            .mark_topic_session_read(&target_bot_id, &target_sid);
-                        if this.bot_shell.selected_session_by_bot.get(&target_bot_id)
-                            == Some(&target_sid)
-                        {
-                            this.bot_shell
-                                .selected_session_by_bot
-                                .remove(&target_bot_id);
-                            let viewing_target_bot = this.bot_shell.bot_mode
-                                && this.bot_shell.space_target.as_ref()
-                                    == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
-                            if viewing_target_bot {
-                                if let Some(host) = this.bot_shell.nsh_host.as_ref() {
-                                    host.bridge.clear_active_bubble_selection();
-                                }
-                                if let Some(home_sid) = this
-                                    .bot_shell
-                                    .bots
-                                    .iter()
-                                    .find(|b| b.id == target_bot_id)
-                                    .and_then(|b| b.home_session_id.clone())
-                                {
-                                    this.bot_shell
-                                        .mark_topic_session_read(&target_bot_id, &home_sid);
-                                    this.select_session(home_sid, cx);
-                                }
-                            }
-                        }
                         this.bot_shell.invalidate_in_flight_snapshot_sync();
                         this.refresh_bots_snapshot(cx);
                         if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
@@ -3553,9 +3587,13 @@ impl VibexWorkbench {
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
                     }
                     Err(err) => {
                         this.bot_shell.action_error = Some(err.to_string());
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
                     }
                 }
                 cx.notify();
@@ -8289,5 +8327,45 @@ mod tests {
         assert_eq!(shell.selected_room_messages.len(), 1);
         assert_eq!(shell.selected_room_messages[0].id, "m1");
         assert_eq!(shell.loading_room_messages_id, None);
+    }
+
+    #[test]
+    fn archiving_or_deleting_bot_topic_never_exits_bot_mode_or_triggers_new_session() {
+        let app_source = include_str!("app.rs");
+
+        // Live archived snapshots of Bot direct topics must not tear down the open Bot view.
+        let upsert = app_source
+            .split_once("    fn upsert_session_snapshot(&mut self, session: AgentSession) {")
+            .and_then(|(_, tail)| {
+                tail.split_once("        let session = self.retain_known_terminal_link(session);")
+            })
+            .map(|(body, _)| body)
+            .expect("upsert_session_snapshot should remain inspectable");
+        assert!(upsert.contains("if self.is_bot_session_record(&session)"));
+
+        let session_updated = app_source
+            .split_once("            DesktopEvent::SessionUpdated(session) => {")
+            .and_then(|(_, tail)| {
+                tail.split_once("                let session_id = session.id.clone();")
+            })
+            .map(|(body, _)| body)
+            .expect("SessionUpdated arm should remain inspectable");
+        assert!(session_updated.contains("if self.is_bot_session_record(&session)"));
+
+        // `forget_session_row` and deferred `session_removal_new_session_pending` must never
+        // invoke `open_new_session` (which forces `bot_mode = false`) while in Bots mode.
+        let forget = app_source
+            .split_once("    fn forget_session_row(&mut self, session_id: &str) {")
+            .and_then(|(_, tail)| tail.split_once("\n    fn confirm_delete_project("))
+            .map(|(body, _)| body)
+            .expect("forget_session_row should remain inspectable");
+        assert!(forget.contains("!self.bot_shell.bot_mode"));
+
+        let pending_guard = app_source
+            .split_once("        if self.session_removal_new_session_pending {")
+            .and_then(|(_, tail)| tail.split_once("        if self.appearance_reload_pending {"))
+            .map(|(body, _)| body)
+            .expect("session_removal_new_session_pending block should remain inspectable");
+        assert!(pending_guard.contains("!this.bot_shell.bot_mode"));
     }
 }

@@ -41268,6 +41268,17 @@ impl VibexWorkbench {
         // that carried the archive, so remote clients are told from the same
         // event rather than from this teardown.
         if !session_belongs_on_sidebar(&session) {
+            // Archived Bot direct topics stay browsable inside the Bots sidebar
+            // (`Archived (N)`), so live snapshots of them must not tear down
+            // the open Bot timeline or trigger the Projects New Session home.
+            if self.is_bot_session_record(&session) {
+                self.bot_shell.sync_home_session_snapshot(&session);
+                if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+                    existing.archived_at_ms = session.archived_at_ms;
+                    existing.updated_at_ms = session.updated_at_ms;
+                }
+                return;
+            }
             if self.has_tracked_session_row(session.id.as_str()) {
                 self.forget_session_row(session.id.as_str());
                 self.reconcile_sidebar_state();
@@ -53891,6 +53902,17 @@ impl VibexWorkbench {
                         .session_active_controls
                         .remove(session.id.as_str())
                         .is_some();
+                    if self.is_bot_session_record(&session) {
+                        let bot_topic_changed =
+                            !hidden && self.bot_shell.sync_home_session_snapshot(&session);
+                        if let Some(existing) =
+                            self.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            existing.archived_at_ms = session.archived_at_ms;
+                            existing.updated_at_ms = session.updated_at_ms;
+                        }
+                        return (self.bot_shell.bot_mode && bot_topic_changed) || control_cleared;
+                    }
                     let row_dropped = !hidden && self.has_tracked_session_row(session.id.as_str());
                     if row_dropped {
                         self.forget_session_row(session.id.as_str());
@@ -54050,6 +54072,43 @@ impl VibexWorkbench {
                     .retain(|parent, side| !removed.contains(parent) && !removed.contains(side));
                 self.delegated_tree
                     .retain(|session_id, _| !removed.contains(session_id));
+                // Keep Bot mode on the active Bot's home topic when a direct
+                // sub-topic is deleted (including from another client), instead
+                // of leaving `selected_session_id` blank.
+                if self.bot_shell.bot_mode {
+                    let mut removed_active_bot_id = None;
+                    for (bot_id, topics) in self.bot_shell.home_sessions_by_bot.iter_mut() {
+                        topics.retain(|t| !removed.contains(t.session_id.as_str()));
+                        if self
+                            .bot_shell
+                            .selected_session_by_bot
+                            .get(bot_id)
+                            .is_some_and(|sid| removed.contains(sid.as_str()))
+                        {
+                            self.bot_shell.selected_session_by_bot.remove(bot_id);
+                            if self.bot_shell.space_target.as_ref()
+                                == Some(&bot_wiring::BotSpaceTarget::Bot(bot_id.clone()))
+                            {
+                                removed_active_bot_id = Some(bot_id.clone());
+                            }
+                        }
+                    }
+                    self.bot_shell
+                        .selected_home_sessions
+                        .retain(|t| !removed.contains(t.session_id.as_str()));
+                    if let Some(bot_id) = removed_active_bot_id
+                        && let Some(home_sid) = self
+                            .bot_shell
+                            .bots
+                            .iter()
+                            .find(|b| b.id == bot_id)
+                            .and_then(|b| b.home_session_id.clone())
+                        && !removed.contains(home_sid.as_str())
+                    {
+                        self.bot_shell.mark_topic_session_read(&bot_id, &home_sid);
+                        self.select_session(home_sid, cx);
+                    }
+                }
                 self.reconcile_sidebar_state();
                 self.publish_sidebar_invalidation();
                 self.queue_ui_state();
@@ -71395,7 +71454,9 @@ impl VibexWorkbench {
             // already made. Opening it here keeps the placeholder from being
             // painted at all; the window-aware half of the navigation runs in
             // the render pass, the same way the startup setup does.
-            if session_removal_opens_new_session_home(&self.ui_state.workbench.active_tab) {
+            if !self.bot_shell.bot_mode
+                && session_removal_opens_new_session_home(&self.ui_state.workbench.active_tab)
+            {
                 self.new_session_open = true;
                 self.session_removal_new_session_pending = true;
             }
@@ -139448,7 +139509,10 @@ impl Render for VibexWorkbench {
                     // A session selected between the removal and this frame is
                     // the page the reader asked for: selecting one closes the
                     // home, and a closed home is left closed.
-                    if this.new_session_open && this.selected_session_id.is_none() {
+                    if this.new_session_open
+                        && this.selected_session_id.is_none()
+                        && !this.bot_shell.bot_mode
+                    {
                         this.open_new_session(None, window, cx);
                     }
                 });

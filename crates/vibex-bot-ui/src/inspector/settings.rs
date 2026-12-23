@@ -734,6 +734,7 @@ fn render_identity_behavior_subpage(
         let b_inst = bridge.clone();
         let bid_inst = bot.id.clone();
         let fallback_name = bot.name.clone();
+        let fallback_bio = crate::controls::resolved_bot_description(bot, locale);
         move |tile_color: BotAvatarColor,
               custom_silhouette: Option<vibex_core::BotSilhouetteSpec>,
               reply_style: BotReplyStyle,
@@ -745,10 +746,16 @@ fn render_identity_behavior_subpage(
             } else {
                 trimmed_name
             };
+            let raw_desc = sig.profile_desc.get_untracked().trim().to_string();
+            let effective_desc = if raw_desc.is_empty() {
+                fallback_bio.clone()
+            } else {
+                raw_desc
+            };
             b_inst.send(BotSpaceCommand::UpdateBotProfile {
                 bot_id: bid_inst.clone(),
                 name: effective_name,
-                description: sig.profile_desc.get_untracked().trim().to_string(),
+                description: effective_desc,
                 custom_silhouette,
                 tile_color,
                 reply_style,
@@ -997,9 +1004,14 @@ fn render_identity_behavior_subpage(
     let save_name = cur_name.clone();
     let save_desc = cur_desc.clone();
     let save_custom = cur_custom;
-    let text_dirty = save_name.trim() != bot.name.trim()
-        || save_desc.trim() != bot.description.trim()
-        || cur_json_open;
+    let resolved_bio = crate::controls::resolved_bot_description(bot, locale);
+    let baseline_desc = if vibex_ui::bot_avatar::is_generic_bot_description(&bot.description) {
+        ""
+    } else {
+        bot.description.trim()
+    };
+    let text_dirty =
+        save_name.trim() != bot.name.trim() || save_desc.trim() != baseline_desc || cur_json_open;
 
     let profile_group = inset_group(
         Some(locale.tr("Profile", "基本资料", "基本資料")),
@@ -1017,7 +1029,7 @@ fn render_identity_behavior_subpage(
             ))
             .child(styled_input(
                 cur_desc,
-                locale.tr("Short role description", "简短职责描述", "簡短職責描述"),
+                &resolved_bio,
                 theme.fg,
                 theme,
                 false,
@@ -1112,10 +1124,18 @@ fn render_identity_behavior_subpage(
                     theme.primary_fg,
                     save_name.trim().is_empty(),
                     move || {
+                        let next_desc = {
+                            let trimmed = save_desc.trim();
+                            if trimmed.is_empty() {
+                                resolved_bio.clone()
+                            } else {
+                                trimmed.to_string()
+                            }
+                        };
                         b_save.send(BotSpaceCommand::UpdateBotProfile {
                             bot_id: bid_save.clone(),
                             name: save_name.trim().to_string(),
-                            description: save_desc.trim().to_string(),
+                            description: next_desc,
                             custom_silhouette: save_custom.clone(),
                             tile_color: cur_color,
                             reply_style: cur_reply,

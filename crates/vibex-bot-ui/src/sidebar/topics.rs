@@ -25,7 +25,8 @@ use crate::{
 };
 
 use super::{
-    BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget, partition_bot_topics,
+    BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget, SidebarHoveredRow,
+    partition_bot_topics,
 };
 
 pub(crate) const RECENT_ACTIVE_SUBTOPIC_LIMIT: usize = 4;
@@ -620,7 +621,10 @@ pub(crate) fn render_bot_topic_sublist(
         let bid_arch_toggle = status.bot.id.clone();
         entries.push(TreeEntry::Row(
             button()
-                .on_press(move || signals.toggle_bot_archived_topics(&bid_arch_toggle))
+                .on_press(move || {
+                    signals.expand_bot_topics(&bid_arch_toggle);
+                    signals.toggle_bot_archived_topics(&bid_arch_toggle);
+                })
                 .w_full()
                 .h(px(TREE_ROW_HEIGHT))
                 .px(px(6.0))
@@ -891,7 +895,15 @@ fn render_topic_row(
             .into_element()
     };
 
-    let row_hovered = signal(false);
+    let hover_key = SidebarHoveredRow::Topic {
+        bot_id: bot_id.clone(),
+        session_id: topic.session_id.clone(),
+    };
+    let hover_key_memo = hover_key.clone();
+    let hover_key_enter = hover_key.clone();
+    let hover_key_move = hover_key.clone();
+    let hover_key_leave = hover_key;
+    let row_hovered = computed(move || signals.is_row_hovered(&hover_key_memo));
     let bid_select = bot_id.clone();
     let sid_select = topic.session_id.clone();
     let b_select = bridge.clone();
@@ -923,7 +935,7 @@ fn render_topic_row(
             });
             if is_selected {
                 theme.surface_active
-            } else if is_ctx {
+            } else if is_ctx || row_hovered.get() {
                 theme.surface_hover
             } else {
                 Hsla::transparent_black()
@@ -932,8 +944,9 @@ fn render_topic_row(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .on_mouse_enter(move |_ev: &MouseEvent| row_hovered.set(true))
-        .on_mouse_leave(move |_ev: &MouseEvent| row_hovered.set(false))
+        .on_mouse_enter(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_enter.clone()))
+        .on_mouse_move(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_move.clone()))
+        .on_mouse_leave(move |_ev: &MouseEvent| signals.clear_hovered_row_if(&hover_key_leave))
         .on_context_menu(move |ev: &ContextMenuEvent| {
             signals.cancel_drag();
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);
@@ -963,6 +976,7 @@ fn render_topic_row(
         .cursor_pointer()
         .on_press(move |_ev: &PressEvent| {
             signals.close_menus();
+            signals.expand_bot_topics(&bid_select);
             b_select.send(BotSpaceCommand::SelectBotTopic {
                 bot_id: bid_select.clone(),
                 session_id: sid_select.clone(),
