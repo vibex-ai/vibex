@@ -23,12 +23,13 @@ use vibex_core::{
     BotAvatarColor, BotAvatarKind, BotEvent, BotExecutionPolicy, BotExpressionState,
     BotHomeSessionSummary, BotId, BotInboxMarkState, BotItemId, BotItemStatus,
     BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot,
-    BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomRecord, BotStatusSnapshot,
-    BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest,
-    FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind,
-    ProjectId, RequestId, ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule,
+    BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
+    BotRoomSenderKind, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion,
+    BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, FirstLookStepStatus,
+    ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind, ProjectId,
+    QualifiedBotRef, RequestId, ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule,
     ScheduledTaskStatus, SendBotMessageRequest, SessionRuntimeSelection, UpdateBotRequest,
-    VibexSessionId,
+    UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{bot_avatar::MobileAvatarClock, session::detach};
@@ -45,9 +46,15 @@ use vibex_mobile_ui::{
             BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotDirectTopicView,
             BotSecondLineTone, BotSidebarRowView,
         },
+        bot_room::{
+            BotRoomActiveView, BotRoomHost, BotRoomMemberView, BotRoomMessageView,
+            BotRoomReplyModeView, BotRoomSenderKindView, BotRoomSidebarRowView,
+            BotRoomStreamingReplyView,
+        },
         needs_you_inbox::{NeedsYouCardView, NeedsYouInboxHost, SnoozePresetView},
         new_session::{
             NewBotAutonomy, NewBotColorChoice, NewBotHost, NewBotPresetView, NewBotReplyStyle,
+            NewBotRoomHost,
         },
         session::{BotSessionHost, SidebarBotBadge},
     },
@@ -109,6 +116,25 @@ struct BotCache {
     statuses: Vec<BotStatusSnapshot>,
     needs_you: Vec<BotNeedsYouEntry>,
     rooms: Vec<BotRoomRecord>,
+    /// Currently opened Bot group room id (None when viewing a direct Bot or Project session).
+    active_room_id: Option<String>,
+    /// Cached persisted room messages per room id for zero-flash room switches.
+    room_messages_cache: BTreeMap<String, Vec<BotRoomMessage>>,
+    /// Optimistic in-flight user messages per room id (shown immediately on send).
+    room_optimistic_messages: BTreeMap<String, Vec<BotRoomMessageView>>,
+    /// Live streaming replies keyed by `(room_id, bot_id) -> (sender_label, text)`.
+    room_streaming: BTreeMap<(String, BotId), (String, String)>,
+    /// Finished streaming replies kept visible while viewing a room until the
+    /// authoritative `list_bot_room_messages` refresh swaps in the persisted row.
+    room_settling: BTreeSet<(String, BotId)>,
+    /// Local unread reply counter per group room (cleared on opening that room).
+    room_unread: BTreeMap<String, usize>,
+    /// Latest message preview per room id for sidebar rows.
+    room_previews: BTreeMap<String, String>,
+    /// Unreachable remote members reported on the most recent send per room id.
+    room_unreachable: BTreeMap<String, Vec<String>>,
+    /// Rooms with an in-flight `route_bot_room_message` RPC.
+    sending_room_ids: BTreeSet<String>,
     /// Direct conversation topics (main chat + side topics) per Bot from `list_home_sessions`.
     topics_by_bot: BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
     /// Most recently selected direct topic `session_id` per Bot (falls back to `home_session_id`).
@@ -127,6 +153,15 @@ impl Default for BotCache {
             statuses: Vec::new(),
             needs_you: Vec::new(),
             rooms: Vec::new(),
+            active_room_id: None,
+            room_messages_cache: BTreeMap::new(),
+            room_optimistic_messages: BTreeMap::new(),
+            room_streaming: BTreeMap::new(),
+            room_settling: BTreeSet::new(),
+            room_unread: BTreeMap::new(),
+            room_previews: BTreeMap::new(),
+            room_unreachable: BTreeMap::new(),
+            sending_room_ids: BTreeSet::new(),
             topics_by_bot: BTreeMap::new(),
             selected_session_by_bot: BTreeMap::new(),
             topics_supported: true,
@@ -152,6 +187,9 @@ pub(crate) struct BotController {
     event_refresh_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     bot_events_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     topics_refresh_seq: Rc<RefCell<BTreeMap<BotId, u64>>>,
+    room_messages_seq: Rc<RefCell<BTreeMap<String, u64>>>,
+    room_send_aborts: Rc<RefCell<BTreeMap<String, tokio::task::AbortHandle>>>,
+    room_optimistic_seq: Rc<Cell<u64>>,
     feature_enabled: Signal<bool>,
     excluded_ids: Signal<BotExcludedIds>,
     workspaces: Signal<Vec<WorkspaceSummary>>,
@@ -167,11 +205,20 @@ pub(crate) struct BotController {
     cache: Rc<RefCell<BotCache>>,
     // Sidebar + header signals
     sidebar_bots: Signal<Vec<BotSidebarRowView>>,
+    sidebar_rooms: Signal<Vec<BotRoomSidebarRowView>>,
     sidebar_collapsed: Signal<bool>,
     projects_collapsed: Signal<bool>,
     expanded_bot_ids: Signal<BTreeSet<String>>,
     managed_session_badges: Signal<BTreeMap<String, SidebarBotBadge>>,
     needs_you_count: Signal<usize>,
+    // Active Bot Group Room signals
+    room_active: Signal<Option<BotRoomActiveView>>,
+    room_messages: Signal<Vec<BotRoomMessageView>>,
+    room_streaming: Signal<Vec<BotRoomStreamingReplyView>>,
+    room_loading: Signal<bool>,
+    room_sending: Signal<bool>,
+    room_error: Signal<Option<SharedString>>,
+    room_settings_open: Signal<bool>,
     // Mobile New Bot creator signals
     create_preset_id: Signal<String>,
     create_color_id: Signal<String>,
@@ -182,6 +229,14 @@ pub(crate) struct BotController {
     create_allowed_project_ids: Signal<Vec<String>>,
     create_busy: Signal<bool>,
     create_error: Signal<Option<SharedString>>,
+    // Mobile New Bot Room creator signals
+    create_room_available_bots: Signal<Vec<BotRoomMemberView>>,
+    create_room_title: Signal<String>,
+    create_room_member_ids: Signal<Vec<String>>,
+    create_room_lead_bot_id: Signal<Option<String>>,
+    create_room_reply_mode: Signal<BotRoomReplyModeView>,
+    create_room_busy: Signal<bool>,
+    create_room_error: Signal<Option<SharedString>>,
     // Active Bot chat banner signals
     chat_banner: Signal<Option<BotChatBannerView>>,
     chat_busy: Signal<bool>,
@@ -254,6 +309,9 @@ impl BotController {
             event_refresh_abort: Rc::new(RefCell::new(None)),
             bot_events_abort: Rc::new(RefCell::new(None)),
             topics_refresh_seq: Rc::new(RefCell::new(BTreeMap::new())),
+            room_messages_seq: Rc::new(RefCell::new(BTreeMap::new())),
+            room_send_aborts: Rc::new(RefCell::new(BTreeMap::new())),
+            room_optimistic_seq: Rc::new(Cell::new(0)),
             feature_enabled: signal(false),
             excluded_ids: signal(BotExcludedIds::default()),
             workspaces,
@@ -268,11 +326,19 @@ impl BotController {
             avatar_clock,
             cache: Rc::new(RefCell::new(BotCache::default())),
             sidebar_bots: signal(Vec::new()),
+            sidebar_rooms: signal(Vec::new()),
             sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
             projects_collapsed: signal(load_projects_sidebar_collapsed()),
             expanded_bot_ids: signal(load_expanded_bot_ids()),
             managed_session_badges: signal(BTreeMap::new()),
             needs_you_count: signal(0),
+            room_active: signal(None),
+            room_messages: signal(Vec::new()),
+            room_streaming: signal(Vec::new()),
+            room_loading: signal(false),
+            room_sending: signal(false),
+            room_error: signal(None),
+            room_settings_open: signal(false),
             create_preset_id: signal(default_preset_id),
             create_color_id: signal(default_color_id),
             create_name: signal(String::new()),
@@ -282,6 +348,13 @@ impl BotController {
             create_allowed_project_ids: signal(Vec::new()),
             create_busy: signal(false),
             create_error: signal(None),
+            create_room_available_bots: signal(Vec::new()),
+            create_room_title: signal(String::new()),
+            create_room_member_ids: signal(Vec::new()),
+            create_room_lead_bot_id: signal(None),
+            create_room_reply_mode: signal(BotRoomReplyModeView::default()),
+            create_room_busy: signal(false),
+            create_room_error: signal(None),
             chat_banner: signal(None),
             chat_busy: signal(false),
             topics_error: signal(None),
@@ -336,13 +409,38 @@ impl BotController {
         self.managed_session_badges
     }
 
-    /// Resets transient input fields on the New Bot creation form when opening
-    /// the creation page fresh.
+    /// Resets transient input fields on the New Bot & New Group creation forms
+    /// when opening the creation page fresh.
     pub(crate) fn reset_new_bot_form(&self) {
         self.create_name.set(String::new());
         self.create_description.set(String::new());
         self.create_allowed_project_ids.set(Vec::new());
         self.create_error.set(None);
+        self.create_room_title.set(String::new());
+        self.create_room_member_ids.set(Vec::new());
+        self.create_room_lead_bot_id.set(None);
+        self.create_room_reply_mode
+            .set(BotRoomReplyModeView::DefaultBot);
+        self.create_room_error.set(None);
+    }
+
+    /// Closes any active Bot Group Chat view (e.g. when switching to a Project
+    /// session or direct Bot chat).
+    pub(crate) fn close_active_room(&self) {
+        let changed = {
+            let mut cache = self.cache.borrow_mut();
+            cache.active_room_id.take().is_some()
+        };
+        if changed || self.room_active.with_untracked(Option::is_some) {
+            self.room_settings_open.set(false);
+            self.room_error.set(None);
+            self.room_active.set(None);
+            self.room_messages.set(Vec::new());
+            self.room_streaming.set(Vec::new());
+            self.room_loading.set(false);
+            self.room_sending.set(false);
+            self.reproject_rooms();
+        }
     }
 
     /// Reactive banner for the currently active Bot chat, if any.
@@ -368,10 +466,23 @@ impl BotController {
             self.cancel_overview();
             self.cancel_bot_event_subscription();
             self.topics_refresh_seq.borrow_mut().clear();
+            self.room_messages_seq.borrow_mut().clear();
+            for abort in std::mem::take(&mut *self.room_send_aborts.borrow_mut()).into_values() {
+                abort.abort();
+            }
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
+            self.sidebar_rooms.set(Vec::new());
             self.managed_session_badges.set(BTreeMap::new());
             self.needs_you_count.set(0);
+            self.room_active.set(None);
+            self.room_messages.set(Vec::new());
+            self.room_streaming.set(Vec::new());
+            self.room_loading.set(false);
+            self.room_sending.set(false);
+            self.room_error.set(None);
+            self.room_settings_open.set(false);
+            self.create_room_available_bots.set(Vec::new());
             self.chat_banner.set(None);
             self.chat_busy.set(false);
             self.topics_error.set(None);
@@ -465,13 +576,28 @@ impl BotController {
         self.local_unread_sessions.borrow_mut().clear();
         *self.active_session.borrow_mut() = None;
         *self.activity_bot_id.borrow_mut() = None;
+        self.room_messages_seq.borrow_mut().clear();
+        for abort in std::mem::take(&mut *self.room_send_aborts.borrow_mut()).into_values() {
+            abort.abort();
+        }
         *self.cache.borrow_mut() = BotCache::default();
         self.avatar_clock.set_active(false);
         self.sidebar_bots.set(Vec::new());
+        self.sidebar_rooms.set(Vec::new());
         self.managed_session_badges.set(BTreeMap::new());
         self.needs_you_count.set(0);
+        self.room_active.set(None);
+        self.room_messages.set(Vec::new());
+        self.room_streaming.set(Vec::new());
+        self.room_loading.set(false);
+        self.room_sending.set(false);
+        self.room_error.set(None);
+        self.room_settings_open.set(false);
         self.create_busy.set(false);
         self.create_error.set(None);
+        self.create_room_available_bots.set(Vec::new());
+        self.create_room_busy.set(false);
+        self.create_room_error.set(None);
         self.chat_banner.set(None);
         self.chat_busy.set(false);
         self.topics_error.set(None);
@@ -794,6 +920,50 @@ impl BotController {
             | BotEvent::BotDeleted { .. }
             | BotEvent::NeedsYouUpdated { .. } => {
                 self.schedule_debounced_overview_refresh();
+            }
+            BotEvent::RoomReplyStreaming {
+                room_id,
+                bot_id,
+                sender_label,
+                text,
+            } => {
+                {
+                    let mut cache = self.cache.borrow_mut();
+                    let key = (room_id.clone(), bot_id.clone());
+                    cache.room_settling.remove(&key);
+                    cache
+                        .room_streaming
+                        .insert(key, (sender_label.clone(), text.clone()));
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        cache
+                            .room_previews
+                            .insert(room_id.clone(), format!("{sender_label}: {trimmed}"));
+                    }
+                }
+                self.reproject_rooms();
+            }
+            BotEvent::RoomReplyCompleted { room_id, bot_id } => {
+                let viewing = {
+                    let mut cache = self.cache.borrow_mut();
+                    let key = (room_id.clone(), bot_id.clone());
+                    let viewing = cache.active_room_id.as_deref() == Some(room_id.as_str());
+                    if viewing && cache.room_streaming.contains_key(&key) {
+                        cache.room_settling.insert(key);
+                    } else {
+                        cache.room_streaming.remove(&key);
+                        cache.room_settling.remove(&key);
+                        if !viewing {
+                            *cache.room_unread.entry(room_id.clone()).or_insert(0) += 1;
+                        }
+                    }
+                    viewing
+                };
+                self.reproject_rooms();
+                self.refresh_room_messages(room_id.clone());
+                if viewing {
+                    self.schedule_debounced_overview_refresh();
+                }
             }
             _ => {}
         }
@@ -1182,9 +1352,14 @@ impl BotController {
         if !self.feature_enabled.get_untracked() {
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
+            self.sidebar_rooms.set(Vec::new());
             self.managed_session_badges.set(BTreeMap::new());
             self.needs_you_count.set(0);
             self.chat_banner.set(None);
+            self.room_active.set(None);
+            self.room_messages.set(Vec::new());
+            self.room_streaming.set(Vec::new());
+            self.create_room_available_bots.set(Vec::new());
             return;
         }
         let active_session = self.active_session.borrow().clone();
@@ -1253,9 +1428,738 @@ impl BotController {
         }
         self.needs_you_count.set(total_needs_you);
         self.chat_banner.set(banner);
+        self.reproject_rooms();
         if self.activity_open.get_untracked() {
             self.reproject_activity_needs_you();
         }
+    }
+
+    fn reproject_rooms(&self) {
+        if !self.feature_enabled.get_untracked() {
+            self.sidebar_rooms.set(Vec::new());
+            self.room_active.set(None);
+            self.room_messages.set(Vec::new());
+            self.room_streaming.set(Vec::new());
+            self.room_sending.set(false);
+            self.create_room_available_bots.set(Vec::new());
+            return;
+        }
+        let locale = copy::language().locale();
+        let order = self.bot_order.borrow().clone();
+        let cache = self.cache.borrow();
+        let ordered_statuses = apply_bot_order(&cache.statuses, &order);
+        let status_by_id: BTreeMap<&str, &BotStatusSnapshot> = ordered_statuses
+            .iter()
+            .map(|s| (s.bot.id.as_str(), s))
+            .collect();
+
+        let available_bots: Vec<BotRoomMemberView> = ordered_statuses
+            .iter()
+            .map(|status| member_view_from_status(status, false, locale))
+            .collect();
+
+        let active_room_id = cache.active_room_id.clone();
+        let sidebar_rooms: Vec<BotRoomSidebarRowView> = cache
+            .rooms
+            .iter()
+            .map(|room| {
+                let members = project_room_members(room, &status_by_id, locale);
+                let streaming_label = cache
+                    .room_streaming
+                    .iter()
+                    .find(|((rid, _), _)| rid == &room.id)
+                    .map(|(_, (label, _))| label.clone());
+                let is_sending = cache.sending_room_ids.contains(&room.id);
+                let is_running = streaming_label.is_some() || is_sending;
+                let needs_you_count: usize = room
+                    .member_bot_ids
+                    .iter()
+                    .filter_map(|id| status_by_id.get(id.as_str()))
+                    .map(|s| s.needs_you.len())
+                    .sum();
+                let preview = cache
+                    .room_previews
+                    .get(&room.id)
+                    .cloned()
+                    .or_else(|| {
+                        cache
+                            .room_messages_cache
+                            .get(&room.id)
+                            .and_then(|msgs| msgs.last())
+                            .map(format_room_preview)
+                    })
+                    .unwrap_or_default();
+                let unread_count = if active_room_id.as_deref() == Some(room.id.as_str()) {
+                    0
+                } else {
+                    cache.room_unread.get(&room.id).copied().unwrap_or(0)
+                };
+                BotRoomSidebarRowView {
+                    room_id: room.id.clone(),
+                    title: room.title.clone(),
+                    members,
+                    lead_bot_id: room.lead_bot_id.as_str().to_owned(),
+                    reply_mode: room_reply_mode_to_view(room.reply_mode),
+                    preview,
+                    streaming_label,
+                    updated_at_ms: room.updated_at_ms,
+                    unread_count,
+                    is_running,
+                    needs_you_count,
+                    active: active_room_id.as_deref() == Some(room.id.as_str()),
+                }
+            })
+            .collect();
+
+        let (active_view, messages_view, streaming_view, sending_now) = if let Some(ref rid) =
+            active_room_id
+            && let Some(room) = cache.rooms.iter().find(|r| &r.id == rid)
+        {
+            let members = project_room_members(room, &status_by_id, locale);
+            let member_id_set: BTreeSet<&str> =
+                room.member_bot_ids.iter().map(|id| id.as_str()).collect();
+            let available_to_add: Vec<BotRoomMemberView> = ordered_statuses
+                .iter()
+                .filter(|s| !member_id_set.contains(s.bot.id.as_str()))
+                .map(|s| member_view_from_status(s, false, locale))
+                .collect();
+            let unreachable_labels = cache.room_unreachable.get(rid).cloned().unwrap_or_default();
+            let active_view = BotRoomActiveView {
+                room_id: room.id.clone(),
+                title: room.title.clone(),
+                lead_bot_id: room.lead_bot_id.as_str().to_owned(),
+                last_addressed_bot_id: room
+                    .last_addressed_bot_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned()),
+                reply_mode: room_reply_mode_to_view(room.reply_mode),
+                members,
+                available_to_add,
+                unreachable_labels,
+            };
+            let mut messages_view: Vec<BotRoomMessageView> = cache
+                .room_messages_cache
+                .get(rid)
+                .map(|msgs| {
+                    msgs.iter()
+                        .map(|msg| project_room_message(msg, &status_by_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(optimistic) = cache.room_optimistic_messages.get(rid) {
+                messages_view.extend(optimistic.iter().cloned());
+            }
+            let streaming_view: Vec<BotRoomStreamingReplyView> = cache
+                .room_streaming
+                .iter()
+                .filter(|((stream_rid, _), _)| stream_rid == rid)
+                .map(|((_, bot_id), (sender_label, text))| {
+                    let avatar_svg = status_by_id
+                        .get(bot_id.as_str())
+                        .map(|s| bot_avatar_svg(&s.bot.avatar, s.expression));
+                    BotRoomStreamingReplyView {
+                        room_id: rid.clone(),
+                        bot_id: bot_id.as_str().to_owned(),
+                        sender_label: sender_label.clone(),
+                        avatar_svg,
+                        text: text.clone(),
+                    }
+                })
+                .collect();
+            let sending_now = cache.sending_room_ids.contains(rid);
+            (
+                Some(active_view),
+                messages_view,
+                streaming_view,
+                sending_now,
+            )
+        } else {
+            (None, Vec::new(), Vec::new(), false)
+        };
+        drop(cache);
+
+        self.create_room_available_bots.set(available_bots);
+        self.sidebar_rooms.set(sidebar_rooms);
+        self.room_active.set(active_view);
+        self.room_messages.set(messages_view);
+        self.room_streaming.set(streaming_view);
+        self.room_sending.set(sending_now);
+    }
+
+    pub(crate) fn open_room(&self, room_id: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let has_cache = {
+            let mut cache = self.cache.borrow_mut();
+            cache.active_room_id = Some(room_id.to_owned());
+            cache.room_unread.remove(room_id);
+            let stale: Vec<(String, BotId)> = cache
+                .room_settling
+                .iter()
+                .filter(|(rid, _)| rid != room_id)
+                .cloned()
+                .collect();
+            for key in stale {
+                cache.room_settling.remove(&key);
+                cache.room_streaming.remove(&key);
+            }
+            cache.room_messages_cache.contains_key(room_id)
+        };
+        self.room_error.set(None);
+        self.room_loading.set(!has_cache);
+        self.reproject_rooms();
+        self.refresh_room_messages(room_id.to_owned());
+    }
+
+    pub(crate) fn refresh_room_messages(&self, room_id: String) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let req_gen = self.generation.get();
+        let seq = {
+            let mut map = self.room_messages_seq.borrow_mut();
+            let entry = map.entry(room_id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let fetch_rid = room_id.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.list_bot_room_messages(fetch_rid, Some(100)).await })
+                .await;
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+                || controller.room_messages_seq.borrow().get(&room_id).copied() != Some(seq)
+            {
+                return;
+            }
+            let is_active =
+                controller.cache.borrow().active_room_id.as_deref() == Some(room_id.as_str());
+            if is_active {
+                controller.room_loading.set(false);
+            }
+            if let Ok(Ok(messages)) = result {
+                {
+                    let mut cache = controller.cache.borrow_mut();
+                    if let Some(last) = messages.last() {
+                        cache
+                            .room_previews
+                            .insert(room_id.clone(), format_room_preview(last));
+                    }
+                    let settled: Vec<(String, BotId)> = cache
+                        .room_settling
+                        .iter()
+                        .filter(|(rid, _)| rid == &room_id)
+                        .cloned()
+                        .collect();
+                    for key in settled {
+                        cache.room_settling.remove(&key);
+                        cache.room_streaming.remove(&key);
+                    }
+                    let sending = cache.sending_room_ids.contains(&room_id);
+                    if !sending {
+                        cache.room_optimistic_messages.remove(&room_id);
+                    } else if let Some(opt_list) = cache.room_optimistic_messages.get_mut(&room_id)
+                    {
+                        opt_list.retain(|opt| {
+                            !messages.iter().any(|persisted| {
+                                persisted.sender_kind == BotRoomSenderKind::User
+                                    && persisted.text.trim() == opt.text.trim()
+                            })
+                        });
+                    }
+                    cache.room_messages_cache.insert(room_id.clone(), messages);
+                }
+                controller.reproject_rooms();
+            }
+        });
+    }
+
+    pub(crate) fn send_room_message(&self, room_id: &str, text: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let optimistic_seq = self.room_optimistic_seq.get().wrapping_add(1);
+        self.room_optimistic_seq.set(optimistic_seq);
+        let opt_id = format!("optimistic-room-{optimistic_seq}");
+        let optimistic_msg = BotRoomMessageView {
+            id: opt_id.clone(),
+            sender_kind: BotRoomSenderKindView::User,
+            sender_bot_id: None,
+            sender_label: copy::text("You", "我", "我").to_owned(),
+            sender_avatar_svg: None,
+            text: trimmed.to_owned(),
+            routed_bot_names: Vec::new(),
+            created_at_ms: Utc::now().timestamp_millis(),
+            pending: true,
+        };
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.sending_room_ids.insert(room_id.to_owned());
+            cache.room_unreachable.remove(room_id);
+            cache
+                .room_previews
+                .insert(room_id.to_owned(), trimmed.to_owned());
+            cache
+                .room_optimistic_messages
+                .entry(room_id.to_owned())
+                .or_default()
+                .push(optimistic_msg);
+        }
+        self.room_error.set(None);
+        self.reproject_rooms();
+
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let rid = room_id.to_owned();
+        let send_rid = rid.clone();
+        let outgoing = trimmed.to_owned();
+        let task = crate::runtime::handle().spawn(async move {
+            backend
+                .route_bot_room_message(send_rid, "Owner (Mobile)".to_owned(), outgoing, Vec::new())
+                .await
+        });
+        let abort = task.abort_handle();
+        if let Some(prev) = self
+            .room_send_aborts
+            .borrow_mut()
+            .insert(rid.clone(), abort)
+        {
+            prev.abort();
+        }
+        detach(async move {
+            let result = task.await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.room_send_aborts.borrow_mut().remove(&rid);
+            {
+                let mut cache = controller.cache.borrow_mut();
+                cache.sending_room_ids.remove(&rid);
+                if let Some(opt) = cache.room_optimistic_messages.get_mut(&rid) {
+                    opt.retain(|m| m.id != opt_id);
+                    if opt.is_empty() {
+                        cache.room_optimistic_messages.remove(&rid);
+                    }
+                }
+            }
+            match result {
+                Ok(Ok(outcome)) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        if outcome.unreachable_members.is_empty() {
+                            cache.room_unreachable.remove(&rid);
+                        } else {
+                            let labels: Vec<String> = outcome
+                                .unreachable_members
+                                .iter()
+                                .map(|m| {
+                                    if let Some(inst) = &m.instance_id {
+                                        format!("{}@{}", m.bot_id.as_str(), inst.as_str())
+                                    } else {
+                                        m.bot_id.as_str().to_owned()
+                                    }
+                                })
+                                .collect();
+                            cache.room_unreachable.insert(rid.clone(), labels);
+                        }
+                    }
+                    controller.reproject_rooms();
+                    controller.refresh_room_messages(rid);
+                    controller.schedule_debounced_overview_refresh();
+                }
+                Ok(Err(err)) => {
+                    controller.room_error.set(Some(err.message.into()));
+                    controller.reproject_rooms();
+                }
+                Err(err) if err.is_cancelled() => {
+                    controller.reproject_rooms();
+                }
+                Err(err) => {
+                    controller.room_error.set(Some(err.to_string().into()));
+                    controller.reproject_rooms();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn stop_room(&self, room_id: &str) {
+        if let Some(abort) = self.room_send_aborts.borrow_mut().remove(room_id) {
+            abort.abort();
+        }
+        let session_ids: Vec<VibexSessionId> = {
+            let mut cache = self.cache.borrow_mut();
+            cache.sending_room_ids.remove(room_id);
+            cache.room_streaming.retain(|(rid, _), _| rid != room_id);
+            cache.room_settling.retain(|(rid, _)| rid != room_id);
+            cache.room_optimistic_messages.remove(room_id);
+            cache
+                .rooms
+                .iter()
+                .find(|r| r.id == room_id)
+                .map(|room| {
+                    room.member_bot_ids
+                        .iter()
+                        .filter_map(|bot_id| {
+                            cache
+                                .statuses
+                                .iter()
+                                .find(|s| &s.bot.id == bot_id)
+                                .and_then(|s| s.bot.home_session_id.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.reproject_rooms();
+        if !session_ids.is_empty() {
+            let agent_backend = self.agent_backend.clone();
+            detach(async move {
+                let _ = crate::runtime::handle()
+                    .spawn(async move {
+                        for sid in session_ids {
+                            let _ = agent_backend.interrupt(MutationRequest::new(sid)).await;
+                        }
+                    })
+                    .await;
+            });
+        }
+    }
+
+    fn update_room(&self, request: UpdateBotRoomRequest) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        self.room_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.update_bot_room(request).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            match result {
+                Ok(Ok(updated)) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        if let Some(existing) = cache.rooms.iter_mut().find(|r| r.id == updated.id)
+                        {
+                            *existing = updated;
+                        } else {
+                            cache.rooms.push(updated);
+                        }
+                    }
+                    controller.reproject_rooms();
+                    controller.schedule_debounced_overview_refresh();
+                }
+                Ok(Err(err)) => {
+                    controller.room_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller.room_error.set(Some(err.to_string().into()));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn rename_room(&self, room_id: &str, title: &str) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: Some(trimmed.to_owned()),
+            member_bot_ids: None,
+            member_refs: None,
+            lead_bot_id: None,
+            reply_mode: None,
+        });
+    }
+
+    pub(crate) fn set_room_reply_mode(&self, room_id: &str, mode: BotRoomReplyModeView) {
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: None,
+            member_bot_ids: None,
+            member_refs: None,
+            lead_bot_id: None,
+            reply_mode: Some(room_reply_mode_from_view(mode)),
+        });
+    }
+
+    pub(crate) fn set_room_lead(&self, room_id: &str, bot_id: &str) {
+        let Ok(parsed) = BotId::parse(bot_id) else {
+            return;
+        };
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: None,
+            member_bot_ids: None,
+            member_refs: None,
+            lead_bot_id: Some(parsed),
+            reply_mode: None,
+        });
+    }
+
+    pub(crate) fn add_room_member(&self, room_id: &str, bot_id: &str) {
+        let Ok(parsed) = BotId::parse(bot_id) else {
+            return;
+        };
+        let Some((mut members, member_refs)) = ({
+            let cache = self.cache.borrow();
+            cache.rooms.iter().find(|r| r.id == room_id).map(|room| {
+                let mut refs = if room.member_refs.is_empty() {
+                    None
+                } else {
+                    Some(room.member_refs.clone())
+                };
+                if let Some(ref mut list) = refs
+                    && !list.iter().any(|r| !r.is_remote() && r.bot_id == parsed)
+                {
+                    list.push(QualifiedBotRef::local(parsed.clone()));
+                }
+                (room.member_bot_ids.clone(), refs)
+            })
+        }) else {
+            return;
+        };
+        if !members.contains(&parsed) {
+            members.push(parsed);
+        }
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: None,
+            member_bot_ids: Some(members),
+            member_refs,
+            lead_bot_id: None,
+            reply_mode: None,
+        });
+    }
+
+    pub(crate) fn remove_room_member(&self, room_id: &str, bot_id: &str) {
+        let Some((next_members, next_refs, next_lead)) = ({
+            let cache = self.cache.borrow();
+            cache
+                .rooms
+                .iter()
+                .find(|r| r.id == room_id)
+                .and_then(|room| {
+                    let effective_len = room.effective_member_refs().len();
+                    if effective_len <= 1 {
+                        return None;
+                    }
+                    let next_members: Vec<BotId> = room
+                        .member_bot_ids
+                        .iter()
+                        .filter(|id| id.as_str() != bot_id)
+                        .cloned()
+                        .collect();
+                    let next_refs = if room.member_refs.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            room.member_refs
+                                .iter()
+                                .filter(|r| r.bot_id.as_str() != bot_id)
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    let next_lead = if room.lead_bot_id.as_str() == bot_id {
+                        next_members.first().cloned()
+                    } else {
+                        None
+                    };
+                    Some((next_members, next_refs, next_lead))
+                })
+        }) else {
+            return;
+        };
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: None,
+            member_bot_ids: Some(next_members),
+            member_refs: next_refs,
+            lead_bot_id: next_lead,
+            reply_mode: None,
+        });
+    }
+
+    pub(crate) fn delete_room(&self, room_id: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        if let Some(abort) = self.room_send_aborts.borrow_mut().remove(room_id) {
+            abort.abort();
+        }
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let rid = room_id.to_owned();
+        let del_rid = rid.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.delete_bot_room(del_rid).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            match result {
+                Ok(Ok(())) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.rooms.retain(|r| r.id != rid);
+                        cache.room_messages_cache.remove(&rid);
+                        cache.room_optimistic_messages.remove(&rid);
+                        cache.room_previews.remove(&rid);
+                        cache.room_unread.remove(&rid);
+                        cache.room_unreachable.remove(&rid);
+                        cache.sending_room_ids.remove(&rid);
+                        cache.room_streaming.retain(|(r, _), _| r != &rid);
+                        cache.room_settling.retain(|(r, _)| r != &rid);
+                        if cache.active_room_id.as_deref() == Some(rid.as_str()) {
+                            cache.active_room_id = None;
+                        }
+                    }
+                    controller.room_settings_open.set(false);
+                    controller.reproject_rooms();
+                    controller.schedule_debounced_overview_refresh();
+                }
+                Ok(Err(err)) => {
+                    controller.room_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller.room_error.set(Some(err.to_string().into()));
+                }
+            }
+        });
+    }
+
+    /// Builds the mobile-native `NewBotRoomHost` wired into the unified creation page.
+    pub(crate) fn new_bot_room_host(&self, on_created_room: Rc<dyn Fn(String)>) -> NewBotRoomHost {
+        NewBotRoomHost {
+            enabled: self.feature_enabled,
+            available_bots: self.create_room_available_bots,
+            title: self.create_room_title,
+            selected_bot_ids: self.create_room_member_ids,
+            lead_bot_id: self.create_room_lead_bot_id,
+            reply_mode: self.create_room_reply_mode,
+            busy: self.create_room_busy,
+            error: self.create_room_error,
+            render_avatar: Some(self.avatar_renderer()),
+            on_create: {
+                let controller = self.clone();
+                Rc::new(move || controller.submit_create_room(on_created_room.clone()))
+            },
+        }
+    }
+
+    fn submit_create_room(&self, on_created_room: Rc<dyn Fn(String)>) {
+        if !self.feature_enabled.get_untracked() || self.create_room_busy.get_untracked() {
+            return;
+        }
+        let selected_raw = self.create_room_member_ids.get_untracked();
+        let member_bot_ids: Vec<BotId> = selected_raw
+            .iter()
+            .filter_map(|raw| BotId::parse(raw.as_str()).ok())
+            .collect();
+        if member_bot_ids.is_empty() {
+            self.create_room_error.set(Some(
+                copy::text(
+                    "Select at least one Bot",
+                    "请至少选择一个 Bot",
+                    "請至少選擇一個 Bot",
+                )
+                .into(),
+            ));
+            return;
+        }
+        let raw_title = self.create_room_title.get_untracked().trim().to_owned();
+        let title = if !raw_title.is_empty() {
+            raw_title
+        } else {
+            let names: Vec<String> = {
+                let cache = self.cache.borrow();
+                member_bot_ids
+                    .iter()
+                    .filter_map(|id| {
+                        cache
+                            .statuses
+                            .iter()
+                            .find(|s| &s.bot.id == id)
+                            .map(|s| s.bot.name.clone())
+                    })
+                    .collect()
+            };
+            if names.is_empty() {
+                copy::text("Bot Group", "Bot 群聊", "Bot 群聊").to_owned()
+            } else {
+                names.join("、")
+            }
+        };
+        let lead_bot_id = self
+            .create_room_lead_bot_id
+            .get_untracked()
+            .and_then(|raw| BotId::parse(raw.as_str()).ok())
+            .filter(|id| member_bot_ids.contains(id))
+            .or_else(|| member_bot_ids.first().cloned());
+        let reply_mode = Some(room_reply_mode_from_view(
+            self.create_room_reply_mode.get_untracked(),
+        ));
+
+        let request = CreateBotRoomRequest {
+            title,
+            member_bot_ids,
+            member_refs: None,
+            lead_bot_id,
+            group_id: None,
+            reply_mode,
+        };
+        self.create_room_busy.set(true);
+        self.create_room_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.create_bot_room(request).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.create_room_busy.set(false);
+            match result {
+                Ok(Ok(room)) => {
+                    let room_id = room.id.clone();
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.rooms.retain(|r| r.id != room_id);
+                        cache.rooms.insert(0, room);
+                    }
+                    controller.reset_new_bot_form();
+                    controller.open_room(&room_id);
+                    controller.schedule_debounced_overview_refresh();
+                    on_created_room(room_id);
+                }
+                Ok(Err(err)) => {
+                    controller.create_room_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller
+                        .create_room_error
+                        .set(Some(err.to_string().into()));
+                }
+            }
+        });
     }
 
     /// Reorders `bot_id` horizontally by `delta` slots in the sidebar Bots strip
@@ -2423,6 +3327,7 @@ impl BotController {
         BotSessionHost {
             feature_enabled: self.feature_enabled,
             sidebar_bots: self.sidebar_bots,
+            sidebar_rooms: self.sidebar_rooms,
             needs_you_count: self.needs_you_count,
             sidebar_collapsed: self.sidebar_collapsed,
             on_toggle_sidebar_collapsed: {
@@ -2468,11 +3373,18 @@ impl BotController {
                 let controller = self.clone();
                 let nav = nav.clone();
                 Rc::new(move |bot_id: &str| {
+                    controller.close_active_room();
                     if let Some(session_id) = controller.preferred_session_for_bot(bot_id) {
                         controller.select_topic(bot_id, &session_id, &nav);
                     } else {
                         controller.start_fresh(bot_id, nav.clone());
                     }
+                })
+            },
+            on_select_room: {
+                let controller = self.clone();
+                Rc::new(move |room_id: &str| {
+                    controller.open_room(room_id);
                 })
             },
             on_reorder_bot: {
@@ -2515,6 +3427,7 @@ impl BotController {
                     let controller = self.clone();
                     let nav = nav.clone();
                     Rc::new(move |bot_id: &str, session_id: &str| {
+                        controller.close_active_room();
                         controller.select_topic(bot_id, session_id, &nav);
                     })
                 },
@@ -2522,6 +3435,7 @@ impl BotController {
                     let controller = self.clone();
                     let nav = nav.clone();
                     Rc::new(move |bot_id: &str, title: Option<String>| {
+                        controller.close_active_room();
                         controller.create_direct_topic(bot_id, title, nav.clone());
                     })
                 },
@@ -2544,6 +3458,82 @@ impl BotController {
                     Rc::new(move |bot_id: &str, session_id: &str| {
                         controller.delete_direct_topic(bot_id, session_id, nav.clone());
                     })
+                },
+            },
+            room: BotRoomHost {
+                active_room: self.room_active,
+                messages: self.room_messages,
+                streaming: self.room_streaming,
+                loading: self.room_loading,
+                sending: self.room_sending,
+                error: self.room_error,
+                settings_open: self.room_settings_open,
+                render_avatar: Some(avatar_renderer.clone()),
+                on_send: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, text: &str| {
+                        controller.send_room_message(room_id, text);
+                    })
+                },
+                on_stop: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str| controller.stop_room(room_id))
+                },
+                on_refresh: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str| {
+                        controller.refresh_room_messages(room_id.to_owned());
+                    })
+                },
+                on_rename: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, title: &str| {
+                        controller.rename_room(room_id, title);
+                    })
+                },
+                on_set_reply_mode: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, mode: BotRoomReplyModeView| {
+                        controller.set_room_reply_mode(room_id, mode);
+                    })
+                },
+                on_set_lead: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, bot_id: &str| {
+                        controller.set_room_lead(room_id, bot_id);
+                    })
+                },
+                on_add_member: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, bot_id: &str| {
+                        controller.add_room_member(room_id, bot_id);
+                    })
+                },
+                on_remove_member: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, bot_id: &str| {
+                        controller.remove_room_member(room_id, bot_id);
+                    })
+                },
+                on_delete: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str| controller.delete_room(room_id))
+                },
+                on_open_member_bot: {
+                    let controller = self.clone();
+                    let nav = nav.clone();
+                    Rc::new(move |bot_id: &str| {
+                        controller.close_active_room();
+                        if let Some(session_id) = controller.preferred_session_for_bot(bot_id) {
+                            controller.select_topic(bot_id, &session_id, &nav);
+                        } else {
+                            controller.start_fresh(bot_id, nav.clone());
+                        }
+                    })
+                },
+                on_close: {
+                    let controller = self.clone();
+                    Rc::new(move || controller.close_active_room())
                 },
             },
             activity: BotActivityHost {
@@ -2606,6 +3596,13 @@ impl BotController {
                     Rc::new(move |session_id: &str| {
                         controller.activity_open.set(false);
                         on_open_diff(session_id);
+                    })
+                },
+                on_open_room: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str| {
+                        controller.activity_open.set(false);
+                        controller.open_room(room_id);
                     })
                 },
                 on_dismiss_item: {
@@ -3322,6 +4319,125 @@ fn resolve_bot_avatar(preset_id: &str, color_id: &str) -> BotAvatar {
         kind: BotAvatarKind::Silhouette { spec },
         tile_color: bot_avatar_color_from_id(color_id),
         ..BotAvatar::default()
+    }
+}
+
+fn room_reply_mode_to_view(mode: BotRoomReplyMode) -> BotRoomReplyModeView {
+    match mode {
+        BotRoomReplyMode::DefaultBot => BotRoomReplyModeView::DefaultBot,
+        BotRoomReplyMode::All => BotRoomReplyModeView::All,
+        BotRoomReplyMode::MentionsOnly => BotRoomReplyModeView::MentionsOnly,
+    }
+}
+
+fn room_reply_mode_from_view(mode: BotRoomReplyModeView) -> BotRoomReplyMode {
+    match mode {
+        BotRoomReplyModeView::DefaultBot => BotRoomReplyMode::DefaultBot,
+        BotRoomReplyModeView::All => BotRoomReplyMode::All,
+        BotRoomReplyModeView::MentionsOnly => BotRoomReplyMode::MentionsOnly,
+    }
+}
+
+fn member_view_from_status(
+    status: &BotStatusSnapshot,
+    is_lead: bool,
+    locale: vibex_ui::locale::Locale,
+) -> BotRoomMemberView {
+    BotRoomMemberView {
+        bot_id: status.bot.id.as_str().to_owned(),
+        name: status.bot.name.clone(),
+        avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
+        expression_label: bot_expression_label_for_locale(status.expression, locale).to_owned(),
+        is_lead,
+        is_running: matches!(status.expression, BotExpressionState::Working)
+            || !status.active_workers.is_empty(),
+        is_paused: status.bot.paused,
+        is_remote: false,
+        instance_label: None,
+    }
+}
+
+fn project_room_members(
+    room: &BotRoomRecord,
+    status_by_id: &BTreeMap<&str, &BotStatusSnapshot>,
+    locale: vibex_ui::locale::Locale,
+) -> Vec<BotRoomMemberView> {
+    let mut members = Vec::new();
+    for mref in room.effective_member_refs() {
+        let is_lead = !mref.is_remote() && mref.bot_id == room.lead_bot_id;
+        if let Some(status) = (!mref.is_remote())
+            .then(|| status_by_id.get(mref.bot_id.as_str()).copied())
+            .flatten()
+        {
+            members.push(member_view_from_status(status, is_lead, locale));
+        } else {
+            members.push(BotRoomMemberView {
+                bot_id: mref.bot_id.as_str().to_owned(),
+                name: mref.bot_id.as_str().to_owned(),
+                avatar_svg: None,
+                expression_label: if mref.is_remote() {
+                    locale.text("Remote", "远端", "遠端").to_owned()
+                } else {
+                    locale.text("Offline", "离线", "離線").to_owned()
+                },
+                is_lead,
+                is_running: false,
+                is_paused: false,
+                is_remote: mref.is_remote(),
+                instance_label: mref.instance_id.as_ref().map(|i| i.as_str().to_owned()),
+            });
+        }
+    }
+    members
+}
+
+fn project_room_message(
+    msg: &BotRoomMessage,
+    status_by_id: &BTreeMap<&str, &BotStatusSnapshot>,
+) -> BotRoomMessageView {
+    let sender_kind = match msg.sender_kind {
+        BotRoomSenderKind::User => BotRoomSenderKindView::User,
+        BotRoomSenderKind::Bot => BotRoomSenderKindView::Bot,
+        BotRoomSenderKind::System => BotRoomSenderKindView::System,
+    };
+    let sender_avatar_svg = msg
+        .sender_bot_id
+        .as_ref()
+        .and_then(|id| status_by_id.get(id.as_str()))
+        .map(|s| bot_avatar_svg(&s.bot.avatar, s.expression));
+    let routed_bot_names = msg
+        .routed_bot_ids
+        .iter()
+        .map(|id| {
+            status_by_id
+                .get(id.as_str())
+                .map(|s| s.bot.name.clone())
+                .unwrap_or_else(|| id.as_str().to_owned())
+        })
+        .collect();
+    BotRoomMessageView {
+        id: msg.id.clone(),
+        sender_kind,
+        sender_bot_id: msg.sender_bot_id.as_ref().map(|id| id.as_str().to_owned()),
+        sender_label: msg.sender_label.clone(),
+        sender_avatar_svg,
+        text: msg.text.clone(),
+        routed_bot_names,
+        created_at_ms: msg.created_at_ms,
+        pending: false,
+    }
+}
+
+fn format_room_preview(msg: &BotRoomMessage) -> String {
+    let trimmed = msg.text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match msg.sender_kind {
+        BotRoomSenderKind::Bot if !msg.sender_label.trim().is_empty() => {
+            format!("{}: {}", msg.sender_label.trim(), trimmed)
+        }
+        _ => trimmed.to_owned(),
     }
 }
 

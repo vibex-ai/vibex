@@ -193,6 +193,7 @@ pub struct BotActivityHost {
     pub on_start_fresh: Rc<dyn Fn(&str)>,
     pub on_open_worker_session: Rc<dyn Fn(&str)>,
     pub on_open_worker_diff: Rc<dyn Fn(&str)>,
+    pub on_open_room: Rc<dyn Fn(&str)>,
     pub on_dismiss_item: Rc<dyn Fn(&str)>,
     pub on_cancel_wait: Rc<dyn Fn(&str)>,
     pub on_start_suggestion: Rc<dyn Fn(&str)>,
@@ -1771,9 +1772,11 @@ fn details_tab(host: BotActivityHost, items_expanded: Signal<bool>) -> impl Into
                 )),
         )
         // 8. Rooms (multi-Bot collaboration rooms, shown when joined)
-        .child(when(
-            move || rooms.with(|list| !list.is_empty()),
+        .child(when(move || rooms.with(|list| !list.is_empty()), {
+            let on_open_room = host.on_open_room.clone();
+            let open = host.open;
             move || {
+                let on_open_room = on_open_room.clone();
                 detail_card()
                     .child(card_header_row(
                         icon!("boxes"),
@@ -1784,41 +1787,67 @@ fn details_tab(host: BotActivityHost, items_expanded: Signal<bool>) -> impl Into
                         move || rooms.get(),
                         |room| room.id.clone(),
                         move |room, _| {
-                            view()
+                            let room_id = room.with_untracked(|r| r.id.clone());
+                            let test_id_str = format!("mobile-bot-detail-room-{room_id}");
+                            let on_open_room = on_open_room.clone();
+                            button()
+                                .test_id(&test_id_str)
                                 .w_full()
                                 .p(px(theme::SPACING_MD))
                                 .rounded(px(theme::RADIUS_BUTTON))
                                 .bg(theme::fill)
-                                .gap(px(2.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(theme::SPACING_SM))
+                                .active(|style| style.opacity(0.68))
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    open.set(false);
+                                    on_open_room(&room_id);
+                                })
                                 .child(
-                                    text(move || room.with(|r| r.title.clone()))
-                                        .truncate()
-                                        .text_size(px(theme::font_caption()))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::foreground),
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(move || room.with(|r| r.title.clone()))
+                                                .truncate()
+                                                .text_size(px(theme::font_caption()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                room.with(|r| {
+                                                    copy::fill(
+                                                        "{count} Bots · Lead: {lead}",
+                                                        "{count} 个 Bot · 主控：{lead}",
+                                                        "{count} 個 Bot · 主控：{lead}",
+                                                        &[
+                                                            ("count", r.member_count.to_string()),
+                                                            ("lead", r.lead_name.clone()),
+                                                        ],
+                                                    )
+                                                })
+                                            })
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_muted),
+                                        ),
                                 )
                                 .child(
-                                    text(move || {
-                                        room.with(|r| {
-                                            copy::fill(
-                                                "{count} Bots · Lead: {lead}",
-                                                "{count} 个 Bot · 主控：{lead}",
-                                                "{count} 個 Bot · 主控：{lead}",
-                                                &[
-                                                    ("count", r.member_count.to_string()),
-                                                    ("lead", r.lead_name.clone()),
-                                                ],
-                                            )
-                                        })
-                                    })
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(theme::text_muted),
+                                    svg(icon!("chevron-right"))
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme::text_muted),
                                 )
                         },
                     ))
-            },
-        ))
+            }
+        }))
 }
 
 // =========================================================================
@@ -2900,6 +2929,7 @@ mod tests {
             on_start_fresh: Rc::new(|_| {}),
             on_open_worker_session: Rc::new(|_| {}),
             on_open_worker_diff: Rc::new(|_| {}),
+            on_open_room: Rc::new(|_| {}),
             on_dismiss_item: Rc::new(|_| {}),
             on_cancel_wait: Rc::new(|_| {}),
             on_start_suggestion: Rc::new(|_| {}),

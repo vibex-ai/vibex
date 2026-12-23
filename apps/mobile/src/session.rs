@@ -2062,6 +2062,12 @@ impl SessionService {
                     })
                 },
             )),
+            new_bot_room: Some(self.bots.new_bot_room_host({
+                let service = self.clone();
+                Rc::new(move |_room_id: String| {
+                    service.new_session_open.set(false);
+                })
+            })),
             new_workspaces: self.new_workspaces,
             new_workspace: self.new_workspace,
             new_filing_choices: self.new_filing_choices,
@@ -4663,6 +4669,7 @@ impl SessionService {
             }
             return;
         }
+        self.bots.close_active_room();
         if mark_read {
             self.mark_read(id);
         }

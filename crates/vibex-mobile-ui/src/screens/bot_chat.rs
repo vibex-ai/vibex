@@ -17,7 +17,12 @@ use nsh_core::{
 
 use crate::{
     copy,
-    screens::session::{self, SidebarRowKind, SidebarRowView, pager},
+    screens::{
+        bot_room::{
+            BotRoomSidebarLongPressCallback, BotRoomSidebarRowView, render_bot_room_avatar,
+        },
+        session::{self, SidebarRowKind, SidebarRowView, pager},
+    },
     theme,
     ui::{
         action,
@@ -406,10 +411,20 @@ pub enum BotSidebarStatusFilter {
     Unread,
 }
 
+/// Scope filter for Full Bot Mode (show Bots & Groups together, or narrow to one).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BotSidebarScopeFilter {
+    #[default]
+    All,
+    BotsOnly,
+    RoomsOnly,
+}
+
 /// Combined filter and sort settings for Full Bot Mode, edited via
 /// [`bot_sidebar_filter_sheet`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BotSidebarFilters {
+    pub scope: BotSidebarScopeFilter,
     pub status: BotSidebarStatusFilter,
     pub hide_paused: bool,
     pub sort: BotSidebarSort,
@@ -417,13 +432,15 @@ pub struct BotSidebarFilters {
 
 impl BotSidebarFilters {
     pub fn has_active_filters(&self) -> bool {
-        self.status != BotSidebarStatusFilter::All
+        self.scope != BotSidebarScopeFilter::All
+            || self.status != BotSidebarStatusFilter::All
             || self.hide_paused
             || self.sort != BotSidebarSort::Smart
     }
 
     pub fn active_count(&self) -> usize {
-        usize::from(self.status != BotSidebarStatusFilter::All)
+        usize::from(self.scope != BotSidebarScopeFilter::All)
+            + usize::from(self.status != BotSidebarStatusFilter::All)
             + usize::from(self.hide_paused)
             + usize::from(self.sort != BotSidebarSort::Smart)
     }
@@ -431,6 +448,61 @@ impl BotSidebarFilters {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Returns `true` when a Bot group room row matches a lowercased sidebar search needle.
+pub(crate) fn bot_room_matches_needle(room: &BotRoomSidebarRowView, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    room.title.to_lowercase().contains(needle)
+        || room.preview.to_lowercase().contains(needle)
+        || room
+            .members
+            .iter()
+            .any(|m| m.name.to_lowercase().contains(needle))
+}
+
+/// Filters and sorts Bot group rooms for the sidebar by the shared search query
+/// and Full Bot filter sheet settings.
+pub(crate) fn filter_and_sort_sidebar_rooms(
+    rooms: &[BotRoomSidebarRowView],
+    query: &str,
+    filters: &BotSidebarFilters,
+) -> Vec<BotRoomSidebarRowView> {
+    if filters.scope == BotSidebarScopeFilter::BotsOnly {
+        return Vec::new();
+    }
+    let needle = query.trim().to_lowercase();
+    let mut out: Vec<BotRoomSidebarRowView> = rooms
+        .iter()
+        .filter(|room| {
+            let status_ok = match filters.status {
+                BotSidebarStatusFilter::All => true,
+                BotSidebarStatusFilter::Running => room.is_running,
+                BotSidebarStatusFilter::NeedsYou => room.needs_you_count > 0,
+                BotSidebarStatusFilter::Unread => room.unread_count > 0,
+            };
+            if !status_ok {
+                return false;
+            }
+            bot_room_matches_needle(room, &needle)
+        })
+        .cloned()
+        .collect();
+    match filters.sort {
+        BotSidebarSort::Smart | BotSidebarSort::Recent => {
+            out.sort_by(|a, b| {
+                b.updated_at_ms
+                    .cmp(&a.updated_at_ms)
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+        }
+        BotSidebarSort::Name => {
+            out.sort_by_key(|a| a.title.to_lowercase());
+        }
+    }
+    out
 }
 
 /// Resolves whether a Bot's topic sub-tree should be expanded in Full Bot Mode.
@@ -478,6 +550,9 @@ pub(crate) fn filter_and_sort_full_sidebar_bots(
     query: &str,
     filters: &BotSidebarFilters,
 ) -> Vec<BotSidebarRowView> {
+    if filters.scope == BotSidebarScopeFilter::RoomsOnly {
+        return Vec::new();
+    }
     let needle = query.trim().to_lowercase();
     let mut out: Vec<BotSidebarRowView> = bots
         .iter()
@@ -520,6 +595,28 @@ pub fn bot_sidebar_filter_sheet(
     open: Signal<bool>,
     filters: Signal<BotSidebarFilters>,
 ) -> impl IntoElement {
+    let scope_row = move |test_id_str: &'static str,
+                          target: BotSidebarScopeFilter,
+                          row_icon: ImageSrc,
+                          label: &'static str| {
+        let on_tap = move || {
+            crate::motion::tick();
+            filters.update(|f| f.scope = target);
+            open.set(false);
+        };
+        surface::row(row_icon, label, on_tap)
+            .test_id(test_id_str)
+            .child(when(
+                move || filters.with(|f| f.scope == target),
+                || {
+                    svg(icon!("check"))
+                        .size(px(16.0))
+                        .flex_shrink_0()
+                        .text_color(theme::primary)
+                },
+            ))
+    };
+
     let status_row = move |test_id_str: &'static str,
                            target: BotSidebarStatusFilter,
                            row_icon: ImageSrc,
@@ -570,121 +667,170 @@ pub fn bot_sidebar_filter_sheet(
         view()
             .test_id("mobile-sidebar-bots-filter-sheet")
             .w_full()
+            .max_h(move || px(window().height.0 * 0.82))
+            .min_h(px(0.0))
             .flex_col()
             .child(sheet_header(
                 copy::text("Filter & sort Bots", "筛选与排序 Bot", "篩選與排序 Bot"),
                 move || open.set(false),
             ))
             .child(
-                sheet_body()
-                    .gap(px(theme::SPACING_MD))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(theme::SPACING_XS))
-                            .child(surface::group_label(copy::text("Status", "状态", "狀態")))
-                            .child(
-                                sheet_card()
-                                    .child(status_row(
-                                        "mobile-bot-filter-status-all",
-                                        BotSidebarStatusFilter::All,
-                                        icon!("bot"),
-                                        copy::text("All Bots", "全部 Bot", "全部 Bot"),
-                                    ))
-                                    .child(surface::row_divider())
-                                    .child(status_row(
-                                        "mobile-bot-filter-status-running",
-                                        BotSidebarStatusFilter::Running,
-                                        icon!("activity"),
-                                        copy::text("Running", "运行中", "執行中"),
-                                    ))
-                                    .child(surface::row_divider())
-                                    .child(status_row(
-                                        "mobile-bot-filter-status-needs-you",
-                                        BotSidebarStatusFilter::NeedsYou,
-                                        icon!("circle-question-mark"),
-                                        copy::text("Needs you", "待你确认", "待你確認"),
-                                    ))
-                                    .child(surface::row_divider())
-                                    .child(status_row(
-                                        "mobile-bot-filter-status-unread",
-                                        BotSidebarStatusFilter::Unread,
-                                        icon!("message-square"),
-                                        copy::text("Unread", "未读", "未讀"),
-                                    ))
-                                    .child(surface::row_divider())
-                                    .child(
-                                        surface::row(
-                                            icon!("pause"),
+                scroll().flex_shrink(1.0).min_h(px(0.0)).w_full().child(
+                    sheet_body()
+                        .gap(px(theme::SPACING_MD))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(theme::SPACING_XS))
+                                .child(surface::group_label(copy::text("Show", "范围", "範圍")))
+                                .child(
+                                    sheet_card()
+                                        .child(scope_row(
+                                            "mobile-bot-filter-scope-all",
+                                            BotSidebarScopeFilter::All,
+                                            icon!("layers"),
                                             copy::text(
-                                                "Hide paused Bots",
-                                                "隐藏已暂停 Bot",
-                                                "隱藏已暫停 Bot",
+                                                "Bots & Group chats",
+                                                "Bot 与群聊",
+                                                "Bot 與群聊",
                                             ),
-                                            move || {
-                                                crate::motion::tick();
-                                                filters.update(|f| f.hide_paused = !f.hide_paused);
-                                            },
-                                        )
-                                        .test_id("mobile-bot-filter-hide-paused")
-                                        .child(when(
-                                            move || filters.with(|f| f.hide_paused),
-                                            || {
-                                                svg(icon!("check"))
-                                                    .size(px(16.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(theme::primary)
-                                            },
+                                        ))
+                                        .child(surface::row_divider())
+                                        .child(scope_row(
+                                            "mobile-bot-filter-scope-bots",
+                                            BotSidebarScopeFilter::BotsOnly,
+                                            icon!("bot"),
+                                            copy::text(
+                                                "Direct Bots only",
+                                                "仅单聊 Bot",
+                                                "僅單聊 Bot",
+                                            ),
+                                        ))
+                                        .child(surface::row_divider())
+                                        .child(scope_row(
+                                            "mobile-bot-filter-scope-rooms",
+                                            BotSidebarScopeFilter::RoomsOnly,
+                                            icon!("boxes"),
+                                            copy::text(
+                                                "Group chats only",
+                                                "仅 Bot 群聊",
+                                                "僅 Bot 群聊",
+                                            ),
                                         )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(theme::SPACING_XS))
-                            .child(surface::group_label(copy::text("Sort by", "排序", "排序")))
-                            .child(
-                                sheet_card()
-                                    .child(sort_row(
-                                        "mobile-bot-sort-smart",
-                                        BotSidebarSort::Smart,
-                                        icon!("sparkles"),
-                                        copy::text("Smart order", "智能排序", "智慧排序"),
-                                    ))
-                                    .child(surface::row_divider())
-                                    .child(sort_row(
-                                        "mobile-bot-sort-recent",
-                                        BotSidebarSort::Recent,
-                                        icon!("clock"),
-                                        copy::text("Last updated", "最近更新", "最近更新"),
-                                    ))
-                                    .child(surface::row_divider())
-                                    .child(sort_row(
-                                        "mobile-bot-sort-name",
-                                        BotSidebarSort::Name,
-                                        icon!("file-text"),
-                                        copy::text("Name", "名称", "名稱"),
-                                    )),
-                            ),
-                    )
-                    .child(when(
-                        move || filters.with(BotSidebarFilters::has_active_filters),
-                        move || {
-                            action::tonal(
-                                copy::text("Reset filters", "重置筛选", "重設篩選"),
-                                move || {
-                                    crate::motion::tick();
-                                    filters.update(BotSidebarFilters::reset);
-                                    open.set(false);
-                                },
-                            )
-                            .test_id("mobile-bot-filter-reset")
-                            .w_full()
-                        },
-                    )),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(theme::SPACING_XS))
+                                .child(surface::group_label(copy::text("Status", "状态", "狀態")))
+                                .child(
+                                    sheet_card()
+                                        .child(status_row(
+                                            "mobile-bot-filter-status-all",
+                                            BotSidebarStatusFilter::All,
+                                            icon!("bot"),
+                                            copy::text("All Bots", "全部 Bot", "全部 Bot"),
+                                        ))
+                                        .child(surface::row_divider())
+                                        .child(status_row(
+                                            "mobile-bot-filter-status-running",
+                                            BotSidebarStatusFilter::Running,
+                                            icon!("activity"),
+                                            copy::text("Running", "运行中", "執行中"),
+                                        ))
+                                        .child(surface::row_divider())
+                                        .child(status_row(
+                                            "mobile-bot-filter-status-needs-you",
+                                            BotSidebarStatusFilter::NeedsYou,
+                                            icon!("circle-question-mark"),
+                                            copy::text("Needs you", "待你确认", "待你確認"),
+                                        ))
+                                        .child(surface::row_divider())
+                                        .child(status_row(
+                                            "mobile-bot-filter-status-unread",
+                                            BotSidebarStatusFilter::Unread,
+                                            icon!("message-square"),
+                                            copy::text("Unread", "未读", "未讀"),
+                                        ))
+                                        .child(surface::row_divider())
+                                        .child(
+                                            surface::row(
+                                                icon!("pause"),
+                                                copy::text(
+                                                    "Hide paused Bots",
+                                                    "隐藏已暂停 Bot",
+                                                    "隱藏已暫停 Bot",
+                                                ),
+                                                move || {
+                                                    crate::motion::tick();
+                                                    filters
+                                                        .update(|f| f.hide_paused = !f.hide_paused);
+                                                },
+                                            )
+                                            .test_id("mobile-bot-filter-hide-paused")
+                                            .child(
+                                                when(
+                                                    move || filters.with(|f| f.hide_paused),
+                                                    || {
+                                                        svg(icon!("check"))
+                                                            .size(px(16.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme::primary)
+                                                    },
+                                                ),
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(theme::SPACING_XS))
+                                .child(surface::group_label(copy::text("Sort by", "排序", "排序")))
+                                .child(
+                                    sheet_card()
+                                        .child(sort_row(
+                                            "mobile-bot-sort-smart",
+                                            BotSidebarSort::Smart,
+                                            icon!("sparkles"),
+                                            copy::text("Smart order", "智能排序", "智慧排序"),
+                                        ))
+                                        .child(surface::row_divider())
+                                        .child(sort_row(
+                                            "mobile-bot-sort-recent",
+                                            BotSidebarSort::Recent,
+                                            icon!("clock"),
+                                            copy::text("Last updated", "最近更新", "最近更新"),
+                                        ))
+                                        .child(surface::row_divider())
+                                        .child(sort_row(
+                                            "mobile-bot-sort-name",
+                                            BotSidebarSort::Name,
+                                            icon!("file-text"),
+                                            copy::text("Name", "名称", "名稱"),
+                                        )),
+                                ),
+                        )
+                        .child(when(
+                            move || filters.with(BotSidebarFilters::has_active_filters),
+                            move || {
+                                action::tonal(
+                                    copy::text("Reset filters", "重置筛选", "重設篩選"),
+                                    move || {
+                                        crate::motion::tick();
+                                        filters.update(BotSidebarFilters::reset);
+                                        open.set(false);
+                                    },
+                                )
+                                .test_id("mobile-bot-filter-reset")
+                                .w_full()
+                            },
+                        )),
+                ),
             ),
     )
 }
@@ -2715,6 +2861,7 @@ fn collapsed_bot_avatars(
 #[allow(clippy::too_many_arguments)]
 pub fn bot_sidebar_section(
     bots: Signal<Vec<BotSidebarRowView>>,
+    rooms: Signal<Vec<BotRoomSidebarRowView>>,
     needs_you_count: Signal<usize>,
     query: Signal<String>,
     collapsed: Signal<bool>,
@@ -2727,6 +2874,8 @@ pub fn bot_sidebar_section(
     on_select_topic: BotSelectTopicCallback,
     on_long_press_bot: BotSidebarLongPressCallback,
     on_reorder_bot: BotReorderCallback,
+    on_select_room: Rc<dyn Fn(&str)>,
+    on_long_press_room: BotRoomSidebarLongPressCallback,
     on_open_needs_you: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let drag: Signal<Option<BotStripDrag>> = signal(None);
@@ -2740,6 +2889,10 @@ pub fn bot_sidebar_section(
                 filter_and_sort_full_sidebar_bots(items, &q, &BotSidebarFilters::default())
             })
         }
+    });
+    let visible_rooms = computed(move || {
+        let q = query.get();
+        rooms.with(|items| filter_and_sort_sidebar_rooms(items, &q, &BotSidebarFilters::default()))
     });
     let matching_topics = computed(move || {
         let needle = query.with(|q| q.trim().to_lowercase());
@@ -2777,10 +2930,14 @@ pub fn bot_sidebar_section(
     }
 
     when(
-        move || visible_bots.with(|items| !items.is_empty()),
+        move || {
+            visible_bots.with(|items| !items.is_empty())
+                || visible_rooms.with(|items| !items.is_empty())
+        },
         move || {
             let render_avatar_collapsed = render_avatar.clone();
             let render_avatar_expanded = render_avatar.clone();
+            let render_avatar_rooms = render_avatar.clone();
             let armed_menu_key = armed_menu_key.clone();
             let on_dismiss_menu = on_dismiss_menu.clone();
             let on_select_bot_collapsed = on_select_bot.clone();
@@ -2788,6 +2945,8 @@ pub fn bot_sidebar_section(
             let on_select_topic_search = on_select_topic.clone();
             let on_long_press_bot = on_long_press_bot.clone();
             let on_reorder_bot = on_reorder_bot.clone();
+            let on_select_room = on_select_room.clone();
+            let on_long_press_room = on_long_press_room.clone();
             let on_open_needs_you = on_open_needs_you.clone();
             let on_toggle_collapsed_btn = on_toggle_collapsed.clone();
             let on_toggle_collapsed_overflow = on_toggle_collapsed.clone();
@@ -2922,12 +3081,15 @@ pub fn bot_sidebar_section(
                 )
                 .child(when(move || !collapsed.get() || is_searching.get(), move || {
                     let render_avatar = render_avatar_expanded.clone();
+                    let render_avatar_rooms = render_avatar_rooms.clone();
                     let armed_menu_key = armed_menu_key.clone();
                     let on_dismiss_menu = on_dismiss_menu.clone();
                     let on_select_bot = on_select_bot_expanded.clone();
                     let on_select_topic_search = on_select_topic_search.clone();
                     let on_long_press_bot = on_long_press_bot.clone();
                     let on_reorder_bot = on_reorder_bot.clone();
+                    let on_select_room = on_select_room.clone();
+                    let on_long_press_room = on_long_press_room.clone();
                     let play_morph = play_morph.clone();
                     let touch_lock = pager::track_horizontal_scroll();
                     let scroll_lock = pager::track_horizontal_scroll();
@@ -3362,6 +3524,208 @@ pub fn bot_sidebar_section(
                                                         }
                                                     })
                                             },
+                                        ))
+                                        // Multi-Bot Group Room tiles alongside direct Bots in Split Mode strip
+                                        .child(each(
+                                            move || visible_rooms.get(),
+                                            |room| format!("room:{}", room.room_id),
+                                            {
+                                                let render_avatar = render_avatar_rooms.clone();
+                                                let on_select_room = on_select_room.clone();
+                                                let on_long_press_room = on_long_press_room.clone();
+                                                move |room: ReadSignal<BotRoomSidebarRowView>, _| {
+                                                    let room_id =
+                                                        room.with_untracked(|r| r.room_id.clone());
+                                                    let title =
+                                                        room.with_untracked(|r| r.title.clone());
+                                                    let press_id = room_id.clone();
+                                                    let unread_test_id = format!(
+                                                        "mobile-sidebar-room-unread-{room_id}"
+                                                    );
+                                                    let render_avatar = render_avatar.clone();
+                                                    let on_select = on_select_room.clone();
+                                                    let on_long_press = on_long_press_room.clone();
+                                                    view()
+                                                        .test_id(&format!(
+                                                            "mobile-sidebar-room-{room_id}"
+                                                        ))
+                                                        .role(AccessibilityRole::Button)
+                                                        .label(title)
+                                                        .focusable(true)
+                                                        .w(px(BOT_TILE_WIDTH))
+                                                        .flex_shrink_0()
+                                                        .flex_col()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(16.0))
+                                                        .active(|style| style.opacity(0.7))
+                                                        .on_press(move || {
+                                                            crate::motion::tick();
+                                                            on_select(&press_id);
+                                                        })
+                                                        .on_long_press(move |event: &PressEvent| {
+                                                            crate::motion::tick();
+                                                            let snap = room.get_untracked();
+                                                            on_long_press(
+                                                                &snap,
+                                                                event.page_position.y.0,
+                                                            );
+                                                        })
+                                                        .child(
+                                                            view()
+                                                                .relative()
+                                                                .size(px(58.0))
+                                                                .rounded(px(20.0))
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .bg(move || {
+                                                                    if room.with(|r| r.active) {
+                                                                        theme::sidebar_selected_bg()
+                                                                    } else {
+                                                                        theme::block_surface()
+                                                                    }
+                                                                })
+                                                                .child(dynamic(move || {
+                                                                    let members = room.with(|r| {
+                                                                        r.members.clone()
+                                                                    });
+                                                                    let bg =
+                                                                        if room.with(|r| r.active) {
+                                                                            theme::sidebar_selected_bg()
+                                                                        } else {
+                                                                            theme::block_surface()
+                                                                        };
+                                                                    render_bot_room_avatar(
+                                                                        &render_avatar,
+                                                                        &members,
+                                                                        46.0,
+                                                                        bg,
+                                                                    )
+                                                                }))
+                                                                // Member count badge on bottom-left
+                                                                .child(
+                                                                    view()
+                                                                        .absolute()
+                                                                        .left(px(3.0))
+                                                                        .bottom(px(3.0))
+                                                                        .h(px(16.0))
+                                                                        .min_w(px(16.0))
+                                                                        .px(px(4.0))
+                                                                        .rounded_full()
+                                                                        .bg(theme::fill)
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .pointer_events(
+                                                                            PointerEvents::None,
+                                                                        )
+                                                                        .child(
+                                                                            text(move || {
+                                                                                room.with(|r| {
+                                                                                    r.members
+                                                                                        .len()
+                                                                                        .to_string()
+                                                                                })
+                                                                            })
+                                                                            .text_size(px(9.5))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                theme::text_secondary,
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                                // Unread count badge on top-right
+                                                                .child(when(
+                                                                    move || {
+                                                                        room.with(|r| {
+                                                                            r.unread_count > 0
+                                                                        })
+                                                                    },
+                                                                    {
+                                                                        let unread_test_id =
+                                                                            unread_test_id.clone();
+                                                                        move || {
+                                                                            view()
+                                                                                .test_id(
+                                                                                    &unread_test_id,
+                                                                                )
+                                                                                .absolute()
+                                                                                .top(px(-3.0))
+                                                                                .right(px(-3.0))
+                                                                                .h(px(18.0))
+                                                                                .min_w(px(18.0))
+                                                                                .px(px(5.0))
+                                                                                .rounded_full()
+                                                                                .bg(theme::accent_green)
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .pointer_events(
+                                                                                    PointerEvents::None,
+                                                                                )
+                                                                                .child(
+                                                                                    text(move || {
+                                                                                        let c = room.with(|r| r.unread_count);
+                                                                                        if c > 99 {
+                                                                                            "99+".to_owned()
+                                                                                        } else {
+                                                                                            c.to_string()
+                                                                                        }
+                                                                                    })
+                                                                                    .text_size(px(10.0))
+                                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                                    .text_color(theme::primary_foreground),
+                                                                                )
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                // Live streaming dot on bottom-right
+                                                                .child(when(
+                                                                    move || {
+                                                                        room.with(|r| r.is_running)
+                                                                    },
+                                                                    move || {
+                                                                        view()
+                                                                            .absolute()
+                                                                            .right(px(3.0))
+                                                                            .bottom(px(3.0))
+                                                                            .size(px(9.0))
+                                                                            .rounded_full()
+                                                                            .bg(theme::accent_green)
+                                                                            .pointer_events(
+                                                                                PointerEvents::None,
+                                                                            )
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            text(move || {
+                                                                room.with(|r| r.title.clone())
+                                                            })
+                                                            .truncate()
+                                                            .w_full()
+                                                            .text_center()
+                                                            .text_size(px(theme::font_caption()))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .style_when(
+                                                                move || room.with(|r| r.active),
+                                                                |style| {
+                                                                    style.font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                },
+                                                            )
+                                                            .text_color(move || {
+                                                                if room.with(|r| r.active) {
+                                                                    theme::foreground()
+                                                                } else {
+                                                                    theme::sidebar_text_secondary()
+                                                                }
+                                                            }),
+                                                        )
+                                                }
+                                            },
                                         )),
                                 ),
                         )
@@ -3460,6 +3824,7 @@ pub fn bot_sidebar_section(
 #[allow(clippy::too_many_arguments)]
 pub fn bot_sidebar_full_section(
     bots: Signal<Vec<BotSidebarRowView>>,
+    rooms: Signal<Vec<BotRoomSidebarRowView>>,
     needs_you_count: Signal<usize>,
     query: Signal<String>,
     expanded_bots: Signal<BTreeSet<String>>,
@@ -3472,6 +3837,9 @@ pub fn bot_sidebar_full_section(
     render_avatar: Option<BotAvatarRenderer>,
     on_select_bot: Rc<dyn Fn(&str)>,
     on_long_press_bot: BotSidebarLongPressCallback,
+    on_select_room: Rc<dyn Fn(&str)>,
+    on_long_press_room: BotRoomSidebarLongPressCallback,
+    on_new_room: Rc<dyn Fn()>,
     on_open_needs_you: Rc<dyn Fn()>,
     on_select_topic: BotSelectTopicCallback,
     on_create_topic: BotCreateTopicCallback,
@@ -3513,6 +3881,11 @@ pub fn bot_sidebar_full_section(
     });
 
     let is_searching = computed(move || !query.with(|q| q.trim().is_empty()));
+    let filtered_rooms = computed(move || {
+        let q = query.get();
+        let active_filters = filters.get();
+        rooms.with(|items| filter_and_sort_sidebar_rooms(items, &q, &active_filters))
+    });
     let filtered_bots = computed(move || {
         let q = query.get();
         let active_filters = filters.get();
@@ -3630,6 +4003,39 @@ pub fn bot_sidebar_full_section(
                                     )
                             }
                         }))
+                        .child(when(
+                            move || bots.with(|items| !items.is_empty()),
+                            {
+                                let on_new_room = on_new_room.clone();
+                                move || {
+                                    let on_new_room = on_new_room.clone();
+                                    button()
+                                        .test_id("mobile-sidebar-new-room")
+                                        .accessibility_label(copy::text(
+                                            "New group chat",
+                                            "新建群聊",
+                                            "新增群聊",
+                                        ))
+                                        .h(px(30.0))
+                                        .min_w(px(30.0))
+                                        .px(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                        .items_center()
+                                        .justify_center()
+                                        .active(|style| style.bg(theme::row_pressed_bg()))
+                                        .on_press(move || {
+                                            crate::motion::tick();
+                                            on_new_room();
+                                        })
+                                        .child(
+                                            svg(icon!("boxes"))
+                                                .size(px(14.0))
+                                                .text_color(theme::text_secondary),
+                                        )
+                                }
+                            },
+                        ))
                         .child(
                             button()
                                 .test_id("mobile-sidebar-bots-filter")
@@ -3695,6 +4101,39 @@ pub fn bot_sidebar_full_section(
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
+                    .child(when(
+                        move || filters.with(|f| f.scope != BotSidebarScopeFilter::All),
+                        move || {
+                            button()
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded_full()
+                                .bg(theme::tint(theme::primary()))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .active(|style| style.opacity(0.7))
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    filters.update(|f| f.scope = BotSidebarScopeFilter::All);
+                                })
+                                .child(
+                                    text(move || match filters.with(|f| f.scope) {
+                                        BotSidebarScopeFilter::BotsOnly => {
+                                            copy::text("Bots only", "仅单聊 Bot", "僅單聊 Bot")
+                                        }
+                                        BotSidebarScopeFilter::RoomsOnly => {
+                                            copy::text("Groups only", "仅群聊", "僅群聊")
+                                        }
+                                        BotSidebarScopeFilter::All => "",
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::primary),
+                                )
+                                .child(svg(icon!("x")).size(px(10.0)).text_color(theme::primary))
+                        },
+                    ))
                     .child(when(
                         move || filters.with(|f| f.status != BotSidebarStatusFilter::All),
                         move || {
@@ -3805,7 +4244,8 @@ pub fn bot_sidebar_full_section(
                     .gap(px(4.0))
                     .child(when(
                         move || {
-                            filtered_bots.with(Vec::is_empty)
+                            filtered_rooms.with(Vec::is_empty)
+                                && filtered_bots.with(Vec::is_empty)
                                 && matching_project_sessions.with(Vec::is_empty)
                         },
                         move || {
@@ -3851,6 +4291,47 @@ pub fn bot_sidebar_full_section(
                                         .h(px(theme::SEGMENT_HEIGHT))
                                     },
                                 ))
+                        },
+                    ))
+                    // Desktop-ordered Group Rooms section above Direct Bots
+                    .child(when(
+                        move || !filtered_rooms.with(Vec::is_empty),
+                        {
+                            let render_avatar = render_avatar.clone();
+                            let on_select_room = on_select_room.clone();
+                            let on_long_press_room = on_long_press_room.clone();
+                            move || {
+                                let render_avatar = render_avatar.clone();
+                                let on_select_room = on_select_room.clone();
+                                let on_long_press_room = on_long_press_room.clone();
+                                view()
+                                    .test_id("mobile-sidebar-rooms-full-section")
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .pb(px(4.0))
+                                    .child(
+                                        text(copy::text("Group chats", "群聊", "群聊"))
+                                            .px(px(theme::SIDEBAR_ROW_INSET))
+                                            .py(px(3.0))
+                                            .text_size(px(theme::font_micro()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_muted),
+                                    )
+                                    .child(each(
+                                        move || filtered_rooms.get(),
+                                        |room| format!("full-room:{}", room.room_id),
+                                        move |room, _| {
+                                            full_sidebar_room_entry(
+                                                room,
+                                                clock_ms,
+                                                render_avatar.clone(),
+                                                on_select_room.clone(),
+                                                on_long_press_room.clone(),
+                                            )
+                                        },
+                                    ))
+                            }
                         },
                     ))
                     .child(each(
@@ -4010,6 +4491,201 @@ pub fn bot_sidebar_full_section(
                         },
                     )),
             ),
+        )
+}
+
+fn full_sidebar_room_entry(
+    row: ReadSignal<BotRoomSidebarRowView>,
+    clock_ms: Signal<i64>,
+    render_avatar: Option<BotAvatarRenderer>,
+    on_select_room: Rc<dyn Fn(&str)>,
+    on_long_press_room: BotRoomSidebarLongPressCallback,
+) -> impl IntoElement {
+    let room_id = row.with_untracked(|r| r.room_id.clone());
+    let title_label = row.with_untracked(|r| r.title.clone());
+    let press_id = room_id.clone();
+    let row_test_id = format!("mobile-sidebar-full-room-{room_id}");
+    let unread_test_id = format!("mobile-sidebar-room-unread-{room_id}");
+
+    view()
+        .test_id(&row_test_id)
+        .role(AccessibilityRole::Button)
+        .label(title_label)
+        .focusable(true)
+        .w_full()
+        .min_h(px(56.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(14.0))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .bg(move || {
+            if row.with(|r| r.active) {
+                theme::sidebar_selected_bg()
+            } else {
+                transparent_black()
+            }
+        })
+        .active(|style| style.opacity(0.72))
+        .on_press(move || {
+            crate::motion::tick();
+            on_select_room(&press_id);
+        })
+        .on_long_press(move |event: &PressEvent| {
+            crate::motion::tick();
+            let snapshot = row.get_untracked();
+            on_long_press_room(&snapshot, event.page_position.y.0);
+        })
+        .child(dynamic(move || {
+            let members = row.with(|r| r.members.clone());
+            let bg = if row.with(|r| r.active) {
+                theme::sidebar_selected_bg()
+            } else {
+                theme::sidebar_bg()
+            };
+            render_bot_room_avatar(&render_avatar, &members, BOT_FULL_AVATAR_PX, bg)
+        }))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    text(move || row.with(|r| r.title.clone()))
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(theme::font_detail()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground),
+                                )
+                                .child(
+                                    text(move || row.with(|r| format!("({})", r.members.len())))
+                                        .flex_shrink_0()
+                                        .text_size(px(theme::font_micro()))
+                                        .text_color(theme::text_muted),
+                                ),
+                        )
+                        .child(when(
+                            move || row.with(|r| r.updated_at_ms > 0),
+                            move || {
+                                text(move || {
+                                    let now = clock_ms.get();
+                                    row.with(|r| format_short_relative_time(r.updated_at_ms, now))
+                                })
+                                .flex_shrink_0()
+                                .text_size(px(theme::font_micro()))
+                                .text_color(move || {
+                                    if row.with(|r| r.is_running) {
+                                        theme::primary()
+                                    } else {
+                                        theme::text_muted()
+                                    }
+                                })
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            text(move || {
+                                row.with(|r| {
+                                    if let Some(label) = &r.streaming_label {
+                                        copy::fill(
+                                            "{name} is replying…",
+                                            "{name} 正在回复…",
+                                            "{name} 正在回覆…",
+                                            &[("name", label.clone())],
+                                        )
+                                    } else if !r.preview.trim().is_empty() {
+                                        r.preview.clone()
+                                    } else {
+                                        copy::fill(
+                                            "{count} Bots · {mode}",
+                                            "{count} 位 Bot · {mode}",
+                                            "{count} 位 Bot · {mode}",
+                                            &[
+                                                ("count", r.members.len().to_string()),
+                                                ("mode", r.reply_mode.label().to_owned()),
+                                            ],
+                                        )
+                                    }
+                                })
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(theme::font_caption()))
+                            .text_color(move || {
+                                if row.with(|r| r.streaming_label.is_some()) {
+                                    theme::primary()
+                                } else {
+                                    theme::sidebar_text_muted()
+                                }
+                            }),
+                        )
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(when(
+                                    move || row.with(|r| r.is_running),
+                                    move || {
+                                        view().size(px(7.0)).rounded_full().bg(theme::accent_green)
+                                    },
+                                ))
+                                .child(when(move || row.with(|r| r.unread_count > 0), {
+                                    let unread_test_id = unread_test_id.clone();
+                                    move || {
+                                        view()
+                                            .test_id(&unread_test_id)
+                                            .h(px(17.0))
+                                            .min_w(px(17.0))
+                                            .px(px(5.0))
+                                            .rounded_full()
+                                            .bg(theme::accent_green)
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                text(move || {
+                                                    let c = row.with(|r| r.unread_count);
+                                                    if c > 99 {
+                                                        "99+".to_owned()
+                                                    } else {
+                                                        c.to_string()
+                                                    }
+                                                })
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::primary_foreground),
+                                            )
+                                    }
+                                })),
+                        ),
+                ),
         )
 }
 

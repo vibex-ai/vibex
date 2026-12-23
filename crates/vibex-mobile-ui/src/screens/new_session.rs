@@ -17,9 +17,13 @@ use std::rc::Rc;
 use nsh_base::button;
 use nsh_core::{TouchEvent, TouchPhase, element::ImageSrc, prelude::*};
 
-use crate::screens::session::{
-    self, AttachmentItem, BrowseDirs, CommandEntry, CommandQuery, MentionQuery, PaletteStatus,
-    RuntimePanel, RuntimePickerHost, RuntimeSummaryView,
+use crate::screens::{
+    bot_chat::{BotAvatarRenderer, render_bot_avatar},
+    bot_room::{BotRoomMemberView, BotRoomReplyModeView, render_bot_room_avatar},
+    session::{
+        self, AttachmentItem, BrowseDirs, CommandEntry, CommandQuery, MentionQuery, PaletteStatus,
+        RuntimePanel, RuntimePickerHost, RuntimeSummaryView,
+    },
 };
 
 type Action = Rc<dyn Fn()>;
@@ -30,6 +34,7 @@ pub enum NewSessionMode {
     #[default]
     Session,
     Bot,
+    Group,
 }
 
 /// One curated Bot silhouette preset offered in the mobile New Bot creator.
@@ -93,6 +98,21 @@ pub struct NewBotHost {
     pub on_create: Action,
 }
 
+/// Host bindings for the mobile-native **New Group Chat (Bot Room)** creation mode.
+#[derive(Clone)]
+pub struct NewBotRoomHost {
+    pub enabled: Signal<bool>,
+    pub available_bots: Signal<Vec<BotRoomMemberView>>,
+    pub title: Signal<String>,
+    pub selected_bot_ids: Signal<Vec<String>>,
+    pub lead_bot_id: Signal<Option<String>>,
+    pub reply_mode: Signal<BotRoomReplyModeView>,
+    pub busy: Signal<bool>,
+    pub error: Signal<Option<SharedString>>,
+    pub render_avatar: Option<BotAvatarRenderer>,
+    pub on_create: Action,
+}
+
 /// One directory inside the authority's browse roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryEntry {
@@ -147,11 +167,13 @@ pub struct NewSessionFilingChoice {
 /// What the page may do, and the state it shows.
 #[derive(Clone)]
 pub struct NewSessionHost {
-    /// Active creation mode (`Session` or `Bot`).
+    /// Active creation mode (`Session`, `Bot`, or `Group`).
     pub mode: Signal<NewSessionMode>,
     /// Optional Bot creation host bindings. When `Some` and `enabled`, the
-    /// creation page offers a segmented `[New session | New Bot]` switcher.
+    /// creation page offers a segmented `[New session | New Bot | New group]` switcher.
     pub bot: Option<NewBotHost>,
+    /// Optional Bot Group Room creation host bindings.
+    pub bot_room: Option<NewBotRoomHost>,
     pub workspaces: Signal<Vec<WorkspaceChoice>>,
     /// The chosen workspace's id.
     pub workspace: Signal<Option<String>>,
@@ -370,14 +392,19 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
     let on_remove_attachment = host.on_remove_attachment.clone();
     let mode = host.mode;
     let bot_host = host.bot.clone();
+    let bot_room_host = host.bot_room.clone();
     let bot_enabled_sig = bot_host.as_ref().map(|b| b.enabled);
+    let room_enabled_sig = bot_room_host.as_ref().map(|r| r.enabled);
+    let room_bots_sig = bot_room_host.as_ref().map(|r| r.available_bots);
     let bot_available = move || bot_enabled_sig.is_some_and(|enabled| enabled.get());
-    let effective_mode = move || {
-        if bot_available() {
-            mode.get()
-        } else {
-            NewSessionMode::Session
-        }
+    let room_available = move || {
+        room_enabled_sig.is_some_and(|enabled| enabled.get())
+            && room_bots_sig.is_some_and(|bots| bots.with(|list| !list.is_empty()))
+    };
+    let effective_mode = move || match mode.get() {
+        NewSessionMode::Bot if bot_available() => NewSessionMode::Bot,
+        NewSessionMode::Group if room_available() => NewSessionMode::Group,
+        _ => NewSessionMode::Session,
     };
     let runtime_for_bot_summary = runtime_summary;
     let on_open_runtime_bot = runtime.on_open.clone();
@@ -387,14 +414,14 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         .min_h(px(0.0))
         .flex_col()
         .pb_keyboard()
-        // Centered segmented switcher [New session | New Bot] below floating header
-        .child(when(bot_available, move || {
+        // Centered segmented switcher [New session | New Bot | New group] below floating header
+        .child(when(move || bot_available() || room_available(), move || {
             view()
                 .w_full()
                 .flex_shrink_0()
                 .pt(move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_SM))
                 .pb(px(theme::SPACING_XS))
-                .px(px(theme::SPACING_MD))
+                .px(px(theme::SPACING_SM))
                 .items_center()
                 .child(
                     view()
@@ -417,17 +444,32 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                 mode.set(NewSessionMode::Session);
                             },
                         ))
-                        .child(mode_segment(
-                            "new-creation-mode-bot",
-                            icon!("bot"),
-                            copy::text("New Bot", "新建 Bot", "新增 Bot"),
-                            move || effective_mode() == NewSessionMode::Bot,
-                            move || {
-                                dismiss_keyboard();
-                                crate::motion::tick();
-                                mode.set(NewSessionMode::Bot);
-                            },
-                        )),
+                        .child(when(bot_available, move || {
+                            mode_segment(
+                                "new-creation-mode-bot",
+                                icon!("bot"),
+                                copy::text("New Bot", "新建 Bot", "新增 Bot"),
+                                move || effective_mode() == NewSessionMode::Bot,
+                                move || {
+                                    dismiss_keyboard();
+                                    crate::motion::tick();
+                                    mode.set(NewSessionMode::Bot);
+                                },
+                            )
+                        }))
+                        .child(when(room_available, move || {
+                            mode_segment(
+                                "new-creation-mode-group",
+                                icon!("boxes"),
+                                copy::text("New group", "新建群聊", "新增群聊"),
+                                move || effective_mode() == NewSessionMode::Group,
+                                move || {
+                                    dismiss_keyboard();
+                                    crate::motion::tick();
+                                    mode.set(NewSessionMode::Group);
+                                },
+                            )
+                        })),
                 )
         }))
         .child(when(
@@ -845,6 +887,19 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
             },
         ))
         .child(when(
+            move || effective_mode() == NewSessionMode::Group,
+            {
+                let bot_room_host = bot_room_host.clone();
+                move || {
+                    if let Some(room) = bot_room_host.clone() {
+                        new_bot_room_form(room).into_element()
+                    } else {
+                        view().into_element()
+                    }
+                }
+            },
+        ))
+        .child(when(
             move || keyboard_height().0 == 0.0,
             || view().h(safe_area().bottom),
         ))
@@ -1087,12 +1142,12 @@ fn mode_segment(
         .test_id(test_id_str)
         .accessibility_label(label)
         .h(px(30.0))
-        .px(px(14.0))
+        .px(px(11.0))
         .rounded_full()
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .bg(move || {
             if active() {
                 theme::background_card()
@@ -1782,6 +1837,367 @@ fn new_bot_form(
                         },
                     )
                     .test_id("new-bot-submit")
+                    .w_full()
+                    .disabled(move || !can_submit()),
+                ),
+        )
+}
+
+/// Mobile-native Create Bot Group Chat (Bot Room) form rendered inside the
+/// unified creation screen when `NewSessionMode::Group` is selected.
+fn new_bot_room_form(room: NewBotRoomHost) -> impl IntoElement {
+    let available_bots = room.available_bots;
+    let title = room.title;
+    let selected_ids = room.selected_bot_ids;
+    let lead_id = room.lead_bot_id;
+    let reply_mode = room.reply_mode;
+    let busy = room.busy;
+    let error = room.error;
+    let render_avatar = room.render_avatar.clone();
+    let on_create = room.on_create.clone();
+
+    let selected_members = computed(move || {
+        let chosen = selected_ids.get();
+        available_bots.with(|all| {
+            chosen
+                .iter()
+                .filter_map(|id| all.iter().find(|m| &m.bot_id == id).cloned())
+                .collect::<Vec<_>>()
+        })
+    });
+    let can_submit = move || !busy.get() && selected_ids.with(|ids| !ids.is_empty());
+
+    view()
+        .test_id("new-bot-room-form")
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .flex_col()
+        .child(
+            scroll().flex_1().min_h(px(0.0)).w_full().child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .px(px(theme::SPACING_MD))
+                    .pt(px(theme::SPACING_SM))
+                    .pb(px(theme::SPACING_XL))
+                    .gap(px(theme::SPACING_MD))
+                    // 1. Live Stacked Group Avatar Preview + Group Name input
+                    .child(
+                        surface::card()
+                            .p(px(theme::SPACING_MD))
+                            .gap(px(theme::SPACING_MD))
+                            .items_center()
+                            .child(dynamic({
+                                let render_avatar = render_avatar.clone();
+                                move || {
+                                    let members = selected_members.get();
+                                    render_bot_room_avatar(
+                                        &render_avatar,
+                                        &members,
+                                        72.0,
+                                        theme::background_card(),
+                                    )
+                                }
+                            }))
+                            .child(
+                                text(move || {
+                                    let typed = title.get();
+                                    if !typed.trim().is_empty() {
+                                        return typed;
+                                    }
+                                    let names: Vec<String> = selected_members
+                                        .with(|list| list.iter().map(|m| m.name.clone()).collect());
+                                    if names.is_empty() {
+                                        copy::text(
+                                            "Select Bots below to start a group",
+                                            "在下方选择 Bot 组建群聊",
+                                            "在下方選擇 Bot 組建群聊",
+                                        )
+                                        .to_owned()
+                                    } else {
+                                        names.join("、")
+                                    }
+                                })
+                                .text_center()
+                                .text_size(px(theme::font_caption()))
+                                .text_color(theme::text_secondary),
+                            )
+                            .child(
+                                view().w_full().child(
+                                    field::text_field_well(
+                                        title,
+                                        copy::text(
+                                            "Group name (optional)",
+                                            "群聊名称（可选，留空按成员自动命名）",
+                                            "群聊名稱（選填，留空依成員自動命名）",
+                                        ),
+                                    )
+                                    .test_id("new-bot-room-title-input"),
+                                ),
+                            ),
+                    )
+                    // 2. Member Bots multi-select + Lead selector
+                    .child(
+                        surface::card()
+                            .p(px(theme::SPACING_MD))
+                            .gap(px(theme::SPACING_SM))
+                            .child(surface::group_label(copy::text(
+                                "Select member Bots",
+                                "选择群成员 Bot",
+                                "選擇群成員 Bot",
+                            )))
+                            .child(view().w_full().flex_col().child(each(
+                                move || available_bots.get(),
+                                |m| m.bot_id.clone(),
+                                {
+                                    let render_avatar = render_avatar.clone();
+                                    move |member: ReadSignal<BotRoomMemberView>, _| {
+                                        let m = member.get_untracked();
+                                        let bot_id = m.bot_id.clone();
+                                        let check_id = bot_id.clone();
+                                        let toggle_id = bot_id.clone();
+                                        let lead_check_id = bot_id.clone();
+                                        let lead_set_id = bot_id.clone();
+                                        let lead_visible_id = bot_id.clone();
+                                        let is_checked = computed(move || {
+                                            selected_ids.with(|ids| ids.contains(&check_id))
+                                        });
+                                        let tid = format!("new-bot-room-member-{bot_id}");
+                                        let lead_tid = format!("new-bot-room-lead-{bot_id}");
+                                        let render_avatar = render_avatar.clone();
+                                        view()
+                                            .w_full()
+                                            .min_h(px(52.0))
+                                            .py(px(6.0))
+                                            .border_b_1()
+                                            .border_b_color(theme::hairline)
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                button()
+                                                    .test_id(&tid)
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .active(|s| s.opacity(0.7))
+                                                    .on_press(move || {
+                                                        crate::motion::tick();
+                                                        selected_ids.update(|ids| {
+                                                            if let Some(pos) = ids
+                                                                .iter()
+                                                                .position(|id| id == &toggle_id)
+                                                            {
+                                                                ids.remove(pos);
+                                                            } else {
+                                                                ids.push(toggle_id.clone());
+                                                            }
+                                                        });
+                                                        let current_ids =
+                                                            selected_ids.get_untracked();
+                                                        let cur_lead = lead_id.get_untracked();
+                                                        let lead_valid =
+                                                            cur_lead.as_deref().is_some_and(|l| {
+                                                                current_ids.iter().any(|id| id == l)
+                                                            });
+                                                        if !lead_valid {
+                                                            lead_id
+                                                                .set(current_ids.first().cloned());
+                                                        }
+                                                    })
+                                                    .child(surface::check_mark(move || {
+                                                        is_checked.get().then_some(true)
+                                                    }))
+                                                    .child(render_bot_avatar(
+                                                        &render_avatar,
+                                                        &bot_id,
+                                                        m.avatar_svg.as_deref(),
+                                                        30.0,
+                                                        false,
+                                                    ))
+                                                    .child(
+                                                        view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .flex_col()
+                                                            .gap(px(1.0))
+                                                            .child(
+                                                                text(m.name.clone())
+                                                                    .truncate()
+                                                                    .text_size(px(
+                                                                        theme::font_detail(),
+                                                                    ))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme::foreground),
+                                                            )
+                                                            .child(
+                                                                text(m.expression_label.clone())
+                                                                    .truncate()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(theme::text_muted),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(when(
+                                                move || {
+                                                    selected_ids
+                                                        .with(|ids| ids.contains(&lead_visible_id))
+                                                },
+                                                move || {
+                                                    let lead_check_id = lead_check_id.clone();
+                                                    let lead_check_text = lead_check_id.clone();
+                                                    let lead_check_fg = lead_check_id.clone();
+                                                    let lead_set_id = lead_set_id.clone();
+                                                    button()
+                                                        .test_id(&lead_tid)
+                                                        .h(px(26.0))
+                                                        .px(px(9.0))
+                                                        .rounded_full()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(move || {
+                                                            if lead_id.with(|l| {
+                                                                l.as_deref()
+                                                                    == Some(lead_check_id.as_str())
+                                                            }) {
+                                                                theme::tint(theme::primary())
+                                                            } else {
+                                                                theme::fill()
+                                                            }
+                                                        })
+                                                        .active(|s| s.opacity(0.68))
+                                                        .on_press(move || {
+                                                            crate::motion::tick();
+                                                            lead_id.set(Some(lead_set_id.clone()));
+                                                        })
+                                                        .child(
+                                                            text(move || {
+                                                                if lead_id.with(|l| {
+                                                                    l.as_deref()
+                                                                        == Some(
+                                                                            lead_check_text
+                                                                                .as_str(),
+                                                                        )
+                                                                }) {
+                                                                    copy::text(
+                                                                        "Lead", "主控", "主控",
+                                                                    )
+                                                                } else {
+                                                                    copy::text(
+                                                                        "Set lead",
+                                                                        "设主控",
+                                                                        "設主控",
+                                                                    )
+                                                                }
+                                                            })
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || {
+                                                                if lead_id.with(|l| {
+                                                                    l.as_deref()
+                                                                        == Some(
+                                                                            lead_check_fg.as_str(),
+                                                                        )
+                                                                }) {
+                                                                    theme::primary()
+                                                                } else {
+                                                                    theme::text_secondary()
+                                                                }
+                                                            }),
+                                                        )
+                                                },
+                                            ))
+                                    }
+                                },
+                            ))),
+                    )
+                    // 3. Reply Mode
+                    .child(
+                        surface::card()
+                            .p(px(theme::SPACING_MD))
+                            .gap(px(theme::SPACING_SM))
+                            .child(surface::group_label(copy::text(
+                                "Reply routing",
+                                "回复触发策略",
+                                "回覆觸發策略",
+                            )))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(bot_option_chip(
+                                        "new-bot-room-mode-default".to_owned(),
+                                        BotRoomReplyModeView::DefaultBot.label().to_owned(),
+                                        move || {
+                                            reply_mode.get() == BotRoomReplyModeView::DefaultBot
+                                        },
+                                        move || {
+                                            crate::motion::tick();
+                                            reply_mode.set(BotRoomReplyModeView::DefaultBot);
+                                        },
+                                    ))
+                                    .child(bot_option_chip(
+                                        "new-bot-room-mode-all".to_owned(),
+                                        BotRoomReplyModeView::All.label().to_owned(),
+                                        move || reply_mode.get() == BotRoomReplyModeView::All,
+                                        move || {
+                                            crate::motion::tick();
+                                            reply_mode.set(BotRoomReplyModeView::All);
+                                        },
+                                    ))
+                                    .child(bot_option_chip(
+                                        "new-bot-room-mode-mentions".to_owned(),
+                                        BotRoomReplyModeView::MentionsOnly.label().to_owned(),
+                                        move || {
+                                            reply_mode.get() == BotRoomReplyModeView::MentionsOnly
+                                        },
+                                        move || {
+                                            crate::motion::tick();
+                                            reply_mode.set(BotRoomReplyModeView::MentionsOnly);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                text(move || reply_mode.get().description())
+                                    .text_size(px(12.0))
+                                    .text_color(theme::text_muted),
+                            ),
+                    ),
+            ),
+        )
+        // Sticky Create Group CTA footer
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(theme::SPACING_MD))
+                .pt(px(theme::SPACING_XS))
+                .pb(px(theme::SPACING_SM))
+                .gap(px(theme::SPACING_XS))
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        text(move || error.get().unwrap_or_default())
+                            .px(px(theme::SPACING_SM))
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::accent_red)
+                    },
+                ))
+                .child(
+                    action::solid(
+                        copy::text("Create group chat", "创建群聊", "建立群聊"),
+                        move || {
+                            dismiss_keyboard();
+                            on_create();
+                        },
+                    )
+                    .test_id("new-bot-room-submit")
                     .w_full()
                     .disabled(move || !can_submit()),
                 ),

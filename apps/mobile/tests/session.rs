@@ -1792,6 +1792,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         new_session_open,
         new_creation_mode: signal(vibex_mobile_ui::screens::new_session::NewSessionMode::Session),
         new_bot: None,
+        new_bot_room: None,
         new_workspaces,
         new_workspace,
         new_filing_choices,
@@ -7798,4 +7799,391 @@ fn sidebar_row_badges_unified_search_and_dual_mode_creation_work() {
     app.type_text("id:new-bot-name-input", "Spark").unwrap();
     app.press("id:new-bot-submit").unwrap();
     app.wait_for("created_bots=1").unwrap();
+}
+
+#[component]
+fn BotRoomShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotSecondLineTone, BotSidebarRowView},
+        bot_room::{
+            BotRoomActiveView, BotRoomMemberView, BotRoomMessageView, BotRoomReplyModeView,
+            BotRoomSenderKindView, BotRoomSidebarRowView, BotRoomStreamingReplyView,
+        },
+        new_session::NewBotRoomHost,
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let mut bot = BotSessionHost::inert();
+    bot.feature_enabled.set(true);
+
+    let nova_member = BotRoomMemberView {
+        bot_id: "bot-nova".to_owned(),
+        name: "Nova".to_owned(),
+        avatar_svg: None,
+        expression_label: "Idle".to_owned(),
+        is_lead: true,
+        is_running: false,
+        is_paused: false,
+        is_remote: false,
+        instance_label: None,
+    };
+    let echo_member = BotRoomMemberView {
+        bot_id: "bot-echo".to_owned(),
+        name: "Echo".to_owned(),
+        avatar_svg: None,
+        expression_label: "Working".to_owned(),
+        is_lead: false,
+        is_running: true,
+        is_paused: false,
+        is_remote: false,
+        instance_label: None,
+    };
+    let spark_member = BotRoomMemberView {
+        bot_id: "bot-spark".to_owned(),
+        name: "Spark".to_owned(),
+        avatar_svg: None,
+        expression_label: "Idle".to_owned(),
+        is_lead: false,
+        is_running: false,
+        is_paused: false,
+        is_remote: false,
+        instance_label: None,
+    };
+
+    bot.sidebar_bots.set(vec![
+        BotSidebarRowView {
+            bot_id: "bot-nova".to_owned(),
+            name: "Nova".to_owned(),
+            avatar_svg: None,
+            expression_label: "Idle".to_owned(),
+            second_line: "Release coordinator".to_owned(),
+            second_line_tone: BotSecondLineTone::Muted,
+            activity_ts_ms: 0,
+            active_workers: 0,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: 0,
+            is_running: false,
+            is_paused: false,
+            is_quota_limited: false,
+            active: false,
+            topics_supported: true,
+            topics: Vec::new(),
+        },
+        BotSidebarRowView {
+            bot_id: "bot-echo".to_owned(),
+            name: "Echo".to_owned(),
+            avatar_svg: None,
+            expression_label: "Working".to_owned(),
+            second_line: "Backend specialist".to_owned(),
+            second_line_tone: BotSecondLineTone::Accent,
+            activity_ts_ms: 0,
+            active_workers: 1,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: 0,
+            is_running: true,
+            is_paused: false,
+            is_quota_limited: false,
+            active: false,
+            topics_supported: true,
+            topics: Vec::new(),
+        },
+    ]);
+
+    let initial_room_row = BotRoomSidebarRowView {
+        room_id: "room-1".to_owned(),
+        title: "Release Crew".to_owned(),
+        members: vec![nova_member.clone(), echo_member.clone()],
+        lead_bot_id: "bot-nova".to_owned(),
+        reply_mode: BotRoomReplyModeView::DefaultBot,
+        preview: "Echo: Build looks green".to_owned(),
+        streaming_label: None,
+        updated_at_ms: 1_000,
+        unread_count: 2,
+        is_running: false,
+        needs_you_count: 0,
+        active: false,
+    };
+    let sidebar_rooms = bot.sidebar_rooms;
+    sidebar_rooms.set(vec![initial_room_row]);
+
+    let active_room = bot.room.active_room;
+    let room_messages = bot.room.messages;
+    let room_streaming = bot.room.streaming;
+    let last_sent = signal(String::new());
+    let created_rooms = signal(0usize);
+
+    let nova_for_open = nova_member.clone();
+    let echo_for_open = echo_member.clone();
+    let spark_for_open = spark_member.clone();
+    bot.on_select_room = Rc::new(move |rid: &str| {
+        if rid == "room-1" {
+            sidebar_rooms.update(|list| {
+                for r in list.iter_mut() {
+                    r.active = r.room_id == rid;
+                    if r.active {
+                        r.unread_count = 0;
+                    }
+                }
+            });
+            active_room.set(Some(BotRoomActiveView {
+                room_id: "room-1".to_owned(),
+                title: "Release Crew".to_owned(),
+                lead_bot_id: "bot-nova".to_owned(),
+                last_addressed_bot_id: None,
+                reply_mode: BotRoomReplyModeView::DefaultBot,
+                members: vec![nova_for_open.clone(), echo_for_open.clone()],
+                available_to_add: vec![spark_for_open.clone()],
+                unreachable_labels: Vec::new(),
+            }));
+            room_messages.set(vec![
+                BotRoomMessageView {
+                    id: "m1".to_owned(),
+                    sender_kind: BotRoomSenderKindView::User,
+                    sender_bot_id: None,
+                    sender_label: "You".to_owned(),
+                    sender_avatar_svg: None,
+                    text: "@Nova status check".to_owned(),
+                    routed_bot_names: vec!["Nova".to_owned()],
+                    created_at_ms: 0,
+                    pending: false,
+                },
+                BotRoomMessageView {
+                    id: "m2".to_owned(),
+                    sender_kind: BotRoomSenderKindView::Bot,
+                    sender_bot_id: Some("bot-nova".to_owned()),
+                    sender_label: "Nova".to_owned(),
+                    sender_avatar_svg: None,
+                    text: "All **checks** passed cleanly.".to_owned(),
+                    routed_bot_names: Vec::new(),
+                    created_at_ms: 0,
+                    pending: false,
+                },
+            ]);
+            room_streaming.set(vec![BotRoomStreamingReplyView {
+                room_id: "room-1".to_owned(),
+                bot_id: "bot-echo".to_owned(),
+                sender_label: "Echo".to_owned(),
+                avatar_svg: None,
+                text: "Drafting release summary…".to_owned(),
+            }]);
+        }
+    });
+
+    bot.room.on_send = Rc::new(move |_rid: &str, text: &str| {
+        last_sent.set(text.to_owned());
+        room_messages.update(|msgs| {
+            msgs.push(BotRoomMessageView {
+                id: "m3".to_owned(),
+                sender_kind: BotRoomSenderKindView::User,
+                sender_bot_id: None,
+                sender_label: "You".to_owned(),
+                sender_avatar_svg: None,
+                text: text.to_owned(),
+                routed_bot_names: Vec::new(),
+                created_at_ms: 0,
+                pending: false,
+            });
+        });
+    });
+    bot.room.on_stop = Rc::new(move |_rid: &str| {
+        room_streaming.set(Vec::new());
+    });
+    bot.room.on_rename = Rc::new(move |_rid: &str, next_title: &str| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut() {
+                room.title = next_title.to_owned();
+            }
+        });
+        sidebar_rooms.update(|list| {
+            for r in list.iter_mut() {
+                r.title = next_title.to_owned();
+            }
+        });
+    });
+    bot.room.on_set_reply_mode = Rc::new(move |_rid: &str, mode: BotRoomReplyModeView| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut() {
+                room.reply_mode = mode;
+            }
+        });
+    });
+    bot.room.on_set_lead = Rc::new(move |_rid: &str, bid: &str| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut() {
+                room.lead_bot_id = bid.to_owned();
+                for m in &mut room.members {
+                    m.is_lead = m.bot_id == bid;
+                }
+            }
+        });
+    });
+    bot.room.on_add_member = Rc::new(move |_rid: &str, bid: &str| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut()
+                && let Some(pos) = room.available_to_add.iter().position(|m| m.bot_id == bid)
+            {
+                let added = room.available_to_add.remove(pos);
+                room.members.push(added);
+            }
+        });
+    });
+    bot.room.on_remove_member = Rc::new(move |_rid: &str, bid: &str| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut()
+                && room.members.len() > 1
+                && let Some(pos) = room.members.iter().position(|m| m.bot_id == bid)
+            {
+                let removed = room.members.remove(pos);
+                room.available_to_add.push(removed);
+            }
+        });
+    });
+    bot.room.on_delete = Rc::new(move |rid: &str| {
+        sidebar_rooms.update(|list| list.retain(|r| r.room_id != rid));
+        active_room.set(None);
+    });
+    bot.room.on_close = Rc::new(move || {
+        active_room.set(None);
+    });
+    host.bot = bot;
+
+    let new_session_open = host.new_session_open;
+    let create_room_title = signal(String::new());
+    let create_room_selected = signal(Vec::<String>::new());
+    let create_room_lead = signal(None::<String>);
+    host.new_bot_room = Some(NewBotRoomHost {
+        enabled: signal(true),
+        available_bots: signal(vec![nova_member, echo_member, spark_member]),
+        title: create_room_title,
+        selected_bot_ids: create_room_selected,
+        lead_bot_id: create_room_lead,
+        reply_mode: signal(BotRoomReplyModeView::DefaultBot),
+        busy: signal(false),
+        error: signal(None),
+        render_avatar: None,
+        on_create: Rc::new(move || {
+            created_rooms.update(|n| *n += 1);
+            new_session_open.set(false);
+        }),
+    });
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            text(move || {
+                format!(
+                    "sent={}|created_rooms={}",
+                    last_sent.get(),
+                    created_rooms.get()
+                )
+            })
+            .test_id("bot-room-test-telemetry"),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn bot_group_rooms_sidebar_chat_mentions_settings_and_creation_work() {
+    let mut config = EngineConfig::new(Root::of::<BotRoomShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Open left drawer: verify Group Room shows in Split Mode strip and Full Bot Mode list.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-room-room-1").unwrap();
+    app.wait_for("id:mobile-sidebar-room-unread-room-1")
+        .unwrap();
+
+    // Collapse Projects -> Full Bot Mode shows Group chats section above Direct Bots.
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-rooms-full-section")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-full-room-room-1").unwrap();
+
+    // Filter sheet narrows cleanly to Group chats only, then resets.
+    app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-bot-filter-scope-rooms").unwrap();
+    app.press("id:mobile-bot-filter-scope-rooms").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bots-filter-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    assert!(
+        !app.screen().shows("id:mobile-sidebar-full-bot-bot-nova"),
+        "Group chats only filter must hide direct Bots"
+    );
+    app.wait_for("id:mobile-sidebar-full-room-room-1").unwrap();
+    app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-bot-filter-reset").unwrap();
+    app.press("id:mobile-bot-filter-reset").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bots-filter-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 2. Open the Group Room chat: verify persisted messages + live streaming reply render.
+    app.press("id:mobile-sidebar-full-room-room-1").unwrap();
+    app.wait_for("id:mobile-bot-room-page").unwrap();
+    app.wait_for("id:mobile-bot-room-msg-m1").unwrap();
+    app.wait_for("id:mobile-bot-room-msg-m2").unwrap();
+    app.wait_for("id:mobile-bot-room-streaming-bot-echo")
+        .unwrap();
+
+    // Stop active streaming so Send button appears, then use @Nova chip + send message.
+    app.press("id:mobile-bot-room-stop").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-room-streaming-bot-echo",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("id:mobile-bot-room-chip-bot-nova").unwrap();
+    app.wait_for("Will wake: Nova").unwrap();
+    app.type_text("id:mobile-bot-room-composer-input", "ship it")
+        .unwrap();
+    app.press("id:mobile-bot-room-send").unwrap();
+    app.wait_for("sent=@Nova ship it|created_rooms=0").unwrap();
+
+    // 3. Open Group Settings sheet: switch reply mode, set lead, add & remove member, delete room.
+    app.press("id:mobile-bot-room-header-title").unwrap();
+    app.wait_for("id:mobile-bot-room-settings-sheet").unwrap();
+    app.press("id:mobile-bot-room-mode-all").unwrap();
+    app.press("id:mobile-bot-room-set-lead-bot-echo").unwrap();
+    app.press("id:mobile-bot-room-add-member-bot-spark")
+        .unwrap();
+    app.wait_for("id:mobile-bot-room-remove-member-bot-spark")
+        .unwrap();
+    app.press("id:mobile-bot-room-remove-member-bot-spark")
+        .unwrap();
+
+    // Delete room asks for destructive confirmation first.
+    app.answer_dialogs_myself();
+    app.press("id:mobile-bot-room-delete").unwrap();
+    let dlg = app
+        .pending_dialog()
+        .expect("deleting group chat must confirm first")
+        .clone();
+    assert_eq!(dlg.title.as_deref(), Some("Delete this group chat?"));
+    app.answer_dialog(nsh_testing::DialogAnswer::Press("Delete".into()))
+        .unwrap();
+    app.wait_for_gone("id:mobile-bot-room-page", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // 4. Create a new Bot Group Chat from the Full Bot sidebar's quick New Group button.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-new-room").unwrap();
+    app.press("id:mobile-sidebar-new-room").unwrap();
+    app.wait_for("id:new-bot-room-form").unwrap();
+    app.press("id:new-bot-room-member-bot-nova").unwrap();
+    app.press("id:new-bot-room-member-bot-echo").unwrap();
+    app.type_text("id:new-bot-room-title-input", "Launch Squad")
+        .unwrap();
+    app.press("id:new-bot-room-submit").unwrap();
+    app.wait_for("sent=@Nova ship it|created_rooms=1").unwrap();
 }

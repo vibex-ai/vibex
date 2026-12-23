@@ -2,6 +2,7 @@
 
 pub mod bot_activity;
 pub mod bot_chat;
+pub mod bot_room;
 pub mod connecting;
 pub mod files;
 pub mod forge;

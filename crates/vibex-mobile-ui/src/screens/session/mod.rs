@@ -609,8 +609,8 @@ type OpenDiff = CollapseAction;
 type SessionMenu = FolderNameAction;
 
 use crate::screens::new_session::{
-    NewBotHost, NewSessionFilingChoice, NewSessionFilingTarget, NewSessionHost, NewSessionMode,
-    ProjectBrowserHost, WorkspaceChoice, new_session as new_session_page,
+    NewBotHost, NewBotRoomHost, NewSessionFilingChoice, NewSessionFilingTarget, NewSessionHost,
+    NewSessionMode, ProjectBrowserHost, WorkspaceChoice, new_session as new_session_page,
     project_browser_sheet as project_browser,
 };
 
@@ -916,10 +916,12 @@ pub struct SessionHost {
     /// Whether a new session is being written on the conversation page, and
     /// what it can be started with.
     pub new_session_open: Signal<bool>,
-    /// Active mode of the unified creation screen (`Session` vs `Bot`).
+    /// Active mode of the unified creation screen (`Session`, `Bot`, or `Group`).
     pub new_creation_mode: Signal<NewSessionMode>,
     /// Optional mobile-native New Bot creator bindings.
     pub new_bot: Option<NewBotHost>,
+    /// Optional mobile-native New Bot Group Chat creator bindings.
+    pub new_bot_room: Option<NewBotRoomHost>,
     pub new_workspaces: Signal<Vec<WorkspaceChoice>>,
     pub new_workspace: Signal<Option<String>>,
     pub new_filing_choices: Signal<Vec<NewSessionFilingChoice>>,
@@ -1083,6 +1085,7 @@ pub struct VoiceComposerHost {
 pub struct BotSessionHost {
     pub feature_enabled: Signal<bool>,
     pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
+    pub sidebar_rooms: Signal<Vec<crate::screens::bot_room::BotRoomSidebarRowView>>,
     pub needs_you_count: Signal<usize>,
     pub sidebar_collapsed: Signal<bool>,
     pub on_toggle_sidebar_collapsed: Action,
@@ -1092,9 +1095,11 @@ pub struct BotSessionHost {
     pub on_set_bot_topics_expanded: crate::screens::bot_chat::BotTopicsExpandCallback,
     pub render_avatar: Option<crate::screens::bot_chat::BotAvatarRenderer>,
     pub on_select_bot: Rc<dyn Fn(&str)>,
+    pub on_select_room: Rc<dyn Fn(&str)>,
     pub on_reorder_bot: crate::screens::bot_chat::BotReorderCallback,
     pub on_open_needs_you: Action,
     pub chat: crate::screens::bot_chat::BotChatBannerHost,
+    pub room: crate::screens::bot_room::BotRoomHost,
     pub activity: crate::screens::bot_activity::BotActivityHost,
     pub needs_you_inbox: crate::screens::needs_you_inbox::NeedsYouInboxHost,
 }
@@ -1120,6 +1125,7 @@ impl BotSessionHost {
         Self {
             feature_enabled: signal(false),
             sidebar_bots: signal(Vec::new()),
+            sidebar_rooms: signal(Vec::new()),
             needs_you_count: signal(0),
             sidebar_collapsed,
             on_toggle_sidebar_collapsed: Rc::new(move || {
@@ -1145,6 +1151,7 @@ impl BotSessionHost {
             }),
             render_avatar: None,
             on_select_bot: noop_str.clone(),
+            on_select_room: noop_str.clone(),
             on_reorder_bot: noop_reorder,
             on_open_needs_you: noop.clone(),
             chat: crate::screens::bot_chat::BotChatBannerHost {
@@ -1163,6 +1170,7 @@ impl BotSessionHost {
                 on_archive_topic: noop_archive_topic,
                 on_delete_topic: noop_str_str,
             },
+            room: crate::screens::bot_room::BotRoomHost::inert(),
             activity: crate::screens::bot_activity::BotActivityHost {
                 open: signal(false),
                 bot_id: signal(SharedString::from("")),
@@ -1198,6 +1206,7 @@ impl BotSessionHost {
                 on_start_fresh: noop_str.clone(),
                 on_open_worker_session: noop_str.clone(),
                 on_open_worker_diff: noop_str.clone(),
+                on_open_room: noop_str.clone(),
                 on_dismiss_item: noop_str.clone(),
                 on_cancel_wait: noop_str.clone(),
                 on_start_suggestion: noop_str.clone(),
@@ -1310,6 +1319,8 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         bot_topics: signal(None),
         bot_topic_rename: signal(None),
         bot_topic_rename_draft: signal(String::new()),
+        bot_room_rename: signal(None),
+        bot_room_rename_draft: signal(String::new()),
     };
     let initial_tab = if host.git_open.get_untracked() {
         Some(WorkbenchTab::Changes)
@@ -1333,8 +1344,14 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let bot_activity_close = host.bot.activity.on_close.clone();
     let bot_inbox_open = host.bot.needs_you_inbox.open;
     let bot_inbox_close = host.bot.needs_you_inbox.on_close.clone();
+    let bot_room_settings_open = host.bot.room.settings_open;
     pager.on_pre_back(move || {
         if menu::dismiss(overlays.menu) {
+            return true;
+        }
+        if overlays.bot_room_rename.with_untracked(Option::is_some) {
+            overlays.bot_room_rename.set(None);
+            dismiss_keyboard();
             return true;
         }
         if overlays.bot_topic_rename.with_untracked(Option::is_some) {
@@ -1344,6 +1361,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         }
         if overlays.bot_topics.with_untracked(Option::is_some) {
             overlays.bot_topics.set(None);
+            return true;
+        }
+        if bot_room_settings_open.get_untracked() {
+            bot_room_settings_open.set(false);
+            dismiss_keyboard();
             return true;
         }
         if bot_inbox_open.get_untracked() {
@@ -1424,8 +1446,13 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let forge_open = host.forge.open;
     let management_open = host.management.open;
     let usage_open = host.usage.open;
+    let bot_room_active = host.bot.room.active_room;
     effect(move || {
-        if (creating.get() || forge_open.get() || management_open.get() || usage_open.get())
+        if (creating.get()
+            || forge_open.get()
+            || management_open.get()
+            || usage_open.get()
+            || bot_room_active.with(Option::is_some))
             && pager.page_untracked() != ShellPage::Home
         {
             pager.close();
@@ -1562,6 +1589,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             )
         })
         .child(rename_bot_topic_sheet(&host, overlays))
+        .child(rename_bot_room_sheet(&host, overlays))
         .child(project_browser(host.project_browser.clone()))
         .child(menu::menu_layer(overlays.menu))
 }
@@ -1776,6 +1804,7 @@ fn shell(
     let create_host = NewSessionHost {
         mode: host.new_creation_mode,
         bot: host.new_bot.clone(),
+        bot_room: host.new_bot_room.clone(),
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
         filing_choices: host.new_filing_choices,
@@ -1833,8 +1862,18 @@ fn shell(
             pager.open(ShellPage::Sessions);
         });
     }
-    let aux_page_open =
-        computed(move || repo_hub_open.get() || management_open.get() || usage_open.get());
+    let bot_room_host = host.bot.room.clone();
+    let bot_room_active_sig = bot_room_host.active_room;
+    let bot_room_open =
+        computed(move || !creating.get() && bot_room_active_sig.with(Option::is_some));
+    let aux_page_open = computed(move || {
+        repo_hub_open.get() || management_open.get() || usage_open.get() || bot_room_open.get()
+    });
+    let on_open_sessions_from_room: Action = Rc::new(move || {
+        pager.open(ShellPage::Sessions);
+    });
+    let bot_needs_you_for_room = host.bot.needs_you_count;
+    let on_open_needs_you_from_room = host.bot.on_open_needs_you.clone();
 
     view()
         .flex_1()
@@ -1875,6 +1914,22 @@ fn shell(
         .child(when(
             move || !repo_hub_open.get() && !management_open.get() && usage_open.get(),
             move || crate::screens::usage::usage_page(usage_host.clone()),
+        ))
+        .child(when(
+            move || {
+                !repo_hub_open.get()
+                    && !management_open.get()
+                    && !usage_open.get()
+                    && bot_room_open.get()
+            },
+            move || {
+                crate::screens::bot_room::bot_room_page(
+                    bot_room_host.clone(),
+                    bot_needs_you_for_room,
+                    on_open_sessions_from_room.clone(),
+                    on_open_needs_you_from_room.clone(),
+                )
+            },
         ))
         .child(when(
             move || !aux_page_open.get() && creating.get(),
@@ -2390,14 +2445,17 @@ fn standard_header(
     let has_menu = move || !creating.get() && session.with(Option::is_some);
     let new_creation_mode = host.new_creation_mode;
     let new_bot_enabled = host.new_bot.as_ref().map(|b| b.enabled);
+    let new_room_enabled = host.new_bot_room.as_ref().map(|r| r.enabled);
     let title = computed(move || {
         if creating.get() {
-            if new_creation_mode.get() == NewSessionMode::Bot
-                && new_bot_enabled.is_some_and(|enabled| enabled.get())
-            {
-                copy::text("New Bot", "新建 Bot", "新增 Bot").to_owned()
-            } else {
-                copy::text("New session", "新建会话", "新增工作階段").to_owned()
+            match new_creation_mode.get() {
+                NewSessionMode::Bot if new_bot_enabled.is_some_and(|enabled| enabled.get()) => {
+                    copy::text("New Bot", "新建 Bot", "新增 Bot").to_owned()
+                }
+                NewSessionMode::Group if new_room_enabled.is_some_and(|enabled| enabled.get()) => {
+                    copy::text("New group", "新建群聊", "新增群聊").to_owned()
+                }
+                _ => copy::text("New session", "新建会话", "新增工作階段").to_owned(),
             }
         } else {
             session.with(|session| {
@@ -10926,6 +10984,10 @@ struct Overlays {
     bot_topic_rename: Signal<Option<(String, String)>>,
     /// Draft title for the Bot direct-topic rename sheet.
     bot_topic_rename_draft: Signal<String>,
+    /// Bot group room `room_id` currently being renamed from sidebar context menu.
+    bot_room_rename: Signal<Option<String>>,
+    /// Draft title for the Bot group room rename sheet.
+    bot_room_rename_draft: Signal<String>,
 }
 
 /// The sheets a folder's or a group's menu leads to.
@@ -11597,6 +11659,36 @@ fn rename_bot_topic_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoEl
         },
         move || {
             overlays.bot_topic_rename.set(None);
+        },
+    )
+}
+
+/// Renames the Bot group room stored in `overlays.bot_room_rename`.
+fn rename_bot_room_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    let busy = host.bot.room.sending;
+    let on_rename_room = host.bot.room.on_rename.clone();
+    name_sheet(
+        move || overlays.bot_room_rename.with(Option::is_some),
+        copy::text("Rename group chat", "重命名群聊", "重新命名群聊"),
+        copy::text("Group name", "群聊名称", "群聊名稱"),
+        overlays.bot_room_rename_draft,
+        copy::text("Save", "保存", "儲存"),
+        move || busy.get(),
+        move || {
+            let Some(room_id) = overlays.bot_room_rename.get_untracked() else {
+                return;
+            };
+            let title = overlays
+                .bot_room_rename_draft
+                .with_untracked(|draft| draft.trim().to_owned());
+            if title.is_empty() {
+                return;
+            }
+            overlays.bot_room_rename.set(None);
+            on_rename_room(&room_id, &title);
+        },
+        move || {
+            overlays.bot_room_rename.set(None);
         },
     )
 }
@@ -12345,6 +12437,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let close_management = host.management.on_close.clone();
             let usage_open = host.usage.open;
             let close_usage = host.usage.on_close.clone();
+            let close_room = host.bot.room.on_close.clone();
             Rc::new(move |row| {
                 // Opening a session puts away any active auxiliary surface.
                 if creating.get_untracked() {
@@ -12359,6 +12452,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 if usage_open.get_untracked() {
                     close_usage();
                 }
+                close_room();
                 select(&row.id)
             })
         },
@@ -12723,13 +12817,21 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
         //   full-height vertical Bots list with Projects docked neatly at the bottom
         .child({
             let sidebar_bots_sig = host.bot.sidebar_bots;
+            let sidebar_rooms_sig = host.bot.sidebar_rooms;
             let raw_projects_collapsed = host.bot.projects_collapsed;
             let on_toggle_projects = host.bot.on_toggle_projects_collapsed.clone();
-            let has_bots = computed(move || sidebar_bots_sig.with(|items| !items.is_empty()));
+            let has_bots = computed(move || {
+                sidebar_bots_sig.with(|items| !items.is_empty())
+                    || sidebar_rooms_sig.with(|items| !items.is_empty())
+            });
             let projects_collapsed =
                 computed(move || raw_projects_collapsed.get() && has_bots.get());
 
             let on_select_bot = host.bot.on_select_bot.clone();
+            let on_select_room = host.bot.on_select_room.clone();
+            let on_close_room = host.bot.room.on_close.clone();
+            let creating_for_room = host.new_session_open;
+            let stop_creating_for_room = host.on_close_new_session.clone();
             let forge_open_bot = host.forge.open;
             let close_forge_bot = host.forge.on_close.clone();
             let management_open_bot = host.management.open;
@@ -12749,17 +12851,42 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             });
             let select_and_close: Rc<dyn Fn(&str)> = {
                 let close_aux = close_aux_pages.clone();
+                let on_close_room = on_close_room.clone();
                 Rc::new(move |bot_id: &str| {
                     close_aux();
+                    on_close_room();
                     on_select_bot(bot_id);
                     pager.close();
+                })
+            };
+            let select_room_and_close: Rc<dyn Fn(&str)> = {
+                let close_aux = close_aux_pages.clone();
+                let on_select_room = on_select_room.clone();
+                Rc::new(move |room_id: &str| {
+                    if creating_for_room.get_untracked() {
+                        stop_creating_for_room();
+                    }
+                    close_aux();
+                    on_select_room(room_id);
+                    pager.close();
+                })
+            };
+            let on_new_room_creation: Action = {
+                let on_new_session = on_new_session.clone();
+                let close_aux = close_aux_pages.clone();
+                Rc::new(move || {
+                    close_aux();
+                    new_creation_mode.set(NewSessionMode::Group);
+                    on_new_session();
                 })
             };
             let on_select_topic = host.bot.chat.on_select_topic.clone();
             let select_topic_and_close: crate::screens::bot_chat::BotSelectTopicCallback = {
                 let close_aux = close_aux_pages.clone();
+                let on_close_room = on_close_room.clone();
                 Rc::new(move |bot_id: &str, session_id: &str| {
                     close_aux();
+                    on_close_room();
                     on_select_topic(bot_id, session_id);
                     pager.close();
                 })
@@ -12767,11 +12894,102 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let on_create_topic = host.bot.chat.on_create_topic.clone();
             let create_topic_and_close: crate::screens::bot_chat::BotCreateTopicCallback = {
                 let close_aux = close_aux_pages.clone();
+                let on_close_room = on_close_room.clone();
                 Rc::new(move |bot_id: &str, title: Option<String>| {
                     close_aux();
+                    on_close_room();
                     on_create_topic(bot_id, title);
                     pager.close();
                 })
+            };
+            let on_long_press_room: crate::screens::bot_room::BotRoomSidebarLongPressCallback = {
+                let render_avatar = host.bot.render_avatar.clone();
+                let on_select_room = select_room_and_close.clone();
+                let room_settings_open = host.bot.room.settings_open;
+                let on_delete_room = host.bot.room.on_delete.clone();
+                Rc::new(
+                    move |row: &crate::screens::bot_room::BotRoomSidebarRowView, anchor_y: f32| {
+                        dismiss_keyboard();
+                        let room_id = row.room_id.clone();
+                        let open_id = room_id.clone();
+                        let settings_id = room_id.clone();
+                        let rename_id = room_id.clone();
+                        let delete_id = room_id.clone();
+                        let title = row.title.clone();
+                        let rename_title = title.clone();
+                        let delete_title = title.clone();
+                        let members = row.members.clone();
+                        let render_avatar = render_avatar.clone();
+                        let on_select = on_select_room.clone();
+                        let on_open_settings = on_select_room.clone();
+                        let on_delete = on_delete_room.clone();
+
+                        let raised = menu::MenuRow {
+                            key: format!("room:{room_id}"),
+                            top: (anchor_y - 28.0).max(safe_area().top.0),
+                            height: theme::HEADER_HEIGHT,
+                            mark: None,
+                            custom_mark: Some(Rc::new(move || {
+                                crate::screens::bot_room::render_bot_room_avatar(
+                                    &render_avatar,
+                                    &members,
+                                    30.0,
+                                    theme::background_card(),
+                                )
+                            })),
+                            title: title.into(),
+                            title_size: theme::font_detail(),
+                            trailing: copy::fill(
+                                "{count} Bots",
+                                "{count} 位 Bot",
+                                "{count} 位 Bot",
+                                &[("count", row.members.len().to_string())],
+                            )
+                            .into(),
+                        };
+
+                        let menu = Menu::at(anchor_y)
+                            .side(MenuSide::Leading)
+                            .from_row(raised)
+                            .entry(MenuEntry::new(
+                                icon!("message-square"),
+                                copy::text("Open group chat", "打开群聊", "開啟群聊"),
+                                move || on_select(&open_id),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("sliders-horizontal"),
+                                copy::text("Group settings", "群聊设置与成员", "群聊設定與成員"),
+                                move || {
+                                    on_open_settings(&settings_id);
+                                    room_settings_open.set(true);
+                                },
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("pencil"),
+                                copy::text("Rename group", "重命名群聊", "重新命名群聊"),
+                                move || {
+                                    overlays.bot_room_rename_draft.set(rename_title.clone());
+                                    overlays.bot_room_rename.set(Some(rename_id.clone()));
+                                },
+                            ))
+                            .entry(
+                                MenuEntry::new(
+                                    icon!("trash-2"),
+                                    copy::text("Delete group", "删除群聊", "刪除群聊"),
+                                    move || {
+                                        let on_delete = on_delete.clone();
+                                        let delete_id = delete_id.clone();
+                                        crate::screens::bot_room::confirm_delete_bot_room(
+                                            delete_title.clone(),
+                                            move || on_delete(&delete_id),
+                                        );
+                                    },
+                                )
+                                .danger(),
+                            );
+                        overlays.menu.set(Some(menu));
+                    },
+                )
             };
             let armed_menu_key: Rc<dyn Fn() -> Option<String>> = Rc::new(move || {
                 overlays.menu.with_untracked(|menu| {
@@ -13059,11 +13277,13 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 let creating = host.new_session_open;
                 let stop_creating = host.on_close_new_session.clone();
                 let close_aux = close_aux_pages.clone();
+                let on_close_room = on_close_room.clone();
                 Rc::new(move |session_id: &str| {
                     if creating.get_untracked() {
                         stop_creating();
                     }
                     close_aux();
+                    on_close_room();
                     select(session_id);
                     pager.close();
                 })
@@ -13105,6 +13325,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             select_project_session_and_close.clone();
                         let select_and_close = select_and_close.clone();
                         let on_long_press_bot = on_long_press_bot.clone();
+                        let select_room_and_close = select_room_and_close.clone();
+                        let on_long_press_room = on_long_press_room.clone();
+                        let on_new_room_creation = on_new_room_creation.clone();
                         let bot_open_needs_you = bot_open_needs_you.clone();
                         let select_topic_and_close = select_topic_and_close.clone();
                         let create_topic_and_close = create_topic_and_close.clone();
@@ -13118,6 +13341,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 select_project_session_and_close.clone();
                             let select_and_close = select_and_close.clone();
                             let on_long_press_bot = on_long_press_bot.clone();
+                            let select_room_and_close = select_room_and_close.clone();
+                            let on_long_press_room = on_long_press_room.clone();
+                            let on_new_room_creation = on_new_room_creation.clone();
                             let bot_open_needs_you = bot_open_needs_you.clone();
                             let select_topic_and_close = select_topic_and_close.clone();
                             let create_topic_and_close = create_topic_and_close.clone();
@@ -13287,6 +13513,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         .relative()
                                         .child(crate::screens::bot_chat::bot_sidebar_full_section(
                                             sidebar_bots_sig,
+                                            sidebar_rooms_sig,
                                             bot_needs_you,
                                             query,
                                             bot_expanded_ids,
@@ -13299,6 +13526,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             bot_render_avatar,
                                             select_and_close,
                                             on_long_press_bot,
+                                            select_room_and_close,
+                                            on_long_press_room,
+                                            on_new_room_creation,
                                             bot_open_needs_you,
                                             select_topic_and_close,
                                             create_topic_and_close,
@@ -13322,6 +13552,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let select_and_close = select_and_close.clone();
                         let select_topic_and_close = select_topic_and_close.clone();
                         let on_long_press_bot = on_long_press_bot.clone();
+                        let select_room_and_close = select_room_and_close.clone();
+                        let on_long_press_room = on_long_press_room.clone();
                         let bot_reorder = bot_reorder.clone();
                         let bot_open_needs_you = bot_open_needs_you.clone();
                         let bot_toggle_collapsed = bot_toggle_collapsed.clone();
@@ -13386,9 +13618,10 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 .min_h(px(0.0))
                                 .w_full()
                                 .flex_col()
-                                // Compact horizontal Bots strip above Projects (no topic sub-list)
+                                // Compact horizontal Bots & Group Rooms strip above Projects
                                 .child(crate::screens::bot_chat::bot_sidebar_section(
                                     sidebar_bots_sig,
+                                    sidebar_rooms_sig,
                                     bot_needs_you,
                                     query,
                                     bot_collapsed,
@@ -13401,6 +13634,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     select_topic_and_close.clone(),
                                     on_long_press_bot.clone(),
                                     bot_reorder.clone(),
+                                    select_room_and_close.clone(),
+                                    on_long_press_room.clone(),
                                     bot_open_needs_you.clone(),
                                 ))
                                 // Projects section header with optional collapse toggle when Bots exist
