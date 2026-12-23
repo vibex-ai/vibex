@@ -6710,6 +6710,33 @@ impl AgentSessionRuntimeRepository {
         mode: &str,
         consent: Option<AgentModeConsent>,
     ) -> VibexResult<AgentReportedModeOutcome> {
+        Self::adopt_agent_reported_mode_with_live_effective(
+            conn,
+            session_id,
+            binding_id,
+            activation_generation,
+            mode,
+            mode,
+            consent,
+        )
+    }
+
+    /// Variant of [`Self::adopt_agent_reported_mode`] used when a human's
+    /// plan-card escalation (`auto` / `bypassPermissions`) exceeds the
+    /// session's safety ceiling and is downgraded to a safer mode (such as
+    /// `acceptEdits`): records `preferred_mode` as the session's selection
+    /// while preserving `live_effective_mode` on the binding's config state so
+    /// the attachment remains unconverged and reconciles to `preferred_mode`
+    /// before the next turn.
+    pub fn adopt_agent_reported_mode_with_live_effective(
+        conn: &mut Connection,
+        session_id: &VibexSessionId,
+        binding_id: &RuntimeBindingId,
+        activation_generation: i64,
+        mode: &str,
+        live_effective_mode: &str,
+        consent: Option<AgentModeConsent>,
+    ) -> VibexResult<AgentReportedModeOutcome> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_err(
@@ -6809,11 +6836,16 @@ impl AgentSessionRuntimeRepository {
         let config: SessionRuntimeConfigState = json_from_db(config_raw)?;
         let mut next_config = config.clone();
         next_config.preferred_mode = Some(mode.to_string());
-        next_config.effective_mode = Some(mode.to_string());
+        next_config.effective_mode = Some(live_effective_mode.to_string());
+        let converged = vibex_core::same_mode_id(mode, live_effective_mode);
         // Only a binding already confirmed for this generation stays
-        // confirmed; an older marker is never promoted to this one.
-        if config.applied_activation_generation == Some(activation_generation) {
+        // confirmed when preferred and live effective modes match; an older
+        // marker is never promoted, and a downgraded mode stays unconverged so
+        // reconciliation pushes it before the next turn.
+        if converged && config.applied_activation_generation == Some(activation_generation) {
             next_config.mark_generation_if_converged(activation_generation);
+        } else if !converged {
+            next_config.applied_activation_generation = None;
         }
         let mut next_selection = effective.clone();
         next_selection.mode_id = Some(mode.to_string());
@@ -9724,7 +9756,7 @@ mod tests {
             adopt(&mut conn, "acceptEdits", None),
             AgentReportedModeOutcome::AboveCeiling
         );
-        for mode in ["bypassPermissions", "agent-full-access", "dontAsk"] {
+        for mode in ["bypassPermissions", "agent-full-access", "dontAsk", "auto"] {
             assert_eq!(
                 adopt(&mut conn, mode, Some(AgentModeConsent::PersonChoice)),
                 AgentReportedModeOutcome::AboveCeiling,
@@ -9796,6 +9828,42 @@ mod tests {
                 .session_runtime_config_state
                 .is_applied_to_generation(2)
         );
+        cleanup_db(temp);
+    }
+
+    #[test]
+    fn a_downgraded_agent_mode_records_fallback_preference_but_stays_unconverged() {
+        let temp = temp_db_path("agent-mode-downgrade");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (session_id, binding) = session_on_plan_mode(&conn, "agent-mode-downgrade");
+
+        let outcome = AgentSessionRuntimeRepository::adopt_agent_reported_mode_with_live_effective(
+            &mut conn,
+            &session_id,
+            &binding.binding_id,
+            2,
+            "acceptEdits",
+            "auto",
+            Some(AgentModeConsent::PersonChoice),
+        )
+        .unwrap();
+        assert_eq!(outcome, AgentReportedModeOutcome::Recorded);
+
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session_id)
+            .unwrap()
+            .unwrap();
+        let effective = state.effective_runtime_selection.as_ref().unwrap();
+        assert_eq!(effective.mode_id.as_deref(), Some("acceptEdits"));
+        assert_eq!(state.desired_runtime_selection.as_ref(), Some(effective));
+
+        let stored = RuntimeBindingRepository::get(&conn, &binding.binding_id)
+            .unwrap()
+            .unwrap();
+        let config = &stored.session_runtime_config_state;
+        assert_eq!(config.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(config.effective_mode.as_deref(), Some("auto"));
+        assert!(!config.is_applied_to_generation(2));
         cleanup_db(temp);
     }
 

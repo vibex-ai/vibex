@@ -5003,7 +5003,7 @@ impl AcpSessionAttachment {
     fn begin_agent_mode_adoption(&self) -> Option<AgentModeAdoption> {
         let generation = self.activation_generation();
         let process = self.process();
-        let (adoption, snapshot) = {
+        let (adoption, snapshot, refused_notice) = {
             let mut state = self.state.lock().ok()?;
             let reported = state.reported_agent_mode.take()?;
             if state.config_mutations_in_flight > 0 {
@@ -5025,6 +5025,7 @@ impl AcpSessionAttachment {
             runtime_state.applied_activation_generation = None;
             runtime_state.mark_generation_if_converged(generation);
             let snapshot = runtime_state.clone();
+            let mut refused_notice = None;
             let adoption = if previous.as_deref() == Some(mode.as_str()) {
                 None
             } else {
@@ -5045,6 +5046,13 @@ impl AcpSessionAttachment {
                         previous_mode = previous.as_deref().unwrap_or("<none>"),
                         "not adopting a mode the Agent switched to that widens permissions without the user's consent"
                     );
+                    let kept_label = previous
+                        .as_deref()
+                        .map(|prev| format!("'{prev}'"))
+                        .unwrap_or_else(|| "the session's current mode".to_string());
+                    refused_notice = Some(format!(
+                        "Refused Agent switch to mode '{mode}' without user approval; keeping {kept_label} for the next turn."
+                    ));
                     None
                 } else {
                     Some(AgentModeAdoption {
@@ -5058,12 +5066,99 @@ impl AcpSessionAttachment {
                     })
                 }
             };
-            (adoption, snapshot)
+            (adoption, snapshot, refused_notice)
         };
         if let Ok(mut states) = process.runtime_config_states.lock() {
             states.insert(self.binding_id.clone(), snapshot);
         }
+        if let Some(message) = refused_notice {
+            self.emit_session_state_event(AcpEvent::SystemNotice {
+                level: SystemNoticeLevel::Warning,
+                message,
+            });
+        }
         adoption
+    }
+
+    /// Selects the `AutoEdit` downgrade target (preferring `acceptEdits`) when
+    /// a person's plan-card escalation (`auto` / `bypassPermissions`) exceeds
+    /// the session's safety ceiling. Returns `None` when the session was
+    /// already at or above `AutoEdit` (so its existing mode stands).
+    fn downgrade_mode_for_refused_plan_escalation(
+        &self,
+        previous_mode: Option<&str>,
+    ) -> Option<String> {
+        if previous_mode.is_some_and(|prev| {
+            vibex_core::classify_mode_rank(prev) >= vibex_core::AgentModeRank::AutoEdit
+        }) {
+            return None;
+        }
+        let state = self.state.lock().ok()?;
+        let discovered_modes: Vec<String> = state
+            .session_config_state
+            .as_ref()
+            .map(|cfg| cfg.modes.iter().map(|m| m.value.clone()).collect())
+            .unwrap_or_default();
+        drop(state);
+
+        if let Some(exact) = discovered_modes
+            .iter()
+            .find(|mode| mode.eq_ignore_ascii_case("acceptEdits"))
+        {
+            return Some(exact.clone());
+        }
+        if self.process().agent_id.as_str() == "claude" {
+            return Some("acceptEdits".to_string());
+        }
+        discovered_modes.into_iter().find(|mode| {
+            vibex_core::classify_mode_rank(mode) == vibex_core::AgentModeRank::AutoEdit
+        })
+    }
+
+    /// Records a downgraded `fallback_mode` (such as `acceptEdits`) as the
+    /// session's preference while leaving `effective_mode` at the Agent's
+    /// reported live mode so reconciliation pushes `fallback_mode` before the
+    /// next turn.
+    fn finish_agent_mode_downgrade(
+        &self,
+        adoption: &AgentModeAdoption,
+        fallback_mode: &str,
+    ) -> bool {
+        if self.binding_id != adoption.binding_id
+            || self.activation_generation() != adoption.activation_generation
+        {
+            return false;
+        }
+        let snapshot = {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            let current = &state.session_runtime_config_state;
+            if state.config_mutations_in_flight > 0
+                || current.preferred_mode != adoption.previous_mode
+                || current.effective_mode.as_deref() != Some(adoption.mode.as_str())
+            {
+                return false;
+            }
+            state
+                .agent_mode_consents
+                .remove(&agent_mode_key(&adoption.mode));
+            if let Some(previous) = adoption.previous_mode.as_deref() {
+                state.agent_mode_consents.insert(
+                    agent_mode_key(previous),
+                    vibex_core::AgentModeConsent::AlreadyHeld,
+                );
+            }
+            let runtime_state = &mut state.session_runtime_config_state;
+            runtime_state.preferred_mode = Some(fallback_mode.to_string());
+            runtime_state.applied_activation_generation = None;
+            runtime_state.mark_generation_if_converged(adoption.activation_generation);
+            runtime_state.clone()
+        };
+        if let Ok(mut states) = self.process().runtime_config_states.lock() {
+            states.insert(self.binding_id.clone(), snapshot);
+        }
+        true
     }
 
     /// Makes an adoption the database recorded the session's preference on
@@ -11463,6 +11558,110 @@ impl AcpProcess {
         if let Some(outcome) = outcome
             && !outcome.is_recorded()
         {
+            if outcome == AgentReportedModeOutcome::AboveCeiling {
+                let fallback_mode =
+                    if adoption.consent == Some(vibex_core::AgentModeConsent::PersonChoice) {
+                        self.with_routed_native(
+                            Some(adoption.native_session_id.as_str()),
+                            AcpOperation::SessionUpdate.method(),
+                            |attachment| {
+                                attachment.downgrade_mode_for_refused_plan_escalation(
+                                    adoption.previous_mode.as_deref(),
+                                )
+                            },
+                        )
+                        .flatten()
+                    } else {
+                        None
+                    };
+
+                if let (Some(database_path), Some(fallback)) =
+                    (self.database_path.clone(), fallback_mode)
+                {
+                    let mut downgrade = adoption.clone();
+                    downgrade.mode = fallback.clone();
+                    match record_agent_mode_durably_with_live_effective(
+                        database_path,
+                        downgrade,
+                        adoption.mode.clone(),
+                    )
+                    .await
+                    {
+                        Ok(downgrade_outcome) if downgrade_outcome.is_recorded() => {
+                            let applied = self
+                                .with_routed_native(
+                                    Some(adoption.native_session_id.as_str()),
+                                    AcpOperation::SessionUpdate.method(),
+                                    |attachment| {
+                                        let ok = attachment
+                                            .finish_agent_mode_downgrade(&adoption, &fallback);
+                                        attachment.emit_session_state_event(
+                                            AcpEvent::SystemNotice {
+                                                level: SystemNoticeLevel::Warning,
+                                                message: format!(
+                                                    "Mode '{}' is not permitted by this session's safety settings; downgraded to '{}' for the next turn.",
+                                                    adoption.mode, fallback
+                                                ),
+                                            },
+                                        );
+                                        ok
+                                    },
+                                )
+                                .unwrap_or(false);
+                            if !applied {
+                                tracing::info!(
+                                    target: "vibex_agent_acp",
+                                    session_id = %adoption.session_id,
+                                    mode = adoption.mode.as_str(),
+                                    fallback = fallback.as_str(),
+                                    "the attachment moved on before the downgraded mode was applied"
+                                );
+                            }
+                            if downgrade_outcome == AgentReportedModeOutcome::Recorded {
+                                let _ = self.agent_mode_changes.send(adoption.session_id.clone());
+                            }
+                            return;
+                        }
+                        Ok(downgrade_outcome) => {
+                            tracing::info!(
+                                target: "vibex_agent_acp",
+                                session_id = %adoption.session_id,
+                                mode = adoption.mode.as_str(),
+                                fallback = fallback.as_str(),
+                                outcome = ?downgrade_outcome,
+                                "could not record downgraded mode after ceiling refusal"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "vibex_agent_acp",
+                                session_id = %adoption.session_id,
+                                error_code = %error.code,
+                                "failed to record downgraded mode after ceiling refusal"
+                            );
+                        }
+                    }
+                }
+
+                let kept_label = adoption
+                    .previous_mode
+                    .as_deref()
+                    .map(|prev| format!("'{prev}'"))
+                    .unwrap_or_else(|| "the session's current mode".to_string());
+                let _ = self.with_routed_native(
+                    Some(adoption.native_session_id.as_str()),
+                    AcpOperation::SessionUpdate.method(),
+                    |attachment| {
+                        attachment.emit_session_state_event(AcpEvent::SystemNotice {
+                            level: SystemNoticeLevel::Warning,
+                            message: format!(
+                                "Mode '{}' is not permitted by this session's safety settings; keeping {} for the next turn.",
+                                adoption.mode, kept_label
+                            ),
+                        });
+                    },
+                );
+            }
             tracing::info!(
                 target: "vibex_agent_acp",
                 session_id = %adoption.session_id,
@@ -29704,10 +29903,20 @@ async fn record_agent_mode_durably(
     database_path: PathBuf,
     adoption: AgentModeAdoption,
 ) -> VibexResult<AgentReportedModeOutcome> {
+    let live_effective = adoption.mode.clone();
+    record_agent_mode_durably_with_live_effective(database_path, adoption, live_effective).await
+}
+
+async fn record_agent_mode_durably_with_live_effective(
+    database_path: PathBuf,
+    adoption: AgentModeAdoption,
+    live_effective_mode: String,
+) -> VibexResult<AgentReportedModeOutcome> {
     let mut retries = AGENT_MODE_RECORD_RETRY_DELAYS.iter();
     loop {
         let path = database_path.clone();
         let attempt = adoption.clone();
+        let effective = live_effective_mode.clone();
         let recorded = tokio::task::spawn_blocking(move || {
             let mut conn = open_database(&path)?;
             conn.busy_timeout(AGENT_MODE_RECORD_BUSY_TIMEOUT)
@@ -29718,12 +29927,13 @@ async fn record_agent_mode_durably(
                     )
                     .with_diagnostic("error", error.to_string())
                 })?;
-            AgentSessionRuntimeRepository::adopt_agent_reported_mode(
+            AgentSessionRuntimeRepository::adopt_agent_reported_mode_with_live_effective(
                 &mut conn,
                 &attempt.session_id,
                 &attempt.binding_id,
                 attempt.activation_generation,
                 &attempt.mode,
+                &effective,
                 attempt.consent,
             )
         })
@@ -48842,6 +49052,216 @@ for line in sys.stdin:
         assert!(!state.is_applied_to_generation(generation));
         assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
         assert!(changes.try_recv().is_err());
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// In a default `ask_on_risk` session, choosing `auto` or `bypass` on a
+    /// plan approval card exceeds the safety ceiling: instead of leaving the
+    /// session stuck in `plan`, Vibex downgrades it to `acceptEdits`, notifies
+    /// the user why, and reconciles the live adapter to `acceptEdits` before
+    /// the next turn. An unconsented Agent switch still stays in `plan` with a
+    /// warning notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_plan_card_auto_or_bypass_downgrades_to_accept_edits_with_notice() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-plan-downgrade").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        payload.set_session_event_sender(event_tx);
+        {
+            let mut state = payload.state.lock().unwrap();
+            let config = state
+                .session_config_state
+                .as_mut()
+                .expect("fixture initializes session_config_state");
+            config.modes.push(vibex_core::ProviderSessionConfigValue {
+                value: "acceptEdits".to_string(),
+                label: Some("Accept Edits".to_string()),
+            });
+        }
+        let drain_warnings = |rx: &mut mpsc::UnboundedReceiver<ProviderSessionEvent>| {
+            let mut warnings = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let ProviderSessionEvent::Event(provider_event) = event
+                    && let vibex_core::TimelinePayload::SystemNotice(notice) =
+                        provider_event.payload
+                    && notice.level == SystemNoticeLevel::Warning
+                {
+                    warnings.push(notice.message);
+                }
+            }
+            warnings
+        };
+
+        let mut changes = fixture.client.subscribe_agent_mode_changes();
+
+        // 1. Move to `plan`, approve with `exit-plan-auto` as Human -> Agent
+        // reports `auto`, which exceeds ask_on_risk and downgrades to
+        // `acceptEdits` with a visible warning.
+        agent_switches_mode(&attachment, "plan").await;
+        assert_eq!(
+            durable_session_mode(&fixture),
+            (
+                Some("plan".to_string()),
+                Some("plan".to_string()),
+                Some("plan".to_string()),
+            )
+        );
+        let _ = drain_warnings(&mut event_rx);
+        while changes.try_recv().is_ok() {}
+
+        answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-auto",
+            PermissionResponseKind::AlwaysAllowForSession,
+            Some(vibex_core::ApprovalResponder::Human),
+        )
+        .await;
+        agent_switches_mode(&attachment, "auto").await;
+
+        assert_eq!(
+            durable_session_mode(&fixture),
+            (
+                Some("acceptEdits".to_string()),
+                Some("acceptEdits".to_string()),
+                Some("acceptEdits".to_string()),
+            )
+        );
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(state.effective_mode.as_deref(), Some("auto"));
+        assert!(!state.is_applied_to_generation(generation));
+        assert_eq!(changes.try_recv().unwrap(), fixture.session.id);
+        let warnings = drain_warnings(&mut event_rx);
+        assert!(
+            warnings
+                .iter()
+                .any(|msg| msg.contains("auto") && msg.contains("acceptEdits")),
+            "expected downgrade warning mentioning auto and acceptEdits, got {warnings:?}"
+        );
+
+        // Next fenced turn reconciles the live adapter to `acceptEdits`.
+        let selection = {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                .unwrap()
+                .unwrap()
+                .effective_runtime_selection
+                .unwrap()
+        };
+        assert_eq!(selection.mode_id.as_deref(), Some("acceptEdits"));
+        let binding = test_binding_for(
+            &fixture.session.id,
+            &fixture.fixture.profile_id,
+            &payload.acp_session(),
+        );
+        let request = AcpSendTurnRequest {
+            session_id: fixture.session.id.clone(),
+            message_submission_id: None,
+            required_runtime: Some(selection),
+            text: "continue after downgrade".to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.fixture.workspace.display().to_string(),
+            binding,
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: Some(ProviderTurnExecutionIdentity {
+                binding_id: attachment.binding_id().clone(),
+                activation_generation: generation,
+                model_id: payload.runtime_config_state().effective_model,
+            }),
+            event_sender: None,
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        };
+        fixture
+            .client
+            .prepare_turn_execution(&request)
+            .await
+            .expect("reconciles downgraded acceptEdits before checking the turn fence");
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(state.effective_mode.as_deref(), Some("acceptEdits"));
+        assert!(state.is_applied_to_generation(generation));
+
+        // Re-ensure `acceptEdits` is advertised after replay's `session/set_mode`.
+        {
+            let mut state = payload.state.lock().unwrap();
+            let config = state
+                .session_config_state
+                .as_mut()
+                .expect("fixture initializes session_config_state");
+            if !config
+                .modes
+                .iter()
+                .any(|mode| mode.value.eq_ignore_ascii_case("acceptEdits"))
+            {
+                config.modes.push(vibex_core::ProviderSessionConfigValue {
+                    value: "acceptEdits".to_string(),
+                    label: Some("Accept Edits".to_string()),
+                });
+            }
+        }
+
+        // 2. Return to `plan` and choose `exit-plan-bypass` -> also downgrades
+        // to `acceptEdits` with a warning notice.
+        agent_switches_mode(&attachment, "plan").await;
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("plan"));
+        let _ = drain_warnings(&mut event_rx);
+        while changes.try_recv().is_ok() {}
+
+        answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-bypass",
+            PermissionResponseKind::AlwaysAllowForSession,
+            Some(vibex_core::ApprovalResponder::Human),
+        )
+        .await;
+        agent_switches_mode(&attachment, "bypassPermissions").await;
+        assert_eq!(
+            durable_session_mode(&fixture).2.as_deref(),
+            Some("acceptEdits")
+        );
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(state.effective_mode.as_deref(), Some("bypassPermissions"));
+        assert!(!state.is_applied_to_generation(generation));
+        let warnings = drain_warnings(&mut event_rx);
+        assert!(
+            warnings
+                .iter()
+                .any(|msg| msg.contains("bypassPermissions") && msg.contains("acceptEdits")),
+            "expected downgrade warning mentioning bypassPermissions and acceptEdits, got {warnings:?}"
+        );
+
+        // 3. Without a human plan approval, an unconsented switch to `auto`
+        // from `plan` never upgrades to `acceptEdits` and emits a warning.
+        agent_switches_mode(&attachment, "plan").await;
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("plan"));
+        let _ = drain_warnings(&mut event_rx);
+
+        agent_switches_mode(&attachment, "auto").await;
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("plan"));
+        assert_eq!(
+            payload.runtime_config_state().preferred_mode.as_deref(),
+            Some("plan")
+        );
+        let warnings = drain_warnings(&mut event_rx);
+        assert!(
+            warnings
+                .iter()
+                .any(|msg| msg.contains("auto") && msg.contains("plan")),
+            "expected refusal warning mentioning auto and plan, got {warnings:?}"
+        );
 
         release_runtime_switch_fixture(fixture);
     }

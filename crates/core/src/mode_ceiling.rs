@@ -220,19 +220,27 @@ pub const PERSON_CHOSEN_MODE_RANK_LIMIT: AgentModeRank = AgentModeRank::AutoEdit
 ///
 /// The ceiling is [`AgentModeRank::from_safety`]. A change the session already
 /// held is never held back by it, and a person's choice lifts it to at most
-/// [`PERSON_CHOSEN_MODE_RANK_LIMIT`]. Without consent the ceiling stands.
+/// [`PERSON_CHOSEN_MODE_RANK_LIMIT`]. Self-approving modes (`auto`/`autopilot`)
+/// run tool and command execution without asking the user, so they require
+/// [`AgentModeRank::FullAccess`] safety (or `AlreadyHeld`) just like
+/// full-access modes. Without consent the ceiling stands.
 pub fn agent_mode_within_ceiling(
     mode_id: &str,
     safety: &AgentSessionSafety,
     consent: Option<AgentModeConsent>,
 ) -> bool {
     let rank = classify_mode_rank(mode_id);
+    let effective_rank = if is_auto_approval_mode(mode_id) {
+        rank.max(AgentModeRank::FullAccess)
+    } else {
+        rank
+    };
     let lifted = match consent {
-        Some(AgentModeConsent::AlreadyHeld) => rank,
+        Some(AgentModeConsent::AlreadyHeld) => effective_rank,
         Some(AgentModeConsent::PersonChoice) => PERSON_CHOSEN_MODE_RANK_LIMIT,
         None => AgentModeRank::ReadOnly,
     };
-    rank <= AgentModeRank::from_safety(safety).max(lifted)
+    effective_rank <= AgentModeRank::from_safety(safety).max(lifted)
 }
 
 /// Enforces `origin`'s safety ceiling onto an [`AgentSessionSafety`] contract.
@@ -411,9 +419,15 @@ mod tests {
 
         assert!(agent_mode_within_ceiling("default", &ask, None));
         assert!(!agent_mode_within_ceiling("acceptEdits", &ask, None));
-        // A person's choice lifts the ceiling, but never into full access.
+        // A person's choice lifts the ceiling up to AutoEdit, never into
+        // full-access or self-approving (`auto`/`autopilot`) modes.
         assert!(agent_mode_within_ceiling(
             "acceptEdits",
+            &ask,
+            Some(AgentModeConsent::PersonChoice)
+        ));
+        assert!(!agent_mode_within_ceiling(
+            "auto",
             &ask,
             Some(AgentModeConsent::PersonChoice)
         ));
@@ -423,11 +437,21 @@ mod tests {
             Some(AgentModeConsent::PersonChoice)
         ));
         assert!(agent_mode_within_ceiling(
+            "auto",
+            &unrestricted,
+            Some(AgentModeConsent::PersonChoice)
+        ));
+        assert!(agent_mode_within_ceiling(
             "bypassPermissions",
             &unrestricted,
             Some(AgentModeConsent::PersonChoice)
         ));
         // A mode the session already ran in is not held back.
+        assert!(agent_mode_within_ceiling(
+            "auto",
+            &ask,
+            Some(AgentModeConsent::AlreadyHeld)
+        ));
         assert!(agent_mode_within_ceiling(
             "bypassPermissions",
             &ask,
