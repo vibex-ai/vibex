@@ -2,7 +2,7 @@
 //! inline notice/offer cards rendered inside the mobile session screen.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     rc::Rc,
 };
 
@@ -79,6 +79,36 @@ pub type BotTopicLongPressCallback = Rc<dyn Fn(&BotDirectTopicView, f32)>;
 pub type BotTopicsExpandCallback = Rc<dyn Fn(&str, bool)>;
 /// Callback invoked when the topics sheet requests renaming a topic (`bot_id, session_id, current_title`).
 pub type BotTopicRenameRequestCallback = Rc<dyn Fn(&str, &str, &str)>;
+/// Callback invoked when renaming a user-defined Bot sidebar group (`group_id, new_name`).
+pub type BotGroupRenameCallback = Rc<dyn Fn(&str, &str)>;
+/// Callback invoked when collapsing or expanding a Bot sidebar group (`group_id, collapsed`).
+pub type BotGroupCollapseCallback = Rc<dyn Fn(&str, bool)>;
+/// Callback invoked when reordering a Bot sidebar group (`group_id, delta`).
+pub type BotGroupMoveCallback = Rc<dyn Fn(&str, i32)>;
+/// Callback invoked when assigning a Bot to a custom group or removing it (`bot_id, group_id`).
+pub type BotGroupAssignCallback = Rc<dyn Fn(&str, Option<&str>)>;
+/// Callback invoked when opening a Bot sidebar group's context menu (`group, anchor_y`).
+pub type BotGroupMenuCallback = Rc<dyn Fn(&BotCustomGroupView, f32)>;
+
+/// One user-defined collapsible Bot sidebar group, mirrored from Desktop's
+/// `ui_state.bot_sidebar.groups`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotCustomGroupView {
+    pub id: String,
+    pub name: String,
+    pub collapsed: bool,
+}
+
+/// Custom Bot groups state and callbacks passed into [`bot_sidebar_full_section`].
+#[derive(Clone)]
+pub struct BotSidebarCustomGroupsHost {
+    pub groups: Signal<Vec<BotCustomGroupView>>,
+    pub assignments: Signal<BTreeMap<String, String>>,
+    pub on_new_group: Rc<dyn Fn()>,
+    pub on_set_collapsed: BotGroupCollapseCallback,
+    pub on_open_menu: BotGroupMenuCallback,
+    pub on_manage_members: Rc<dyn Fn(&str)>,
+}
 
 /// Semantic emphasis for a Bot row's second-line status summary, aligned with
 /// Desktop `vibex-bot-ui`.
@@ -207,6 +237,34 @@ pub(crate) fn confirm_delete_archived_topic(title: String, run: impl FnOnce() + 
                     "「{title}」及其对话记录将被永久删除，无法恢复。",
                     "「{title}」及其對話紀錄將被永久刪除，無法復原。",
                     &[("title", title)],
+                ))
+                .cancel("cancel", copy::text("Cancel", "取消", "取消"))
+                .destructive("delete", copy::text("Delete", "删除", "刪除"))
+                .show()
+                .await;
+            if matches!(answer, Ok(answer) if answer.action.as_deref() == Some("delete")) {
+                run();
+            }
+        });
+    });
+}
+
+/// Prompts with a native destructive alert before deleting a custom Bot sidebar
+/// group. Mirrors Desktop reassurance: only dissolves the group; Bots stay intact.
+pub(crate) fn confirm_delete_bot_group(name: String, run: impl FnOnce() + 'static) {
+    Owner::detached().run(move || {
+        spawn(async move {
+            let answer = nsh_base::alert_dialog()
+                .title(copy::fill(
+                    "Delete group “{name}”?",
+                    "删除分组「{name}」？",
+                    "刪除分組「{name}」？",
+                    &[("name", name)],
+                ))
+                .description(copy::text(
+                    "Only dissolves the group; Bots stay intact.",
+                    "仅解散分组，不会删除组内 Bot。",
+                    "僅解散分組，不會刪除組內 Bot。",
                 ))
                 .cancel("cancel", copy::text("Cancel", "取消", "取消"))
                 .destructive("delete", copy::text("Delete", "删除", "刪除"))
@@ -556,6 +614,77 @@ pub(crate) fn collect_pinned_favorites(
         }
     }
     out
+}
+
+/// One visible custom Bot group bucket in the Full Bot sidebar, aligned with
+/// Desktop `vibex-bot-ui::sidebar`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BotCustomGroupSection {
+    pub group: BotCustomGroupView,
+    pub members: Vec<BotSidebarRowView>,
+    pub is_expanded: bool,
+    pub needs_you_count: usize,
+    pub first_needs_you_bot_id: Option<String>,
+    pub unread_count: usize,
+}
+
+/// Partitioned result of visible Bots into custom groups (in user order) plus
+/// ungrouped Bots rendered under `"Other Bots"` / `"其他 Bot"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BotSidebarGroupedPartition {
+    pub groups: Vec<BotCustomGroupSection>,
+    pub ungrouped: Vec<BotSidebarRowView>,
+}
+
+/// Buckets `bots` into `custom_groups` using `assignments`, preserving the
+/// filtered/sorted order of Bots and matching Desktop visibility rules:
+/// - Empty groups hide while searching or filtering, and stay visible otherwise.
+/// - Matching groups auto-expand while searching.
+pub(crate) fn partition_bots_by_custom_groups(
+    bots: &[BotSidebarRowView],
+    custom_groups: &[BotCustomGroupView],
+    assignments: &BTreeMap<String, String>,
+    is_searching: bool,
+    has_active_filters: bool,
+) -> BotSidebarGroupedPartition {
+    let valid_ids: HashSet<&str> = custom_groups.iter().map(|g| g.id.as_str()).collect();
+    let mut by_group: BTreeMap<&str, Vec<BotSidebarRowView>> = BTreeMap::new();
+    let mut ungrouped = Vec::new();
+    for bot in bots {
+        if let Some(gid) = assignments
+            .get(&bot.bot_id)
+            .map(String::as_str)
+            .filter(|gid| valid_ids.contains(gid))
+        {
+            by_group.entry(gid).or_default().push(bot.clone());
+        } else {
+            ungrouped.push(bot.clone());
+        }
+    }
+
+    let mut groups = Vec::new();
+    for group in custom_groups {
+        let members = by_group.remove(group.id.as_str()).unwrap_or_default();
+        if (is_searching || has_active_filters) && members.is_empty() {
+            continue;
+        }
+        let needs_you_count: usize = members.iter().map(|b| b.needs_you_count).sum();
+        let first_needs_you_bot_id = members
+            .iter()
+            .find(|b| b.needs_you_count > 0)
+            .map(|b| b.bot_id.clone());
+        let unread_count: usize = members.iter().map(|b| b.unread_count).sum();
+        groups.push(BotCustomGroupSection {
+            group: group.clone(),
+            members,
+            is_expanded: !group.collapsed || is_searching,
+            needs_you_count,
+            first_needs_you_bot_id,
+            unread_count,
+        });
+    }
+
+    BotSidebarGroupedPartition { groups, ungrouped }
 }
 
 /// Filters and sorts Bot group rooms for the sidebar by the shared search query
@@ -3921,6 +4050,7 @@ pub fn bot_sidebar_full_section(
     bots: Signal<Vec<BotSidebarRowView>>,
     rooms: Signal<Vec<BotRoomSidebarRowView>>,
     pinned_keys: Signal<Vec<String>>,
+    custom_groups: BotSidebarCustomGroupsHost,
     needs_you_count: Signal<usize>,
     query: Signal<String>,
     expanded_bots: Signal<BTreeSet<String>>,
@@ -3992,6 +4122,32 @@ pub fn bot_sidebar_full_section(
             filtered_bots.with(|visible_bots| {
                 filtered_rooms.with(|visible_rooms| {
                     collect_pinned_favorites(keys, visible_bots, visible_rooms)
+                })
+            })
+        })
+    });
+    let custom_groups_sig = custom_groups.groups;
+    let custom_assignments_sig = custom_groups.assignments;
+    let grouped_bots = computed(move || {
+        let searching = is_searching.get();
+        let active_filters = filters.get();
+        if active_filters.scope == BotSidebarScopeFilter::RoomsOnly {
+            return BotSidebarGroupedPartition {
+                groups: Vec::new(),
+                ungrouped: Vec::new(),
+            };
+        }
+        let has_extra = active_filters.has_active_filters();
+        filtered_bots.with(|visible_bots| {
+            custom_groups_sig.with(|groups| {
+                custom_assignments_sig.with(|assignments| {
+                    partition_bots_by_custom_groups(
+                        visible_bots,
+                        groups,
+                        assignments,
+                        searching,
+                        has_extra,
+                    )
                 })
             })
         })
@@ -4141,6 +4297,33 @@ pub fn bot_sidebar_full_section(
                                 }
                             },
                         ))
+                        .child({
+                            let on_new_group = custom_groups.on_new_group.clone();
+                            button()
+                                .test_id("mobile-sidebar-new-bot-group")
+                                .accessibility_label(copy::text(
+                                    "New Bot group",
+                                    "新建 Bot 分组",
+                                    "新增 Bot 分組",
+                                ))
+                                .h(px(30.0))
+                                .min_w(px(30.0))
+                                .px(px(7.0))
+                                .flex_shrink_0()
+                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    on_new_group();
+                                })
+                                .child(
+                                    svg(icon!("folder-plus"))
+                                        .size(px(14.0))
+                                        .text_color(theme::text_secondary),
+                                )
+                        })
                         .child(
                             button()
                                 .test_id("mobile-sidebar-bots-filter")
@@ -4350,7 +4533,8 @@ pub fn bot_sidebar_full_section(
                     .child(when(
                         move || {
                             filtered_rooms.with(Vec::is_empty)
-                                && filtered_bots.with(Vec::is_empty)
+                                && grouped_bots
+                                    .with(|p| p.groups.is_empty() && p.ungrouped.is_empty())
                                 && matching_project_sessions.with(Vec::is_empty)
                         },
                         move || {
@@ -4450,24 +4634,75 @@ pub fn bot_sidebar_full_section(
                             }
                         },
                     ))
+                    // Desktop-aligned custom collapsible Bot groups
+                    .child(each(
+                        move || grouped_bots.with(|p| p.groups.clone()),
+                        |section| format!("custom-bot-group:{}", section.group.id),
+                        {
+                            let on_set_collapsed = custom_groups.on_set_collapsed.clone();
+                            let on_open_group_menu = custom_groups.on_open_menu.clone();
+                            let on_manage_members = custom_groups.on_manage_members.clone();
+                            let on_set_bot_topics_expanded = on_set_bot_topics_expanded.clone();
+                            let render_avatar = render_avatar.clone();
+                            let on_select_bot = on_select_bot.clone();
+                            let on_long_press_bot = on_long_press_bot.clone();
+                            let on_select_topic = on_select_topic.clone();
+                            let on_create_topic = on_create_topic.clone();
+                            let on_long_press_topic = on_long_press_topic.clone();
+                            move |section: ReadSignal<BotCustomGroupSection>, _| {
+                                full_sidebar_custom_group_section(
+                                    section,
+                                    clock_ms,
+                                    query,
+                                    expanded_bots,
+                                    on_set_bot_topics_expanded.clone(),
+                                    expanded_older_bots,
+                                    expanded_archived_bots,
+                                    render_avatar.clone(),
+                                    on_select_bot.clone(),
+                                    on_long_press_bot.clone(),
+                                    on_select_topic.clone(),
+                                    on_create_topic.clone(),
+                                    on_long_press_topic.clone(),
+                                    on_set_collapsed.clone(),
+                                    on_open_group_menu.clone(),
+                                    on_manage_members.clone(),
+                                )
+                            }
+                        },
+                    ))
+                    // Ungrouped Bots header: "Other Bots" / "其他 Bot" when custom groups exist,
+                    // otherwise "Bots" when Favorites or Group chats appear above.
                     .child(when(
                         move || {
-                            !filtered_bots.with(Vec::is_empty)
-                                && (!pinned_favorites.with(Vec::is_empty)
-                                    || !filtered_rooms.with(Vec::is_empty))
+                            grouped_bots.with(|p| {
+                                !p.ungrouped.is_empty()
+                                    && (!p.groups.is_empty()
+                                        || !pinned_favorites.with(Vec::is_empty)
+                                        || !filtered_rooms.with(Vec::is_empty))
+                            })
                         },
                         move || {
-                            text(copy::text("Bots", "Bots", "Bots"))
-                                .px(px(theme::SIDEBAR_ROW_INSET))
-                                .pt(px(4.0))
-                                .pb(px(2.0))
-                                .text_size(px(theme::font_micro()))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_muted)
+                            let has_groups =
+                                computed(move || grouped_bots.with(|p| !p.groups.is_empty()));
+                            text(move || {
+                                if has_groups.get() {
+                                    copy::text("Other Bots", "其他 Bot", "其他 Bot")
+                                } else {
+                                    copy::text("Bots", "Bots", "Bots")
+                                }
+                            })
+                            .test_id("mobile-sidebar-other-bots-header")
+                            .px(px(theme::SIDEBAR_ROW_INSET))
+                            .pt(px(6.0))
+                            .pb(px(2.0))
+                            .text_size(px(theme::font_micro()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_muted)
                         },
                     ))
                     .child(each(
-                        move || filtered_bots.get(),
+                        move || grouped_bots.with(|p| p.ungrouped.clone()),
                         |row| row.bot_id.clone(),
                         {
                             let play_morph = play_morph.clone();
@@ -4624,6 +4859,661 @@ pub fn bot_sidebar_full_section(
                     )),
             ),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn full_sidebar_custom_group_section(
+    section: ReadSignal<BotCustomGroupSection>,
+    clock_ms: Signal<i64>,
+    query: Signal<String>,
+    expanded_bots: Signal<BTreeSet<String>>,
+    on_set_bot_topics_expanded: BotTopicsExpandCallback,
+    expanded_older_bots: Signal<HashSet<String>>,
+    expanded_archived_bots: Signal<HashSet<String>>,
+    render_avatar: Option<BotAvatarRenderer>,
+    on_select_bot: Rc<dyn Fn(&str)>,
+    on_long_press_bot: BotSidebarLongPressCallback,
+    on_select_topic: BotSelectTopicCallback,
+    on_create_topic: BotCreateTopicCallback,
+    on_long_press_topic: BotTopicLongPressCallback,
+    on_set_collapsed: BotGroupCollapseCallback,
+    on_open_group_menu: BotGroupMenuCallback,
+    on_manage_members: Rc<dyn Fn(&str)>,
+) -> impl IntoElement {
+    let group_id = section.with_untracked(|s| s.group.id.clone());
+    let section_test_id = format!("mobile-sidebar-bot-group-section-{group_id}");
+    let header_test_id = format!("mobile-sidebar-bot-group-{group_id}");
+    let menu_test_id = format!("mobile-sidebar-bot-group-menu-{group_id}");
+    let empty_test_id = format!("mobile-sidebar-bot-group-empty-{group_id}");
+
+    let toggle_gid = group_id.clone();
+    let on_toggle_collapse = on_set_collapsed.clone();
+    let on_lp_menu = on_open_group_menu.clone();
+    let on_btn_menu = on_open_group_menu;
+    let on_ny_expand = on_set_collapsed;
+    let on_ny_select = on_select_bot.clone();
+    let manage_gid = group_id;
+
+    view()
+        .test_id(&section_test_id)
+        .w_full()
+        .flex_col()
+        .gap(px(2.0))
+        .pb(px(4.0))
+        // Collapsible custom group header (matches Desktop `v <group_name>` row)
+        .child(
+            view()
+                .w_full()
+                .min_h(px(34.0))
+                .px(px(theme::SIDEBAR_ROW_INSET))
+                .pt(px(4.0))
+                .pb(px(2.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .test_id(&header_test_id)
+                        .role(AccessibilityRole::Button)
+                        .label(move || section.with(|s| s.group.name.clone()))
+                        .focusable(true)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(30.0))
+                        .py(px(3.0))
+                        .rounded(px(8.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .active(|style| style.opacity(0.65))
+                        .on_press(move || {
+                            crate::motion::tick();
+                            let next_collapsed = section.with_untracked(|s| !s.group.collapsed);
+                            on_toggle_collapse(&toggle_gid, next_collapsed);
+                        })
+                        .on_long_press(move |event: &PressEvent| {
+                            crate::motion::tick();
+                            let group = section.with_untracked(|s| s.group.clone());
+                            on_lp_menu(&group, event.page_position.y.0);
+                        })
+                        .child(dynamic(move || {
+                            let expanded = section.with(|s| s.is_expanded);
+                            svg(if expanded {
+                                icon!("chevron-down")
+                            } else {
+                                icon!("chevron-right")
+                            })
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(theme::text_muted)
+                        }))
+                        .child(
+                            text(move || {
+                                section.with(|s| {
+                                    if !s.is_expanded && !s.members.is_empty() {
+                                        format!("{} · {}", s.group.name, s.members.len())
+                                    } else {
+                                        s.group.name.clone()
+                                    }
+                                })
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(theme::font_caption()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if section.with(|s| !s.is_expanded && s.unread_count > 0) {
+                                    theme::foreground()
+                                } else {
+                                    theme::sidebar_text_muted()
+                                }
+                            }),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        // Collapsed group attention summary pill
+                        .child(when(
+                            move || section.with(|s| !s.is_expanded && s.needs_you_count > 0),
+                            {
+                                let on_ny_expand = on_ny_expand.clone();
+                                let on_ny_select = on_ny_select.clone();
+                                move || {
+                                    let on_ny_expand = on_ny_expand.clone();
+                                    let on_ny_select = on_ny_select.clone();
+                                    button()
+                                        .h(px(20.0))
+                                        .px(px(6.0))
+                                        .rounded_full()
+                                        .bg(theme::accent_yellow().opacity(0.16))
+                                        .items_center()
+                                        .justify_center()
+                                        .active(|style| style.opacity(0.7))
+                                        .on_press(move || {
+                                            crate::motion::tick();
+                                            let (gid, target) = section.with_untracked(|s| {
+                                                (
+                                                    s.group.id.clone(),
+                                                    s.first_needs_you_bot_id.clone(),
+                                                )
+                                            });
+                                            on_ny_expand(&gid, false);
+                                            if let Some(bot_id) = target {
+                                                on_ny_select(&bot_id);
+                                            }
+                                        })
+                                        .child(
+                                            text(move || {
+                                                let count =
+                                                    section.with(|s| s.needs_you_count).to_string();
+                                                copy::fill(
+                                                    "{count} need you",
+                                                    "{count} 待确认",
+                                                    "{count} 待確認",
+                                                    &[("count", count)],
+                                                )
+                                            })
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::accent_yellow),
+                                        )
+                                }
+                            },
+                        ))
+                        // Collapsed group unread badge
+                        .child(when(
+                            move || section.with(|s| !s.is_expanded && s.unread_count > 0),
+                            move || {
+                                view()
+                                    .min_w(px(16.0))
+                                    .h(px(16.0))
+                                    .px(px(4.0))
+                                    .rounded_full()
+                                    .bg(theme::accent_green)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        text(move || {
+                                            let c = section.with(|s| s.unread_count);
+                                            if c > 99 {
+                                                "99+".to_owned()
+                                            } else {
+                                                c.to_string()
+                                            }
+                                        })
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::primary_foreground),
+                                    )
+                            },
+                        ))
+                        // Group actions `⋯` button
+                        .child(
+                            view()
+                                .test_id(&menu_test_id)
+                                .role(AccessibilityRole::Button)
+                                .label(copy::text("Group actions", "分组操作", "分組操作"))
+                                .focusable(true)
+                                .size(px(28.0))
+                                .rounded(px(8.0))
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .on_press(move |event: &PressEvent| {
+                                    crate::motion::tick();
+                                    let group = section.with_untracked(|s| s.group.clone());
+                                    on_btn_menu(&group, event.page_position.y.0);
+                                })
+                                .child(
+                                    svg(icon!("ellipsis"))
+                                        .size(px(14.0))
+                                        .text_color(theme::text_muted),
+                                ),
+                        ),
+                ),
+        )
+        // Expanded group body: member Bots or empty-group helper action
+        .child(when(
+            move || section.with(|s| s.is_expanded),
+            move || {
+                let render_avatar = render_avatar.clone();
+                let on_select_bot = on_select_bot.clone();
+                let on_long_press_bot = on_long_press_bot.clone();
+                let on_select_topic = on_select_topic.clone();
+                let on_create_topic = on_create_topic.clone();
+                let on_long_press_topic = on_long_press_topic.clone();
+                let on_set_bot_topics_expanded = on_set_bot_topics_expanded.clone();
+                let on_manage_members = on_manage_members.clone();
+                let manage_gid = manage_gid.clone();
+                let empty_test_id = empty_test_id.clone();
+
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(when(
+                        move || section.with(|s| s.members.is_empty()),
+                        move || {
+                            let on_manage_members = on_manage_members.clone();
+                            let manage_gid = manage_gid.clone();
+                            let empty_test_id = empty_test_id.clone();
+                            button()
+                                .test_id(&empty_test_id)
+                                .w_full()
+                                .px(px(theme::SIDEBAR_ROW_INSET + 14.0))
+                                .py(px(8.0))
+                                .rounded(px(10.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    on_manage_members(&manage_gid);
+                                })
+                                .child(
+                                    svg(icon!("plus"))
+                                        .size(px(12.0))
+                                        .text_color(theme::text_muted),
+                                )
+                                .child(
+                                    text(copy::text(
+                                        "Tap to add Bots to this group",
+                                        "点击添加 Bot 到此分组",
+                                        "點擊新增 Bot 到此分組",
+                                    ))
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_muted),
+                                )
+                        },
+                    ))
+                    .child(each(
+                        move || section.with(|s| s.members.clone()),
+                        |row| row.bot_id.clone(),
+                        move |row, _| {
+                            full_sidebar_bot_entry(
+                                row,
+                                clock_ms,
+                                query,
+                                None,
+                                expanded_bots,
+                                on_set_bot_topics_expanded.clone(),
+                                expanded_older_bots,
+                                expanded_archived_bots,
+                                render_avatar.clone(),
+                                on_select_bot.clone(),
+                                on_long_press_bot.clone(),
+                                on_select_topic.clone(),
+                                on_create_topic.clone(),
+                                on_long_press_topic.clone(),
+                            )
+                        },
+                    ))
+            },
+        ))
+}
+
+/// Bottom sheet for toggling which Bots belong to a custom Bot sidebar group.
+pub fn bot_group_members_sheet(
+    group_id: Signal<Option<String>>,
+    groups: Signal<Vec<BotCustomGroupView>>,
+    bots: Signal<Vec<BotSidebarRowView>>,
+    assignments: Signal<BTreeMap<String, String>>,
+    render_avatar: Option<BotAvatarRenderer>,
+    on_assign: BotGroupAssignCallback,
+) -> impl IntoElement {
+    let close = move || group_id.set(None);
+    bottom_sheet(
+        move || group_id.with(Option::is_some),
+        close,
+        view()
+            .test_id("mobile-bot-group-members-sheet")
+            .w_full()
+            .child(sheet_header(
+                copy::text("Manage group Bots", "管理组内 Bot", "管理組內 Bot"),
+                close,
+            ))
+            .child(sheet_body().child(dynamic(move || {
+                let Some(active_gid) = group_id.get() else {
+                    return view().into_element();
+                };
+                let group_name = groups.with(|list| {
+                    list.iter()
+                        .find(|g| g.id == active_gid)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default()
+                });
+                let group_names: BTreeMap<String, String> = groups.with(|list| {
+                    list.iter()
+                        .map(|g| (g.id.clone(), g.name.clone()))
+                        .collect()
+                });
+                let all_bots = bots.get();
+                if all_bots.is_empty() {
+                    return view()
+                        .w_full()
+                        .py(px(theme::SPACING_MD))
+                        .items_center()
+                        .child(
+                            text(copy::text("No Bots yet", "还没有 Bot", "還沒有 Bot"))
+                                .text_size(px(theme::font_caption()))
+                                .text_color(theme::text_muted),
+                        )
+                        .into_element();
+                }
+
+                let mut card = sheet_card();
+                for (idx, bot) in all_bots.into_iter().enumerate() {
+                    if idx > 0 {
+                        card = card.child(view().w_full().h(px(1.0)).bg(theme::hairline));
+                    }
+                    let bot_id = bot.bot_id.clone();
+                    let toggle_bot_id = bot_id.clone();
+                    let toggle_gid = active_gid.clone();
+                    let current_gid = assignments.with(|map| map.get(&bot_id).cloned());
+                    let in_this_group = current_gid.as_deref() == Some(active_gid.as_str());
+                    let other_group_name = current_gid
+                        .as_deref()
+                        .filter(|gid| *gid != active_gid.as_str())
+                        .and_then(|gid| group_names.get(gid))
+                        .cloned();
+                    let test_id_str = format!("mobile-bot-group-member-toggle-{bot_id}");
+                    let on_assign = on_assign.clone();
+                    let avatar = render_bot_avatar(
+                        &render_avatar,
+                        &bot.bot_id,
+                        bot.avatar_svg.as_deref(),
+                        30.0,
+                        false,
+                    );
+
+                    card = card.child(
+                        button()
+                            .test_id(&test_id_str)
+                            .w_full()
+                            .min_h(px(50.0))
+                            .px(px(theme::SPACING_MD))
+                            .py(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .active(|style| style.bg(theme::row_pressed_bg()))
+                            .on_press(move || {
+                                crate::motion::tick();
+                                if in_this_group {
+                                    on_assign(&toggle_bot_id, None);
+                                } else {
+                                    on_assign(&toggle_bot_id, Some(&toggle_gid));
+                                }
+                            })
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(avatar)
+                                    .child({
+                                        let mut col = view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                text(bot.name)
+                                                    .truncate()
+                                                    .text_size(px(theme::font_detail()))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::foreground),
+                                            );
+                                        if let Some(label) = other_group_name {
+                                            col = col.child(
+                                                text(copy::fill(
+                                                    "Currently in “{group}”",
+                                                    "当前在「{group}」",
+                                                    "目前在「{group}」",
+                                                    &[("group", label)],
+                                                ))
+                                                .truncate()
+                                                .text_size(px(theme::font_micro()))
+                                                .text_color(theme::text_muted),
+                                            );
+                                        }
+                                        col
+                                    }),
+                            )
+                            .child(
+                                view()
+                                    .size(px(22.0))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if in_this_group {
+                                        theme::primary()
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .border_1()
+                                    .border_color(if in_this_group {
+                                        theme::primary()
+                                    } else {
+                                        theme::border_default()
+                                    })
+                                    .child(when(
+                                        move || in_this_group,
+                                        move || {
+                                            svg(icon!("check"))
+                                                .size(px(13.0))
+                                                .text_color(theme::primary_foreground)
+                                        },
+                                    )),
+                            ),
+                    );
+                }
+
+                let mut container = view().w_full().flex_col().gap(px(theme::SPACING_SM));
+                if !group_name.is_empty() {
+                    container = container.child(
+                        text(copy::fill(
+                            "Select Bots for “{name}”",
+                            "选择属于「{name}」的 Bot",
+                            "選擇屬於「{name}」的 Bot",
+                            &[("name", group_name)],
+                        ))
+                        .text_size(px(theme::font_caption()))
+                        .text_color(theme::text_muted),
+                    );
+                }
+                container.child(card).into_element()
+            }))),
+    )
+}
+
+/// Bottom sheet opened from a Bot's long-press menu to assign it to a custom
+/// group, remove it back to `"Other Bots"`, or create a new group.
+pub fn bot_assign_group_sheet(
+    bot_id: Signal<Option<String>>,
+    groups: Signal<Vec<BotCustomGroupView>>,
+    bots: Signal<Vec<BotSidebarRowView>>,
+    assignments: Signal<BTreeMap<String, String>>,
+    on_assign: BotGroupAssignCallback,
+    on_new_group: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let close = move || bot_id.set(None);
+    bottom_sheet(
+        move || bot_id.with(Option::is_some),
+        close,
+        view()
+            .test_id("mobile-bot-assign-group-sheet")
+            .w_full()
+            .child(sheet_header(
+                copy::text("Move to group", "移动分组", "移動分組"),
+                close,
+            ))
+            .child(sheet_body().child(dynamic(move || {
+                let Some(active_bid) = bot_id.get() else {
+                    return view().into_element();
+                };
+                let bot_name = bots.with(|list| {
+                    list.iter()
+                        .find(|b| b.bot_id == active_bid)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_default()
+                });
+                let current_gid = assignments.with(|map| map.get(&active_bid).cloned());
+                let all_groups = groups.get();
+
+                let mut card = sheet_card();
+                let mut row_count = 0usize;
+
+                for group in all_groups {
+                    if row_count > 0 {
+                        card = card.child(view().w_full().h(px(1.0)).bg(theme::hairline));
+                    }
+                    row_count += 1;
+                    let selected = current_gid.as_deref() == Some(group.id.as_str());
+                    let option_test_id = format!("mobile-bot-assign-group-option-{}", group.id);
+                    let assign_bid = active_bid.clone();
+                    let assign_gid = group.id.clone();
+                    let on_assign = on_assign.clone();
+                    card = card.child(
+                        button()
+                            .test_id(&option_test_id)
+                            .w_full()
+                            .min_h(px(48.0))
+                            .px(px(theme::SPACING_MD))
+                            .py(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .active(|style| style.bg(theme::row_pressed_bg()))
+                            .on_press(move || {
+                                crate::motion::tick();
+                                on_assign(&assign_bid, Some(&assign_gid));
+                                bot_id.set(None);
+                            })
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(svg(icon!("folder")).size(px(15.0)).text_color(
+                                        if selected {
+                                            theme::primary()
+                                        } else {
+                                            theme::text_secondary()
+                                        },
+                                    ))
+                                    .child(
+                                        text(group.name)
+                                            .truncate()
+                                            .text_size(px(theme::font_detail()))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if selected {
+                                                theme::primary()
+                                            } else {
+                                                theme::foreground()
+                                            }),
+                                    ),
+                            )
+                            .child(when(
+                                move || selected,
+                                move || {
+                                    svg(icon!("check"))
+                                        .size(px(16.0))
+                                        .text_color(theme::primary)
+                                },
+                            )),
+                    );
+                }
+
+                if current_gid.is_some() {
+                    if row_count > 0 {
+                        card = card.child(view().w_full().h(px(1.0)).bg(theme::hairline));
+                    }
+                    row_count += 1;
+                    let assign_bid = active_bid.clone();
+                    let on_assign = on_assign.clone();
+                    card = card.child(
+                        button()
+                            .test_id("mobile-bot-assign-group-none")
+                            .w_full()
+                            .min_h(px(48.0))
+                            .px(px(theme::SPACING_MD))
+                            .py(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .active(|style| style.bg(theme::row_pressed_bg()))
+                            .on_press(move || {
+                                crate::motion::tick();
+                                on_assign(&assign_bid, None);
+                                bot_id.set(None);
+                            })
+                            .child(
+                                svg(icon!("x"))
+                                    .size(px(15.0))
+                                    .text_color(theme::text_secondary),
+                            )
+                            .child(
+                                text(copy::text(
+                                    "Remove from group (Other Bots)",
+                                    "移出分组（其他 Bot）",
+                                    "移出分組（其他 Bot）",
+                                ))
+                                .text_size(px(theme::font_detail()))
+                                .text_color(theme::foreground),
+                            ),
+                    );
+                }
+
+                let on_new_group = on_new_group.clone();
+                let mut container = view().w_full().flex_col().gap(px(theme::SPACING_SM));
+                if !bot_name.is_empty() {
+                    container = container.child(
+                        text(copy::fill(
+                            "Choose a group for “{name}”",
+                            "为「{name}」选择分组",
+                            "為「{name}」選擇分組",
+                            &[("name", bot_name)],
+                        ))
+                        .text_size(px(theme::font_caption()))
+                        .text_color(theme::text_muted),
+                    );
+                }
+                if row_count > 0 {
+                    container = container.child(card);
+                }
+                container
+                    .child(
+                        action::tonal(
+                            copy::text("New group", "新建分组", "新增分組"),
+                            move || {
+                                bot_id.set(None);
+                                on_new_group();
+                            },
+                        )
+                        .test_id("mobile-bot-assign-group-new")
+                        .w_full(),
+                    )
+                    .into_element()
+            }))),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6890,5 +7780,69 @@ mod tests {
         assert_eq!(entries[0].key(), "bot:bot-cloud");
         assert_eq!(entries[1].key(), "room:room-team");
         assert_eq!(entries[2].key(), "bot:bot-capsule");
+    }
+
+    #[test]
+    fn partition_bots_by_custom_groups_buckets_members_and_auto_expands_on_search() {
+        let make_bot = |id: &str, name: &str, unread: usize, needs_you: usize| BotSidebarRowView {
+            bot_id: id.to_string(),
+            name: name.to_string(),
+            avatar_svg: None,
+            accent_hex: None,
+            expression_label: "Idle".to_string(),
+            second_line: "Ready".to_string(),
+            second_line_tone: BotSecondLineTone::Muted,
+            activity_ts_ms: 1_000,
+            active_workers: 0,
+            managed_session_count: 0,
+            needs_you_count: needs_you,
+            unread_count: unread,
+            is_running: false,
+            is_paused: false,
+            is_quota_limited: false,
+            active: false,
+            topics_supported: true,
+            topics: Vec::new(),
+        };
+        let bots = vec![
+            make_bot("bot-cat", "小猫", 2, 1),
+            make_bot("bot-capsule", "胶囊", 0, 0),
+        ];
+        let groups = vec![
+            BotCustomGroupView {
+                id: "grp-test".to_string(),
+                name: "test".to_string(),
+                collapsed: true,
+            },
+            BotCustomGroupView {
+                id: "grp-empty".to_string(),
+                name: "Empty".to_string(),
+                collapsed: false,
+            },
+        ];
+        let mut assignments = BTreeMap::new();
+        assignments.insert("bot-cat".to_string(), "grp-test".to_string());
+        assignments.insert("bot-capsule".to_string(), "grp-stale".to_string());
+
+        // Normal mode keeps empty group visible, respects collapsed state, puts invalid assignment in ungrouped.
+        let normal = partition_bots_by_custom_groups(&bots, &groups, &assignments, false, false);
+        assert_eq!(normal.groups.len(), 2);
+        assert_eq!(normal.groups[0].group.id, "grp-test");
+        assert!(!normal.groups[0].is_expanded);
+        assert_eq!(normal.groups[0].members.len(), 1);
+        assert_eq!(normal.groups[0].unread_count, 2);
+        assert_eq!(normal.groups[0].needs_you_count, 1);
+        assert_eq!(
+            normal.groups[0].first_needs_you_bot_id.as_deref(),
+            Some("bot-cat")
+        );
+        assert!(normal.groups[1].members.is_empty());
+        assert_eq!(normal.ungrouped.len(), 1);
+        assert_eq!(normal.ungrouped[0].bot_id, "bot-capsule");
+
+        // Search mode hides empty groups and auto-expands collapsed groups that contain matches.
+        let searching = partition_bots_by_custom_groups(&bots, &groups, &assignments, true, false);
+        assert_eq!(searching.groups.len(), 1);
+        assert!(searching.groups[0].is_expanded);
     }
 }

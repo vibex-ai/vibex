@@ -1088,6 +1088,14 @@ pub struct BotSessionHost {
     pub sidebar_rooms: Signal<Vec<crate::screens::bot_room::BotRoomSidebarRowView>>,
     pub pinned_keys: Signal<Vec<String>>,
     pub on_toggle_pin: Rc<dyn Fn(&str)>,
+    pub custom_groups: Signal<Vec<crate::screens::bot_chat::BotCustomGroupView>>,
+    pub bot_group_assignments: Signal<std::collections::BTreeMap<String, String>>,
+    pub on_create_bot_group: Rc<dyn Fn(&str)>,
+    pub on_rename_bot_group: crate::screens::bot_chat::BotGroupRenameCallback,
+    pub on_delete_bot_group: Rc<dyn Fn(&str)>,
+    pub on_set_bot_group_collapsed: crate::screens::bot_chat::BotGroupCollapseCallback,
+    pub on_move_bot_group: crate::screens::bot_chat::BotGroupMoveCallback,
+    pub on_assign_bot_group: crate::screens::bot_chat::BotGroupAssignCallback,
     pub needs_you_count: Signal<usize>,
     pub sidebar_collapsed: Signal<bool>,
     pub on_toggle_sidebar_collapsed: Action,
@@ -1125,6 +1133,11 @@ impl BotSessionHost {
         let projects_collapsed = signal(false);
         let expanded_bot_ids = signal(std::collections::BTreeSet::new());
         let pinned_keys: Signal<Vec<String>> = signal(Vec::new());
+        let custom_groups: Signal<Vec<crate::screens::bot_chat::BotCustomGroupView>> =
+            signal(Vec::new());
+        let bot_group_assignments: Signal<std::collections::BTreeMap<String, String>> =
+            signal(std::collections::BTreeMap::new());
+        let next_group_seq = Rc::new(std::cell::Cell::new(1usize));
         Self {
             feature_enabled: signal(false),
             sidebar_bots: signal(Vec::new()),
@@ -1136,6 +1149,74 @@ impl BotSessionHost {
                         keys.remove(pos);
                     } else {
                         keys.push(key.to_owned());
+                    }
+                });
+            }),
+            custom_groups,
+            bot_group_assignments,
+            on_create_bot_group: {
+                let next_group_seq = next_group_seq.clone();
+                Rc::new(move |name: &str| {
+                    let trimmed: String = name.trim().chars().take(48).collect();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let seq = next_group_seq.get();
+                    next_group_seq.set(seq + 1);
+                    custom_groups.update(|groups| {
+                        groups.push(crate::screens::bot_chat::BotCustomGroupView {
+                            id: format!("grp-local-{seq}"),
+                            name: trimmed.clone(),
+                            collapsed: false,
+                        });
+                    });
+                })
+            },
+            on_rename_bot_group: Rc::new(move |group_id: &str, name: &str| {
+                let trimmed: String = name.trim().chars().take(48).collect();
+                if trimmed.is_empty() {
+                    return;
+                }
+                custom_groups.update(|groups| {
+                    if let Some(group) = groups.iter_mut().find(|g| g.id == group_id) {
+                        group.name = trimmed.clone();
+                    }
+                });
+            }),
+            on_delete_bot_group: Rc::new(move |group_id: &str| {
+                custom_groups.update(|groups| groups.retain(|g| g.id != group_id));
+                bot_group_assignments.update(|map| map.retain(|_, gid| gid != group_id));
+            }),
+            on_set_bot_group_collapsed: Rc::new(move |group_id: &str, collapsed: bool| {
+                custom_groups.update(|groups| {
+                    if let Some(group) = groups.iter_mut().find(|g| g.id == group_id) {
+                        group.collapsed = collapsed;
+                    }
+                });
+            }),
+            on_move_bot_group: Rc::new(move |group_id: &str, delta: i32| {
+                custom_groups.update(|groups| {
+                    let Some(idx) = groups.iter().position(|g| g.id == group_id) else {
+                        return;
+                    };
+                    let target = if delta < 0 {
+                        idx.checked_sub(1)
+                    } else if delta > 0 && idx + 1 < groups.len() {
+                        Some(idx + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(next_idx) = target {
+                        groups.swap(idx, next_idx);
+                    }
+                });
+            }),
+            on_assign_bot_group: Rc::new(move |bot_id: &str, group_id: Option<&str>| {
+                bot_group_assignments.update(|map| {
+                    if let Some(gid) = group_id {
+                        map.insert(bot_id.to_owned(), gid.to_owned());
+                    } else {
+                        map.remove(bot_id);
                     }
                 });
             }),
@@ -1334,6 +1415,12 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         bot_topic_rename_draft: signal(String::new()),
         bot_room_rename: signal(None),
         bot_room_rename_draft: signal(String::new()),
+        bot_group_create_open: signal(false),
+        bot_group_create_draft: signal(String::new()),
+        bot_group_rename: signal(None),
+        bot_group_rename_draft: signal(String::new()),
+        bot_group_members: signal(None),
+        bot_assign_group: signal(None),
     };
     let initial_tab = if host.git_open.get_untracked() {
         Some(WorkbenchTab::Changes)
@@ -1365,6 +1452,24 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         if overlays.bot_room_rename.with_untracked(Option::is_some) {
             overlays.bot_room_rename.set(None);
             dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_group_create_open.get_untracked() {
+            overlays.bot_group_create_open.set(false);
+            dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_group_rename.with_untracked(Option::is_some) {
+            overlays.bot_group_rename.set(None);
+            dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_group_members.with_untracked(Option::is_some) {
+            overlays.bot_group_members.set(None);
+            return true;
+        }
+        if overlays.bot_assign_group.with_untracked(Option::is_some) {
+            overlays.bot_assign_group.set(None);
             return true;
         }
         if overlays.bot_topic_rename.with_untracked(Option::is_some) {
@@ -1603,6 +1708,27 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         })
         .child(rename_bot_topic_sheet(&host, overlays))
         .child(rename_bot_room_sheet(&host, overlays))
+        .child(create_bot_group_sheet(&host, overlays))
+        .child(rename_bot_group_sheet(&host, overlays))
+        .child(crate::screens::bot_chat::bot_group_members_sheet(
+            overlays.bot_group_members,
+            host.bot.custom_groups,
+            host.bot.sidebar_bots,
+            host.bot.bot_group_assignments,
+            host.bot.render_avatar.clone(),
+            host.bot.on_assign_bot_group.clone(),
+        ))
+        .child(crate::screens::bot_chat::bot_assign_group_sheet(
+            overlays.bot_assign_group,
+            host.bot.custom_groups,
+            host.bot.sidebar_bots,
+            host.bot.bot_group_assignments,
+            host.bot.on_assign_bot_group.clone(),
+            Rc::new(move || {
+                overlays.bot_group_create_draft.set(String::new());
+                overlays.bot_group_create_open.set(true);
+            }),
+        ))
         .child(project_browser(host.project_browser.clone()))
         .child(menu::menu_layer(overlays.menu))
 }
@@ -11017,6 +11143,18 @@ struct Overlays {
     bot_room_rename: Signal<Option<String>>,
     /// Draft title for the Bot group room rename sheet.
     bot_room_rename_draft: Signal<String>,
+    /// Whether the "New Bot group" creation sheet is open.
+    bot_group_create_open: Signal<bool>,
+    /// Draft name for the "New Bot group" creation sheet.
+    bot_group_create_draft: Signal<String>,
+    /// Custom Bot group `group_id` currently being renamed.
+    bot_group_rename: Signal<Option<String>>,
+    /// Draft name for renaming a custom Bot group.
+    bot_group_rename_draft: Signal<String>,
+    /// Custom Bot group `group_id` whose Bot membership sheet is open.
+    bot_group_members: Signal<Option<String>>,
+    /// Bot `bot_id` whose "Move to group" picker sheet is open.
+    bot_assign_group: Signal<Option<String>>,
 }
 
 /// The sheets a folder's or a group's menu leads to.
@@ -11718,6 +11856,106 @@ fn rename_bot_room_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoEle
         },
         move || {
             overlays.bot_room_rename.set(None);
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_group_name_sheet(
+    sheet_test_id: &'static str,
+    input_test_id: &'static str,
+    submit_test_id: &'static str,
+    open: impl Fn() -> bool + 'static,
+    title: &'static str,
+    placeholder: &'static str,
+    name: Signal<String>,
+    action_label: &'static str,
+    on_submit: impl Fn() + 'static,
+    on_close: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_header};
+    bottom_sheet(
+        open,
+        on_close.clone(),
+        view()
+            .test_id(sheet_test_id)
+            .w_full()
+            .child(sheet_header(title, move || {
+                dismiss_keyboard();
+                on_close();
+            }))
+            .child(
+                sheet_body()
+                    .child(field::text_field_well(name, placeholder).test_id(input_test_id))
+                    .child(
+                        action::solid(action_label, move || {
+                            dismiss_keyboard();
+                            on_submit();
+                        })
+                        .test_id(submit_test_id)
+                        .w_full()
+                        .disabled(move || name.with(|draft| draft.trim().is_empty())),
+                    ),
+            ),
+    )
+}
+
+/// Creates a new custom Bot sidebar group from `overlays.bot_group_create_open`.
+fn create_bot_group_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    let on_create = host.bot.on_create_bot_group.clone();
+    bot_group_name_sheet(
+        "mobile-bot-group-create-sheet",
+        "mobile-bot-group-create-input",
+        "mobile-bot-group-create-submit",
+        move || overlays.bot_group_create_open.get(),
+        copy::text("New Bot group", "新建 Bot 分组", "新增 Bot 分組"),
+        copy::text("Group name", "分组名称", "分組名稱"),
+        overlays.bot_group_create_draft,
+        copy::text("Create", "创建", "建立"),
+        move || {
+            let name = overlays
+                .bot_group_create_draft
+                .with_untracked(|draft| draft.trim().to_owned());
+            if name.is_empty() {
+                return;
+            }
+            overlays.bot_group_create_open.set(false);
+            overlays.bot_group_create_draft.set(String::new());
+            on_create(&name);
+        },
+        move || {
+            overlays.bot_group_create_open.set(false);
+        },
+    )
+}
+
+/// Renames the custom Bot sidebar group stored in `overlays.bot_group_rename`.
+fn rename_bot_group_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    let on_rename = host.bot.on_rename_bot_group.clone();
+    bot_group_name_sheet(
+        "mobile-bot-group-rename-sheet",
+        "mobile-bot-group-rename-input",
+        "mobile-bot-group-rename-submit",
+        move || overlays.bot_group_rename.with(Option::is_some),
+        copy::text("Rename group", "重命名分组", "重新命名分組"),
+        copy::text("Group name", "分组名称", "分組名稱"),
+        overlays.bot_group_rename_draft,
+        copy::text("Save", "保存", "儲存"),
+        move || {
+            let Some(group_id) = overlays.bot_group_rename.get_untracked() else {
+                return;
+            };
+            let name = overlays
+                .bot_group_rename_draft
+                .with_untracked(|draft| draft.trim().to_owned());
+            if name.is_empty() {
+                return;
+            }
+            overlays.bot_group_rename.set(None);
+            on_rename(&group_id, &name);
+        },
+        move || {
+            overlays.bot_group_rename.set(None);
         },
     )
 }
@@ -13072,6 +13310,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let pin_key = format!("bot:{bot_id}");
                         let is_pinned = pinned_keys_sig
                             .with_untracked(|keys| keys.iter().any(|k| k == &pin_key));
+                        let group_bot_id = bot_id.clone();
                         let topics_id = bot_id.clone();
                         let new_topic_id = bot_id.clone();
                         let detail_id = bot_id.clone();
@@ -13128,6 +13367,11 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     copy::text("Pin to top", "收藏置顶", "收藏置頂")
                                 },
                                 move || on_toggle_pin(&pin_key),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("folder"),
+                                copy::text("Move to group", "移动分组", "移動分組"),
+                                move || overlays.bot_assign_group.set(Some(group_bot_id.clone())),
                             ))
                             .entry_if(row.topics_supported, move || {
                                 MenuEntry::new(
@@ -13329,6 +13573,126 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let bot_toggle_collapsed = host.bot.on_toggle_sidebar_collapsed.clone();
             let bot_expanded_ids = host.bot.expanded_bot_ids;
             let bot_pinned_keys = host.bot.pinned_keys;
+            let bot_custom_groups_host = {
+                let groups_sig = host.bot.custom_groups;
+                let on_set_collapsed = host.bot.on_set_bot_group_collapsed.clone();
+                let on_move_group = host.bot.on_move_bot_group.clone();
+                let on_delete_group = host.bot.on_delete_bot_group.clone();
+                let on_open_menu: crate::screens::bot_chat::BotGroupMenuCallback = {
+                    let on_set_collapsed = on_set_collapsed.clone();
+                    Rc::new(
+                        move |group: &crate::screens::bot_chat::BotCustomGroupView,
+                              anchor_y: f32| {
+                            dismiss_keyboard();
+                            let (idx, total) = groups_sig.with_untracked(|list| {
+                                let pos =
+                                    list.iter().position(|g| g.id == group.id).unwrap_or(0);
+                                (pos, list.len())
+                            });
+                            let gid = group.id.clone();
+                            let toggle_gid = gid.clone();
+                            let members_gid = gid.clone();
+                            let rename_gid = gid.clone();
+                            let rename_name = group.name.clone();
+                            let up_gid = gid.clone();
+                            let down_gid = gid.clone();
+                            let delete_gid = gid.clone();
+                            let delete_name = group.name.clone();
+                            let is_collapsed = group.collapsed;
+                            let on_toggle = on_set_collapsed.clone();
+                            let on_move_up = on_move_group.clone();
+                            let on_move_down = on_move_group.clone();
+                            let on_delete = on_delete_group.clone();
+
+                            let raised = menu::MenuRow {
+                                key: format!("bot-group:{gid}"),
+                                top: (anchor_y - 28.0).max(safe_area().top.0),
+                                height: theme::HEADER_HEIGHT,
+                                mark: Some(icon!("folder")),
+                                custom_mark: None,
+                                title: group.name.clone().into(),
+                                title_size: theme::font_detail(),
+                                trailing: SharedString::from(""),
+                            };
+
+                            let menu = Menu::at(anchor_y)
+                                .side(MenuSide::Leading)
+                                .from_row(raised)
+                                .entry(MenuEntry::new(
+                                    if is_collapsed {
+                                        icon!("chevron-down")
+                                    } else {
+                                        icon!("chevron-right")
+                                    },
+                                    if is_collapsed {
+                                        copy::text("Expand group", "展开分组", "展開分組")
+                                    } else {
+                                        copy::text("Collapse group", "折叠分组", "摺疊分組")
+                                    },
+                                    move || on_toggle(&toggle_gid, !is_collapsed),
+                                ))
+                                .entry(MenuEntry::new(
+                                    icon!("plus"),
+                                    copy::text("Manage Bots", "管理组内 Bot", "管理組內 Bot"),
+                                    move || {
+                                        overlays.bot_group_members.set(Some(members_gid.clone()))
+                                    },
+                                ))
+                                .entry(MenuEntry::new(
+                                    icon!("pencil"),
+                                    copy::text("Rename group", "重命名分组", "重新命名分組"),
+                                    move || {
+                                        overlays.bot_group_rename_draft.set(rename_name.clone());
+                                        overlays.bot_group_rename.set(Some(rename_gid.clone()));
+                                    },
+                                ))
+                                .entry_if(idx > 0, move || {
+                                    MenuEntry::new(
+                                        icon!("chevron-up"),
+                                        copy::text("Move up", "上移分组", "上移分組"),
+                                        move || on_move_up(&up_gid, -1),
+                                    )
+                                })
+                                .entry_if(idx + 1 < total, move || {
+                                    MenuEntry::new(
+                                        icon!("chevron-down"),
+                                        copy::text("Move down", "下移分组", "下移分組"),
+                                        move || on_move_down(&down_gid, 1),
+                                    )
+                                })
+                                .entry(
+                                    MenuEntry::new(
+                                        icon!("trash-2"),
+                                        copy::text("Delete group", "删除分组", "刪除分組"),
+                                        move || {
+                                            let on_delete = on_delete.clone();
+                                            let delete_gid = delete_gid.clone();
+                                            crate::screens::bot_chat::confirm_delete_bot_group(
+                                                delete_name.clone(),
+                                                move || on_delete(&delete_gid),
+                                            );
+                                        },
+                                    )
+                                    .danger(),
+                                );
+                            overlays.menu.set(Some(menu));
+                        },
+                    )
+                };
+                crate::screens::bot_chat::BotSidebarCustomGroupsHost {
+                    groups: groups_sig,
+                    assignments: host.bot.bot_group_assignments,
+                    on_new_group: Rc::new(move || {
+                        overlays.bot_group_create_draft.set(String::new());
+                        overlays.bot_group_create_open.set(true);
+                    }),
+                    on_set_collapsed,
+                    on_open_menu,
+                    on_manage_members: Rc::new(move |gid: &str| {
+                        overlays.bot_group_members.set(Some(gid.to_owned()));
+                    }),
+                }
+            };
             let bot_set_topics_expanded = host.bot.on_set_bot_topics_expanded.clone();
             let bot_reorder = host.bot.on_reorder_bot.clone();
             let bot_open_needs_you = host.bot.on_open_needs_you.clone();
@@ -13380,6 +13744,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 .child(
                     when(move || projects_collapsed.get(), {
                         let bot_render_avatar = bot_render_avatar.clone();
+                        let bot_custom_groups_host = bot_custom_groups_host.clone();
                         let bot_set_topics_expanded = bot_set_topics_expanded.clone();
                         let select_project_session_and_close =
                             select_project_session_and_close.clone();
@@ -13396,6 +13761,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let new_project_dock = new_project_dock.clone();
                         move || {
                             let bot_render_avatar = bot_render_avatar.clone();
+                            let bot_custom_groups_host = bot_custom_groups_host.clone();
                             let bot_set_topics_expanded = bot_set_topics_expanded.clone();
                             let select_project_session_and_close =
                                 select_project_session_and_close.clone();
@@ -13575,6 +13941,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             sidebar_bots_sig,
                                             sidebar_rooms_sig,
                                             bot_pinned_keys,
+                                            bot_custom_groups_host,
                                             bot_needs_you,
                                             query,
                                             bot_expanded_ids,

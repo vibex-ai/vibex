@@ -27,9 +27,10 @@ use vibex_core::{
     BotRoomSenderKind, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion,
     BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, FirstLookStepStatus,
     ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind, ProjectId,
-    QualifiedBotRef, RequestId, ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule,
-    ScheduledTaskStatus, SendBotMessageRequest, SessionRuntimeSelection, UpdateBotRequest,
-    UpdateBotRoomRequest, VibexSessionId,
+    QualifiedBotRef, RemoteBotSidebarGroup, RemoteSidebarOrganizationMutation, RequestId,
+    ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule, ScheduledTaskStatus,
+    SendBotMessageRequest, SessionRuntimeSelection, UpdateBotRequest, UpdateBotRoomRequest,
+    VibexSessionId,
 };
 
 use crate::{bot_avatar::MobileAvatarClock, session::detach};
@@ -43,8 +44,8 @@ use vibex_mobile_ui::{
             BotUpNextRowView, BotWaitRowView, BotWorkerRowView,
         },
         bot_chat::{
-            BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotDirectTopicView,
-            BotSecondLineTone, BotSidebarRowView,
+            BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotCustomGroupView,
+            BotDirectTopicView, BotSecondLineTone, BotSidebarRowView,
         },
         bot_room::{
             BotRoomActiveView, BotRoomHost, BotRoomMemberView, BotRoomMessageView,
@@ -78,6 +79,10 @@ const PROJECTS_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.projects_sidebar_coll
 const BOT_SIDEBAR_EXPANDED_BOTS_KEY: &str = "vibex.mobile.bot_sidebar_expanded_bots.v1";
 /// Persistent storage key for pinned Bot & Group Room favorites (`"bot:{id}"` / `"room:{id}"`).
 const BOT_PINNED_KEYS_KEY: &str = "vibex.mobile.bot_pinned_keys.v1";
+/// Persistent storage key for user-defined collapsible Bot sidebar groups.
+const BOT_CUSTOM_GROUPS_KEY: &str = "vibex.mobile.bot_custom_groups.v1";
+/// Persistent storage key for per-Bot custom group assignments.
+const BOT_GROUP_ASSIGNMENTS_KEY: &str = "vibex.mobile.bot_group_assignments.v1";
 
 /// Set of Bot-owned workspace and session ids excluded from the regular
 /// Projects/Sessions sidebar tree so Bot internals never leak into Projects.
@@ -118,6 +123,8 @@ pub(crate) struct BotNavigationCallbacks {
     pub on_reload_and_open_session: Rc<dyn Fn(String)>,
     /// Syncs a Bot/Room favorite pin toggle (`"bot:{id}"` or `"room:{id}"`) to the host.
     pub on_set_bot_pinned: Rc<dyn Fn(String, bool)>,
+    /// Syncs a custom Bot sidebar group mutation to the host.
+    pub on_submit_bot_group_mutation: Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
 }
 
 struct BotCache {
@@ -217,6 +224,11 @@ pub(crate) struct BotController {
     pinned_keys: Signal<Vec<String>>,
     pending_pin_overrides: Rc<RefCell<BTreeMap<String, bool>>>,
     host_bot_pins_unsupported: Rc<Cell<bool>>,
+    custom_groups: Signal<Vec<BotCustomGroupView>>,
+    bot_group_assignments: Signal<BTreeMap<String, String>>,
+    pending_group_ops: Rc<Cell<u32>>,
+    host_bot_groups_unsupported: Rc<Cell<bool>>,
+    local_group_seq: Rc<Cell<u64>>,
     sidebar_collapsed: Signal<bool>,
     projects_collapsed: Signal<bool>,
     expanded_bot_ids: Signal<BTreeSet<String>>,
@@ -341,6 +353,17 @@ impl BotController {
             pinned_keys: signal(load_bot_pinned_keys()),
             pending_pin_overrides: Rc::new(RefCell::new(BTreeMap::new())),
             host_bot_pins_unsupported: Rc::new(Cell::new(false)),
+            custom_groups: {
+                let (groups, _) = load_bot_custom_groups();
+                signal(groups)
+            },
+            bot_group_assignments: {
+                let (_, assignments) = load_bot_custom_groups();
+                signal(assignments)
+            },
+            pending_group_ops: Rc::new(Cell::new(0)),
+            host_bot_groups_unsupported: Rc::new(Cell::new(false)),
+            local_group_seq: Rc::new(Cell::new(1)),
             sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
             projects_collapsed: signal(load_projects_sidebar_collapsed()),
             expanded_bot_ids: signal(load_expanded_bot_ids()),
@@ -515,6 +538,245 @@ impl BotController {
         if !supported {
             self.host_bot_pins_unsupported.set(true);
         }
+    }
+
+    /// Reconciles Desktop's authoritative custom Bot sidebar groups and
+    /// assignments while protecting in-flight optimistic edits or local-only
+    /// state on older hosts.
+    pub(crate) fn sync_custom_groups_from_host(
+        &self,
+        host_groups: &[RemoteBotSidebarGroup],
+        host_assignments: &BTreeMap<String, String>,
+    ) {
+        if self.host_bot_groups_unsupported.get() || self.pending_group_ops.get() > 0 {
+            return;
+        }
+        let raw_groups: Vec<BotCustomGroupView> = host_groups
+            .iter()
+            .map(|g| BotCustomGroupView {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                collapsed: g.collapsed,
+            })
+            .collect();
+        let (clean_groups, clean_assignments) =
+            normalize_bot_custom_groups(&raw_groups, host_assignments);
+        let groups_changed = self.custom_groups.get_untracked() != clean_groups;
+        let assignments_changed = self.bot_group_assignments.get_untracked() != clean_assignments;
+        if groups_changed || assignments_changed {
+            save_bot_custom_groups(&clean_groups, &clean_assignments);
+            if groups_changed {
+                self.custom_groups.set(clean_groups);
+            }
+            if assignments_changed {
+                self.bot_group_assignments.set(clean_assignments);
+            }
+        }
+    }
+
+    /// Settles an in-flight custom Bot group mutation. If connected to an older
+    /// host that doesn't know Bot group mutations, keeps mobile's local state.
+    pub(crate) fn finish_bot_group_sync(&self, supported: bool) {
+        self.pending_group_ops
+            .set(self.pending_group_ops.get().saturating_sub(1));
+        if !supported {
+            self.host_bot_groups_unsupported.set(true);
+        }
+    }
+
+    fn dispatch_group_mutation(
+        &self,
+        mutation: RemoteSidebarOrganizationMutation,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        if !self.host_bot_groups_unsupported.get() {
+            self.pending_group_ops
+                .set(self.pending_group_ops.get().saturating_add(1));
+            on_sync(mutation);
+        }
+    }
+
+    pub(crate) fn create_bot_group(
+        &self,
+        name: &str,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let trimmed: String = name.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut groups = self.custom_groups.get_untracked();
+        if groups.len() >= 64 {
+            return;
+        }
+        let seq = self.local_group_seq.get();
+        self.local_group_seq.set(seq.wrapping_add(1));
+        groups.push(BotCustomGroupView {
+            id: format!("grp-mobile-{}-{seq}", now_utc_ms()),
+            name: trimmed.clone(),
+            collapsed: false,
+        });
+        let assignments = self.bot_group_assignments.get_untracked();
+        let (clean_groups, clean_assignments) = normalize_bot_custom_groups(&groups, &assignments);
+        save_bot_custom_groups(&clean_groups, &clean_assignments);
+        self.custom_groups.set(clean_groups);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::CreateBotGroup { name: trimmed },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn rename_bot_group(
+        &self,
+        group_id: &str,
+        name: &str,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let trimmed: String = name.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut groups = self.custom_groups.get_untracked();
+        let Some(group) = groups.iter_mut().find(|g| g.id == group_id) else {
+            return;
+        };
+        if group.name == trimmed {
+            return;
+        }
+        group.name = trimmed.clone();
+        let assignments = self.bot_group_assignments.get_untracked();
+        save_bot_custom_groups(&groups, &assignments);
+        self.custom_groups.set(groups);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::RenameBotGroup {
+                group_id: group_id.to_owned(),
+                name: trimmed,
+            },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn delete_bot_group(
+        &self,
+        group_id: &str,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let mut groups = self.custom_groups.get_untracked();
+        let before = groups.len();
+        groups.retain(|g| g.id != group_id);
+        if groups.len() == before {
+            return;
+        }
+        let mut assignments = self.bot_group_assignments.get_untracked();
+        assignments.retain(|_, assigned| assigned != group_id);
+        save_bot_custom_groups(&groups, &assignments);
+        self.custom_groups.set(groups);
+        self.bot_group_assignments.set(assignments);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::DeleteBotGroup {
+                group_id: group_id.to_owned(),
+            },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn set_bot_group_collapsed(
+        &self,
+        group_id: &str,
+        collapsed: bool,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let mut groups = self.custom_groups.get_untracked();
+        let Some(group) = groups.iter_mut().find(|g| g.id == group_id) else {
+            return;
+        };
+        if group.collapsed == collapsed {
+            return;
+        }
+        group.collapsed = collapsed;
+        let assignments = self.bot_group_assignments.get_untracked();
+        save_bot_custom_groups(&groups, &assignments);
+        self.custom_groups.set(groups);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::SetBotGroupCollapsed {
+                group_id: group_id.to_owned(),
+                collapsed,
+            },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn move_bot_group(
+        &self,
+        group_id: &str,
+        delta: i32,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let mut groups = self.custom_groups.get_untracked();
+        let Some(idx) = groups.iter().position(|g| g.id == group_id) else {
+            return;
+        };
+        let target = if delta < 0 {
+            idx.checked_sub(1)
+        } else if delta > 0 && idx + 1 < groups.len() {
+            Some(idx + 1)
+        } else {
+            None
+        };
+        let Some(next_idx) = target else {
+            return;
+        };
+        groups.swap(idx, next_idx);
+        let assignments = self.bot_group_assignments.get_untracked();
+        save_bot_custom_groups(&groups, &assignments);
+        self.custom_groups.set(groups);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::MoveBotGroup {
+                group_id: group_id.to_owned(),
+                delta,
+            },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn assign_bot_group(
+        &self,
+        bot_id: &str,
+        group_id: Option<&str>,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let bid = bot_id.trim();
+        if bid.is_empty() {
+            return;
+        }
+        let groups = self.custom_groups.get_untracked();
+        let mut assignments = self.bot_group_assignments.get_untracked();
+        let next_gid = group_id
+            .map(str::trim)
+            .filter(|gid| !gid.is_empty() && groups.iter().any(|g| g.id == *gid));
+        let changed = match next_gid {
+            Some(gid) => {
+                if assignments.get(bid).map(String::as_str) == Some(gid) {
+                    false
+                } else {
+                    assignments.insert(bid.to_owned(), gid.to_owned());
+                    true
+                }
+            }
+            None => assignments.remove(bid).is_some(),
+        };
+        if !changed {
+            return;
+        }
+        save_bot_custom_groups(&groups, &assignments);
+        self.bot_group_assignments.set(assignments);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::AssignBotGroup {
+                bot_id: bid.to_owned(),
+                group_id: next_gid.map(str::to_owned),
+            },
+            on_sync,
+        );
     }
 
     /// Mirrors the host's Vibex Bot availability (`bot_sidebar.enabled`).
@@ -3414,6 +3676,46 @@ impl BotController {
                 let on_sync = nav.on_set_bot_pinned.clone();
                 Rc::new(move |key: &str| controller.toggle_pin_key(key, &on_sync))
             },
+            custom_groups: self.custom_groups,
+            bot_group_assignments: self.bot_group_assignments,
+            on_create_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |name: &str| controller.create_bot_group(name, &on_sync))
+            },
+            on_rename_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |gid: &str, name: &str| {
+                    controller.rename_bot_group(gid, name, &on_sync)
+                })
+            },
+            on_delete_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |gid: &str| controller.delete_bot_group(gid, &on_sync))
+            },
+            on_set_bot_group_collapsed: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |gid: &str, collapsed: bool| {
+                    controller.set_bot_group_collapsed(gid, collapsed, &on_sync)
+                })
+            },
+            on_move_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |gid: &str, delta: i32| {
+                    controller.move_bot_group(gid, delta, &on_sync)
+                })
+            },
+            on_assign_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |bid: &str, gid: Option<&str>| {
+                    controller.assign_bot_group(bid, gid, &on_sync)
+                })
+            },
             needs_you_count: self.needs_you_count,
             sidebar_collapsed: self.sidebar_collapsed,
             on_toggle_sidebar_collapsed: {
@@ -4372,6 +4674,88 @@ fn load_bot_pinned_keys() -> Vec<String> {
 fn save_bot_pinned_keys(keys: &[String]) {
     if let Ok(serialized) = serde_json::to_string(keys) {
         let _ = Storage::set_item(BOT_PINNED_KEYS_KEY, serialized);
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedBotCustomGroup {
+    id: String,
+    name: String,
+    #[serde(default)]
+    collapsed: bool,
+}
+
+fn normalize_bot_custom_groups(
+    groups: &[BotCustomGroupView],
+    assignments: &BTreeMap<String, String>,
+) -> (Vec<BotCustomGroupView>, BTreeMap<String, String>) {
+    let mut seen_ids = BTreeSet::new();
+    let mut clean_groups = Vec::with_capacity(groups.len().min(64));
+    for group in groups {
+        let id: String = group.id.trim().chars().take(64).collect();
+        let name: String = group.name.trim().chars().take(48).collect();
+        if id.is_empty() || name.is_empty() || !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        clean_groups.push(BotCustomGroupView {
+            id,
+            name,
+            collapsed: group.collapsed,
+        });
+        if clean_groups.len() >= 64 {
+            break;
+        }
+    }
+    let valid_ids: BTreeSet<&str> = clean_groups.iter().map(|g| g.id.as_str()).collect();
+    let clean_assignments = assignments
+        .iter()
+        .filter_map(|(bot_id, group_id)| {
+            let bid = bot_id.trim();
+            let gid = group_id.trim();
+            if bid.is_empty() || !valid_ids.contains(gid) {
+                None
+            } else {
+                Some((bid.to_owned(), gid.to_owned()))
+            }
+        })
+        .collect();
+    (clean_groups, clean_assignments)
+}
+
+fn load_bot_custom_groups() -> (Vec<BotCustomGroupView>, BTreeMap<String, String>) {
+    let groups = Storage::get_item(BOT_CUSTOM_GROUPS_KEY)
+        .and_then(|raw| serde_json::from_str::<Vec<PersistedBotCustomGroup>>(&raw).ok())
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|g| BotCustomGroupView {
+                    id: g.id,
+                    name: g.name,
+                    collapsed: g.collapsed,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let assignments = Storage::get_item(BOT_GROUP_ASSIGNMENTS_KEY)
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .unwrap_or_default();
+    normalize_bot_custom_groups(&groups, &assignments)
+}
+
+fn save_bot_custom_groups(groups: &[BotCustomGroupView], assignments: &BTreeMap<String, String>) {
+    let payload: Vec<PersistedBotCustomGroup> = groups
+        .iter()
+        .map(|g| PersistedBotCustomGroup {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            collapsed: g.collapsed,
+        })
+        .collect();
+    if let Ok(serialized) = serde_json::to_string(&payload) {
+        let _ = Storage::set_item(BOT_CUSTOM_GROUPS_KEY, serialized);
+    }
+    if let Ok(serialized) = serde_json::to_string(assignments) {
+        let _ = Storage::set_item(BOT_GROUP_ASSIGNMENTS_KEY, serialized);
     }
 }
 

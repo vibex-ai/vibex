@@ -8387,3 +8387,180 @@ fn bot_favorites_showcase_renders_at_top_of_full_bot_mode_and_supports_pin_unpin
     app.wait_for("id:mobile-sidebar-favorite-room-room-team")
         .unwrap();
 }
+
+#[component]
+fn BotCustomGroupsShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotCustomGroupView, BotSecondLineTone, BotSidebarRowView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let bot = BotSessionHost::inert();
+    bot.feature_enabled.set(true);
+    bot.projects_collapsed.set(true);
+
+    let make_bot = |id: &str, name: &str, unread: usize| BotSidebarRowView {
+        bot_id: id.to_owned(),
+        name: name.to_owned(),
+        avatar_svg: None,
+        accent_hex: None,
+        expression_label: "Idle".to_owned(),
+        second_line: "Ready".to_owned(),
+        second_line_tone: BotSecondLineTone::Muted,
+        activity_ts_ms: 1_000,
+        active_workers: 0,
+        managed_session_count: 0,
+        needs_you_count: 0,
+        unread_count: unread,
+        is_running: false,
+        is_paused: false,
+        is_quota_limited: false,
+        active: false,
+        topics_supported: true,
+        topics: Vec::new(),
+    };
+
+    bot.sidebar_bots.set(vec![
+        make_bot("bot-cat", "Cat", 2),
+        make_bot("bot-capsule", "Capsule", 0),
+    ]);
+    bot.custom_groups.set(vec![BotCustomGroupView {
+        id: "grp-test".to_owned(),
+        name: "test".to_owned(),
+        collapsed: false,
+    }]);
+    let mut assignments = std::collections::BTreeMap::new();
+    assignments.insert("bot-cat".to_owned(), "grp-test".to_owned());
+    bot.bot_group_assignments.set(assignments);
+    host.bot = bot;
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn bot_custom_groups_render_collapse_manage_and_assign_in_full_bot_mode() {
+    let mut config = EngineConfig::new(Root::of::<BotCustomGroupsShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // Open left drawer into Full Bot Mode.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+
+    // 1. Custom group "test" renders with "Cat" inside and "Other Bots" renders "Capsule" below.
+    app.wait_for("id:mobile-sidebar-bot-group-grp-test")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-cat").unwrap();
+    app.wait_for("id:mobile-sidebar-other-bots-header").unwrap();
+    app.wait_for("Other Bots").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-capsule")
+        .unwrap();
+
+    // 2. Tapping group header collapses it (hiding "Cat" and showing count), tapping again expands.
+    app.press("id:mobile-sidebar-bot-group-grp-test").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-full-bot-bot-cat",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("test · 1").unwrap();
+    app.press("id:mobile-sidebar-bot-group-grp-test").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-cat").unwrap();
+
+    // 3. Create a new group via header `folder-plus` button.
+    app.press("id:mobile-sidebar-new-bot-group").unwrap();
+    app.wait_for("id:mobile-bot-group-create-sheet").unwrap();
+    app.type_text("id:mobile-bot-group-create-input", "Work")
+        .unwrap();
+    app.press("id:mobile-bot-group-create-submit").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-group-create-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("Work").unwrap();
+
+    // 4. Long-press ungrouped Bot ("Capsule") -> Move to group -> pick "test".
+    app.long_press("id:mobile-sidebar-full-bot-bot-capsule")
+        .unwrap();
+    app.wait_for("Move to group").unwrap();
+    app.press("Move to group").unwrap();
+    app.wait_for("id:mobile-bot-assign-group-sheet").unwrap();
+    app.press("id:mobile-bot-assign-group-option-grp-test")
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-assign-group-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    // Both Bots are now grouped, so "Other Bots" header disappears.
+    app.wait_for_gone(
+        "id:mobile-sidebar-other-bots-header",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 5. Open group menu -> Rename "test" (pre-filled with current name) -> saves updated name.
+    app.press("id:mobile-sidebar-bot-group-menu-grp-test")
+        .unwrap();
+    app.wait_for("Rename group").unwrap();
+    app.press("Rename group").unwrap();
+    app.wait_for("id:mobile-bot-group-rename-sheet").unwrap();
+    app.type_text("id:mobile-bot-group-rename-input", " Core")
+        .unwrap();
+    app.press("id:mobile-bot-group-rename-submit").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-group-rename-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("test Core").unwrap();
+
+    // 6. Open group menu -> Manage Bots sheet -> untick Capsule so it returns under Other Bots.
+    app.press("id:mobile-sidebar-bot-group-menu-grp-test")
+        .unwrap();
+    app.wait_for("Manage Bots").unwrap();
+    app.press("Manage Bots").unwrap();
+    app.wait_for("id:mobile-bot-group-members-sheet").unwrap();
+    app.press("id:mobile-bot-group-member-toggle-bot-capsule")
+        .unwrap();
+    app.press("role:button[Close]").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-group-members-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-other-bots-header").unwrap();
+
+    // 7. Delete group "test Core" -> confirms first, dissolves group, Bots stay intact.
+    app.answer_dialogs_myself();
+    app.press("id:mobile-sidebar-bot-group-menu-grp-test")
+        .unwrap();
+    app.wait_for("Delete group").unwrap();
+    app.press("Delete group").unwrap();
+    let dlg = app
+        .pending_dialog()
+        .expect("deleting custom Bot group must confirm first")
+        .clone();
+    assert_eq!(
+        dlg.message.as_deref(),
+        Some("Only dissolves the group; Bots stay intact.")
+    );
+    app.answer_dialog(nsh_testing::DialogAnswer::Press("Delete".into()))
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-group-grp-test",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    // Bots stay intact under "Other Bots" (since "Work" group still exists).
+    app.wait_for("id:mobile-sidebar-other-bots-header").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-cat").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-capsule")
+        .unwrap();
+}

@@ -5057,6 +5057,7 @@ impl VibexWorkbench {
             });
         self.ui_state.bot_sidebar.normalize();
         self.queue_ui_state();
+        self.publish_sidebar_invalidation();
         cx.notify();
     }
 
@@ -5080,6 +5081,7 @@ impl VibexWorkbench {
             group.name = trimmed;
             self.ui_state.bot_sidebar.normalize();
             self.queue_ui_state();
+            self.publish_sidebar_invalidation();
             cx.notify();
         }
     }
@@ -5097,6 +5099,7 @@ impl VibexWorkbench {
                 .retain(|_, assigned| assigned != &group_id);
             self.ui_state.bot_sidebar.normalize();
             self.queue_ui_state();
+            self.publish_sidebar_invalidation();
             cx.notify();
         }
     }
@@ -5122,6 +5125,7 @@ impl VibexWorkbench {
             groups.swap(idx, next_idx);
             self.ui_state.bot_sidebar.normalize();
             self.queue_ui_state();
+            self.publish_sidebar_invalidation();
             cx.notify();
         }
     }
@@ -5140,6 +5144,7 @@ impl VibexWorkbench {
         {
             group.collapsed = !group.collapsed;
             self.queue_ui_state();
+            self.publish_sidebar_invalidation();
             cx.notify();
         }
     }
@@ -5164,6 +5169,7 @@ impl VibexWorkbench {
         }
         self.ui_state.bot_sidebar.normalize();
         self.queue_ui_state();
+        self.publish_sidebar_invalidation();
         cx.notify();
     }
 

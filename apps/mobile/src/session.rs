@@ -2689,6 +2689,12 @@ impl SessionService {
                         service.set_bot_pinned(key, pinned);
                     })
                 },
+                on_submit_bot_group_mutation: {
+                    let service = self.clone();
+                    Rc::new(move |mutation: RemoteSidebarOrganizationMutation| {
+                        service.submit_bot_group_mutation(mutation);
+                    })
+                },
             }),
             forge: self.forge.host(crate::forge::ForgeNavigationCallbacks {
                 resolve_workspace: {
@@ -11431,6 +11437,34 @@ impl SessionService {
         });
     }
 
+    pub fn submit_bot_group_mutation(&self, mutation: RemoteSidebarOrganizationMutation) {
+        let service = self.clone();
+        Owner::detached().run(move || {
+            spawn(async move {
+                match service.submit_sidebar(mutation, None).await {
+                    Ok(()) => {
+                        service.bots.finish_bot_group_sync(true);
+                        let snapshot = service.sidebar_snapshot.borrow().clone();
+                        service.bots.sync_custom_groups_from_host(
+                            &snapshot.bot_custom_groups,
+                            &snapshot.bot_group_assignments,
+                        );
+                    }
+                    Err(error) => {
+                        let unsupported = error.kind == BackendErrorKind::Unsupported
+                            || error.code == "remote_agent_payload_invalid"
+                            || error.message.contains("unknown variant")
+                            || error.message.contains("bot_group");
+                        service.bots.finish_bot_group_sync(!unsupported);
+                        if !unsupported {
+                            let _ = service.reload_sidebar().await;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     fn create_folder(&self) {
         let name = self.folder_name.get_untracked().trim().to_owned();
         if name.is_empty() {
@@ -11612,6 +11646,10 @@ impl SessionService {
             self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
             self.bots
                 .sync_pinned_keys_from_host(&snapshot.bot_pinned_keys);
+            self.bots.sync_custom_groups_from_host(
+                &snapshot.bot_custom_groups,
+                &snapshot.bot_group_assignments,
+            );
             self.bots.sync_sessions_and_unread();
             self.forge.set_feature_enabled(snapshot.repo_hub_enabled);
         }

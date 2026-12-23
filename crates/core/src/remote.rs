@@ -6313,6 +6313,24 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// user-pinned order. Mirrors Desktop's `ui_state.bot_sidebar.pinned_keys`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bot_pinned_keys: Vec<String>,
+    /// User-defined collapsible Bot sidebar groups, in user display order.
+    /// Mirrors Desktop's `ui_state.bot_sidebar.groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_custom_groups: Vec<RemoteBotSidebarGroup>,
+    /// Assignment from Bot id -> custom Bot sidebar group id.
+    /// Mirrors Desktop's `ui_state.bot_sidebar.bot_group_assignments`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bot_group_assignments: std::collections::BTreeMap<String, String>,
+}
+
+/// One user-defined collapsible group in the Bots sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBotSidebarGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.
@@ -6472,6 +6490,35 @@ pub enum RemoteSidebarOrganizationMutation {
     SetBotPinned {
         key: String,
         pinned: bool,
+    },
+    /// Creates a new user-defined collapsible Bot sidebar group.
+    CreateBotGroup {
+        name: String,
+    },
+    /// Renames an existing Bot sidebar group.
+    RenameBotGroup {
+        group_id: String,
+        name: String,
+    },
+    /// Deletes a Bot sidebar group (dissolves the group; member Bots stay intact).
+    DeleteBotGroup {
+        group_id: String,
+    },
+    /// Expands or collapses a Bot sidebar group.
+    SetBotGroupCollapsed {
+        group_id: String,
+        collapsed: bool,
+    },
+    /// Moves a Bot sidebar group up (`delta < 0`) or down (`delta > 0`).
+    MoveBotGroup {
+        group_id: String,
+        delta: i32,
+    },
+    /// Assigns a Bot to a custom group (`Some(group_id)`) or removes it (`None`).
+    AssignBotGroup {
+        bot_id: String,
+        #[serde(default)]
+        group_id: Option<String>,
     },
     SetSessionAutoContinue {
         session_id: String,
