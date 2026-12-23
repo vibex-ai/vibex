@@ -3132,7 +3132,7 @@ impl RelayE2eeTransport {
                             );
                             return Err(error);
                         }
-                        if is_relay_traffic_limit_code(error.code.as_str()) {
+                        if is_relay_refusal_no_retry_code(error.code.as_str()) {
                             set_state(
                                 &self.inner.state,
                                 RemoteConnectionState::Offline,
@@ -5846,9 +5846,23 @@ fn relay_correlation_for_json(message: &RemoteJsonMessageV2) -> Option<Correlati
     }
 }
 
-fn is_relay_traffic_limit_code(code: &str) -> bool {
+/// Relay limit and ban refusals that must not be retried on a transport's
+/// fast backoff loop.
+///
+/// Retrying immediately against a refused Relay cannot succeed and can
+/// accumulate IP penalty violations (especially on older Relays or under
+/// rate/connection limits). Stopping immediately lets the caller surface the
+/// refusal and apply its own long backoff (e.g. until 00:00 UTC or an
+/// escalating cooldown).
+fn is_relay_refusal_no_retry_code(code: &str) -> bool {
     code == RelayErrorCode::TrafficLimitExceeded.as_str()
         || code == vibex_core::OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE
+        || code == vibex_core::RELAY_NETWORK_BLOCKED_CODE
+        || code == vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE
+        || code == RelayErrorCode::RateLimit.as_str()
+        || code == RelayErrorCode::BandwidthLimit.as_str()
+        || code == RelayErrorCode::QueueLimit.as_str()
+        || code == RelayErrorCode::ConnectionLimit.as_str()
 }
 
 fn relay_traffic_limit_error(relay_url: &str) -> BackendError {
@@ -7452,7 +7466,7 @@ impl AutoRemoteTransport {
                         Some(RemoteConnectionState::Revoked)
                     } else if error.code.contains("protocol") {
                         Some(RemoteConnectionState::Incompatible)
-                    } else if is_relay_traffic_limit_code(error.code.as_str()) {
+                    } else if is_relay_refusal_no_retry_code(error.code.as_str()) {
                         Some(RemoteConnectionState::Offline)
                     } else {
                         None
@@ -7487,6 +7501,37 @@ impl AutoRemoteTransport {
         {
             handle.abort();
         }
+    }
+
+    /// Schedules background route recovery unless the disconnect was caused by
+    /// a Relay limit or ban refusal. A refused Relay route must not trigger a
+    /// competing background retry loop alongside the caller's own backoff.
+    fn schedule_reselection_after_disconnect(
+        &self,
+        selected: &Shared<dyn RemoteTransport>,
+        error: Option<&BackendError>,
+        force: bool,
+    ) {
+        if let Some(error) = error
+            && is_relay_refusal_no_retry_code(error.code.as_str())
+        {
+            set_state(&self.state, RemoteConnectionState::Offline, Some(error));
+            return;
+        }
+        let snapshot = selected.state();
+        if snapshot
+            .last_error_code
+            .as_deref()
+            .is_some_and(is_relay_refusal_no_retry_code)
+        {
+            if let Ok(mut state) = self.state.lock() {
+                state.last_error_code = snapshot.last_error_code;
+                state.last_error_message = snapshot.last_error_message;
+                state.transition(RemoteConnectionState::Offline);
+            }
+            return;
+        }
+        self.schedule_reselection(force);
     }
 
     fn schedule_reselection(&self, force: bool) {
@@ -7717,7 +7762,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(false);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), false);
             }
             result
         })
@@ -7733,7 +7778,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(false);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), false);
             }
             result
         })
@@ -7749,7 +7794,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(false);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), false);
             }
             result
         })
@@ -7762,7 +7807,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(false);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), false);
             }
             result
         })
@@ -7775,7 +7820,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(false);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), false);
             }
             result
         })
@@ -7788,13 +7833,13 @@ impl RemoteTransport for AutoRemoteTransport {
             match &result {
                 Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
                     self.selected_close_reported.store(true, Ordering::Release);
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, None, false);
                 }
                 Ok(Some(RemoteTransportEvent::Control(RemoteControlMessageV2::Close(reason))))
                     if close_requires_reselection(reason) =>
                 {
                     self.selected_close_reported.store(true, Ordering::Release);
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, None, false);
                 }
                 Ok(Some(RemoteTransportEvent::Control(RemoteControlMessageV2::Close(reason)))) => {
                     self.selected_close_reported.store(true, Ordering::Release);
@@ -7808,7 +7853,7 @@ impl RemoteTransport for AutoRemoteTransport {
                 }
                 Err(error) if error.kind == BackendErrorKind::Offline => {
                     self.selected_close_reported.store(true, Ordering::Release);
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, Some(error), false);
                 }
                 _ => {}
             }
@@ -7823,13 +7868,13 @@ impl RemoteTransport for AutoRemoteTransport {
             match &result {
                 Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
                     self.selected_close_reported.store(true, Ordering::Release);
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, None, false);
                 }
                 Ok(Some(RemoteTransportEvent::Control(RemoteControlMessageV2::Close(reason))))
                     if close_requires_reselection(reason) =>
                 {
                     self.selected_close_reported.store(true, Ordering::Release);
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, None, false);
                 }
                 Ok(Some(RemoteTransportEvent::Control(RemoteControlMessageV2::Close(reason)))) => {
                     self.selected_close_reported.store(true, Ordering::Release);
@@ -7843,7 +7888,7 @@ impl RemoteTransport for AutoRemoteTransport {
                 }
                 Err(error) if error.kind == BackendErrorKind::Offline => {
                     self.selected_close_reported.store(true, Ordering::Release);
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, Some(error), false);
                 }
                 _ => {}
             }
@@ -7857,10 +7902,10 @@ impl RemoteTransport for AutoRemoteTransport {
             let result = selected.next_binary_event().await;
             match &result {
                 Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, None, false);
                 }
                 Err(error) if error.kind == BackendErrorKind::Offline => {
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, Some(error), false);
                 }
                 _ => {}
             }
@@ -7877,10 +7922,10 @@ impl RemoteTransport for AutoRemoteTransport {
             let result = selected.next_binary_event_for(stream_id).await;
             match &result {
                 Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, None, false);
                 }
                 Err(error) if error.kind == BackendErrorKind::Offline => {
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, Some(error), false);
                 }
                 _ => {}
             }
@@ -7894,10 +7939,10 @@ impl RemoteTransport for AutoRemoteTransport {
             let result = selected.next_bot_event().await;
             match &result {
                 Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, None, false);
                 }
                 Err(error) if error.kind == BackendErrorKind::Offline => {
-                    self.schedule_reselection(false)
+                    self.schedule_reselection_after_disconnect(&selected, Some(error), false);
                 }
                 _ => {}
             }
@@ -7912,7 +7957,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(true);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), true);
             }
             result
         })
@@ -7925,7 +7970,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(true);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), true);
             }
             result
         })
@@ -8049,7 +8094,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(false);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), false);
             }
             result
         })
@@ -8062,7 +8107,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(false);
+                self.schedule_reselection_after_disconnect(&selected, Some(error), false);
             }
             result
         })
@@ -10390,5 +10435,348 @@ mod tests {
             "expected underlying serde parse detail in error message, got: {}",
             err.message
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[derive(Clone)]
+    enum MockRelayRefusalStage {
+        WsUpgrade(RelayError),
+        WsHello(RelayError),
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn spawn_refusing_relay_server(
+        stage: MockRelayRefusalStage,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_attempts = Arc::new(AtomicUsize::new(0));
+        let counter = ws_attempts.clone();
+        let info_body = serde_json::json!({
+            "serviceName": "Test Relay",
+            "serverVersion": "0.1.17",
+            "protocolVersion": { "major": 0, "minor": 5 },
+            "features": {
+                "pcWebsocket": true,
+                "deviceWebsocket": true,
+                "websocketFrames": true,
+                "httpPairBridge": true,
+                "httpCommandBridge": true,
+                "phoneLivePreview": true
+            },
+            "limits": {
+                "maxBodyBytes": 1048576
+            }
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let stage = stage.clone();
+                let counter = counter.clone();
+                let info_body = info_body.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 64];
+                    let Ok(n) = stream.peek(&mut peek).await else {
+                        return;
+                    };
+                    let head = std::str::from_utf8(&peek[..n]).unwrap_or_default();
+                    if head.starts_with("GET /api/info ") {
+                        let mut req = [0u8; 2048];
+                        let _ = stream.read(&mut req).await;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            info_body.len(),
+                            info_body
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    if head.starts_with("GET /ws ") {
+                        counter.fetch_add(1, Ordering::AcqRel);
+                        match stage {
+                            MockRelayRefusalStage::WsUpgrade(err) => {
+                                let mut req = [0u8; 4096];
+                                let _ = stream.read(&mut req).await;
+                                let body = serde_json::to_string(&err).unwrap();
+                                let response = format!(
+                                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(response.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            }
+                            MockRelayRefusalStage::WsHello(err) => {
+                                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+                                else {
+                                    return;
+                                };
+                                let _ = ws.next().await;
+                                let encoded =
+                                    serde_json::to_string(&RelayControlMessage::Error(err))
+                                        .unwrap();
+                                let _ = ws.send(Message::Text(encoded.into())).await;
+                                let _ = ws.send(Message::Close(None)).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, ws_attempts, server)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn test_relay_client_config(addr: std::net::SocketAddr) -> RelayClientConfig {
+        let mut remote = test_config(&format!("http://{addr}"));
+        let identity =
+            crate::credentials::ClientDeviceIdentity::generate(remote.auth.device_id.clone())
+                .unwrap();
+        remote.device_identity = Some(identity);
+        remote.allow_insecure_local_dev = true;
+        remote.max_reconnect_attempts = 4;
+        remote.reconnect_initial = Duration::from_millis(5);
+        remote.reconnect_max = Duration::from_millis(10);
+        RelayClientConfig {
+            relay_url: format!("http://{addr}"),
+            room_id: RelayRoomId::new(),
+            local_peer_id: RelayPeerId::new(),
+            pc_peer_id: RelayPeerId::new(),
+            pc_public_key: Some(RelayKeypair::generate().public_key_base64()),
+            remote,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn relay_reconnect_and_auto_reselection_short_circuit_on_relay_refusals() {
+        let cases = vec![
+            (
+                "room_daily_allowance_hello",
+                MockRelayRefusalStage::WsHello(RelayError::new(
+                    RelayErrorCode::BandwidthLimit,
+                    vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
+                )),
+                vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE,
+            ),
+            (
+                "ip_banned_upgrade",
+                MockRelayRefusalStage::WsUpgrade(RelayError::new(
+                    RelayErrorCode::RateLimit,
+                    vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+                )),
+                vibex_core::RELAY_NETWORK_BLOCKED_CODE,
+            ),
+            (
+                "rate_limit_upgrade",
+                MockRelayRefusalStage::WsUpgrade(RelayError::new(
+                    RelayErrorCode::RateLimit,
+                    "relay connection attempts from this address are rate limited",
+                )),
+                RelayErrorCode::RateLimit.as_str(),
+            ),
+        ];
+
+        for (label, stage, expected_code) in cases {
+            let (addr, ws_attempts, server) = spawn_refusing_relay_server(stage).await;
+            let relay_config = test_relay_client_config(addr);
+
+            let relay_transport = RelayE2eeTransport::new(relay_config.clone()).unwrap();
+            let err = relay_transport.reconnect().await.unwrap_err();
+            assert_eq!(
+                err.code, expected_code,
+                "{label}: RelayE2eeTransport::reconnect code"
+            );
+            assert_eq!(
+                relay_transport.state().state,
+                RemoteConnectionState::Offline,
+                "{label}: RelayE2eeTransport state must become Offline"
+            );
+            assert_eq!(
+                ws_attempts.load(Ordering::Acquire),
+                1,
+                "{label}: RelayE2eeTransport::reconnect must stop on attempt 0 instead of retrying"
+            );
+
+            ws_attempts.store(0, Ordering::Release);
+            let auto_transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+                remote: relay_config.remote.clone(),
+                direct_candidates: Vec::new(),
+                relay: Some(relay_config),
+            })
+            .unwrap();
+            auto_transport
+                .reselection_enabled
+                .store(true, Ordering::Release);
+            let generation = auto_transport
+                .reselection_generation
+                .load(Ordering::Acquire);
+            let err = auto_transport
+                .reselect_with_backoff(false, generation)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, expected_code, "{label}: AutoRemoteTransport code");
+            assert_eq!(
+                auto_transport.state().state,
+                RemoteConnectionState::Offline,
+                "{label}: AutoRemoteTransport state must become Offline"
+            );
+            assert_eq!(
+                ws_attempts.load(Ordering::Acquire),
+                1,
+                "{label}: AutoRemoteTransport::reselect_with_backoff must stop on attempt 0 instead of retrying"
+            );
+
+            server.abort();
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn auto_transport_skips_background_reselection_after_relay_refusal_disconnect() {
+        struct RefusedSelectedTransport {
+            snapshot: RemoteConnectionSnapshot,
+        }
+
+        impl RemoteTransport for RefusedSelectedTransport {
+            fn state(&self) -> RemoteConnectionSnapshot {
+                self.snapshot.clone()
+            }
+
+            fn server_info(&self) -> Option<RemoteServerInfoV2> {
+                Some(replay_server_info(&[]))
+            }
+
+            fn gateway_info(&self) -> Option<RemoteGatewayInfo> {
+                None
+            }
+
+            fn connect(&self) -> BackendFuture<'_, RemoteServerInfoV2> {
+                Box::pin(async { Err(BackendError::offline("unused", "unused")) })
+            }
+
+            fn disconnect(&self) -> BackendFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn request(
+                &self,
+                _request: RemoteRpcRequestV2,
+            ) -> BackendFuture<'_, RemoteRpcResponseV2> {
+                Box::pin(async { Err(BackendError::offline("unused", "unused")) })
+            }
+
+            fn subscribe(
+                &self,
+                _request: RemoteSubscribeRequestV2,
+            ) -> BackendFuture<'_, RemoteSubscriptionAcceptedV2> {
+                Box::pin(async { Err(BackendError::offline("unused", "unused")) })
+            }
+
+            fn attach(
+                &self,
+                _request: RemoteAttachRequestV2,
+            ) -> BackendFuture<'_, RemoteAttachmentAcceptedV2> {
+                Box::pin(async { Err(BackendError::offline("unused", "unused")) })
+            }
+
+            fn detach(&self, _attachment_id: String) -> BackendFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn send_binary(&self, _frame: RemoteBinaryFrame) -> BackendFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn next_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(Some(RemoteTransportEvent::Closed)) })
+            }
+
+            fn next_domain_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(Some(RemoteTransportEvent::Closed)) })
+            }
+
+            fn next_binary_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(Some(RemoteTransportEvent::Closed)) })
+            }
+
+            fn next_bot_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(Some(RemoteTransportEvent::Closed)) })
+            }
+
+            fn heartbeat(&self) -> BackendFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn apply_lifecycle_signal(&self, _signal: RemoteLifecycleSignal) {}
+
+            fn cursors(&self) -> Vec<RemoteStreamCursor> {
+                Vec::new()
+            }
+
+            fn seed_cursors(&self, _cursors: Vec<RemoteStreamCursor>) {}
+
+            fn clear_unknown_mutation(&self, _request_id: &RequestId) {}
+
+            fn acknowledge_domain_resync(&self, _domain: &str, _generation: u64, _sequence: u64) {}
+        }
+
+        let (addr, ws_attempts, server) =
+            spawn_refusing_relay_server(MockRelayRefusalStage::WsHello(RelayError::new(
+                RelayErrorCode::BandwidthLimit,
+                vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
+            )))
+            .await;
+        let relay_config = test_relay_client_config(addr);
+        let transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote: relay_config.remote.clone(),
+            direct_candidates: Vec::new(),
+            relay: Some(relay_config),
+        })
+        .unwrap();
+
+        let mut refused_snapshot = RemoteConnectionSnapshot::default();
+        refused_snapshot.record_error(&BackendError::offline(
+            vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE,
+            "the Relay's daily traffic allowance for this route is used up; it resets at 00:00 UTC",
+        ));
+        refused_snapshot.transition(RemoteConnectionState::Offline);
+        let selected = Shared::new(RefusedSelectedTransport {
+            snapshot: refused_snapshot,
+        }) as Shared<dyn RemoteTransport>;
+        let info = selected.server_info().unwrap();
+        transport.reselection_enabled.store(true, Ordering::Release);
+        transport
+            .install_selected(ActiveRemoteRoute::Relay, selected, info)
+            .await
+            .unwrap();
+
+        let event = transport.next_event().await.unwrap();
+        assert!(matches!(event, Some(RemoteTransportEvent::Closed)));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(transport.reselection_active_id.load(Ordering::Acquire), 0);
+        assert_eq!(
+            ws_attempts.load(Ordering::Acquire),
+            0,
+            "closing due to a Relay refusal must not spawn background Relay reselection"
+        );
+        assert_eq!(
+            transport.state().last_error_code.as_deref(),
+            Some(vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE)
+        );
+        assert_eq!(transport.state().state, RemoteConnectionState::Offline);
+
+        server.abort();
     }
 }

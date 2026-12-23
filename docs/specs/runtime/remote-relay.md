@@ -732,7 +732,11 @@ RelayClientStatus {
 - Client transports map the same refusals to `relay_network_blocked` /
   `relay_daily_allowance_exhausted`, and every other limit to "the Relay
   rejected the connection at one of its limits". The copy never says
-  "self-hosted": the official Relay sends the same codes.
+  "self-hosted": the official Relay sends the same codes. `RelayE2eeTransport::reconnect`
+  and `AutoRemoteTransport::reselect_with_backoff` short-circuit immediately on
+  Relay limit, ban, daily-allowance, and global traffic-limit refusals (and
+  `AutoRemoteTransport` skips background reselection after a Relay refusal
+  disconnect), leaving retry timing to the caller's long backoff policy.
 
 ### 4. Validation & Error Matrix
 
