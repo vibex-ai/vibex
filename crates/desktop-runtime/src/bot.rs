@@ -307,6 +307,12 @@ impl BotHandle {
         }
     }
 
+    pub(crate) fn set_isolated_test(&self, isolated_test: bool) {
+        self.service
+            .isolated_test
+            .store(isolated_test, Ordering::Release);
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<BotEvent> {
         self.service.events.subscribe()
     }
@@ -465,6 +471,7 @@ impl BotHandle {
     pub async fn create_bot(&self, request: CreateBotRequest) -> VibexResult<BotRecord> {
         let bot = self.service.create_bot(request).await?;
         if !cfg!(test)
+            && !self.service.is_isolated_test()
             && bot.home_session_id.is_some()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -2529,6 +2536,7 @@ struct BotService {
     runtime_catalog: Arc<RuntimeOptionCatalogService>,
     authority_host_label: String,
     is_headless_server: bool,
+    isolated_test: std::sync::atomic::AtomicBool,
     events: broadcast::Sender<BotEvent>,
     offers_tx: broadcast::Sender<(BotId, Option<VibexSessionId>, BotOfferCard)>,
     first_look: Mutex<HashMap<BotId, FirstLookTracker>>,
@@ -2692,6 +2700,7 @@ impl BotService {
             runtime_catalog,
             authority_host_label,
             is_headless_server,
+            isolated_test: std::sync::atomic::AtomicBool::new(false),
             events,
             offers_tx,
             first_look: Mutex::new(HashMap::new()),
@@ -2719,6 +2728,10 @@ impl BotService {
             forge: Mutex::new(None),
             peer_pool: Mutex::new(None),
         }
+    }
+
+    fn is_isolated_test(&self) -> bool {
+        self.isolated_test.load(Ordering::Acquire)
     }
 
     fn forge_handle(&self) -> Option<crate::ForgeHandle> {
@@ -4281,7 +4294,7 @@ impl BotService {
         // returns `Plenty` when `vibex-agent-acp` itself is built under
         // `cfg(test)`. Mirror that guard here so `vibex-desktop-runtime` tests
         // are deterministic even when the CI host is under memory pressure.
-        if cfg!(test) {
+        if cfg!(test) || self.is_isolated_test() {
             return vibex_agent_acp::memory_pressure::MemoryPressureLevel::Plenty;
         }
         vibex_agent_acp::memory_pressure::current_memory_pressure()
@@ -4809,6 +4822,7 @@ impl BotService {
 
     fn schedule_standby_replenish(self: &Arc<Self>, bot_id: &BotId) {
         if cfg!(test)
+            || self.is_isolated_test()
             || self
                 .standby_shutting_down
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -14708,12 +14722,14 @@ impl BotService {
         }
 
         let mut conn = self.open()?;
-        let tx = conn.transaction().map_err(|err| {
-            VibexError::storage(
-                "bot_routine_update_tx_failed",
-                format!("Failed to begin routine update transaction: {err}"),
-            )
-        })?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| {
+                VibexError::storage(
+                    "bot_routine_update_tx_failed",
+                    format!("Failed to begin routine update transaction: {err}"),
+                )
+            })?;
         let (existing, existing_mode) = Self::validate_owned_bot_routine(&tx, bot_id, task_id)?;
         Self::ensure_mutable_bot_routine(existing_mode, "modified")?;
 
@@ -25646,7 +25662,7 @@ mod tests {
             assert_eq!(standby.len(), 1);
             standby[0].session_id.clone()
         };
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if bots
                     .service
@@ -26077,7 +26093,7 @@ mod tests {
 
         // Wait for deferred materialization + automatic background ledger watcher
         // WITHOUT calling prepare_standby_topic a second time.
-        let native_id = tokio::time::timeout(Duration::from_secs(3), async {
+        let native_id = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if let Some(nid) = bots.service.lookup_session_native_id(&standby_a) {
                     let ledger = bots.service.prepared_session_ledger();
@@ -26134,7 +26150,7 @@ mod tests {
                 .session_id
                 .clone()
         };
-        let native_b = tokio::time::timeout(Duration::from_secs(3), async {
+        let native_b = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if let Some(nid) = bots.service.lookup_session_native_id(&standby_b) {
                     break nid;

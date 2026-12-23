@@ -144,6 +144,11 @@ gtk = { version = "0.19" }
 # and would keep the vulnerable glib in the graph on its own.
 tray-icon = { workspace = true, features = ["ksni"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same version gpui-fast already resolves; needed by `bot_live_overlay` for
+# AppKit NSWindow capture-exclusion and click-through flags.
+raw-window-handle = "0.6"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 # Same versions gpui-fast already resolves; needed by `bot_live_overlay` and
 # `code_workbench::trash` without adding new crates to the graph.

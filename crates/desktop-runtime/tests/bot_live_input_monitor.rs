@@ -17,7 +17,7 @@ use vibex_realtime::{
     SimulatedInputMonitor,
 };
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_monitor_grounds_circle_degrades_honestly_and_hard_stops_on_double_esc() {
     let dir = TempDir::new().unwrap();
     let mut config = DesktopRuntimeConfig::isolated_test(dir.path());

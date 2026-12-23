@@ -342,9 +342,19 @@ impl BotLiveCoPilotRuntime {
             });
         }
 
-        let audio_probe = probe_system_audio();
-        let cpal_probe = vibex_speech::probe_cpal_input();
-        let audio_capture = if cpal_probe.available || audio_probe.has_capture() {
+        let (has_system_capture, has_system_playback, cpal_available) =
+            tokio::task::spawn_blocking(|| {
+                let audio_probe = probe_system_audio();
+                let cpal_probe = vibex_speech::probe_cpal_input();
+                (
+                    audio_probe.has_capture(),
+                    audio_probe.has_playback(),
+                    cpal_probe.available,
+                )
+            })
+            .await
+            .unwrap_or((false, false, false));
+        let audio_capture = if cpal_available || has_system_capture {
             BotLiveCapabilitySupport::Full
         } else {
             notes.push(
@@ -353,7 +363,7 @@ impl BotLiveCoPilotRuntime {
             );
             BotLiveCapabilitySupport::Degraded
         };
-        let audio_playback = if audio_probe.has_playback() {
+        let audio_playback = if has_system_playback {
             BotLiveCapabilitySupport::Full
         } else {
             BotLiveCapabilitySupport::Degraded

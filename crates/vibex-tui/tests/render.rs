@@ -7310,6 +7310,9 @@ fn a_changed_line_arrives_in_characters_rather_than_being_swapped() {
     use vibex_tui::settings::SettingRow;
     let mut app = app(110, 30);
     app.live = vibex_tui::app::LiveState::Ready;
+    // Pin an explicit initial workspace so the transition delta does not depend
+    // on the CI runner's working directory path across Linux/macOS/Windows.
+    app.workspace_path = Some("/home/dev/initial".to_string());
     app.perform(Intent::NewSession);
     // The first frame records what the page shows: a page that has just been
     // opened has nothing to carry.
@@ -9447,7 +9450,9 @@ fn the_turn_band_walks_the_sidebar_ring_in_its_own_colour() {
         },
     );
 
-    // One step per animation tick, so a lap is the ring's own frames in order.
+    // One step per `ACTIVITY_RING_TICKS_PER_FRAME` animation ticks, so a lap is
+    // the ring's own frames in order.
+    let ticks_per_frame = vibex_tui::glyphs::ACTIVITY_RING_TICKS_PER_FRAME;
     app.animation_phase = 0;
     let mut seen = Vec::new();
     for _ in 0..frames.len() {
@@ -9458,10 +9463,12 @@ fn the_turn_band_walks_the_sidebar_ring_in_its_own_colour() {
             "a working session's mark is not the theme's primary: {glyph}"
         );
         seen.push(glyph);
-        assert!(
-            app.advance_transcript_animation(),
-            "the client stopped animating mid-turn"
-        );
+        for _ in 0..ticks_per_frame {
+            assert!(
+                app.advance_transcript_animation(),
+                "the client stopped animating mid-turn"
+            );
+        }
     }
     assert_eq!(seen, frames, "the ring does not walk one frame per tick");
     // The lap closes rather than sticking on its last frame.

@@ -56,7 +56,7 @@ async fn boot_test_runtime() -> (TempDir, Arc<DesktopRuntime>, vibex_core::BotRe
     (dir, runtime, bot)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_approval_or_denial()
 {
     let (_dir, runtime, bot) = boot_test_runtime().await;
@@ -234,7 +234,7 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
     let _ = runtime.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() {
     let (_dir, runtime, bot) = boot_test_runtime().await;
     let live = runtime.bot_live();
@@ -414,7 +414,7 @@ async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() 
     let _ = runtime.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end() {
     let (_dir, runtime, bot) = boot_test_runtime().await;
     let live = runtime.bot_live();

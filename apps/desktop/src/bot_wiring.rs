@@ -1929,6 +1929,20 @@ impl BotShellState {
 }
 
 impl VibexWorkbench {
+    pub(super) fn restore_bot_home_topic_after_removal(
+        &mut self,
+        bot_id: &BotId,
+        home_sid: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_shell.mark_topic_session_read(bot_id, &home_sid);
+        if self.ui_state.workbench.active_tab == "agent" {
+            self.select_session_with_history(home_sid, false, cx);
+        } else {
+            self.selected_session_id = Some(home_sid);
+        }
+    }
+
     /// Returns the set of Bots whose home session is currently `Running` or
     /// `Initializing` so optimistic Needs-You expression downgrades match
     /// backend `compute_expression_from_parts` without flashing `Idle`.

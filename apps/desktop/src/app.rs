@@ -54378,8 +54378,7 @@ impl VibexWorkbench {
                             .and_then(|b| b.home_session_id.clone())
                         && !removed.contains(home_sid.as_str())
                     {
-                        self.bot_shell.mark_topic_session_read(&bot_id, &home_sid);
-                        self.select_session(home_sid, cx);
+                        self.restore_bot_home_topic_after_removal(&bot_id, home_sid, cx);
                     }
                 }
                 self.reconcile_sidebar_state();
@@ -165113,10 +165112,13 @@ mod tests {
         let open = render[pending..]
             .find("this.open_new_session(None, window, cx);")
             .expect("a removal should reuse the normal New Session flow");
-        assert!(
-            render[pending..pending + open]
-                .contains("if this.new_session_open && this.selected_session_id.is_none()")
-        );
+        let guard = render[pending..pending + open]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(guard.contains(
+            "if this.new_session_open && this.selected_session_id.is_none() && !this.bot_shell.bot_mode"
+        ));
 
         // The flag is consumed by the frame that acts on it, so a later render
         // cannot repeat the navigation.

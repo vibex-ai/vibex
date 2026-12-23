@@ -38,7 +38,7 @@ fn solid_rgb_frame(w: u32, h: u32, rgb: [u8; 3], captured_at_ms: i64) -> RawRgbF
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m3_change_gated_frame_pump_pointer_compositing_and_demonstrate_replay_flow() {
     let dir = TempDir::new().unwrap();
     let mut config = DesktopRuntimeConfig::isolated_test(dir.path());

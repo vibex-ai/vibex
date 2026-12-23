@@ -3756,6 +3756,7 @@ impl DesktopRuntime {
             config.remote_gateway.service.service_name.clone(),
             config.mode == DesktopRuntimeMode::Headless,
         );
+        bots.set_isolated_test(config.is_isolated_test());
         let forge = ForgeHandle::new(db_path.clone());
         let peer_pool = PeerPoolHandle::new(db_path.clone());
         bots.attach_forge(forge.clone());
@@ -5051,6 +5052,9 @@ impl DesktopRuntime {
         let agent_quota = self.agent_quota.clone();
         let skip_host_discovery = cfg!(test) || self.config.is_isolated_test();
         tasks.push(tokio::spawn(async move {
+            if skip_host_discovery && !install_managed_adapters {
+                return;
+            }
             if !skip_host_discovery
                 && let Err(error) = first_start::run_first_start_agent_discovery(
                     db_path,
@@ -6484,7 +6488,10 @@ impl DesktopRuntime {
             }
         }
 
-        if !cfg!(test) && !self.shutting_down.load(Ordering::Acquire) {
+        if !cfg!(test)
+            && !self.config.is_isolated_test()
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
             let auth_contexts = self.agent.auth_contexts();
             if let Some(mut lease) = auth_contexts.try_begin_background_catalog_refresh() {
                 let events = self.events.clone();
