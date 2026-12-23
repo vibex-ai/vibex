@@ -548,15 +548,13 @@ and touch-scroll authority:
   resumes, virtual-list cell recycles) cold-seed immediately to full length, and
   copy, share, image extraction, and transcript find always read the unpaced
   authoritative `body`.
-- **Native animated bottom-follow and inline streaming caret.**
+- **Native animated bottom-follow.**
   The transcript `list` pairs `.alignment(ListAlignment::Bottom)` and
   `.follow_end(px(120.0))` with
   `.follow_end_animated(move || !motion::reduce_motion())` so large arriving
   blocks (code blocks, tables, cards) glide into view via platform-native scroll
   animation while small line arrivals stay tightly anchored and user touch
-  gestures retain immediate cancel authority. Streaming Markdown views render a
-  restrained inline breathing dot (`ui::activity::streaming_caret`) driven by
-  the transcript's shared platform-clock `ActivityClock`.
+  gestures retain immediate cancel authority.
 - **One-shot native row & jump-button entrances.**
   `motion::LiveRowEntranceTracker` permits a one-shot platform-composited
   opacity + upward-rise entrance (`160 ms` / `6 pt`) only for newly arriving
@@ -567,8 +565,8 @@ and touch-scroll authority:
 - **Reduce Motion compliance.**
   When `motion::reduce_motion()` is enabled, streaming pacing bypasses
   immediately to full text, `follow_end_animated` disables animated catch-up,
-  the inline breathing caret is omitted, and row/button fade-rise animations
-  snap instantly with zero allocated `AnimatedValue`s.
+  and row/button fade-rise animations snap instantly with zero allocated
+  `AnimatedValue`s.
 
 ## Native Mobile Device Validation
 

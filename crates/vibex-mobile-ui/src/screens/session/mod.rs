@@ -4921,7 +4921,6 @@ fn entry_element(
                         prompt,
                         jump,
                         conclusion,
-                        clock,
                         on_fork.clone(),
                         find.query,
                         find_active,
@@ -4940,7 +4939,6 @@ fn entry_element(
                         row_id,
                         body,
                         streaming,
-                        clock,
                         bot_group.same_as_prev,
                         bot_group.same_as_next,
                         find.query,
@@ -5388,7 +5386,6 @@ fn agent_prose(
     prompt: Memo<Option<i64>>,
     jump: Signal<Option<i64>>,
     conclusion: Memo<bool>,
-    clock: crate::ui::activity::ActivityClock,
     on_fork: Rc<dyn Fn(i64)>,
     query: Signal<String>,
     active: Memo<bool>,
@@ -5418,16 +5415,7 @@ fn agent_prose(
             streaming,
             known_entities,
             on_activate_inline_token,
-            move |view| {
-                view.selectable(true).streaming_caret(when(
-                    move || {
-                        streaming.get()
-                            && !crate::motion::reduce_motion()
-                            && !paced_body.with(String::is_empty)
-                    },
-                    move || crate::ui::activity::streaming_caret(clock, theme::primary),
-                ))
-            },
+            |view| view.selectable(true),
         ))
         .child(when(
             move || images.with(|images| !images.is_empty()),
@@ -5618,24 +5606,11 @@ fn reasoning_row(
                         query,
                         active,
                         streaming,
-                        move |view| {
+                        |view| {
                             view.flex_shrink_0()
                                 .selectable(true)
                                 .text_size(px(theme::font_detail()))
                                 .text_color(theme::text_muted)
-                                .streaming_caret(when(
-                                    move || {
-                                        streaming.get()
-                                            && !crate::motion::reduce_motion()
-                                            && !paced_body.with(String::is_empty)
-                                    },
-                                    move || {
-                                        crate::ui::activity::streaming_caret(
-                                            clock,
-                                            theme::text_muted,
-                                        )
-                                    },
-                                ))
                         },
                     ))
             },

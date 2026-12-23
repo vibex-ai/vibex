@@ -2881,7 +2881,6 @@ pub(crate) fn bot_agent_bubble(
     row_id: Memo<String>,
     body: Memo<String>,
     streaming: Memo<bool>,
-    clock: crate::ui::activity::ActivityClock,
     same_as_prev: Memo<bool>,
     same_as_next: Memo<bool>,
     query: Signal<String>,
@@ -2932,16 +2931,7 @@ pub(crate) fn bot_agent_bubble(
                         streaming,
                         known_entities,
                         on_activate_inline_token,
-                        move |view| {
-                            view.selectable(true).streaming_caret(when(
-                                move || {
-                                    streaming.get()
-                                        && !crate::motion::reduce_motion()
-                                        && !paced_body.with(String::is_empty)
-                                },
-                                move || crate::ui::activity::streaming_caret(clock, theme::primary),
-                            ))
-                        },
+                        |view| view.selectable(true),
                     ),
                 )
                 .child(when(
