@@ -63,8 +63,6 @@ jobs:
             libxkbcommon-x11-dev \
             libzstd-dev \
             patchelf
-      - name: Verify Rust workspace manifest
-        run: cargo metadata --locked --no-deps --format-version 1
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Run default checks
@@ -91,7 +89,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang g++ gcc pkg-config libssl-dev
       - name: Run the embedded browser smoke
-        run: cargo test -p vibex-browser --locked --test page_tabs --test panel_tools -- --test-threads=1 --nocapture
+        run: cargo test -p vibex-browser --locked --no-fail-fast --test page_tabs --test panel_tools -- --test-threads=1 --nocapture
 
   smoke-placeholders:
     name: Scripted smoke entrypoints
@@ -121,19 +119,82 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: Check formatting of the flake
+        id: fmt
+        continue-on-error: true
         run: nix fmt -- --check flake.nix
       - name: Evaluate the flake
+        id: check
+        continue-on-error: true
         run: nix flake check
       - name: Build the packages
+        id: build
+        continue-on-error: true
         run: |
           set -euo pipefail
           output="$(nix build .#vibex --no-link --print-out-paths)"
-          test -f "${output}/share/applications/vibex-desktop.desktop"
-          test -x "${output}/bin/vibex-desktop"
-          test -x "${output}/bin/vibex"
-          test -x "${output}/bin/vibex-tui"
-          test -f "${output}/lib/vibex-desktop/pdfium/lib/libpdfium.so"
+          failed=0
+          for check_file in \
+            "${output}/share/applications/vibex-desktop.desktop" \
+            "${output}/lib/vibex-desktop/pdfium/lib/libpdfium.so"; do
+            if [ ! -f "${check_file}" ]; then
+              echo "missing expected file: ${check_file}" >&2
+              failed=1
+            fi
+          done
+          for check_bin in \
+            "${output}/bin/vibex-desktop" \
+            "${output}/bin/vibex" \
+            "${output}/bin/vibex-tui"; do
+            if [ ! -x "${check_bin}" ]; then
+              echo "missing expected executable: ${check_bin}" >&2
+              failed=1
+            fi
+          done
           # The terminal client links the same runtime libraries as the GUI
           # without needing a display server, so this proves the patched
           # interpreter and RUNPATH resolve.
-          "${output}/bin/vibex-tui" --help >/dev/null
+          if [ -x "${output}/bin/vibex-tui" ]; then
+            if ! "${output}/bin/vibex-tui" --help >/dev/null; then
+              echo "vibex-tui --help failed" >&2
+              failed=1
+            fi
+          fi
+          exit "${failed}"
+      - name: Finalize Nix flake checks
+        env:
+          FMT_OUTCOME: ${{ steps.fmt.outcome }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -euo pipefail
+          status_label() {
+            if [ "$1" = "success" ]; then
+              printf "PASS"
+            else
+              printf "FAIL (%s)" "$1"
+            fi
+          }
+          {
+            echo "## Nix Flake Checks"
+            echo ""
+            echo "| Check | Status |"
+            echo "| --- | --- |"
+            echo "| Check formatting of the flake | $(status_label "$FMT_OUTCOME") |"
+            echo "| Evaluate the flake | $(status_label "$CHECK_OUTCOME") |"
+            echo "| Build the packages | $(status_label "$BUILD_OUTCOME") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          if [ "$FMT_OUTCOME" != "success" ]; then
+            echo "::error title=Nix flake formatting::nix fmt -- --check flake.nix failed (${FMT_OUTCOME})"
+            failed=1
+          fi
+          if [ "$CHECK_OUTCOME" != "success" ]; then
+            echo "::error title=Nix flake evaluation::nix flake check failed (${CHECK_OUTCOME})"
+            failed=1
+          fi
+          if [ "$BUILD_OUTCOME" != "success" ]; then
+            echo "::error title=Nix flake build::nix build .#vibex verification failed (${BUILD_OUTCOME})"
+            failed=1
+          fi
+          exit "$failed"
