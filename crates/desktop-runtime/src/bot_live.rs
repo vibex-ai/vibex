@@ -681,6 +681,9 @@ impl BotLiveCoPilotRuntime {
         let idle_timeout_ms = i64::from(idle_timeout_secs) * 1_000;
         let session_id = BotLiveSessionId::new();
         let computer_session_id = ComputerSessionId::new();
+        // Prove owner presence to ComputerService immediately so the 15s
+        // disconnect guard does not trip when the Computer Panel is closed.
+        self.computer.note_heartbeat();
         let synthetic = Arc::new(SyntheticActionTracker::new());
         let state = Arc::new(Mutex::new(LiveSessionState {
             session_id: session_id.clone(),
@@ -1002,6 +1005,15 @@ impl BotLiveCoPilotRuntime {
                             st.stt_model_downloading,
                         )
                     };
+                    // Refresh ComputerService's client heartbeat while SayGo is
+                    // live and active so real-screen SayGo does not get paused
+                    // offline when the standalone Computer Panel is not open.
+                    if !matches!(
+                        phase,
+                        BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
+                    ) {
+                        runtime_idle.computer.note_heartbeat();
+                    }
                     if timeout_ms > 0
                         && phase != BotLiveCoPilotPhase::AwaitingConfirm
                         && !stt_downloading
@@ -2762,7 +2774,7 @@ impl BotLiveCoPilotRuntime {
             "live_draw" => self.tool_live_draw(state_arc, &call).await,
             "live_delegate_work" => self.tool_live_delegate_work(state_arc, &call).await,
             "live_memory_save" => self.tool_live_memory_save(state_arc, &call).await,
-            "live_check" => self.tool_live_check(&call).await,
+            "live_check" => self.tool_live_check(state_arc, &call).await,
             "live_say" => self.tool_live_say(state_arc, &call).await,
             other => {
                 let msg = format!("unknown live tool `{other}`");
@@ -2786,18 +2798,8 @@ impl BotLiveCoPilotRuntime {
             .get("near_pointer")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let app_id = call
-            .arguments
-            .get("app_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let window_id = call
-            .arguments
-            .get("window_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let app_id = arg_app_id(&call.arguments);
+        let window_id = arg_window_id(&call.arguments);
         let query = call
             .arguments
             .get("query")
@@ -2839,8 +2841,8 @@ impl BotLiveCoPilotRuntime {
                     computer_tools::GET_APP_STATE,
                     &json!({
                         "app": app_id,
-                        "windowId": window_id,
-                        "screenshot": false,
+                        "window_id": window_id,
+                        "include_screenshot": false,
                     }),
                 )
                 .await;
@@ -2848,7 +2850,10 @@ impl BotLiveCoPilotRuntime {
                 Ok(res) => {
                     let mut st = state_arc.lock().await;
                     st.floor.mark_fresh_observation();
-                    st.active_window_id = window_id;
+                    st.active_app_id = Some(app_id);
+                    if window_id.is_some() {
+                        st.active_window_id = window_id;
+                    }
                     return LiveToolResult {
                         call_id: call.call_id.clone(),
                         name: call.name.clone(),
@@ -2860,11 +2865,27 @@ impl BotLiveCoPilotRuntime {
                     };
                 }
                 Err(err) => {
+                    // Never bypass explicit stop/pause/policy errors with raw engine diff.
+                    if matches!(
+                        err.code.as_str(),
+                        computer_codes::STOPPED_BY_USER
+                            | computer_codes::PAUSED_BY_USER
+                            | computer_codes::PAUSED_OFFLINE
+                            | computer_codes::SELF_TARGET
+                            | computer_codes::CREDENTIAL_TARGET
+                    ) {
+                        return LiveToolResult {
+                            call_id: call.call_id.clone(),
+                            name: call.name.clone(),
+                            output: json!({ "error": err.to_string(), "code": err.code }),
+                            is_error: true,
+                        };
+                    }
                     // Fallback to `observe_diff` when structured observation needs diff support.
                     let diff = service
                         .observe_diff(EngineDiffRequest {
-                            app_id,
-                            window_id,
+                            app_id: app_id.clone(),
+                            window_id: window_id.clone(),
                             since: None,
                             query,
                             max_elements: vibex_core::COMPUTER_OBSERVE_DEFAULT_MAX_ELEMENTS,
@@ -2875,12 +2896,32 @@ impl BotLiveCoPilotRuntime {
                         Ok(obs) => {
                             let mut st = state_arc.lock().await;
                             st.floor.mark_fresh_observation();
+                            st.active_app_id = Some(app_id);
+                            if let Some(ref wid) = obs.state.window_id {
+                                st.active_window_id = Some(wid.clone());
+                            }
+                            let elements: Vec<Value> = obs
+                                .state
+                                .elements
+                                .iter()
+                                .take(40)
+                                .map(|el| {
+                                    json!({
+                                        "index": el.index,
+                                        "role": el.role,
+                                        "name": el.name,
+                                        "bounds": el.bounds,
+                                        "enabled": !el.disabled,
+                                    })
+                                })
+                                .collect();
                             LiveToolResult {
                                 call_id: call.call_id.clone(),
                                 name: call.name.clone(),
                                 output: json!({
                                     "window_id": obs.state.window_id,
                                     "element_count": obs.state.elements.len(),
+                                    "elements": elements,
                                     "snapshot_id": obs.snapshot_id,
                                 }),
                                 is_error: false,
@@ -3065,17 +3106,14 @@ impl BotLiveCoPilotRuntime {
             .get("foreground")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let default_app = call
-            .arguments
-            .get("app_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let default_window = call
-            .arguments
-            .get("window_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let (fallback_app, fallback_window) = {
+            let st = state_arc.lock().await;
+            (st.active_app_id.clone(), st.active_window_id.clone())
+        };
+        let default_app = arg_app_id(&call.arguments)
+            .or(fallback_app)
+            .unwrap_or_default();
+        let default_window = arg_window_id(&call.arguments).or(fallback_window);
         let steps = call
             .arguments
             .get("steps")
@@ -3171,15 +3209,10 @@ impl BotLiveCoPilotRuntime {
             if preview_lead_ms > 0
                 && let Some((px, py)) = step_pointer_target(kind, step)
             {
-                let step_app = step
-                    .get("app_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&default_app);
-                let step_win = step
-                    .get("window_id")
-                    .and_then(Value::as_str)
-                    .or(default_window.as_deref());
+                let step_app_owned = arg_app_id(step);
+                let step_app = step_app_owned.as_deref().unwrap_or(&default_app);
+                let step_win_owned = arg_window_id(step);
+                let step_win = step_win_owned.as_deref().or(default_window.as_deref());
                 let preview_shape = BotLiveOverlayShape::Box {
                     rect: ComputerRect {
                         x: (px - 18.0).max(0.0),
@@ -3520,15 +3553,17 @@ impl BotLiveCoPilotRuntime {
         }
     }
 
-    async fn tool_live_check(&self, call: &LiveToolCall) -> LiveToolResult {
-        let Some(app_id) = call
-            .arguments
-            .get("app_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-        else {
+    async fn tool_live_check(
+        &self,
+        state_arc: &Arc<Mutex<LiveSessionState>>,
+        call: &LiveToolCall,
+    ) -> LiveToolResult {
+        self.ensure_live_computer_session_ready(state_arc).await;
+        let (fallback_app, fallback_window) = {
+            let st = state_arc.lock().await;
+            (st.active_app_id.clone(), st.active_window_id.clone())
+        };
+        let Some(app_id) = arg_app_id(&call.arguments).or(fallback_app) else {
             return LiveToolResult {
                 call_id: call.call_id.clone(),
                 name: call.name.clone(),
@@ -3538,11 +3573,7 @@ impl BotLiveCoPilotRuntime {
         };
         let req = EngineVerifyRequest {
             app_id,
-            window_id: call
-                .arguments
-                .get("window_id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            window_id: arg_window_id(&call.arguments).or(fallback_window),
             expect: vec![EngineVerifyPredicate {
                 element: Some(EngineVerifyElementExpectation {
                     selector: EngineVerifyElementSelector {
@@ -3630,10 +3661,37 @@ impl BotLiveCoPilotRuntime {
         }
     }
 
+    async fn ensure_live_computer_session_ready(&self, state_arc: &Arc<Mutex<LiveSessionState>>) {
+        let (computer_session_id, phase) = {
+            let st = state_arc.lock().await;
+            (st.computer_session_id.clone(), st.floor.phase())
+        };
+        if matches!(
+            phase,
+            BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
+        ) {
+            return;
+        }
+        self.computer.note_heartbeat();
+        if let Ok(true) = self
+            .computer
+            .service()
+            .resume_if_paused_offline(&computer_session_id)
+            .await
+        {
+            tracing::info!(
+                target: "vibex_bot_live",
+                computer_session_id = computer_session_id.as_str(),
+                "auto-resumed PausedOffline computer session for active SayGo session"
+            );
+        }
+    }
+
     async fn computer_tool_context(
         &self,
         state_arc: &Arc<Mutex<LiveSessionState>>,
     ) -> ComputerToolContext {
+        self.ensure_live_computer_session_ready(state_arc).await;
         let st = state_arc.lock().await;
         let mut ctx =
             ComputerToolContext::new(st.computer_session_id.clone(), ComputerToolTier::Visual);
@@ -4224,6 +4282,32 @@ fn record_synthetic_step(tracker: &SyntheticActionTracker, kind: &str, step: &Va
     }
 }
 
+fn arg_non_empty_str(args: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(val) = args
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn arg_app_id(args: &Value) -> Option<String> {
+    arg_non_empty_str(args, &["app_id", "app"])
+}
+
+fn arg_window_id(args: &Value) -> Option<String> {
+    arg_non_empty_str(args, &["window_id", "windowId"])
+}
+
+fn arg_element_ref(args: &Value) -> Option<String> {
+    arg_non_empty_str(args, &["element_ref", "element"])
+}
+
 async fn execute_computer_step(
     service: &ComputerService,
     ctx: &ComputerToolContext,
@@ -4233,15 +4317,11 @@ async fn execute_computer_step(
     default_window: Option<&str>,
     foreground: bool,
 ) -> Result<Value, vibex_computer::ComputerError> {
-    let app = step
-        .get("app_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(default_app);
-    let window = step
-        .get("window_id")
-        .and_then(Value::as_str)
-        .or(default_window);
+    let app_owned = arg_app_id(step);
+    let app = app_owned.as_deref().unwrap_or(default_app);
+    let window_owned = arg_window_id(step);
+    let window = window_owned.as_deref().or(default_window);
+    let element_ref = arg_element_ref(step);
 
     match kind {
         "wait" => {
@@ -4254,8 +4334,16 @@ async fn execute_computer_step(
             Ok(json!({ "waited_ms": ms }))
         }
         "drag" => {
-            let from_x = step.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-            let from_y = step.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let from_x = step
+                .get("x")
+                .or_else(|| step.get("from_x"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let from_y = step
+                .get("y")
+                .or_else(|| step.get("from_y"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             let to_x = step.get("to_x").and_then(Value::as_f64).unwrap_or(from_x);
             let to_y = step.get("to_y").and_then(Value::as_f64).unwrap_or(from_y);
             let modifiers = step
@@ -4292,7 +4380,7 @@ async fn execute_computer_step(
             if let Some(win) = window {
                 args["window_id"] = json!(win);
             }
-            if let Some(el) = step.get("element_ref").and_then(Value::as_str) {
+            if let Some(el) = element_ref {
                 args["element"] = json!(el);
             } else if let (Some(x), Some(y)) = (
                 step.get("x").and_then(Value::as_f64),
@@ -4322,19 +4410,33 @@ async fn execute_computer_step(
             if let Some(win) = window {
                 args["window_id"] = json!(win);
             }
+            if let Some(el) = element_ref {
+                args["element"] = json!(el);
+            }
+            if foreground {
+                args["delivery_mode"] = json!("foreground");
+            }
             let out = service
                 .call_tool_checked(ctx, computer_tools::TYPE_TEXT, &args)
                 .await?;
             Ok(json!({ "text": out.text }))
         }
         "set_value" => {
+            let value = step
+                .get("value")
+                .or_else(|| step.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let mut args = json!({
                 "app": app,
-                "element": step.get("element_ref").and_then(Value::as_str).unwrap_or_default(),
-                "value": step.get("text").and_then(Value::as_str).unwrap_or_default(),
+                "element": element_ref.unwrap_or_default(),
+                "value": value,
             });
             if let Some(win) = window {
                 args["window_id"] = json!(win);
+            }
+            if foreground {
+                args["delivery_mode"] = json!("foreground");
             }
             let out = service
                 .call_tool_checked(ctx, computer_tools::SET_VALUE, &args)
@@ -4347,10 +4449,13 @@ async fn execute_computer_step(
                 "key": step.get("key").and_then(Value::as_str).unwrap_or_default(),
             });
             if let Some(win) = window {
-                args["windowId"] = json!(win);
+                args["window_id"] = json!(win);
             }
             if let Some(mods) = step.get("modifiers") {
                 args["modifiers"] = mods.clone();
+            }
+            if foreground {
+                args["delivery_mode"] = json!("foreground");
             }
             let out = service
                 .call_tool_checked(ctx, computer_tools::PRESS_KEY, &args)
@@ -4358,12 +4463,28 @@ async fn execute_computer_step(
             Ok(json!({ "text": out.text }))
         }
         "scroll" => {
+            let delta_x = step.get("delta_x").and_then(Value::as_f64).unwrap_or(0.0);
+            let delta_y = step
+                .get("delta_y")
+                .and_then(Value::as_f64)
+                .unwrap_or(if delta_x == 0.0 { -240.0 } else { 0.0 });
             let mut args = json!({
                 "app": app,
-                "delta_y": step.get("delta_y").and_then(Value::as_f64).unwrap_or(-240.0),
+                "delta_x": delta_x,
+                "delta_y": delta_y,
             });
             if let Some(win) = window {
                 args["window_id"] = json!(win);
+            }
+            if let (Some(x), Some(y)) = (
+                step.get("x").and_then(Value::as_f64),
+                step.get("y").and_then(Value::as_f64),
+            ) {
+                args["x"] = json!(x);
+                args["y"] = json!(y);
+            }
+            if foreground {
+                args["delivery_mode"] = json!("foreground");
             }
             let out = service
                 .call_tool_checked(ctx, computer_tools::SCROLL, &args)
@@ -5223,5 +5344,36 @@ mod tests {
 
         let _ = live.stop_session("test_done").await;
         let _ = runtime.shutdown().await;
+    }
+
+    #[test]
+    fn live_tool_argument_helpers_accept_canonical_and_alias_keys() {
+        assert_eq!(
+            super::arg_app_id(&json!({ "app_id": "google-chrome" })).as_deref(),
+            Some("google-chrome")
+        );
+        assert_eq!(
+            super::arg_app_id(&json!({ "app": "Google Chrome" })).as_deref(),
+            Some("Google Chrome")
+        );
+        assert_eq!(super::arg_app_id(&json!({ "app": "   " })), None);
+
+        assert_eq!(
+            super::arg_window_id(&json!({ "window_id": "win-1" })).as_deref(),
+            Some("win-1")
+        );
+        assert_eq!(
+            super::arg_window_id(&json!({ "windowId": "win-2" })).as_deref(),
+            Some("win-2")
+        );
+
+        assert_eq!(
+            super::arg_element_ref(&json!({ "element_ref": "c1-4" })).as_deref(),
+            Some("c1-4")
+        );
+        assert_eq!(
+            super::arg_element_ref(&json!({ "element": "c1-5" })).as_deref(),
+            Some("c1-5")
+        );
     }
 }

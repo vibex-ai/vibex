@@ -1286,6 +1286,52 @@ impl ComputerService {
         Ok(())
     }
 
+    /// Re-activates a session that was paused automatically by the disconnect
+    /// guard (`PausedOffline`) once an active local control surface (such as
+    /// Bot SayGo) proves the owner is present.
+    ///
+    /// Never overrides `StoppedByUser` or `PausedByUser`, which always require
+    /// explicit human resumption.
+    pub async fn resume_if_paused_offline(
+        &self,
+        session_id: &ComputerSessionId,
+    ) -> ComputerResult<bool> {
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.note_client_heartbeat();
+        let (session, resumed_agent) = {
+            let mut sessions = self.inner.sessions.lock().await;
+            let Some(runtime) = sessions.get_mut(session_id) else {
+                return Ok(false);
+            };
+            if runtime.session.state != ComputerSessionState::PausedOffline {
+                return Ok(false);
+            }
+            runtime.session.state = ComputerSessionState::Running;
+            runtime.session.paused_reason = None;
+            let resumed_agent = runtime
+                .agent_announced
+                .then(|| runtime.session.agent_session_id.clone())
+                .flatten();
+            (runtime.session.clone(), resumed_agent)
+        };
+        if let Some(helper) = self.helper() {
+            helper.resume().await?;
+        }
+        let _ = self.inner.events.send(ComputerServiceEvent::Resumed {
+            session_id: session_id.clone(),
+        });
+        let _ = self
+            .inner
+            .events
+            .send(ComputerServiceEvent::SessionChanged(Box::new(session)));
+        if let Some(agent_session_id) = resumed_agent {
+            self.emit_agent_control_changed(agent_session_id, true);
+        }
+        Ok(true)
+    }
+
     /// A human paused Agent operations from the panel.
     pub async fn pause(&self, session_id: &ComputerSessionId, reason: &str) -> ComputerResult<()> {
         let mut sessions = self.inner.sessions.lock().await;
@@ -3694,5 +3740,51 @@ mod tests {
         let third = service.availability().await;
         assert!(third.is_usable());
         assert_eq!(probes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn resume_if_paused_offline_recovers_disconnect_without_overriding_human_stop_or_pause() {
+        let mut config = ComputerServiceConfig::new(std::env::temp_dir());
+        config.disconnect_soft_ms = 1_000;
+        let service = ComputerService::new(config);
+        service.install_engine(Arc::new(FixtureEngine::default()));
+
+        let sid = ComputerSessionId::new();
+        let ctx = ComputerToolContext::new(sid.clone(), ComputerToolTier::Visual);
+        service.adopt_session(&ctx).await;
+
+        // Simulate disconnect guard tripping after missing heartbeats.
+        let future_ms = unix_timestamp_ms() + 5_000;
+        assert_eq!(
+            service.enforce_disconnect_policy(future_ms).await,
+            Some(ComputerSessionState::PausedOffline)
+        );
+        assert_eq!(
+            service.session(&sid).await.unwrap().state,
+            ComputerSessionState::PausedOffline
+        );
+
+        // Active local surface recovers PausedOffline cleanly.
+        assert!(service.resume_if_paused_offline(&sid).await.unwrap());
+        assert_eq!(
+            service.session(&sid).await.unwrap().state,
+            ComputerSessionState::Running
+        );
+
+        // Explicit human pause is never bypassed.
+        service.pause(&sid, "user paused").await.unwrap();
+        assert!(!service.resume_if_paused_offline(&sid).await.unwrap());
+        assert_eq!(
+            service.session(&sid).await.unwrap().state,
+            ComputerSessionState::PausedByUser
+        );
+
+        // Explicit emergency stop is never bypassed.
+        service.stop("user stop").await.unwrap();
+        assert!(!service.resume_if_paused_offline(&sid).await.unwrap());
+        assert_eq!(
+            service.session(&sid).await.unwrap().state,
+            ComputerSessionState::StoppedByUser
+        );
     }
 }

@@ -24,8 +24,8 @@ use vibex_desktop_model::SpeechAcceleration;
 use vibex_realtime::{
     CAPTURE_SAMPLE_RATE_HZ, ComposedSttEndpoint, EchoGate, EncodedVisualFrame, LiveCortexBackend,
     LiveCortexEvent, LiveCortexEventStream, LiveCortexInit, LiveCortexTier, LiveToolCall,
-    LiveToolResult, LocalVadConfig, RealtimeError, RealtimeResult, pcm16_rms, transcribe_utterance,
-    validate_loopback_base_url,
+    LiveToolDef, LiveToolResult, LocalVadConfig, RealtimeError, RealtimeResult,
+    parse_instant_local_command, pcm16_rms, transcribe_utterance, validate_loopback_base_url,
 };
 use vibex_speech::{SpeechEvent, SpeechService, SpeechTranscriptionSource, find_speech_model};
 
@@ -60,6 +60,10 @@ struct BotAgentLiveState {
     temp_frame_paths: Vec<PathBuf>,
 }
 
+struct ActiveAgentTurn {
+    handle: JoinHandle<()>,
+}
+
 /// [`LiveCortexBackend`] that delegates vision + reasoning turns directly to
 /// the Bot's configured Vibex Agent runtime (`AgentManager`), attaching the
 /// latest screen frame as a JPEG image and reusing optional global STT.
@@ -76,7 +80,8 @@ pub(crate) struct BotAgentLiveBackend {
     clock_ms: i64,
     event_tx: Option<mpsc::Sender<LiveCortexEvent>>,
     state: Arc<Mutex<BotAgentLiveState>>,
-    in_flight_turn: Option<JoinHandle<()>>,
+    in_flight_turn: Arc<std::sync::Mutex<Option<ActiveAgentTurn>>>,
+    in_flight_stt: Option<JoinHandle<()>>,
     download_watcher_task: Option<JoinHandle<()>>,
 }
 
@@ -105,17 +110,17 @@ impl BotAgentLiveBackend {
             clock_ms: 0,
             event_tx: None,
             state: Arc::new(Mutex::new(BotAgentLiveState::default())),
-            in_flight_turn: None,
+            in_flight_turn: Arc::new(std::sync::Mutex::new(None)),
+            in_flight_stt: None,
             download_watcher_task: None,
         })
     }
 
     fn cancel_in_flight(&mut self) -> bool {
-        if let Some(handle) = self.in_flight_turn.take() {
-            handle.abort();
-            return true;
+        if let Some(stt_handle) = self.in_flight_stt.take() {
+            stt_handle.abort();
         }
-        false
+        replace_active_turn(&self.in_flight_turn, None)
     }
 
     fn spawn_agent_turn(&mut self, prompt_text: String, attach_frame: bool) -> RealtimeResult<()> {
@@ -124,7 +129,7 @@ impl BotAgentLiveBackend {
                 "bot default live backend is not started".to_string(),
             ));
         };
-        self.cancel_in_flight();
+        let _ = replace_active_turn(&self.in_flight_turn, None);
 
         let bots = self.bots.clone();
         let state = Arc::clone(&self.state);
@@ -142,7 +147,7 @@ impl BotAgentLiveBackend {
                 let _ = event_tx.send(LiveCortexEvent::TurnComplete).await;
             }
         });
-        self.in_flight_turn = Some(handle);
+        let _ = replace_active_turn(&self.in_flight_turn, Some(ActiveAgentTurn { handle }));
         Ok(())
     }
 
@@ -167,11 +172,17 @@ impl BotAgentLiveBackend {
                 "bot default live backend is not started".to_string(),
             ));
         };
-        self.cancel_in_flight();
+        // Only supersede any previous pending STT job — NEVER cancel an active
+        // agent/tool turn until STT confirms non-empty meaningful speech, so
+        // ambient noise, keystrokes, or breaths never silently kill tool turns.
+        if let Some(prev_stt) = self.in_flight_stt.take() {
+            prev_stt.abort();
+        }
 
         let stt_mode = self.stt.clone();
         let bots = self.bots.clone();
         let state = Arc::clone(&self.state);
+        let turn_slot = Arc::clone(&self.in_flight_turn);
         let handle = tokio::spawn(async move {
             let transcript_res = match stt_mode {
                 BotAgentSttMode::Off => Ok(String::new()),
@@ -199,7 +210,7 @@ impl BotAgentLiveBackend {
             match transcript_res {
                 Ok(transcript) => {
                     let trimmed = transcript.trim().to_string();
-                    if trimmed.is_empty() {
+                    if !has_meaningful_transcript(&trimmed) {
                         return;
                     }
                     let _ = event_tx
@@ -208,18 +219,42 @@ impl BotAgentLiveBackend {
                             is_final: true,
                         })
                         .await;
-                    if let Err(err) =
-                        execute_agent_turn(&bots, &state, trimmed, true, &event_tx).await
-                    {
-                        let _ = event_tx
-                            .send(LiveCortexEvent::Error {
-                                code: err.code().to_string(),
-                                message: err.to_string(),
-                                fatal: false,
-                            })
-                            .await;
-                        let _ = event_tx.send(LiveCortexEvent::TurnComplete).await;
+                    // Instant local commands (hard stop, clear overlay, scroll)
+                    // are executed directly by the Live Co-Pilot event loop and
+                    // do not need a redundant LLM turn.
+                    if parse_instant_local_command(&trimmed).is_some() {
+                        return;
                     }
+                    // Confirmed real user speech supersedes any still-running
+                    // earlier agent turn cleanly.
+                    let had_running_turn = replace_active_turn(&turn_slot, None);
+                    if had_running_turn && let Some(sid) = state.lock().await.session_id.clone() {
+                        let _ = bots.agent_manager().interrupt(&sid).await;
+                    }
+                    let turn_bots = bots.clone();
+                    let turn_state = Arc::clone(&state);
+                    let turn_tx = event_tx.clone();
+                    let turn_handle = tokio::spawn(async move {
+                        if let Err(err) =
+                            execute_agent_turn(&turn_bots, &turn_state, trimmed, true, &turn_tx)
+                                .await
+                        {
+                            let _ = turn_tx
+                                .send(LiveCortexEvent::Error {
+                                    code: err.code().to_string(),
+                                    message: err.to_string(),
+                                    fatal: false,
+                                })
+                                .await;
+                            let _ = turn_tx.send(LiveCortexEvent::TurnComplete).await;
+                        }
+                    });
+                    let _ = replace_active_turn(
+                        &turn_slot,
+                        Some(ActiveAgentTurn {
+                            handle: turn_handle,
+                        }),
+                    );
                 }
                 Err((code, message)) => {
                     let _ = event_tx
@@ -232,7 +267,7 @@ impl BotAgentLiveBackend {
                 }
             }
         });
-        self.in_flight_turn = Some(handle);
+        self.in_flight_stt = Some(handle);
         Ok(())
     }
 }
@@ -296,8 +331,7 @@ impl LiveCortexBackend for BotAgentLiveBackend {
         self.bots
             .link_ephemeral_live_session(&self.bot_id, &ephemeral.id);
 
-        let tool_names: Vec<&str> = init.tools.iter().map(|t| t.name.as_str()).collect();
-        let system_prompt = build_agent_live_prompt(&init.instructions, &tool_names);
+        let system_prompt = build_agent_live_prompt(&init.instructions, &init.tools);
 
         let (tx, rx) = mpsc::channel(256);
         self.event_tx = Some(tx.clone());
@@ -448,17 +482,14 @@ impl LiveCortexBackend for BotAgentLiveBackend {
 
         if is_speech_chunk {
             if !self.in_speech {
+                // Buffer candidate speech first without aborting in-flight tool
+                // turns or bumping scene_generation; cancellation only happens
+                // after STT confirms real spoken text (or on active TTS barge-in
+                // handled above by EchoGate).
                 self.in_speech = true;
                 self.speech_chunks = 0;
                 self.silence_chunks = 0;
                 self.speech_buffer.clear();
-                let cancelled = self.cancel_in_flight();
-                if let Some(tx) = &self.event_tx {
-                    let _ = tx.send(LiveCortexEvent::SpeechStarted).await;
-                    if cancelled {
-                        let _ = tx.send(LiveCortexEvent::Interrupted).await;
-                    }
-                }
             }
             self.speech_chunks += 1;
             self.silence_chunks = 0;
@@ -566,21 +597,59 @@ impl LiveCortexBackend for BotAgentLiveBackend {
     }
 }
 
-fn build_agent_live_prompt(base_instructions: &str, tool_names: &[&str]) -> String {
-    let tool_list = if tool_names.is_empty() {
-        "live_draw, live_act, live_find, live_delegate_work, live_memory_save, live_check, live_say"
+fn replace_active_turn(
+    slot: &std::sync::Mutex<Option<ActiveAgentTurn>>,
+    next: Option<ActiveAgentTurn>,
+) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+    let prev = std::mem::replace(&mut *guard, next);
+    if let Some(prev_turn) = prev {
+        let was_running = !prev_turn.handle.is_finished();
+        prev_turn.handle.abort();
+        was_running
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when an STT transcript contains at least one letter or digit
+/// (Unicode-aware, including CJK), filtering out blank or punctuation-only
+/// noise bursts produced by keystrokes, clicks, or breathing.
+fn has_meaningful_transcript(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+fn build_agent_live_prompt(base_instructions: &str, tools: &[LiveToolDef]) -> String {
+    let tool_specs = if tools.is_empty() {
+        "- `live_find`, `live_act`, `live_draw`, `live_check`, `live_delegate_work`, `live_memory_save`, `live_say`"
             .to_string()
     } else {
-        tool_names.join(", ")
+        tools
+            .iter()
+            .map(|t| {
+                let schema =
+                    serde_json::to_string(&t.parameters).unwrap_or_else(|_| "{}".to_string());
+                format!("- `{}`: {} | parameters: `{schema}`", t.name, t.description)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     format!(
         "{base_instructions}\n\n\
          <vibex_live_tools_protocol>\n\
          You are running inside Vibex Bot SayGo using the Bot's default Agent runtime.\n\
          - Keep replies concise, grounded in the attached screenshot when present, and direct (1-3 sentences).\n\
-         - If you need to invoke Bot SayGo overlay or action tools ({tool_list}), append ONE XML block at the very end of your message:\n\
+         - Desktop inspection and GUI control MUST go exclusively through the `<vibex_live_tools>` tools below. NEVER run `cua-driver`, `xdotool`, `ydotool`, `wtype`, or other desktop-automation CLI commands in bash/terminal during SayGo (Vibex manages its desktop helper internally; standalone `cua-driver` daemons are not running).\n\
+         - Standard desktop workflow: call `live_find` first (omit `app_id` to list running apps, or pass canonical `app_id` to inspect windows and `element_ref` controls), then call `live_act` with `app_id` and `steps` (prefer `element_ref` from `live_find`, or grounded `x`/`y` screen coordinates with `foreground: true` for cross-window clicks or drags).\n\
+         - Available Bot SayGo tools & exact JSON argument schemas:\n\
+         {tool_specs}\n\
+         - To invoke one or more Bot SayGo tools, append ONE XML block at the very end of your message:\n\
          {LIVE_TOOLS_OPEN_TAG}\n\
-         [{{\"name\":\"live_draw\",\"arguments\":{{\"shapes\":[{{\"kind\":\"box\",\"rect\":{{\"x\":100,\"y\":120,\"width\":200,\"height\":48}},\"label\":\"Target\"}}]}}}}]\n\
+         [{{\"name\":\"live_find\",\"arguments\":{{\"app_id\":\"google-chrome\",\"query\":\"tab bar\"}}}}]\n\
+         {LIVE_TOOLS_CLOSE_TAG}\n\
+         - Example desktop action batch:\n\
+         {LIVE_TOOLS_OPEN_TAG}\n\
+         [{{\"name\":\"live_act\",\"arguments\":{{\"app_id\":\"google-chrome\",\"foreground\":true,\"steps\":[{{\"kind\":\"click\",\"element_ref\":\"c1-12\"}},{{\"kind\":\"press_key\",\"key\":\"Enter\"}}]}}}}]\n\
          {LIVE_TOOLS_CLOSE_TAG}\n\
          - Omit {LIVE_TOOLS_OPEN_TAG} when no Bot SayGo tool call is needed.\n\
          </vibex_live_tools_protocol>"
@@ -876,5 +945,45 @@ mod tests {
         );
         assert_eq!(text, "Safe fallback.");
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn build_agent_live_prompt_embeds_tool_schemas_and_forbids_cua_cli_fallback() {
+        let defs = vibex_realtime::live_copilot_tool_defs();
+        let prompt = build_agent_live_prompt("base rules", &defs);
+        assert!(prompt.contains("\"app_id\""));
+        assert!(prompt.contains("\"steps\""));
+        assert!(prompt.contains("\"element_ref\""));
+        assert!(prompt.contains("NEVER run `cua-driver`"));
+        assert!(prompt.contains("live_find"));
+        assert!(prompt.contains("live_act"));
+    }
+
+    #[test]
+    fn has_meaningful_transcript_filters_empty_and_punctuation_noise() {
+        assert!(!has_meaningful_transcript(""));
+        assert!(!has_meaningful_transcript("   \n\t "));
+        assert!(!has_meaningful_transcript("..."));
+        assert!(!has_meaningful_transcript("。！？"));
+        assert!(has_meaningful_transcript("好"));
+        assert!(has_meaningful_transcript("把两个浏览器合并"));
+        assert!(has_meaningful_transcript("ok"));
+        assert!(has_meaningful_transcript("123"));
+    }
+
+    #[tokio::test]
+    async fn replace_active_turn_only_reports_cancellation_for_live_turns() {
+        let slot = std::sync::Mutex::new(None);
+        assert!(!replace_active_turn(&slot, None));
+
+        let pending = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        assert!(!replace_active_turn(
+            &slot,
+            Some(ActiveAgentTurn { handle: pending })
+        ));
+        assert!(replace_active_turn(&slot, None));
+        assert!(!replace_active_turn(&slot, None));
     }
 }
