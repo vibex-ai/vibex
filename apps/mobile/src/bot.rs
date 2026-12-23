@@ -1055,6 +1055,70 @@ impl BotController {
         });
     }
 
+    /// Permanently deletes an archived parallel side topic for a Bot. When the
+    /// currently viewed side topic is deleted, navigates back to the Bot's main
+    /// chat (`home_session_id`).
+    pub(crate) fn delete_direct_topic(
+        &self,
+        bot_id: &str,
+        session_id: &str,
+        nav: BotNavigationCallbacks,
+    ) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let (Ok(parsed_bot), Ok(parsed_session)) =
+            (BotId::parse(bot_id), VibexSessionId::parse(session_id))
+        else {
+            return;
+        };
+        let req_gen = self.generation.get();
+        let target_sid = session_id.to_owned();
+        self.chat_busy.set(true);
+        self.topics_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let req_bot = parsed_bot.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.delete_direct_topic(req_bot, parsed_session).await })
+                .await;
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+            {
+                return;
+            }
+            controller.chat_busy.set(false);
+            match result {
+                Ok(Ok(_)) => {
+                    controller
+                        .local_unread_sessions
+                        .borrow_mut()
+                        .remove(&target_sid);
+                    let fallback_home = {
+                        let mut cache = controller.cache.borrow_mut();
+                        apply_topic_delete_update(
+                            &mut cache,
+                            &parsed_bot,
+                            &target_sid,
+                            controller.active_session.borrow().as_deref(),
+                        )
+                    };
+                    if let Some(home_id) = fallback_home {
+                        (nav.on_open_session)(&home_id);
+                    } else {
+                        controller.reproject_overview();
+                    }
+                    (nav.on_reload_sessions)();
+                    controller.refresh_topics_for_bot(parsed_bot);
+                }
+                Ok(Err(err)) => controller.topics_error.set(Some(err.message.into())),
+                Err(err) => controller.topics_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
     fn reproject_overview(&self) {
         if !self.feature_enabled.get_untracked() {
             self.avatar_clock.set_active(false);
@@ -2207,6 +2271,13 @@ impl BotController {
                         controller.archive_direct_topic(bot_id, session_id, archived, nav.clone());
                     })
                 },
+                on_delete_topic: {
+                    let controller = self.clone();
+                    let nav = nav.clone();
+                    Rc::new(move |bot_id: &str, session_id: &str| {
+                        controller.delete_direct_topic(bot_id, session_id, nav.clone());
+                    })
+                },
             },
             activity: BotActivityHost {
                 open: self.activity_open,
@@ -2706,6 +2777,56 @@ fn apply_topic_archive_update(
     if !archived {
         return None;
     }
+
+    let home_session_id = cache
+        .statuses
+        .iter()
+        .find(|status| &status.bot.id == bot_id)
+        .and_then(|status| {
+            status
+                .bot
+                .home_session_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+        })
+        .or_else(|| {
+            cache.topics_by_bot.get(bot_id).and_then(|topics| {
+                topics
+                    .iter()
+                    .find(|topic| topic.is_home)
+                    .map(|topic| topic.session_id.as_str().to_owned())
+            })
+        });
+
+    let was_selected = cache
+        .selected_session_by_bot
+        .get(bot_id)
+        .is_some_and(|sid| sid == target_session_id);
+    if was_selected {
+        if let Some(home) = home_session_id.clone() {
+            cache.selected_session_by_bot.insert(bot_id.clone(), home);
+        } else {
+            cache.selected_session_by_bot.remove(bot_id);
+        }
+    }
+
+    if active_session_id == Some(target_session_id) {
+        home_session_id
+    } else {
+        None
+    }
+}
+
+fn apply_topic_delete_update(
+    cache: &mut BotCache,
+    bot_id: &BotId,
+    target_session_id: &str,
+    active_session_id: Option<&str>,
+) -> Option<String> {
+    if let Some(topics) = cache.topics_by_bot.get_mut(bot_id) {
+        topics.retain(|t| t.session_id.as_str() != target_session_id);
+    }
+    cache.session_to_bot.remove(target_session_id);
 
     let home_session_id = cache
         .statuses
@@ -4455,6 +4576,31 @@ mod tests {
                 .iter()
                 .find(|t| t.session_id == side_sid)
                 .is_some_and(|t| t.archived_at_ms.is_none())
+        );
+
+        // Deleting an active archived topic removes it from cache and falls back to home_session_id.
+        cache
+            .selected_session_by_bot
+            .insert(status.bot.id.clone(), side_sid.as_str().to_owned());
+        let delete_fallback = apply_topic_delete_update(
+            &mut cache,
+            &status.bot.id,
+            side_sid.as_str(),
+            Some(side_sid.as_str()),
+        );
+        assert_eq!(delete_fallback.as_deref(), Some(home_sid.as_str()));
+        assert!(
+            cache.topics_by_bot[&status.bot.id]
+                .iter()
+                .all(|t| t.session_id != side_sid)
+        );
+        assert!(!cache.session_to_bot.contains_key(side_sid.as_str()));
+        assert_eq!(
+            cache
+                .selected_session_by_bot
+                .get(&status.bot.id)
+                .map(String::as_str),
+            Some(home_sid.as_str())
         );
     }
 

@@ -1137,10 +1137,11 @@ impl BotSessionHost {
                 on_open_activity: noop_str.clone(),
                 on_open_needs_you: noop.clone(),
                 on_accept_offer: noop_str_str.clone(),
-                on_select_topic: noop_str_str,
+                on_select_topic: noop_str_str.clone(),
                 on_create_topic: noop_create_topic,
                 on_rename_topic: noop_rename_topic,
                 on_archive_topic: noop_archive_topic,
+                on_delete_topic: noop_str_str,
             },
             activity: crate::screens::bot_activity::BotActivityHost {
                 open: signal(false),
@@ -1536,6 +1537,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 create_and_close,
                 on_request_rename,
                 host.bot.chat.on_archive_topic.clone(),
+                host.bot.chat.on_delete_topic.clone(),
                 Rc::new(|| {}),
             )
         })
@@ -2273,7 +2275,7 @@ fn header(
                                 },
                             ));
                             let archive_bot_id = banner.bot_id.clone();
-                            let archive_session_id = session_id;
+                            let archive_session_id = session_id.clone();
                             let next_archived = !banner.active_topic_is_archived;
                             let on_archive_topic = host.bot.chat.on_archive_topic.clone();
                             entries.push(MenuEntry::new(
@@ -2295,6 +2297,30 @@ fn header(
                                     )
                                 },
                             ));
+                            if banner.active_topic_is_archived {
+                                let delete_bot_id = banner.bot_id.clone();
+                                let delete_session_id = session_id;
+                                let delete_title = banner.active_topic_title.clone();
+                                let on_delete_topic = host.bot.chat.on_delete_topic.clone();
+                                entries.push(
+                                    MenuEntry::new(
+                                        icon!("trash-2"),
+                                        copy::text("Delete topic", "删除旁聊", "刪除旁聊"),
+                                        move || {
+                                            let on_delete = on_delete_topic.clone();
+                                            let delete_bot_id = delete_bot_id.clone();
+                                            let delete_session_id = delete_session_id.clone();
+                                            crate::screens::bot_chat::confirm_delete_archived_topic(
+                                                delete_title.clone(),
+                                                move || {
+                                                    on_delete(&delete_bot_id, &delete_session_id)
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .danger(),
+                                );
+                            }
                         }
                     }
                     let detail_id = banner.bot_id.clone();
@@ -12691,6 +12717,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 let on_select = select_topic_and_close.clone();
                 let on_create = create_topic_and_close.clone();
                 let on_archive = host.bot.chat.on_archive_topic.clone();
+                let on_delete = host.bot.chat.on_delete_topic.clone();
                 Rc::new(
                     move |topic: &crate::screens::bot_chat::BotDirectTopicView, anchor_y: f32| {
                         dismiss_keyboard();
@@ -12703,12 +12730,16 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let current_title = topic.title.clone();
                         let archive_bot_id = bot_id.clone();
                         let archive_session_id = session_id.clone();
+                        let delete_bot_id = bot_id.clone();
+                        let delete_session_id = session_id.clone();
+                        let delete_title = crate::screens::bot_chat::bot_topic_display_title(topic);
                         let new_topic_bot_id = bot_id.clone();
                         let next_archived = !topic.is_archived;
 
                         let on_select = on_select.clone();
                         let on_create = on_create.clone();
                         let on_archive = on_archive.clone();
+                        let on_delete = on_delete.clone();
 
                         let raised = menu::MenuRow {
                             key: format!("bot-topic:{session_id}"),
@@ -12776,6 +12807,22 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         )
                                     },
                                 )
+                            })
+                            .entry_if(!topic.is_home && topic.is_archived, move || {
+                                MenuEntry::new(
+                                    icon!("trash-2"),
+                                    copy::text("Delete topic", "删除旁聊", "刪除旁聊"),
+                                    move || {
+                                        let on_delete = on_delete.clone();
+                                        let delete_bot_id = delete_bot_id.clone();
+                                        let delete_session_id = delete_session_id.clone();
+                                        crate::screens::bot_chat::confirm_delete_archived_topic(
+                                            delete_title.clone(),
+                                            move || on_delete(&delete_bot_id, &delete_session_id),
+                                        );
+                                    },
+                                )
+                                .danger()
                             })
                             .entry(MenuEntry::new(
                                 icon!("plus"),

@@ -5737,6 +5737,32 @@ fn BotTopicsShell() -> impl IntoElement {
             sync(next, active_sid);
         })
     };
+    bot.chat.on_delete_topic = {
+        let sync = sync_topics.clone();
+        Rc::new(move |_, sid| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let active_sid = if current.active_session_id.as_deref() == Some(sid) {
+                "sess-home".to_owned()
+            } else {
+                current
+                    .active_session_id
+                    .clone()
+                    .unwrap_or_else(|| "sess-home".to_owned())
+            };
+            let next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .filter(|t| t.session_id != sid)
+                .map(|mut t| {
+                    t.is_active = t.session_id == active_sid;
+                    t
+                })
+                .collect();
+            sync(next, active_sid);
+        })
+    };
 
     on_back_press(session::handle_back);
     host.bot = bot;
@@ -5768,11 +5794,36 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
         .unwrap();
     app.wait_for("Release triage v2").unwrap();
 
-    // 3. Archive the active side topic from the Topics sheet -> falls back to Main chat.
+    // 3. Archive the active side topic from the Topics sheet -> falls back to Main chat,
+    //    then expand Archived and confirm permanent deletion via the native alert dialog.
+    app.answer_dialogs_myself();
     app.press("id:mobile-bot-chat-topics-button").unwrap();
     app.wait_for("id:mobile-bot-topics-sheet").unwrap();
     app.press("id:mobile-bot-topic-archive-sess-side").unwrap();
     app.wait_for("Main chat").unwrap();
+    app.press("id:mobile-bot-topics-archived-toggle").unwrap();
+    app.wait_for("id:mobile-bot-topic-delete-sess-side")
+        .unwrap();
+    app.press("id:mobile-bot-topic-delete-sess-side").unwrap();
+    let delete_dialog = app
+        .pending_dialog()
+        .expect("deleting an archived topic asks first")
+        .clone();
+    assert_eq!(delete_dialog.title.as_deref(), Some("Delete this topic?"));
+    assert!(
+        delete_dialog
+            .buttons
+            .iter()
+            .any(|button| button.style == nsh_core::DialogButtonStyle::Destructive),
+        "delete alert must expose a destructive action"
+    );
+    app.answer_dialog(nsh_testing::DialogAnswer::Press("Delete".into()))
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-topic-sheet-row-sess-side",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.back().unwrap();
     app.wait_for_gone(
         "id:mobile-bot-topics-sheet",

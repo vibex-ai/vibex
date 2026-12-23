@@ -63,6 +63,8 @@ pub type BotCreateTopicCallback = Rc<dyn Fn(&str, Option<String>)>;
 pub type BotRenameTopicCallback = Rc<dyn Fn(&str, &str, &str)>;
 /// Callback invoked when archiving or restoring a Bot direct topic (`bot_id, session_id, archived`).
 pub type BotArchiveTopicCallback = Rc<dyn Fn(&str, &str, bool)>;
+/// Callback invoked when permanently deleting an archived Bot direct topic (`bot_id, session_id`).
+pub type BotDeleteTopicCallback = Rc<dyn Fn(&str, &str)>;
 /// Callback invoked when a Bot topic row in the sidebar is long-pressed (`topic, anchor_y`).
 pub type BotTopicLongPressCallback = Rc<dyn Fn(&BotDirectTopicView, f32)>;
 /// Callback invoked when the topics sheet requests renaming a topic (`bot_id, session_id, current_title`).
@@ -174,6 +176,36 @@ pub struct BotChatBannerHost {
     pub on_create_topic: BotCreateTopicCallback,
     pub on_rename_topic: BotRenameTopicCallback,
     pub on_archive_topic: BotArchiveTopicCallback,
+    pub on_delete_topic: BotDeleteTopicCallback,
+}
+
+/// Prompts with a native destructive alert before permanently deleting an
+/// archived Bot direct topic. Runs under a detached owner so dismissing a menu
+/// or sheet before the user taps Confirm never cancels the alert.
+pub(crate) fn confirm_delete_archived_topic(title: String, run: impl FnOnce() + 'static) {
+    Owner::detached().run(move || {
+        spawn(async move {
+            let answer = nsh_base::alert_dialog()
+                .title(copy::text(
+                    "Delete this topic?",
+                    "删除该已归档话题？",
+                    "刪除該已封存話題？",
+                ))
+                .description(copy::fill(
+                    "“{title}” and its messages will be permanently deleted.",
+                    "「{title}」及其对话记录将被永久删除，无法恢复。",
+                    "「{title}」及其對話紀錄將被永久刪除，無法復原。",
+                    &[("title", title)],
+                ))
+                .cancel("cancel", copy::text("Cancel", "取消", "取消"))
+                .destructive("delete", copy::text("Delete", "删除", "刪除"))
+                .show()
+                .await;
+            if matches!(answer, Ok(answer) if answer.action.as_deref() == Some("delete")) {
+                run();
+            }
+        });
+    });
 }
 
 /// Renders a Bot avatar via the injected live volumetric canvas renderer when
@@ -1249,6 +1281,7 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
             let on_pause = host.on_toggle_pause.clone();
             let on_accept_offer = host.on_accept_offer.clone();
             let on_archive_topic = host.on_archive_topic.clone();
+            let on_delete_topic = host.on_delete_topic.clone();
             let on_open_needs_you = host.on_open_needs_you.clone();
             let on_open_activity = host.on_open_activity.clone();
 
@@ -1486,11 +1519,12 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                         }
                     },
                 ))
-                // Archived direct-topic read-only notice with one-tap Restore
+                // Archived direct-topic read-only notice with Restore & Delete actions
                 .child(when(
                     move || banner.with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived)),
                     move || {
                         let on_archive_topic = on_archive_topic.clone();
+                        let on_delete_topic = on_delete_topic.clone();
                         view()
                             .test_id("mobile-bot-archived-topic-notice")
                             .flex_row()
@@ -1515,23 +1549,81 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                                 .text_color(theme::text_secondary),
                             )
                             .child(
-                                action::tonal(
-                                    copy::text("Restore", "恢复", "恢復"),
-                                    move || {
-                                        if let Some((bot_id, sid)) = banner.with_untracked(|b| {
-                                            b.as_ref().and_then(|v| {
-                                                v.active_session_id
-                                                    .clone()
-                                                    .map(|sid| (v.bot_id.clone(), sid))
+                                view()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACING_XS))
+                                    .child(
+                                        action::tonal(
+                                            copy::text("Restore", "恢复", "恢復"),
+                                            move || {
+                                                if let Some((bot_id, sid)) =
+                                                    banner.with_untracked(|b| {
+                                                        b.as_ref().and_then(|v| {
+                                                            v.active_session_id
+                                                                .clone()
+                                                                .map(|sid| (v.bot_id.clone(), sid))
+                                                        })
+                                                    })
+                                                {
+                                                    on_archive_topic(&bot_id, &sid, false);
+                                                }
+                                            },
+                                        )
+                                        .test_id("mobile-bot-archived-topic-restore")
+                                        .h(px(theme::SEGMENT_HEIGHT))
+                                        .disabled(move || busy.get()),
+                                    )
+                                    .child(when(
+                                        move || {
+                                            banner.with(|b| {
+                                                b.as_ref().is_some_and(|v| {
+                                                    !v.active_topic_is_home
+                                                        && v.active_session_id.is_some()
+                                                })
                                             })
-                                        }) {
-                                            on_archive_topic(&bot_id, &sid, false);
-                                        }
-                                    },
-                                )
-                                .test_id("mobile-bot-archived-topic-restore")
-                                .h(px(theme::SEGMENT_HEIGHT))
-                                .disabled(move || busy.get()),
+                                        },
+                                        {
+                                            let on_delete_topic = on_delete_topic.clone();
+                                            move || {
+                                                let on_delete_topic = on_delete_topic.clone();
+                                                action::tonal_danger(
+                                                    copy::text("Delete", "删除", "刪除"),
+                                                    move || {
+                                                        if let Some((bot_id, sid, title)) = banner
+                                                            .with_untracked(|b| {
+                                                                b.as_ref().and_then(|v| {
+                                                                    if v.active_topic_is_home {
+                                                                        return None;
+                                                                    }
+                                                                    v.active_session_id
+                                                                        .clone()
+                                                                        .map(|sid| {
+                                                                            (
+                                                                                v.bot_id.clone(),
+                                                                                sid,
+                                                                                v.active_topic_title
+                                                                                    .clone(),
+                                                                            )
+                                                                        })
+                                                                })
+                                                            })
+                                                        {
+                                                            let on_delete = on_delete_topic.clone();
+                                                            confirm_delete_archived_topic(
+                                                                title,
+                                                                move || on_delete(&bot_id, &sid),
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .test_id("mobile-bot-archived-topic-delete")
+                                                .h(px(theme::SEGMENT_HEIGHT))
+                                                .disabled(move || busy.get())
+                                            }
+                                        },
+                                    )),
                             )
                     },
                 ))
@@ -1785,6 +1877,7 @@ fn bot_topic_sheet_row(
     on_select: BotSelectTopicCallback,
     on_request_rename: BotTopicRenameRequestCallback,
     on_archive: BotArchiveTopicCallback,
+    on_delete: BotDeleteTopicCallback,
 ) -> impl IntoElement {
     let bot_id = topic.with_untracked(|t| t.bot_id.clone());
     let session_id = topic.with_untracked(|t| t.session_id.clone());
@@ -1794,6 +1887,7 @@ fn bot_topic_sheet_row(
     let rename_test_id = format!("mobile-bot-topic-rename-{session_id}");
     let archive_test_id = format!("mobile-bot-topic-archive-{session_id}");
     let unarchive_test_id = format!("mobile-bot-topic-unarchive-{session_id}");
+    let delete_test_id = format!("mobile-bot-topic-delete-{session_id}");
 
     let select_bot = bot_id.clone();
     let select_session = session_id.clone();
@@ -1801,6 +1895,8 @@ fn bot_topic_sheet_row(
     let rename_session = session_id.clone();
     let archive_bot = bot_id.clone();
     let archive_session = session_id.clone();
+    let delete_bot = bot_id;
+    let delete_session = session_id;
 
     view()
         .w_full()
@@ -1948,13 +2044,17 @@ fn bot_topic_sheet_row(
             move || {
                 let on_request_rename = on_request_rename.clone();
                 let on_archive = on_archive.clone();
+                let on_delete = on_delete.clone();
                 let rename_bot = rename_bot.clone();
                 let rename_session = rename_session.clone();
                 let archive_bot = archive_bot.clone();
                 let archive_session = archive_session.clone();
+                let delete_bot = delete_bot.clone();
+                let delete_session = delete_session.clone();
                 let rename_test_id = rename_test_id.clone();
                 let archive_test_id = archive_test_id.clone();
                 let unarchive_test_id = unarchive_test_id.clone();
+                let delete_test_id = delete_test_id.clone();
 
                 view()
                     .flex_shrink_0()
@@ -2025,12 +2125,49 @@ fn bot_topic_sheet_row(
                                     .text_color(theme::text_secondary),
                             )
                     }))
+                    .child(when(
+                        move || topic.with(|t| t.is_archived),
+                        move || {
+                            let on_delete = on_delete.clone();
+                            let delete_bot = delete_bot.clone();
+                            let delete_session = delete_session.clone();
+                            button()
+                                .test_id(&delete_test_id)
+                                .accessibility_label(copy::text(
+                                    "Delete topic",
+                                    "删除旁聊",
+                                    "刪除旁聊",
+                                ))
+                                .size(px(32.0))
+                                .rounded(px(theme::RADIUS_CHIP))
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .disabled(move || busy.get())
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    let title = topic.with_untracked(bot_topic_display_title);
+                                    let on_delete = on_delete.clone();
+                                    let delete_bot = delete_bot.clone();
+                                    let delete_session = delete_session.clone();
+                                    confirm_delete_archived_topic(title, move || {
+                                        on_delete(&delete_bot, &delete_session);
+                                    });
+                                })
+                                .child(
+                                    svg(icon!("trash-2"))
+                                        .size(px(14.0))
+                                        .text_color(theme::accent_red),
+                                )
+                        },
+                    ))
             },
         ))
 }
 
 /// Bottom sheet for switching between a Bot's main chat and parallel side topics,
-/// creating a new side topic, renaming side topics, and archiving/restoring them.
+/// creating a new side topic, renaming side topics, archiving/restoring them,
+/// and permanently deleting archived side topics.
 #[allow(clippy::too_many_arguments)]
 pub fn bot_topics_sheet(
     open_bot_id: Signal<Option<String>>,
@@ -2042,6 +2179,7 @@ pub fn bot_topics_sheet(
     on_create_topic: BotCreateTopicCallback,
     on_request_rename: BotTopicRenameRequestCallback,
     on_archive_topic: BotArchiveTopicCallback,
+    on_delete_topic: BotDeleteTopicCallback,
     on_close: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let show_archived = signal(false);
@@ -2185,6 +2323,7 @@ pub fn bot_topics_sheet(
                                 let select_and_close = select_and_close.clone();
                                 let on_request_rename = on_request_rename.clone();
                                 let on_archive_topic = on_archive_topic.clone();
+                                let on_delete_topic = on_delete_topic.clone();
                                 move |topic, _| {
                                     bot_topic_sheet_row(
                                         topic,
@@ -2192,6 +2331,7 @@ pub fn bot_topics_sheet(
                                         select_and_close.clone(),
                                         on_request_rename.clone(),
                                         on_archive_topic.clone(),
+                                        on_delete_topic.clone(),
                                     )
                                 }
                             },
@@ -2202,6 +2342,7 @@ pub fn bot_topics_sheet(
                                 let select_and_close = select_and_close.clone();
                                 let on_request_rename = on_request_rename.clone();
                                 let on_archive_topic = on_archive_topic.clone();
+                                let on_delete_topic = on_delete_topic.clone();
                                 view()
                                     .w_full()
                                     .flex_col()
@@ -2252,6 +2393,7 @@ pub fn bot_topics_sheet(
                                             let select_and_close = select_and_close.clone();
                                             let on_request_rename = on_request_rename.clone();
                                             let on_archive_topic = on_archive_topic.clone();
+                                            let on_delete_topic = on_delete_topic.clone();
                                             sheet_card().child(each(
                                                 move || {
                                                     partitioned
@@ -2265,6 +2407,7 @@ pub fn bot_topics_sheet(
                                                         select_and_close.clone(),
                                                         on_request_rename.clone(),
                                                         on_archive_topic.clone(),
+                                                        on_delete_topic.clone(),
                                                     )
                                                 },
                                             ))
