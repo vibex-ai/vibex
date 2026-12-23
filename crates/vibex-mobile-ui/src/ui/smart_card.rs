@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     copy, theme,
-    ui::{action, field, sheet},
+    ui::{action, field, markdown, sheet},
 };
 
 /// Callback fired when the user submits or dismisses a declarative UI surface.
@@ -962,14 +962,7 @@ fn html_entry_card(
     on_action: SmartCardAction,
 ) -> impl IntoElement {
     let origin = model.effective_origin_label();
-    let excerpt: String = model
-        .fallback_markdown
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(3)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let excerpt = markdown::preview_excerpt(&model.fallback_markdown, 4, 280).text;
     let surface_id = model.surface_id.clone();
     let revision = model.revision;
     let open_title = model.title.clone();
@@ -1107,22 +1100,24 @@ fn html_entry_card(
                             {
                                 let fallback_excerpt = excerpt.clone();
                                 move || {
-                                    view().p(px(theme::SPACING_SM)).child(
-                                        text(fallback_excerpt.clone())
-                                            .text_size(px(theme::font_caption()))
-                                            .text_color(theme::text_secondary),
-                                    )
+                                    view()
+                                        .p(px(theme::SPACING_SM))
+                                        .child(markdown::static_block(
+                                            fallback_excerpt.clone(),
+                                            theme::font_caption(),
+                                            theme::text_secondary,
+                                        ))
                                 }
                             },
                         )),
                 )
             })
             .when(!has_inline_html && !excerpt.is_empty(), |card| {
-                card.child(
-                    text(excerpt.clone())
-                        .text_size(px(theme::font_caption()))
-                        .text_color(theme::text_secondary),
-                )
+                card.child(markdown::static_block(
+                    excerpt.clone(),
+                    theme::font_caption(),
+                    theme::text_secondary,
+                ))
             })
             .child(
                 view()

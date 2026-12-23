@@ -15,8 +15,13 @@ use crate::{
         needs_you_inbox::{NeedsYouCardView, SnoozeUntilCallback},
     },
     theme,
-    ui::{action, field, surface},
+    ui::{action, field, markdown, surface},
 };
+
+/// Collapsed preview budget for long Markdown documents (`MEMORY.md`, `SOUL.md`)
+/// inside the Bot Detail `Library` tab before showing the inline expand button.
+const BOT_DOC_PREVIEW_LINES: usize = 12;
+const BOT_DOC_PREVIEW_CHARS: usize = 640;
 
 /// One delegated Worktree Worker row inside the mobile Bot Detail page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +226,8 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
         move || open.get(),
         move || {
             let host = host.clone();
+            let memory_expanded = signal(false);
+            let soul_expanded = signal(false);
             let bot_id = host.bot_id;
             let bot_name = host.bot_name;
             let avatar_svg = host.avatar_svg;
@@ -614,6 +621,8 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                     host.clone(),
                                     forget_query,
                                     forget_open,
+                                    memory_expanded,
+                                    soul_expanded,
                                     journal_expanded,
                                 )
                                 .into_element(),
@@ -903,7 +912,15 @@ fn expand_row_button(
     label: impl IntoReactive<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    button()
+    expand_row_button_with_id(None, label, on_press)
+}
+
+fn expand_row_button_with_id(
+    test_id: Option<&'static str>,
+    label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut btn = button()
         .w_full()
         .h(px(34.0))
         .rounded(px(theme::RADIUS_BUTTON))
@@ -917,6 +934,116 @@ fn expand_row_button(
                 .text_size(px(theme::font_caption()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_secondary),
+        );
+    if let Some(id) = test_id {
+        btn = btn.test_id(id);
+    }
+    btn
+}
+
+/// Renders a Markdown document (`MEMORY.md`, `SOUL.md`) inside a calm rounded
+/// well with collapsible preview when longer than the mobile reading budget.
+fn markdown_document_well(
+    doc: impl Fn() -> String + Copy + 'static,
+    empty_copy: &'static str,
+    expanded: Signal<bool>,
+    well_test_id: &'static str,
+    expand_test_id: &'static str,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .gap(px(theme::SPACING_SM))
+        .child(
+            view()
+                .test_id(well_test_id)
+                .w_full()
+                .p(px(theme::SPACING_MD))
+                .rounded(px(theme::RADIUS_BUTTON))
+                .bg(theme::fill)
+                .child(when(
+                    move || doc().trim().is_empty(),
+                    move || {
+                        text(empty_copy)
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::text_secondary)
+                    },
+                ))
+                .child(when(
+                    move || !doc().trim().is_empty(),
+                    move || {
+                        markdown::reactive_block(
+                            move || {
+                                let raw = doc();
+                                if expanded.get() {
+                                    raw
+                                } else {
+                                    markdown::preview_excerpt(
+                                        &raw,
+                                        BOT_DOC_PREVIEW_LINES,
+                                        BOT_DOC_PREVIEW_CHARS,
+                                    )
+                                    .text
+                                }
+                            },
+                            theme::font_caption(),
+                            theme::foreground,
+                        )
+                    },
+                )),
+        )
+        .child(when(
+            move || {
+                markdown::preview_excerpt(&doc(), BOT_DOC_PREVIEW_LINES, BOT_DOC_PREVIEW_CHARS)
+                    .truncated
+            },
+            move || {
+                expand_row_button_with_id(
+                    Some(expand_test_id),
+                    move || {
+                        if expanded.get() {
+                            copy::text("Show less", "收起", "收合").to_owned()
+                        } else {
+                            let lines = markdown::preview_excerpt(
+                                &doc(),
+                                BOT_DOC_PREVIEW_LINES,
+                                BOT_DOC_PREVIEW_CHARS,
+                            )
+                            .total_lines;
+                            copy::fill(
+                                "Show full ({count} lines)",
+                                "展开全部（{count} 行）",
+                                "展開全部（{count} 行）",
+                                &[("count", lines.to_string())],
+                            )
+                        }
+                    },
+                    move || expanded.update(|v| *v = !*v),
+                )
+            },
+        ))
+}
+
+fn today_markdown_bullet(line: ReadSignal<String>) -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_row()
+        .items_start()
+        .gap(px(6.0))
+        .child(
+            text("·")
+                .text_size(px(theme::font_caption()))
+                .line_height(theme::line_height_for(theme::font_caption()))
+                .text_color(theme::text_muted),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(markdown::reactive_block(
+                    move || line.get(),
+                    theme::font_caption(),
+                    theme::text_secondary,
+                )),
         )
 }
 
@@ -1060,11 +1187,13 @@ fn details_tab(host: BotActivityHost, items_expanded: Signal<bool>) -> impl Into
                                         .text_color(theme::foreground),
                                 )
                                 .child(when(
-                                    move || card.with(|c| !c.detail.is_empty()),
+                                    move || card.with(|c| !c.detail.trim().is_empty()),
                                     move || {
-                                        text(move || card.with(|c| c.detail.clone()))
-                                            .text_size(px(theme::font_caption()))
-                                            .text_color(theme::text_secondary)
+                                        markdown::reactive_block(
+                                            move || card.with(|c| c.detail.clone()),
+                                            theme::font_caption(),
+                                            theme::text_secondary,
+                                        )
                                     },
                                 ))
                                 .child(
@@ -1289,11 +1418,13 @@ fn details_tab(host: BotActivityHost, items_expanded: Signal<bool>) -> impl Into
                                         .text_color(theme::foreground),
                                 )
                                 .child(when(
-                                    move || s.with(|item| !item.detail.is_empty()),
+                                    move || s.with(|item| !item.detail.trim().is_empty()),
                                     move || {
-                                        text(move || s.with(|item| item.detail.clone()))
-                                            .text_size(px(theme::font_caption()))
-                                            .text_color(theme::text_muted)
+                                        markdown::reactive_block(
+                                            move || s.with(|item| item.detail.clone()),
+                                            theme::font_caption(),
+                                            theme::text_muted,
+                                        )
                                     },
                                 ))
                                 .child(
@@ -1400,11 +1531,7 @@ fn details_tab(host: BotActivityHost, items_expanded: Signal<bool>) -> impl Into
                                         .child(each(
                                             move || today.with(|t| t.delivered.clone()),
                                             |line| line.clone(),
-                                            move |line, _| {
-                                                text(move || format!("· {}", line.get()))
-                                                    .text_size(px(theme::font_caption()))
-                                                    .text_color(theme::text_secondary)
-                                            },
+                                            move |line, _| today_markdown_bullet(line),
                                         ))
                                 },
                             ))
@@ -1423,11 +1550,7 @@ fn details_tab(host: BotActivityHost, items_expanded: Signal<bool>) -> impl Into
                                         .child(each(
                                             move || today.with(|t| t.blockers.clone()),
                                             |line| line.clone(),
-                                            move |line, _| {
-                                                text(move || format!("· {}", line.get()))
-                                                    .text_size(px(theme::font_caption()))
-                                                    .text_color(theme::text_secondary)
-                                            },
+                                            move |line, _| today_markdown_bullet(line),
                                         ))
                                 },
                             ))
@@ -1707,6 +1830,8 @@ fn library_tab(
     host: BotActivityHost,
     forget_query: Signal<String>,
     forget_open: Signal<bool>,
+    memory_expanded: Signal<bool>,
+    soul_expanded: Signal<bool>,
     journal_expanded: Signal<bool>,
 ) -> impl IntoElement {
     let memory = host.memory;
@@ -1776,31 +1901,17 @@ fn library_tab(
                                 }),
                         ),
                 )
-                .child(
-                    view()
-                        .w_full()
-                        .p(px(theme::SPACING_MD))
-                        .rounded(px(theme::RADIUS_BUTTON))
-                        .bg(theme::fill)
-                        .child(
-                            text(move || {
-                                memory.with(|m| {
-                                    if m.excerpt.trim().is_empty() {
-                                        copy::text(
-                                            "No long-term memory recorded yet.",
-                                            "尚未记录长期记忆。",
-                                            "尚未記錄長期記憶。",
-                                        )
-                                        .to_owned()
-                                    } else {
-                                        m.excerpt.clone()
-                                    }
-                                })
-                            })
-                            .text_size(px(theme::font_caption()))
-                            .text_color(theme::text_secondary),
-                        ),
-                )
+                .child(markdown_document_well(
+                    move || memory.with(|m| m.excerpt.clone()),
+                    copy::text(
+                        "No long-term memory recorded yet.",
+                        "尚未记录长期记忆。",
+                        "尚未記錄長期記憶。",
+                    ),
+                    memory_expanded,
+                    "bot-detail-memory-markdown",
+                    "bot-detail-memory-expand",
+                ))
                 .child(
                     view()
                         .w_full()
@@ -1916,30 +2027,21 @@ fn library_tab(
                         .into_element(),
                     ),
                 ))
+                .child(markdown_document_well(
+                    move || memory.with(|m| m.soul_excerpt.clone()),
+                    copy::text(
+                        "Defines how this Bot speaks and collaborates.",
+                        "定义该 Bot 的说话风格与协作原则。",
+                        "定義該 Bot 的說話風格與協作原則。",
+                    ),
+                    soul_expanded,
+                    "bot-detail-soul-markdown",
+                    "bot-detail-soul-expand",
+                ))
                 .child(
-                    view()
-                        .w_full()
-                        .p(px(theme::SPACING_MD))
-                        .rounded(px(theme::RADIUS_BUTTON))
-                        .bg(theme::fill)
-                        .child(
-                            text(move || {
-                                memory.with(|m| {
-                                    if m.soul_excerpt.trim().is_empty() {
-                                        copy::text(
-                                            "Defines how this Bot speaks and collaborates.",
-                                            "定义该 Bot 的说话风格与协作原则。",
-                                            "定義該 Bot 的說話風格與協作原則。",
-                                        )
-                                        .to_owned()
-                                    } else {
-                                        m.soul_excerpt.clone()
-                                    }
-                                })
-                            })
-                            .text_size(px(theme::font_caption()))
-                            .text_color(theme::text_secondary),
-                        ),
+                    text("SOUL.md")
+                        .text_size(px(11.0))
+                        .text_color(theme::text_muted),
                 ),
         )
         // 3. Topic Notes
@@ -2081,13 +2183,13 @@ fn library_tab(
                                     theme::text_secondary,
                                     theme::block_surface,
                                 )))
-                                .child(
-                                    text(move || {
+                                .child(markdown::reactive_block(
+                                    move || {
                                         entry.with(|e| clean_mobile_journal_summary(&e.summary))
-                                    })
-                                    .text_size(px(theme::font_caption()))
-                                    .text_color(theme::text_secondary),
-                                )
+                                    },
+                                    theme::font_caption(),
+                                    theme::text_secondary,
+                                ))
                         },
                     ))
                     .child(when(
@@ -2716,5 +2818,143 @@ mod tests {
             mobile_journal_action_copy("save"),
             ("Saved", "已记住", "已記住")
         );
+    }
+
+    #[component]
+    fn BotDetailMarkdownRoot() -> impl IntoElement {
+        let mut long_memory = String::from("# Working Memory\n\n");
+        for idx in 1..=14 {
+            long_memory.push_str(&format!("- Rule **{idx}** with `cargo clippy`\n"));
+        }
+        long_memory.push_str("\nTail milestone sentinel line");
+
+        let host = BotActivityHost {
+            open: signal(true),
+            bot_id: signal(SharedString::from("bot-nova")),
+            bot_name: signal(SharedString::from("Nova")),
+            avatar_svg: signal(None),
+            expression_label: signal(SharedString::from("Active")),
+            description: signal(SharedString::from("Engineering assistant")),
+            is_paused: signal(false),
+            authority_host_label: signal(SharedString::from("local")),
+            is_headless_server: signal(false),
+            runtime_summary: signal(SharedString::from("claude · sonnet")),
+            autonomy_label: signal(SharedString::from("Standard")),
+            reply_style_label: signal(SharedString::from("Concise")),
+            execution_policy_label: signal(SharedString::from("Ask first")),
+            routines: signal(Vec::new()),
+            waits: signal(Vec::new()),
+            authorized_projects: signal(Vec::new()),
+            managed_sessions: signal(Vec::new()),
+            needs_you: signal(vec![NeedsYouCardView {
+                id: "ny-md".to_owned(),
+                bot_id: "bot-nova".to_owned(),
+                bot_name: "Nova".to_owned(),
+                avatar_svg: None,
+                title: "Approve release".to_owned(),
+                detail: "Push **release** tag `v0.1.18`?".to_owned(),
+                options: Vec::new(),
+                target_session_id: String::new(),
+                can_approve: true,
+                can_snooze: true,
+                can_dismiss: true,
+                snooze_presets: Vec::new(),
+            }]),
+            today: signal(BotTodaySummaryView {
+                delivered: vec!["Merged **PR #142** with `clippy` green".to_owned()],
+                blockers: Vec::new(),
+            }),
+            today_collapsed: signal(false),
+            workers: signal(Vec::new()),
+            items: signal(Vec::new()),
+            suggestions: signal(vec![BotUpNextRowView {
+                id: "sug-1".to_owned(),
+                title: "Verify release".to_owned(),
+                detail: "Run `pnpm check:mobile-native` before tagging.".to_owned(),
+            }]),
+            rooms: signal(Vec::new()),
+            dream: signal(BotDreamSummaryView::default()),
+            memory: signal(BotMemorySummaryView {
+                home_dir: "/home/dev/.vibex/bots/nova/home".to_owned(),
+                global_lines: 17,
+                global_max_lines: 200,
+                global_kib: 3,
+                global_max_kib: 64,
+                has_soul_drift: false,
+                excerpt: long_memory,
+                soul_excerpt: "## Core Principles\n\n- Stay **direct** and concise.".to_owned(),
+                topics: Vec::new(),
+                recent_journal: vec![BotMemoryJournalRowView {
+                    id: "j-1".to_owned(),
+                    action: "save".to_owned(),
+                    summary: "- Always run `cargo clippy`".to_owned(),
+                }],
+                look_around_enabled: false,
+                look_around_interval_minutes: 30,
+            }),
+            busy: signal(false),
+            error: signal(None),
+            render_avatar: None,
+            on_refresh: Rc::new(|| {}),
+            on_toggle_pause: Rc::new(|_, _| {}),
+            on_start_fresh: Rc::new(|_| {}),
+            on_open_worker_session: Rc::new(|_| {}),
+            on_open_worker_diff: Rc::new(|_| {}),
+            on_dismiss_item: Rc::new(|_| {}),
+            on_cancel_wait: Rc::new(|_| {}),
+            on_start_suggestion: Rc::new(|_| {}),
+            on_dismiss_suggestion: Rc::new(|_| {}),
+            on_toggle_look_around: Rc::new(|_| {}),
+            on_forget_memory: Rc::new(|_| {}),
+            on_toggle_project_auth: Rc::new(|_, _| {}),
+            on_resume_managed_session: Rc::new(|_| {}),
+            on_release_managed_session: Rc::new(|_| {}),
+            on_open_needs_you_session: Rc::new(|_| {}),
+            on_approve_needs_you: Rc::new(|_| {}),
+            on_snooze_needs_you: Rc::new(|_| {}),
+            on_snooze_needs_you_until: None,
+            on_dismiss_needs_you: Rc::new(|_| {}),
+            on_close: Rc::new(|| {}),
+        };
+        view().size_full().child(bot_activity(host))
+    }
+
+    #[test]
+    fn bot_detail_renders_markdown_documents_and_expands_long_memory() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        let prev = copy::preference();
+        copy::set_preference(copy::LanguagePreference::English);
+
+        let mut config = EngineConfig::new(Root::of::<BotDetailMarkdownRoot>());
+        config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1800.0));
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("id:bot-detail-page").unwrap();
+        // Details tab renders Markdown without raw ** delimiters.
+        app.wait_for("Push release tag v0.1.18?").unwrap();
+        app.wait_for("Merged PR #142 with clippy green").unwrap();
+        app.wait_for("Run pnpm check:mobile-native before tagging.")
+            .unwrap();
+
+        // Library tab renders MEMORY.md, SOUL.md, and journal summaries as Markdown.
+        app.press("id:bot-detail-tab-library").unwrap();
+        app.wait_for("id:bot-detail-memory-markdown").unwrap();
+        app.wait_for("Working Memory").unwrap();
+        app.wait_for("Core Principles").unwrap();
+        app.wait_for("Always run cargo clippy").unwrap();
+        assert!(
+            !app.screen()
+                .matches("Tail milestone sentinel line")
+                .unwrap(),
+            "long MEMORY.md should start collapsed"
+        );
+
+        // Expanding MEMORY.md reveals the full rendered Markdown document.
+        app.press("id:bot-detail-memory-expand").unwrap();
+        app.wait_for("Tail milestone sentinel line").unwrap();
+
+        copy::set_preference(prev);
     }
 }

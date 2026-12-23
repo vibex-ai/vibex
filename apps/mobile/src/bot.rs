@@ -3823,20 +3823,10 @@ fn project_suggestions(suggestions: &[BotUpNextSuggestion]) -> Vec<BotUpNextRowV
 }
 
 fn project_memory_summary(memory: &BotMemorySnapshot, bot: &BotRecord) -> BotMemorySummaryView {
-    let excerpt = memory
-        .global_markdown
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(6)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let soul_excerpt = memory
-        .soul
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(6)
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Preserve full Markdown structure (headings, blank lines, lists, code fences)
+    // so mobile Bot Detail renders real Markdown and handles expand/collapse locally.
+    let excerpt = memory.global_markdown.trim().to_owned();
+    let soul_excerpt = memory.soul.trim().to_owned();
     let topics = memory
         .topic_files
         .iter()
@@ -4711,5 +4701,36 @@ mod tests {
             Some(new_home),
             "empty topics list must fall back to updated home_session_id rather than stale selection"
         );
+    }
+
+    #[test]
+    fn project_memory_summary_preserves_full_markdown_structure() {
+        let status = sample_status("bot_01J000000000000000000000A", "Nova");
+        let long_memory = "\n# Working Memory\n\n- Line 1 with `clippy`\n- Line 2\n- Line 3\n- Line 4\n- Line 5\n- Line 6\n- Line 7\n- Line 8\n\n```rust\nfn keep_me() {}\n```\n";
+        let soul =
+            "# Soul\n\n- Stay **concise** and verify tests.\n\n## Tone\n\nDirect and calm.\n";
+        let snapshot = BotMemorySnapshot {
+            bot_id: status.bot.id.clone(),
+            home_dir: "/home/dev/.vibex/bots/nova/home".to_owned(),
+            soul: soul.to_owned(),
+            soul_drift: None,
+            global_markdown: long_memory.to_owned(),
+            global_lines: 14,
+            global_bytes: long_memory.len(),
+            global_max_lines: 200,
+            global_max_bytes: 64 * 1024,
+            thread_session_id: None,
+            thread_markdown: None,
+            thread_lines: 0,
+            thread_bytes: 0,
+            topic_files: Vec::new(),
+            recent_journal: Vec::new(),
+        };
+
+        let projected = project_memory_summary(&snapshot, &status.bot);
+        assert_eq!(projected.excerpt, long_memory.trim());
+        assert_eq!(projected.soul_excerpt, soul.trim());
+        assert!(projected.excerpt.contains("\n\n"));
+        assert!(projected.excerpt.contains("fn keep_me() {}"));
     }
 }

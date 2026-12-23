@@ -11,7 +11,7 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use crate::{
     copy, theme,
     ui::{
-        action,
+        action, markdown,
         sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header},
         surface,
     },
@@ -219,12 +219,13 @@ fn needs_you_row(
                 )),
         )
         .child(when(
-            move || item.with(|i| !i.detail.is_empty()),
+            move || item.with(|i| !i.detail.trim().is_empty()),
             move || {
-                text(move || item.with(|i| i.detail.clone()))
-                    .text_size(px(theme::font_caption()))
-                    .line_height(theme::line_height_for(theme::font_caption()))
-                    .text_color(theme::text_secondary)
+                markdown::reactive_block(
+                    move || item.with(|i| i.detail.clone()),
+                    theme::font_caption(),
+                    theme::text_secondary,
+                )
             },
         ))
         .child(when(
