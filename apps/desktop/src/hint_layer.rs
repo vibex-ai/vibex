@@ -2,18 +2,18 @@
 //!
 //! GPUI paints a `deferred` draw after every inline element of a frame, so the
 //! priority a layer is deferred at — not its place in the element tree — decides
-//! whether a hint stays readable over an open dialog. The kit renders dialogs
-//! through `gpui_base::Dialog` as deferred draws at priority `10 + layer`, popups
-//! (menus, selects, popovers) at `gpui_base::POPUP_PRIORITY` (100), and tooltips
-//! at 200.
+//! whether a hint stays readable over an open dialog. Since GPUI Kit 1.1.0,
+//! `gpui_base::Dialog` defers each stacked dialog layer at `(layer + 1) * 1000
+//! + 10`, popups resolve `gpui_base::layer_priority(POPUP_PRIORITY)` within
+//! their owning layer, `gpui_component::Root`'s notification layer defers at
+//! `gpui_base::TOP_PRIORITY`, and tooltips defer at `TOP_PRIORITY + 1`.
 //!
 //! Up to GPUI Kit 0.6.4 the workbench rendered the kit's notification list itself
-//! and deferred it at [`HINT_LAYER_PRIORITY`], in the gap between the dialog band
-//! and the popup band, so a result pushed while a dialog was still open — a
-//! settings operation, a rejected shortcut chord — stayed legible above the
-//! dialog's backdrop instead of being dimmed by it. 0.7.0 moved the notification
-//! layer inside `gpui_base::Root` and no longer exposes the list, which would put
-//! every hint below that backdrop.
+//! and deferred it at [`HINT_LAYER_PRIORITY`] so a result pushed while a dialog
+//! was still open — a settings operation, a rejected shortcut chord — stayed
+//! legible above the dialog's backdrop instead of being dimmed by it. 0.7.0 moved
+//! the notification layer inside `gpui_base::Root` and no longer exposes the
+//! list, which would put every hint below that backdrop.
 //!
 //! The workbench therefore owns the list, and with it the card. A kit
 //! `Notification` is sealed: it always paints a close button in its top right
@@ -55,10 +55,10 @@ use crate::{
 
 /// Deferred paint priority for the hint layer.
 ///
-/// The layer takes the gap between the dialog band and the popup band: above
-/// every dialog backdrop, below the menus and tooltips the user is actively
-/// pointing at.
-const HINT_LAYER_PRIORITY: usize = 99;
+/// Matches `gpui_component::Root`'s own notification layer (`TOP_PRIORITY`):
+/// above every stacked dialog layer and its popups, and still below tooltips
+/// (`TOP_PRIORITY + 1`) so a hint card's own button tooltips stay visible.
+const HINT_LAYER_PRIORITY: usize = gpui_base::TOP_PRIORITY;
 
 /// How often the list samples the hint lifecycle while a hint can still change.
 ///

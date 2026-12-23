@@ -25585,7 +25585,7 @@ mod terminal_lifecycle_tests {
             flow.toggle_directory("skills/system");
             flow.toggle_directory("apps");
             flow.toggle_directory("deep/l1");
-            for _ in 0..60 {
+            for _ in 0..100 {
                 timer(Duration::from_millis(20)).await;
                 let ready = flow.files_entries.with_untracked(|rows| {
                     rows.iter()
@@ -25598,6 +25598,7 @@ mod terminal_lifecycle_tests {
                             .any(|r| r.path == "skills/system/run-workflow/SKILL.md")
                         && rows.iter().any(|r| r.path == "apps/desktop/src")
                         && rows.iter().any(|r| r.path == "deep/l1/l2/l3/l4/l5/leaf.rs")
+                        && rows.iter().all(|r| !r.loading)
                 });
                 if ready {
                     break;
@@ -25605,11 +25606,16 @@ mod terminal_lifecycle_tests {
             }
 
             // Now expand the 2nd-level nested folder `apps/desktop/src`.
+            // `apps/desktop/src/main.rs` is already cached from `load_tree("apps")`
+            // (depth 4), so it becomes visible immediately on expand while the
+            // per-segment `load_tree` calls for `apps/desktop` and `apps/desktop/src`
+            // are still in flight; wait until those loads settle too.
             flow.toggle_directory("apps/desktop/src");
-            for _ in 0..40 {
+            for _ in 0..100 {
                 timer(Duration::from_millis(20)).await;
                 if flow.files_entries.with_untracked(|rows| {
                     rows.iter().any(|r| r.path == "apps/desktop/src/main.rs")
+                        && rows.iter().all(|r| !r.loading)
                 }) {
                     break;
                 }
@@ -25630,9 +25636,14 @@ mod terminal_lifecycle_tests {
             );
             assert!(rows.iter().any(|r| r.path == "apps/desktop/src/main.rs"));
             assert!(rows.iter().any(|r| r.path == "deep/l1/l2/l3/l4/l5/leaf.rs"));
+            let still_loading = rows
+                .iter()
+                .filter(|r| r.loading)
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>();
             assert!(
-                rows.iter().all(|r| !r.loading),
-                "no folder row stays stuck in loading state"
+                still_loading.is_empty(),
+                "no folder row stays stuck in loading state: {still_loading:?}"
             );
             flow.shutdown();
             status.set("file-tree-flow-ok".to_owned());

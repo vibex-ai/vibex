@@ -7141,6 +7141,7 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
             .advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
             let _ = window.draw(cx);
         });
     }
@@ -7184,11 +7185,16 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
     });
     // Allow the disclosure spring, settle frames, and settled-turn re-cache
     // confirmation to complete before measuring idle 30Hz splicing.
+    // Deliver `on_next_frame` callbacks on each tick: `gpui_base::spring` and
+    // the disclosure settle countdown drive frames via `request_animation_frame`,
+    // and under `gpui-fast 0.1.24` splicing across scroll-offset readers keeps
+    // `TimelineView`/`TimelineSurfaceView` retained until those callbacks run.
     for _ in 0..24 {
         cx.background_executor
             .advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
             let _ = window.draw(cx);
         });
     }
@@ -7206,6 +7212,7 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
             .advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
             let _ = window.draw(cx);
         });
     }
@@ -7248,11 +7255,12 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
         workbench.rebuild_timeline_sizes();
         cx.notify();
     });
-    for _ in 0..6 {
+    for _ in 0..24 {
         cx.background_executor
             .advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
             let _ = window.draw(cx);
         });
     }
@@ -7264,6 +7272,7 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
             .advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
             let _ = window.draw(cx);
         });
     }
