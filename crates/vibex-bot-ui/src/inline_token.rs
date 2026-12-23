@@ -19,7 +19,7 @@ use vibex_core::{
     BotAvatar, BotAvatarColor, BotExpressionState, BotStatusSnapshot, MessageAttachment,
 };
 use vibex_ui::{
-    bot_avatar::{AvatarRenderPalette, render_bot_avatar_svg},
+    bot_avatar::AvatarRenderPalette,
     inline_token::{
         InlineScanOptions, InlineToken, InlineTokenKind, KnownInlineEntity, attachment_is_image,
         classify_attachment, classify_markdown_link, decode_inline_token_url,
@@ -28,6 +28,7 @@ use vibex_ui::{
 };
 
 use crate::{
+    avatar::bot_avatar_circle,
     bridge::{
         BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
     },
@@ -688,10 +689,7 @@ fn render_custom_inline_token(
     let actionable = token.kind.is_actionable();
 
     let leading_icon: AnyElement = if let Some(visual) = bot_visual {
-        let svg_markup = render_bot_avatar_svg(&visual.avatar, BotExpressionState::Idle, dark, 32);
-        image(ImageSrc::svg_markup(&svg_markup))
-            .size(px(17.0))
-            .flex_shrink_0()
+        bot_avatar_circle(&visual.avatar, BotExpressionState::Idle, 17.0, dark, false)
             .into_element()
     } else {
         svg(token_icon_src(token.kind))
@@ -2407,6 +2405,110 @@ mod tests {
         assert!(
             !same_name_known.iter().any(|e| e.name == "AI"),
             "short bare Bot name 'AI' must not substring-match 'main'"
+        );
+    }
+
+    #[test]
+    fn inline_bot_token_renders_synchronous_canvas_avatar_without_deferred_image() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+        };
+        use vibex_core::{BotAvatar, BotAvatarColor, BotId};
+        use vibex_ui::inline_token::{InlineTokenKind, KnownInlineEntity};
+
+        use crate::{
+            bridge::{BotSpaceAppearance, BotSpaceBridge, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct NoopTextEngine;
+
+        impl TextEngine for NoopTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points(chars as f32 * 8.0),
+                    height: Points(16.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn InlineTokenCanvasRoot() -> impl IntoElement {
+            let bot_id = BotId::parse("bot_inline_sync").unwrap();
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let known = vec![KnownInlineEntity {
+                kind: InlineTokenKind::Bot,
+                name: "Nova".into(),
+                target: bot_id.as_str().to_string(),
+                agent_identity: None,
+            }];
+            let visuals = vec![super::BotTokenVisual {
+                id: bot_id.as_str().to_string(),
+                name: "Nova".into(),
+                avatar: BotAvatar {
+                    tile_color: BotAvatarColor::Indigo,
+                    ..BotAvatar::default()
+                },
+            }];
+            super::render_bot_markdown_with_tokens(
+                "Ask @Nova to inspect this",
+                true,
+                &known,
+                &visuals,
+                theme,
+                &BotSpaceAppearance::default(),
+                bridge,
+            )
+            .into_element()
+        }
+
+        let mut core = Core::new(
+            NoopTextEngine,
+            Size {
+                width: Points(480.0),
+                height: Points(120.0),
+            },
+        );
+        let root = Root::new::<InlineTokenCanvasRoot>(|| ());
+        core.mount_root(&root);
+
+        let mut canvas_count = 0usize;
+        let mut image_count = 0usize;
+        for _ in 0..6 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                if let MountItem::Create { kind, .. } = item {
+                    match kind {
+                        ViewKind::Canvas => canvas_count += 1,
+                        ViewKind::Image => image_count += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert!(
+            canvas_count >= 1,
+            "inline @Bot pill should mount a synchronous Canvas avatar"
+        );
+        assert_eq!(
+            image_count, 0,
+            "inline @Bot pill must not mount a deferred ViewKind::Image SVG"
         );
     }
 }

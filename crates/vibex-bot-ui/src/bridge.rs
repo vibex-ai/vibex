@@ -680,6 +680,9 @@ pub struct BotSpaceSnapshot {
     pub target: BotSpaceViewTarget,
 
     pub direct_timeline: Vec<TimelineItem>,
+    /// True while switching to an uncached Direct Bot session whose initial
+    /// timeline history is still loading so the empty hero does not flash.
+    pub direct_timeline_loading: bool,
     pub direct_home_sessions: Vec<BotHomeSessionSummary>,
     pub direct_undo_previous_home_session_id: Option<VibexSessionId>,
     pub direct_offers: Vec<BotOfferCard>,

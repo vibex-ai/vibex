@@ -39,7 +39,8 @@ use vibex_ui::{
 use crate::{
     avatar::{
         AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive,
-        bot_avatar_live_passive_motion, bot_avatar_live_passive_reactive_motion, bot_group_avatar,
+        bot_avatar_live_passive_motion, bot_avatar_live_passive_reactive_behavior,
+        bot_avatar_live_passive_reactive_motion, bot_group_avatar,
     },
     bridge::{
         BotBrandIcon, BotComposerQueueItem, BotDeviceAttentionState, BotLiveDeviceControl,
@@ -2994,6 +2995,32 @@ impl PendingOutgoingState {
                 || action_error != self.baseline_error.as_deref())
     }
 
+    fn effective_direct_keyed(
+        &self,
+        persisted_user_count: usize,
+        persisted_reply_count: usize,
+        has_active_streaming: bool,
+        backend_busy: bool,
+        action_error: Option<&str>,
+        action_error_revision: u64,
+    ) -> (Vec<(usize, OptimisticUserMessage)>, bool) {
+        let mut next = self.clone();
+        next.reconcile_direct(
+            persisted_user_count,
+            persisted_reply_count,
+            has_active_streaming,
+            backend_busy,
+            action_error,
+            action_error_revision,
+        );
+        let keyed = next
+            .pending_messages
+            .into_iter()
+            .map(|(msg, expected)| (expected, msg))
+            .collect();
+        (keyed, next.awaiting_reply)
+    }
+
     fn effective_direct(
         &self,
         persisted_user_count: usize,
@@ -3353,10 +3380,14 @@ fn render_typing_dots_canvas(dot_color: Hsla, avatar_clock: AvatarLiveClock) -> 
     .h(px(10.0))
 }
 
-/// Compact left-aligned rounded Bot bubble with 3 neutral gray pulsing dots,
-/// rendered immediately after sending a message while waiting for the first
-/// streamed token or final reply.
-fn render_typing_indicator(theme: SpaceTheme, avatar_clock: AvatarLiveClock) -> impl IntoElement {
+/// Compact left-aligned rounded Bot bubble with 3 pulsing dots and a subtle
+/// accent hairline, rendered immediately after sending a message while waiting
+/// for the first streamed token or final reply.
+fn render_typing_indicator(
+    accent: Hsla,
+    theme: SpaceTheme,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
     view()
         .w_full()
         .pt(px(10.0))
@@ -3369,9 +3400,14 @@ fn render_typing_indicator(theme: SpaceTheme, avatar_clock: AvatarLiveClock) -> 
                 .rounded(px(19.0))
                 .rounded_bl(px(5.0))
                 .bg(theme.bot_bubble_bg)
+                .border(px(1.0))
+                .border_color(with_alpha(accent, 0.16))
                 .items_center()
                 .justify_center()
-                .child(render_typing_dots_canvas(theme.fg_secondary, avatar_clock)),
+                .child(render_typing_dots_canvas(
+                    with_alpha(accent, 0.82),
+                    avatar_clock,
+                )),
         )
 }
 
@@ -3775,6 +3811,8 @@ enum DirectStreamEntry {
         ts_ms: i64,
     },
     BotBubble {
+        item_id: String,
+        bubble_idx: usize,
         text: String,
         ts_ms: i64,
     },
@@ -3787,6 +3825,7 @@ enum DirectStreamEntry {
         ts_ms: i64,
     },
     BotEvent {
+        item_id: String,
         event: BotTimelineEventPayload,
         target_visual: Option<BotVisualRef>,
         ts_ms: i64,
@@ -3808,12 +3847,37 @@ enum DirectStreamEntry {
         ts_ms: i64,
     },
     Error {
+        item_id: String,
         message: String,
         ts_ms: i64,
     },
 }
 
 impl DirectStreamEntry {
+    fn stable_key(&self, fallback_idx: usize) -> String {
+        match self {
+            Self::UserMessage { item_id, .. } => format!("user:{item_id}"),
+            Self::AgentMessage { item_id, .. } => format!("agent:{item_id}"),
+            Self::BotBubble {
+                item_id,
+                bubble_idx,
+                ..
+            } => format!("bubble:{item_id}:{bubble_idx}"),
+            Self::StreamingBot { ts_ms, .. } => format!("orphan-stream:{ts_ms}:{fallback_idx}"),
+            Self::UiSurface { surface, .. } => {
+                format!("surface:{}", surface.payload.surface_id.as_str())
+            }
+            Self::BotEvent { item_id, .. } => format!("event:{item_id}"),
+            Self::AvatarUpdated { item_id, .. } => format!("avatar:{item_id}"),
+            Self::LiveCoPilotSummary { item_id, .. } => format!("live:{item_id}"),
+            Self::Elicitation { request, .. } => format!("elicit:{}", request.id),
+            Self::Error { item_id, .. } => format!("err:{item_id}"),
+        }
+    }
+
+    fn is_bot_reply(&self) -> bool {
+        matches!(self, Self::AgentMessage { .. } | Self::BotBubble { .. })
+    }
     fn kind(&self) -> DirectEntryKind {
         match self {
             Self::UserMessage { .. } => DirectEntryKind::User,
@@ -4038,9 +4102,14 @@ struct DirectStreamMemo {
     can_undo_pending_reset: bool,
     show_typing: bool,
     show_proactive_greeting_chips: bool,
+    is_loading: bool,
     empty_hero: Option<DirectEmptyHeroMemo>,
     known_entities: Vec<KnownInlineEntity>,
     bot_visuals: Vec<BotTokenVisual>,
+    persisted_known_entities: Vec<KnownInlineEntity>,
+    persisted_bot_visuals: Vec<BotTokenVisual>,
+    streaming_known_entities: Vec<KnownInlineEntity>,
+    streaming_bot_visuals: Vec<BotTokenVisual>,
     ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState>,
     ui_surface_inline_states: BTreeMap<String, BotUiSurfaceInlineState>,
     inline_canvas_capable: bool,
@@ -4104,6 +4173,7 @@ fn direct_stream_memo(
     let has_blocking_form = has_pending_elicitation || has_blocking_ui_surface;
 
     let mut entries = Vec::with_capacity(visible_entries.len());
+    let mut bubble_counts: HashMap<usize, usize> = HashMap::new();
     for entry in visible_entries {
         match entry {
             DirectRenderEntry::UiSurface { surface_id, ts_ms } => {
@@ -4117,8 +4187,23 @@ fn direct_stream_memo(
             DirectRenderEntry::StreamingBot { text, ts_ms } => {
                 entries.push(DirectStreamEntry::StreamingBot { text, ts_ms });
             }
-            DirectRenderEntry::BotBubble { text, ts_ms, .. } => {
-                entries.push(DirectStreamEntry::BotBubble { text, ts_ms });
+            DirectRenderEntry::BotBubble {
+                orig_idx,
+                text,
+                ts_ms,
+            } => {
+                let bubble_idx = {
+                    let next = bubble_counts.entry(orig_idx).or_insert(0);
+                    let cur = *next;
+                    *next += 1;
+                    cur
+                };
+                entries.push(DirectStreamEntry::BotBubble {
+                    item_id: snap.direct_timeline[orig_idx].id.as_str().to_string(),
+                    bubble_idx,
+                    text,
+                    ts_ms,
+                });
             }
             DirectRenderEntry::TimelineItem {
                 orig_idx, ts_ms, ..
@@ -4169,6 +4254,7 @@ fn direct_stream_memo(
                                 });
                             } else {
                                 entries.push(DirectStreamEntry::BotEvent {
+                                    item_id: item.id.as_str().to_string(),
                                     event,
                                     target_visual,
                                     ts_ms,
@@ -4196,6 +4282,7 @@ fn direct_stream_memo(
                     }
                     TimelinePayload::Error(err) => {
                         entries.push(DirectStreamEntry::Error {
+                            item_id: item.id.as_str().to_string(),
                             message: err.message.clone(),
                             ts_ms,
                         });
@@ -4264,17 +4351,40 @@ fn direct_stream_memo(
         && !has_direct_topic_needs_you
         && !has_blocking_form;
 
-    let is_initial_empty = entries.is_empty()
+    let is_empty_stream = entries.is_empty()
         && effective_pending.optimistic_messages.is_empty()
         && !has_direct_topic_needs_you
         && !show_typing
         && !show_pending_reset_divider;
+    let is_loading = is_empty_stream && snap.direct_timeline_loading;
+    let is_initial_empty = is_empty_stream && !is_loading;
     let empty_hero = is_initial_empty.then(|| DirectEmptyHeroMemo {
         avatar: bot.avatar.clone(),
         expression: status.expression,
         description: bot.description.clone(),
     });
 
+    let trailing_stream_start = direct_trailing_streaming_start(&entries);
+    let persisted_slice = &entries[..trailing_stream_start];
+    let streaming_slice = &entries[trailing_stream_start..];
+
+    let (persisted_known_entities, persisted_bot_visuals) = build_referenced_inline_context(
+        snap,
+        persisted_slice.iter().filter_map(|entry| match entry {
+            DirectStreamEntry::UserMessage { text, .. }
+            | DirectStreamEntry::AgentMessage { text, .. }
+            | DirectStreamEntry::BotBubble { text, .. }
+            | DirectStreamEntry::StreamingBot { text, .. } => Some(text.as_str()),
+            _ => None,
+        }),
+    );
+    let (streaming_known_entities, streaming_bot_visuals) = build_referenced_inline_context(
+        snap,
+        streaming_slice.iter().filter_map(|entry| match entry {
+            DirectStreamEntry::StreamingBot { text, .. } => Some(text.as_str()),
+            _ => None,
+        }),
+    );
     let (known_entities, bot_visuals) = build_referenced_inline_context(
         snap,
         entries
@@ -4333,9 +4443,14 @@ fn direct_stream_memo(
         can_undo_pending_reset,
         show_typing,
         show_proactive_greeting_chips,
+        is_loading,
         empty_hero,
         known_entities,
         bot_visuals,
+        persisted_known_entities,
+        persisted_bot_visuals,
+        streaming_known_entities,
+        streaming_bot_visuals,
         ui_surface_snapshots,
         ui_surface_inline_states,
         inline_canvas_capable: snap.inline_canvas_capable,
@@ -4344,6 +4459,346 @@ fn direct_stream_memo(
         locale: snap.locale,
         theme,
     })
+}
+
+/// Returns the starting index of the trailing active `StreamingBot` run in
+/// `entries`, or `entries.len()` if the conversation is not actively streaming.
+fn direct_trailing_streaming_start(entries: &[DirectStreamEntry]) -> usize {
+    let mut start = entries.len();
+    while start > 0 && matches!(entries[start - 1], DirectStreamEntry::StreamingBot { .. }) {
+        start -= 1;
+    }
+    start
+}
+
+/// Keyed persisted entry in a Direct Bot chat stream, isolated from trailing
+/// streaming token deltas so historical bubbles, text selections, images, and
+/// interactive cards never unmount while the Bot is replying.
+#[derive(Clone, PartialEq)]
+struct DirectPersistedItem {
+    key: String,
+    entry: DirectStreamEntry,
+    show_time: bool,
+    same_as_prev: bool,
+    same_as_next: bool,
+    top_gap_px: f32,
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    active_session_id: Option<VibexSessionId>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    ui_surface_snapshot: Option<BotUiSurfaceSnapshotState>,
+    ui_surface_inline_state: Option<BotUiSurfaceInlineState>,
+    inline_canvas_capable: bool,
+    is_canvas_active: bool,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+/// Immutable body projection of [`DirectPersistedItem`] (excluding
+/// `same_as_next`) so even the final persisted row updates only its bottom
+/// corner radius reactively when a follow-up message arrives.
+#[derive(Clone, PartialEq)]
+struct DirectPersistedBodyKey {
+    entry: DirectStreamEntry,
+    show_time: bool,
+    same_as_prev: bool,
+    top_gap_px: f32,
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    active_session_id: Option<VibexSessionId>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    ui_surface_snapshot: Option<BotUiSurfaceSnapshotState>,
+    ui_surface_inline_state: Option<BotUiSurfaceInlineState>,
+    inline_canvas_capable: bool,
+    is_canvas_active: bool,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+impl DirectPersistedItem {
+    fn body_key(&self) -> DirectPersistedBodyKey {
+        DirectPersistedBodyKey {
+            entry: self.entry.clone(),
+            show_time: self.show_time,
+            same_as_prev: self.same_as_prev,
+            top_gap_px: self.top_gap_px,
+            bot_id: self.bot_id.clone(),
+            bot_name: self.bot_name.clone(),
+            tile_color: self.tile_color,
+            active_session_id: self.active_session_id.clone(),
+            known_entities: self.known_entities.clone(),
+            bot_visuals: self.bot_visuals.clone(),
+            ui_surface_snapshot: self.ui_surface_snapshot.clone(),
+            ui_surface_inline_state: self.ui_surface_inline_state.clone(),
+            inline_canvas_capable: self.inline_canvas_capable,
+            is_canvas_active: self.is_canvas_active,
+            appearance: self.appearance.clone(),
+            locale: self.locale,
+            theme: self.theme,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectOptimisticItem {
+    send_key: usize,
+    msg: OptimisticUserMessage,
+    same_as_prev: bool,
+    same_as_next: bool,
+    top_gap_px: f32,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+enum DirectLiveTurnPhase {
+    Thinking,
+    Streaming {
+        bubbles: Vec<String>,
+        known_entities: Vec<KnownInlineEntity>,
+        bot_visuals: Vec<BotTokenVisual>,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectLiveTurnMemo {
+    phase: DirectLiveTurnPhase,
+    same_as_prev: bool,
+    top_gap_px: f32,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    appearance: BotSpaceAppearance,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectResetDividerMemo {
+    show: bool,
+    can_undo: bool,
+    bot_id: BotId,
+    active_session_id: Option<VibexSessionId>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectFooterMemo {
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    btw: Option<BotBtwResponse>,
+    show_proactive_greeting_chips: bool,
+    is_loading: bool,
+    empty_hero: Option<DirectEmptyHeroMemo>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+/// Narrow identity projection for the Direct Bot floating top capsule so
+/// typing gaze, motion state, sidebar toggles, and background worker counts
+/// never destroy and remount the 68px live volumetric Bot avatar canvas.
+#[derive(Clone, PartialEq)]
+struct DirectCapsuleIdentityMemo {
+    bot_id: BotId,
+    name: String,
+    avatar: BotAvatar,
+    dark: bool,
+    surface_elevated: Hsla,
+    fg: Hsla,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DirectCapsuleStatusMemo {
+    is_busy: bool,
+    has_active_workers: bool,
+    has_soul_drift: bool,
+    accent: Hsla,
+    warning: Hsla,
+}
+
+#[derive(Default)]
+struct DirectEntranceState {
+    session_key: Option<VibexSessionId>,
+    seeded: bool,
+    seen_keys: HashSet<String>,
+    pending_entrances: HashSet<String>,
+    currently_streaming: bool,
+    recent_stream_handoff: bool,
+    consumed_handoff_before_stream_exit: bool,
+}
+
+/// Session-scoped tracker deciding which newly arriving Direct Bot transcript
+/// rows receive a one-shot fade+rise entrance while suppressing initial loads,
+/// topic switches, bulk syncs (`> 4` rows), streaming-to-final handoffs, and
+/// reduced-motion sessions.
+#[derive(Clone, Default)]
+struct DirectEntranceTracker {
+    inner: Rc<RefCell<DirectEntranceState>>,
+}
+
+impl DirectEntranceTracker {
+    fn reset_if_session_changed(
+        st: &mut DirectEntranceState,
+        session_key: &Option<VibexSessionId>,
+    ) {
+        if st.session_key != *session_key {
+            st.session_key = session_key.clone();
+            st.seeded = false;
+            st.seen_keys.clear();
+            st.pending_entrances.clear();
+            st.currently_streaming = false;
+            st.recent_stream_handoff = false;
+            st.consumed_handoff_before_stream_exit = false;
+        }
+    }
+
+    fn observe_persisted(
+        &self,
+        session_key: &Option<VibexSessionId>,
+        items: &[DirectPersistedItem],
+        is_loading: bool,
+        reduced_motion: bool,
+    ) {
+        let mut st = self.inner.borrow_mut();
+        Self::reset_if_session_changed(&mut st, session_key);
+        if is_loading && items.is_empty() {
+            return;
+        }
+        if !st.seeded {
+            for item in items {
+                st.seen_keys.insert(item.key.clone());
+            }
+            st.seeded = true;
+            st.pending_entrances.clear();
+            st.recent_stream_handoff = false;
+            st.consumed_handoff_before_stream_exit = false;
+            return;
+        }
+
+        let unseen: Vec<&DirectPersistedItem> = items
+            .iter()
+            .filter(|item| !st.seen_keys.contains(&item.key))
+            .collect();
+        if unseen.is_empty() {
+            return;
+        }
+
+        let animate_batch = !reduced_motion && unseen.len() <= MAX_ROOM_ENTRANCE_BATCH;
+        let mut consumed_recent = false;
+        let mut consumed_active = false;
+        let mut saw_user = false;
+        for item in unseen {
+            st.seen_keys.insert(item.key.clone());
+            if matches!(item.entry, DirectStreamEntry::UserMessage { .. }) {
+                saw_user = true;
+            }
+            if !animate_batch {
+                continue;
+            }
+            let is_handoff =
+                item.entry.is_bot_reply() && (st.currently_streaming || st.recent_stream_handoff);
+            if is_handoff {
+                if st.recent_stream_handoff {
+                    consumed_recent = true;
+                }
+                if st.currently_streaming {
+                    consumed_active = true;
+                }
+            } else {
+                st.pending_entrances.insert(item.key.clone());
+            }
+        }
+        if consumed_recent {
+            st.recent_stream_handoff = false;
+        }
+        if consumed_active {
+            st.consumed_handoff_before_stream_exit = true;
+        }
+        if saw_user {
+            st.recent_stream_handoff = false;
+        }
+    }
+
+    fn observe_streaming(&self, session_key: &Option<VibexSessionId>, is_streaming: bool) {
+        let mut st = self.inner.borrow_mut();
+        Self::reset_if_session_changed(&mut st, session_key);
+        if st.currently_streaming && !is_streaming {
+            if st.consumed_handoff_before_stream_exit {
+                st.consumed_handoff_before_stream_exit = false;
+            } else {
+                st.recent_stream_handoff = true;
+            }
+        } else if is_streaming {
+            st.recent_stream_handoff = false;
+            st.consumed_handoff_before_stream_exit = false;
+        }
+        st.currently_streaming = is_streaming;
+    }
+
+    fn take_entrance(&self, key: &str) -> bool {
+        self.inner.borrow_mut().pending_entrances.remove(key)
+    }
+}
+
+/// Subtle skeleton bubbles shown while switching to an uncached Direct Bot
+/// topic/session so the 96px Empty Hero never flashes before history arrives.
+fn render_direct_loading_skeleton(
+    theme: SpaceTheme,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let rows: &[(bool, f32, f32)] = &[
+        (false, 224.0, 42.0),
+        (true, 164.0, 36.0),
+        (false, 256.0, 52.0),
+    ];
+    let mut stack = view().w_full().min_w(px(0.0)).pt(px(12.0)).gap(px(12.0));
+    for (idx, &(is_user, bubble_w, bubble_h)) in rows.iter().enumerate() {
+        let phase_offset = (idx as f32) * 0.75;
+        let pulse_opacity = move || {
+            if crate::effective_reduce_motion() {
+                0.55_f32
+            } else {
+                let t = avatar_clock.time_secs();
+                0.42 + 0.26 * (0.5 + 0.5 * (t * 2.3 + phase_offset).sin())
+            }
+        };
+        let mut row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .opacity(pulse_opacity);
+        if is_user {
+            row = row.justify_end().child(
+                view()
+                    .w(px(bubble_w))
+                    .h(px(bubble_h))
+                    .rounded(px(19.0))
+                    .rounded_br(px(5.0))
+                    .bg(with_alpha(theme.user_bubble_bg, 0.35)),
+            );
+        } else {
+            row = row.justify_start().child(
+                view()
+                    .w(px(bubble_w))
+                    .h(px(bubble_h))
+                    .rounded(px(19.0))
+                    .rounded_bl(px(5.0))
+                    .bg(theme.bot_bubble_bg),
+            );
+        }
+        stack = stack.child(row);
+    }
+    stack
 }
 
 #[derive(Clone, PartialEq)]
@@ -5805,6 +6260,620 @@ pub fn should_compact_chat_top_actions(inspector_open: bool, stage_width_px: f32
     !inspector_open && stage_width_px > 0.0 && stage_width_px < 780.0
 }
 
+/// Renders a single keyed persisted Direct Bot transcript row with reactive
+/// bottom corner rounding (`same_as_next_memo`) so appending a subsequent
+/// message never remounts the previous row's Markdown, images, or interactive
+/// widgets.
+#[allow(clippy::too_many_arguments)]
+fn render_direct_persisted_row(
+    body: &DirectPersistedBodyKey,
+    same_as_next_memo: Memo<bool>,
+    bridge: Arc<BotSpaceBridge>,
+    reply_quote: Signal<Option<(String, String)>>,
+    hovered_msg_key: Signal<Option<String>>,
+    bubble_selections: Stored<HashMap<String, String>>,
+    bubble_context_menu: Signal<Option<BubbleContextMenuState>>,
+    ui_surface_forms: Signal<HashMap<String, UiSurfaceFormState>>,
+    elicitation_drafts: Signal<HashMap<String, ElicitationFormDraft>>,
+    elicitation_errors: Signal<HashMap<String, String>>,
+    live_summary_collapsed: Signal<HashSet<String>>,
+    inspector_open: Signal<bool>,
+    inspector_tab: Signal<usize>,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement + use<> {
+    let theme = body.theme;
+    let locale = body.locale;
+    let pal = bot_palette(body.tile_color, theme.dark);
+    let bot_max_w = bot_bubble_max_w_length(&body.appearance);
+    let user_max_w = user_bubble_max_w_length(&body.appearance);
+    let top_gap = px(body.top_gap_px);
+    let same_as_prev = body.same_as_prev;
+    let known_entities = &body.known_entities;
+    let bot_visuals = &body.bot_visuals;
+
+    let mut wrapper = view().w_full().min_w(px(0.0));
+    if body.show_time {
+        wrapper = wrapper.child(render_time_divider(body.entry.ts_ms(), theme));
+    }
+
+    let content: AnyElement = match &body.entry {
+        DirectStreamEntry::UiSurface { surface, .. } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(top_gap)
+            .flex_row()
+            .justify_start()
+            .child(render_bot_ui_surface_card(
+                surface,
+                body.active_session_id.clone(),
+                body.bot_id.clone(),
+                pal,
+                theme,
+                &body.appearance,
+                locale,
+                bot_max_w,
+                bridge,
+                ui_surface_forms,
+                reply_quote,
+                body.ui_surface_snapshot.as_ref(),
+                body.ui_surface_inline_state.as_ref(),
+                body.inline_canvas_capable,
+                body.is_canvas_active,
+            ))
+            .into_element(),
+        DirectStreamEntry::StreamingBot {
+            text: live_text,
+            ts_ms,
+        } => {
+            let md_view = render_bot_markdown_with_tokens(
+                live_text,
+                true,
+                known_entities,
+                bot_visuals,
+                theme,
+                &body.appearance,
+                bridge.clone(),
+            );
+            let mut bubble = view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(bot_max_w)
+                .overflow_hidden()
+                .px(px(15.0))
+                .py(px(10.0))
+                .rounded(px(19.0))
+                .rounded_bl(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
+                .bg(theme.bot_bubble_bg)
+                .child(md_view);
+            if same_as_prev {
+                bubble = bubble.rounded_tl(px(7.0));
+            }
+            bubble = attach_bubble_context_menu(
+                bubble,
+                format!("direct:orphan-stream:{ts_ms}"),
+                body.bot_name.clone(),
+                String::new(),
+                live_text.clone(),
+                bubble_selections,
+                bubble_context_menu,
+                bridge,
+            );
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(top_gap)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(bubble)
+                .into_element()
+        }
+        DirectStreamEntry::BotBubble {
+            item_id,
+            bubble_idx,
+            text: bubble_text,
+            ..
+        } => {
+            let msg_key = format!("direct:bot:{item_id}:{bubble_idx}");
+            let copy_txt = bubble_text.clone();
+            let quote_excerpt = make_quote_excerpt(bubble_text);
+            let sender_name = body.bot_name.clone();
+            let b_copy = bridge.clone();
+            let md_view = render_bot_markdown_with_tokens(
+                bubble_text,
+                false,
+                known_entities,
+                bot_visuals,
+                theme,
+                &body.appearance,
+                bridge.clone(),
+            );
+            let mut bubble = view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(bot_max_w)
+                .overflow_hidden()
+                .px(px(15.0))
+                .py(px(10.0))
+                .rounded(px(19.0))
+                .rounded_bl(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
+                .bg(theme.bot_bubble_bg)
+                .child(md_view);
+            if same_as_prev {
+                bubble = bubble.rounded_tl(px(7.0));
+            }
+            bubble = attach_bubble_context_menu(
+                bubble,
+                msg_key.clone(),
+                sender_name.clone(),
+                quote_excerpt.clone(),
+                copy_txt.clone(),
+                bubble_selections,
+                bubble_context_menu,
+                bridge,
+            );
+            let key_enter = msg_key.clone();
+            let key_leave = msg_key.clone();
+            let key_op = msg_key.clone();
+            let key_pe = msg_key;
+            let actions = view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .opacity(move || {
+                    if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
+                        0.85_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .pointer_events(move || {
+                    if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .transition_all()
+                .duration(130.0)
+                .hover(|s| s.opacity(1.0))
+                .child(icon_btn(
+                    icons::reply(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || reply_quote.set(Some((sender_name.clone(), quote_excerpt.clone()))),
+                ))
+                .child(icon_btn(
+                    icons::copy(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
+                ));
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(top_gap)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    hovered_msg_key.set(Some(key_enter.clone()));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    if hovered_msg_key.with_untracked(|k| k.as_deref() == Some(key_leave.as_str()))
+                    {
+                        hovered_msg_key.set(None);
+                    }
+                })
+                .child(bubble)
+                .child(actions)
+                .into_element()
+        }
+        DirectStreamEntry::UserMessage {
+            item_id,
+            text: msg_text,
+            attachments,
+            reaction,
+            ..
+        } => {
+            let msg_key = format!("direct:user:{item_id}");
+            let excerpt = if !msg_text.trim().is_empty() {
+                make_quote_excerpt(msg_text)
+            } else {
+                attachments
+                    .first()
+                    .map(|a| format!("[{}]", a.label))
+                    .unwrap_or_default()
+            };
+            let you_label = locale.tr("You", "你", "你").to_string();
+            let mut bubble = view()
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
+                .overflow_hidden()
+                .px(px(14.0))
+                .py(px(9.5))
+                .rounded(px(19.0))
+                .rounded_br(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
+                .bg(theme.user_bubble_bg)
+                .gap(px(6.0));
+            if same_as_prev {
+                bubble = bubble.rounded_tr(px(7.0));
+            }
+            if !msg_text.trim().is_empty() || !attachments.is_empty() {
+                bubble = bubble.child(render_user_message_with_tokens_and_attachments(
+                    msg_text,
+                    attachments,
+                    known_entities,
+                    bot_visuals,
+                    locale,
+                    theme,
+                    &body.appearance,
+                    bridge.clone(),
+                ));
+            }
+            bubble = attach_bubble_context_menu(
+                bubble,
+                msg_key.clone(),
+                you_label.clone(),
+                excerpt.clone(),
+                msg_text.clone(),
+                bubble_selections,
+                bubble_context_menu,
+                bridge.clone(),
+            );
+            let mut bubble_wrap = view()
+                .relative()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(user_max_w)
+                .child(bubble);
+            let has_reaction = reaction.is_some();
+            if let Some(emoji) = reaction.as_ref() {
+                bubble_wrap = bubble_wrap.child(
+                    view()
+                        .absolute()
+                        .bottom(px(-10.0))
+                        .right(px(8.0))
+                        .h(px(22.0))
+                        .min_w(px(22.0))
+                        .px(px(6.0))
+                        .rounded_full()
+                        .bg(theme.surface_elevated)
+                        .shadow_2xs()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(text(emoji.clone()).text_size(px(12.5))),
+                );
+            }
+            let key_enter = msg_key.clone();
+            let key_leave = msg_key.clone();
+            let mut row = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    hovered_msg_key.set(Some(key_enter.clone()));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    if hovered_msg_key.with_untracked(|k| k.as_deref() == Some(key_leave.as_str()))
+                    {
+                        hovered_msg_key.set(None);
+                    }
+                });
+            if !excerpt.is_empty() {
+                let key_op = msg_key.clone();
+                let key_pe = msg_key;
+                row = row.child(
+                    view()
+                        .flex_shrink_0()
+                        .opacity(move || {
+                            if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
+                                0.85_f32
+                            } else {
+                                0.0_f32
+                            }
+                        })
+                        .pointer_events(move || {
+                            if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
+                                PointerEvents::Auto
+                            } else {
+                                PointerEvents::None
+                            }
+                        })
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(|s| s.opacity(1.0))
+                        .child(icon_btn(
+                            icons::reply(),
+                            24.0,
+                            12.0,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || reply_quote.set(Some((you_label.clone(), excerpt.clone()))),
+                        )),
+                );
+            }
+            let mut block = view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(top_gap)
+                .pb(if has_reaction { px(12.0) } else { px(0.0) })
+                .flex_col()
+                .items_end();
+            if let Some(strip) =
+                render_user_message_thumbnail_strip(msg_text, attachments, theme, bridge)
+            {
+                block = block.child(view().max_w(user_max_w).child(strip));
+            }
+            block.child(row.child(bubble_wrap)).into_element()
+        }
+        DirectStreamEntry::AgentMessage {
+            item_id,
+            text: msg_text,
+            ..
+        } => {
+            let msg_key = format!("direct:agent:{item_id}");
+            let copy_txt = msg_text.clone();
+            let quote_excerpt = make_quote_excerpt(msg_text);
+            let sender_name = body.bot_name.clone();
+            let b_copy = bridge.clone();
+            let md_view = render_bot_markdown_with_tokens(
+                msg_text,
+                false,
+                known_entities,
+                bot_visuals,
+                theme,
+                &body.appearance,
+                bridge.clone(),
+            );
+            let mut bubble = view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(bot_max_w)
+                .overflow_hidden()
+                .px(px(15.0))
+                .py(px(10.0))
+                .rounded(px(19.0))
+                .rounded_bl(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
+                .bg(theme.bot_bubble_bg)
+                .child(md_view);
+            if same_as_prev {
+                bubble = bubble.rounded_tl(px(7.0));
+            }
+            bubble = attach_bubble_context_menu(
+                bubble,
+                msg_key.clone(),
+                sender_name.clone(),
+                quote_excerpt.clone(),
+                copy_txt.clone(),
+                bubble_selections,
+                bubble_context_menu,
+                bridge,
+            );
+            let key_enter = msg_key.clone();
+            let key_leave = msg_key.clone();
+            let key_op = msg_key.clone();
+            let key_pe = msg_key;
+            let actions = view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .opacity(move || {
+                    if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
+                        0.85_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .pointer_events(move || {
+                    if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .transition_all()
+                .duration(130.0)
+                .hover(|s| s.opacity(1.0))
+                .child(icon_btn(
+                    icons::reply(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || reply_quote.set(Some((sender_name.clone(), quote_excerpt.clone()))),
+                ))
+                .child(icon_btn(
+                    icons::copy(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
+                ));
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(top_gap)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    hovered_msg_key.set(Some(key_enter.clone()));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    if hovered_msg_key.with_untracked(|k| k.as_deref() == Some(key_leave.as_str()))
+                    {
+                        hovered_msg_key.set(None);
+                    }
+                })
+                .child(bubble)
+                .child(actions)
+                .into_element()
+        }
+        DirectStreamEntry::AvatarUpdated {
+            item_id,
+            event,
+            target_visual,
+            ..
+        } => view()
+            .w_full()
+            .pt(px(10.0))
+            .child(render_inline_avatar_updated_card(
+                item_id,
+                event,
+                &body.bot_id,
+                target_visual.as_ref(),
+                locale,
+                theme,
+                bridge,
+                inspector_open,
+                inspector_tab,
+                avatar_clock,
+            ))
+            .into_element(),
+        DirectStreamEntry::LiveCoPilotSummary {
+            item_id, summary, ..
+        } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(px(10.0))
+            .child(render_live_copilot_summary_card(
+                item_id,
+                summary,
+                &body.bot_id,
+                pal,
+                bot_max_w,
+                locale,
+                theme,
+                bridge,
+                live_summary_collapsed,
+            ))
+            .into_element(),
+        DirectStreamEntry::BotEvent {
+            event,
+            target_visual,
+            ..
+        } => {
+            if event.kind == BotTimelineEventKind::ContextReset {
+                render_context_reset_divider(false, None, locale, theme).into_element()
+            } else {
+                view()
+                    .w_full()
+                    .pt(px(8.0))
+                    .child(render_inline_bot_event_pill(
+                        event,
+                        target_visual.as_ref(),
+                        locale,
+                        theme,
+                        bridge,
+                        inspector_open,
+                        inspector_tab,
+                    ))
+                    .into_element()
+            }
+        }
+        DirectStreamEntry::Elicitation {
+            request,
+            resolution,
+            ..
+        } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(top_gap)
+            .flex_row()
+            .justify_start()
+            .child(render_bot_elicitation_card(
+                request,
+                resolution.as_ref(),
+                body.bot_id.clone(),
+                &body.bot_name,
+                pal,
+                theme,
+                locale,
+                bot_max_w,
+                bridge,
+                elicitation_drafts,
+                elicitation_errors,
+            ))
+            .into_element(),
+        DirectStreamEntry::Error { message, .. } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(px(10.0))
+            .flex_row()
+            .justify_center()
+            .child(
+                view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w(relative(1.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(14.0))
+                    .bg(with_alpha(theme.danger, 0.10))
+                    .child(
+                        svg(icons::alert_triangle())
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(theme.danger),
+                    )
+                    .child(
+                        text(message.clone())
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.danger),
+                    ),
+            )
+            .into_element(),
+    };
+
+    wrapper.child(content)
+}
+
 /// Renders the Direct Bot IM conversation stage with a persistent `scroll()`
 /// container and composer `input()` that stay mounted across snapshot updates.
 #[allow(clippy::too_many_arguments)]
@@ -6438,7 +7507,8 @@ pub fn render_direct_chat_stage(
                 let has_pending_context_reset = snap
                     .pending_context_reset_at_ms_for(&bot_id, active_session_id.as_ref())
                     .is_some();
-                visible_entries.is_empty()
+                !snap.direct_timeline_loading
+                    && visible_entries.is_empty()
                     && effective_pending.optimistic_messages.is_empty()
                     && status.needs_you.is_empty()
                     && !show_typing
@@ -6496,6 +7566,43 @@ pub fn render_direct_chat_stage(
         });
     }
 
+    let capsule_identity_memo = computed(move || {
+        header_memo.with(|maybe| {
+            let hdr = maybe.as_ref()?;
+            Some(DirectCapsuleIdentityMemo {
+                bot_id: hdr.bot_id.clone(),
+                name: hdr.name.clone(),
+                avatar: hdr.avatar.clone(),
+                dark: hdr.theme.dark,
+                surface_elevated: hdr.theme.surface_elevated,
+                fg: hdr.theme.fg,
+            })
+        })
+    });
+    let capsule_behavior_memo = computed(move || {
+        header_memo.with(|maybe| {
+            maybe
+                .as_ref()
+                .map(|hdr| (hdr.motion_state, hdr.base_mood, hdr.gaze))
+                .unwrap_or((AvatarMotionState::Idle, AvatarMood::Neutral, None))
+        })
+    });
+    let capsule_status_memo = computed(move || {
+        header_memo.with(|maybe| {
+            let hdr = maybe.as_ref()?;
+            let pal = bot_palette(hdr.avatar.tile_color, hdr.theme.dark);
+            Some(DirectCapsuleStatusMemo {
+                is_busy: hdr.is_busy,
+                has_active_workers: hdr.has_active_workers,
+                has_soul_drift: hdr.has_soul_drift,
+                accent: pal.accent,
+                warning: hdr.theme.warning,
+            })
+        })
+    });
+    let capsule_unmounted_memo =
+        computed(move || is_initial_empty_memo.get() || live_detached_here_memo.get());
+
     let floating_capsule = view()
         .absolute()
         .top(px(8.0))
@@ -6535,17 +7642,12 @@ pub fn render_direct_chat_stage(
             // active or flying back for this Bot so inner `canvas` elements
             // disappear immediately (parent `ViewStyle.opacity` alone does not
             // hide nested GPUI canvases).
-            if is_initial_empty_memo.get() || live_detached_here_memo.get() {
+            if capsule_unmounted_memo.get() {
                 return view().into_element();
             }
-            let Some(hdr) = header_memo.get() else {
+            let Some(id) = capsule_identity_memo.get() else {
                 return view().into_element();
             };
-            let theme = hdr.theme;
-            let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
-            let is_busy = hdr.is_busy;
-            let has_active_workers = hdr.has_active_workers;
-            let has_soul_drift = hdr.has_soul_drift;
             button()
                 .on_press(move || {
                     if !inspector_open.get()
@@ -6574,15 +7676,12 @@ pub fn render_direct_chat_stage(
                 .ease_out()
                 .hover(|s| s.scale(1.035))
                 .active(|s| s.scale(0.96))
-                .child(bot_avatar_live_passive_motion(
-                    hdr.bot_id.as_str(),
-                    &hdr.avatar,
-                    hdr.expression,
-                    hdr.motion_state,
-                    hdr.base_mood,
-                    hdr.gaze,
+                .child(bot_avatar_live_passive_reactive_behavior(
+                    id.bot_id.as_str(),
+                    &id.avatar,
+                    move || capsule_behavior_memo.get(),
                     68.0,
-                    theme.dark,
+                    id.dark,
                     false,
                     avatar_clock,
                 ))
@@ -6594,33 +7693,36 @@ pub fn render_direct_chat_stage(
                         .max_w(px(240.0))
                         .px(px(13.0))
                         .rounded_full()
-                        .bg(with_alpha(theme.surface_elevated, 0.96))
+                        .bg(with_alpha(id.surface_elevated, 0.96))
                         .shadow_md()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.0))
                         .child(
-                            text(hdr.name)
+                            text(id.name)
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
+                                .text_color(id.fg)
                                 .truncate(),
                         )
-                        .child(when(
-                            move || is_busy || has_active_workers,
-                            move || {
+                        .child(dynamic(move || {
+                            let Some(st) = capsule_status_memo.get() else {
+                                return view().into_element();
+                            };
+                            if st.is_busy || st.has_active_workers {
+                                render_live_status_dot_canvas(st.accent, st.is_busy, avatar_clock)
+                                    .into_element()
+                            } else if st.has_soul_drift {
                                 view()
-                                    .size(px(6.0))
+                                    .size(px(5.5))
                                     .rounded_full()
-                                    .bg(pal.accent)
-                                    .animate_pulse()
-                            },
-                        ))
-                        .child(when(
-                            move || !is_busy && !has_active_workers && has_soul_drift,
-                            move || view().size(px(5.5)).rounded_full().bg(theme.warning),
-                        )),
+                                    .bg(st.warning)
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            }
+                        })),
                 )
                 .into_element()
         }));
@@ -7688,13 +8790,11 @@ pub fn render_direct_chat_stage(
                             .bg(pal.soft_tint)
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.85))
-                            .child(
-                                view()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(pal.accent)
-                                    .animate_pulse(),
-                            )
+                            .child(render_live_status_dot_canvas(
+                                pal.accent,
+                                true,
+                                avatar_clock,
+                            ))
                             .child(svg(icons::terminal()).size(px(12.0)).text_color(pal.accent))
                             .child(
                                 text(title.clone())
@@ -7726,120 +8826,446 @@ pub fn render_direct_chat_stage(
         })
     };
 
-    let stream_view = {
+    // Keyed, non-destructive Direct Bot conversation stream:
+    // - Persisted transcript entries are keyed by stable domain identity (`each`)
+    //   and insulated from trailing `StreamingBot` text deltas so historical
+    //   bubbles, text selections, images, `UiSurface` cards, and forms never
+    //   unmount while the Bot is streaming.
+    // - Optimistic outgoing user messages are keyed by monotonic `send_key`.
+    // - The active turn (`Thinking` 3-dot wave -> `Streaming` prose) updates in
+    //   its own isolated slot with a smooth crossfade on first token arrival.
+    let direct_entrance_tracker = DirectEntranceTracker::default();
+    let direct_appearance_memo = computed(move || snapshot.with(|snap| snap.appearance.clone()));
+
+    let direct_persisted_memo_sig = {
+        let tracker = direct_entrance_tracker.clone();
+        computed(move || {
+            let (session_key, items, is_loading) = direct_stream_memo_sig.with(|maybe| {
+                let Some(memo) = maybe.as_ref() else {
+                    return (None, Vec::new(), false);
+                };
+                let trailing_start = direct_trailing_streaming_start(&memo.entries);
+                let persisted = &memo.entries[..trailing_start];
+                let has_trailing_streaming = trailing_start < memo.entries.len();
+                let mut out = Vec::with_capacity(persisted.len());
+                let mut last_ts: Option<i64> = None;
+
+                for pos in 0..persisted.len() {
+                    let entry = &persisted[pos];
+                    let kind = entry.kind();
+                    let ts_ms = entry.ts_ms();
+                    let show_time = match last_ts {
+                        None => kind != DirectEntryKind::System,
+                        Some(prev) => ts_ms.saturating_sub(prev) > 15 * 60 * 1_000,
+                    };
+                    let same_as_prev = !show_time
+                        && pos > 0
+                        && persisted[pos - 1].kind() == kind
+                        && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form);
+                    let next_has_time_break = pos + 1 < persisted.len()
+                        && persisted[pos + 1].ts_ms().saturating_sub(ts_ms) > 15 * 60 * 1_000;
+                    let same_as_next = if pos + 1 < persisted.len() {
+                        !next_has_time_break
+                            && persisted[pos + 1].kind() == kind
+                            && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form)
+                    } else if has_trailing_streaming {
+                        let stream_ts = memo.entries[trailing_start].ts_ms();
+                        let stream_time_break = stream_ts.saturating_sub(ts_ms) > 15 * 60 * 1_000;
+                        !stream_time_break && kind == DirectEntryKind::Bot
+                    } else {
+                        !memo.show_pending_reset_divider
+                            && kind == DirectEntryKind::User
+                            && !memo.optimistic_messages.is_empty()
+                    };
+
+                    if kind != DirectEntryKind::System {
+                        last_ts = Some(ts_ms);
+                    }
+                    let top_gap_px = if show_time || pos == 0 {
+                        4.0
+                    } else if same_as_prev {
+                        3.0
+                    } else {
+                        13.0
+                    };
+
+                    let (ui_surface_snapshot, ui_surface_inline_state, is_canvas_active) =
+                        if let DirectStreamEntry::UiSurface { surface, .. } = entry {
+                            let sid = surface.payload.surface_id.as_str();
+                            let snap_key = format!("{sid}:{}", surface.payload.revision);
+                            (
+                                memo.ui_surface_snapshots.get(&snap_key).cloned(),
+                                memo.ui_surface_inline_states.get(sid).cloned(),
+                                memo.active_canvas_surface_id.as_deref() == Some(sid),
+                            )
+                        } else {
+                            (None, None, false)
+                        };
+
+                    out.push(DirectPersistedItem {
+                        key: entry.stable_key(pos),
+                        entry: entry.clone(),
+                        show_time,
+                        same_as_prev,
+                        same_as_next,
+                        top_gap_px,
+                        bot_id: memo.bot_id.clone(),
+                        bot_name: memo.bot_name.clone(),
+                        tile_color: memo.tile_color,
+                        active_session_id: memo.active_session_id.clone(),
+                        known_entities: memo.persisted_known_entities.clone(),
+                        bot_visuals: memo.persisted_bot_visuals.clone(),
+                        ui_surface_snapshot,
+                        ui_surface_inline_state,
+                        inline_canvas_capable: memo.inline_canvas_capable,
+                        is_canvas_active,
+                        appearance: memo.appearance.clone(),
+                        locale: memo.locale,
+                        theme: memo.theme,
+                    });
+                }
+                (memo.active_session_id.clone(), out, memo.is_loading)
+            });
+            tracker.observe_persisted(
+                &session_key,
+                &items,
+                is_loading,
+                crate::effective_reduce_motion(),
+            );
+            items
+        })
+    };
+
+    let direct_reset_divider_memo_sig = computed(move || {
+        direct_stream_memo_sig.with(|maybe| {
+            let memo = maybe.as_ref()?;
+            Some(DirectResetDividerMemo {
+                show: memo.show_pending_reset_divider,
+                can_undo: memo.can_undo_pending_reset,
+                bot_id: memo.bot_id.clone(),
+                active_session_id: memo.active_session_id.clone(),
+                locale: memo.locale,
+                theme: memo.theme,
+            })
+        })
+    });
+
+    let direct_optimistic_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let pending = pending_outgoing.get();
+            snapshot.with(|snap| {
+                let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
+                    return Vec::new();
+                };
+                let active_session_id = snap.active_session_id_for(&bot_id);
+                let is_working =
+                    snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
+                let (visible_entries, has_active_streaming) =
+                    collect_direct_chat_entries(&snap.direct_timeline);
+                let (persisted_user_count, persisted_reply_count) =
+                    direct_timeline_counts(&snap.direct_timeline);
+                let (keyed_optimistic, _) = pending.effective_direct_keyed(
+                    persisted_user_count,
+                    persisted_reply_count,
+                    has_active_streaming,
+                    is_working,
+                    snap.action_error.as_deref(),
+                    snap.action_error_revision,
+                );
+                if keyed_optimistic.is_empty() {
+                    return Vec::new();
+                }
+
+                let (known_entities, bot_visuals) = build_referenced_inline_context(
+                    snap,
+                    keyed_optimistic.iter().map(|(_, msg)| msg.text.as_str()),
+                );
+                let pending_reset = snap
+                    .pending_context_reset_at_ms_for(&bot_id, active_session_id.as_ref())
+                    .is_some();
+                let rendered_count = visible_entries.len();
+                let last_persisted_is_user = !pending_reset
+                    && visible_entries.last().is_some_and(|e| {
+                        matches!(
+                            e,
+                            DirectRenderEntry::TimelineItem {
+                                kind: DirectEntryKind::User,
+                                ..
+                            }
+                        )
+                    });
+                let optimistic_len = keyed_optimistic.len();
+                keyed_optimistic
+                    .into_iter()
+                    .enumerate()
+                    .map(|(opt_idx, (send_key, msg))| {
+                        let same_as_prev = if opt_idx == 0 {
+                            last_persisted_is_user
+                        } else {
+                            true
+                        };
+                        let same_as_next = opt_idx + 1 < optimistic_len;
+                        let top_gap_px = if rendered_count == 0 && opt_idx == 0 {
+                            4.0
+                        } else if same_as_prev {
+                            3.0
+                        } else {
+                            13.0
+                        };
+                        DirectOptimisticItem {
+                            send_key,
+                            msg,
+                            same_as_prev,
+                            same_as_next,
+                            top_gap_px,
+                            known_entities: known_entities.clone(),
+                            bot_visuals: bot_visuals.clone(),
+                            appearance: snap.appearance.clone(),
+                            locale: snap.locale,
+                            theme,
+                        }
+                    })
+                    .collect()
+            })
+        })
+    };
+
+    let direct_live_turn_memo_sig = {
+        let tracker = direct_entrance_tracker.clone();
+        computed(move || {
+            let (session_key, live_turn, is_streaming) = direct_stream_memo_sig.with(|maybe| {
+                let Some(memo) = maybe.as_ref() else {
+                    return (None, None, false);
+                };
+                let trailing_start = direct_trailing_streaming_start(&memo.entries);
+                let streaming_entries = &memo.entries[trailing_start..];
+                if !streaming_entries.is_empty() {
+                    let prev_entry = trailing_start.checked_sub(1).map(|i| &memo.entries[i]);
+                    let first_ts = streaming_entries[0].ts_ms();
+                    let show_time = prev_entry.is_some_and(|prev| {
+                        prev.kind() != DirectEntryKind::System
+                            && first_ts.saturating_sub(prev.ts_ms()) > 15 * 60 * 1_000
+                    });
+                    let same_as_prev = !show_time
+                        && !memo.show_pending_reset_divider
+                        && memo.optimistic_messages.is_empty()
+                        && prev_entry.is_some_and(|p| p.kind() == DirectEntryKind::Bot);
+                    let top_gap_px = if trailing_start == 0 {
+                        4.0
+                    } else if same_as_prev {
+                        3.0
+                    } else {
+                        13.0
+                    };
+                    let bubbles: Vec<String> = streaming_entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            DirectStreamEntry::StreamingBot { text, .. } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    return (
+                        memo.active_session_id.clone(),
+                        Some(DirectLiveTurnMemo {
+                            phase: DirectLiveTurnPhase::Streaming {
+                                bubbles,
+                                known_entities: memo.streaming_known_entities.clone(),
+                                bot_visuals: memo.streaming_bot_visuals.clone(),
+                            },
+                            same_as_prev,
+                            top_gap_px,
+                            bot_name: memo.bot_name.clone(),
+                            tile_color: memo.tile_color,
+                            appearance: memo.appearance.clone(),
+                            theme: memo.theme,
+                        }),
+                        true,
+                    );
+                }
+                if memo.show_typing {
+                    return (
+                        memo.active_session_id.clone(),
+                        Some(DirectLiveTurnMemo {
+                            phase: DirectLiveTurnPhase::Thinking,
+                            same_as_prev: false,
+                            top_gap_px: 10.0,
+                            bot_name: memo.bot_name.clone(),
+                            tile_color: memo.tile_color,
+                            appearance: memo.appearance.clone(),
+                            theme: memo.theme,
+                        }),
+                        false,
+                    );
+                }
+                (memo.active_session_id.clone(), None, false)
+            });
+            tracker.observe_streaming(&session_key, is_streaming);
+            live_turn
+        })
+    };
+
+    let direct_footer_memo_sig = computed(move || {
+        direct_stream_memo_sig.with(|maybe| {
+            let memo = maybe.as_ref()?;
+            Some(DirectFooterMemo {
+                bot_id: memo.bot_id.clone(),
+                bot_name: memo.bot_name.clone(),
+                tile_color: memo.tile_color,
+                btw: memo.btw.clone(),
+                show_proactive_greeting_chips: memo.show_proactive_greeting_chips,
+                is_loading: memo.is_loading,
+                empty_hero: memo.empty_hero.clone(),
+                appearance: memo.appearance.clone(),
+                locale: memo.locale,
+                theme: memo.theme,
+            })
+        })
+    });
+
+    let persisted_entries_view = {
         let bridge = bridge.clone();
-        let dispatch_starter = dispatch_direct_send.clone();
+        let tracker = direct_entrance_tracker.clone();
+        each(
+            direct_persisted_memo_sig,
+            |item: &DirectPersistedItem| item.key.clone(),
+            move |item_sig: ReadSignal<DirectPersistedItem>, _| {
+                let key = item_sig.with_untracked(|i| i.key.clone());
+                let animate = tracker.take_entrance(&key);
+                let body_memo = computed(move || item_sig.with(DirectPersistedItem::body_key));
+                let same_as_next_memo = computed(move || item_sig.with(|i| i.same_as_next));
+                let bridge = bridge.clone();
+
+                let inner = dynamic(move || {
+                    let body = body_memo.get();
+                    render_direct_persisted_row(
+                        &body,
+                        same_as_next_memo,
+                        bridge.clone(),
+                        reply_quote,
+                        hovered_msg_key,
+                        bubble_selections,
+                        bubble_context_menu,
+                        ui_surface_forms,
+                        elicitation_drafts,
+                        elicitation_errors,
+                        live_summary_collapsed,
+                        inspector_open,
+                        inspector_tab,
+                        avatar_clock,
+                    )
+                });
+
+                let row = view().w_full().min_w(px(0.0)).child(inner);
+                if animate {
+                    bind_room_fade_rise(row, 180.0, 6.0)
+                } else {
+                    row
+                }
+            },
+        )
+    };
+
+    let reset_divider_view = {
+        let bridge = bridge.clone();
         dynamic(move || {
-            let Some(memo) = direct_stream_memo_sig.get() else {
+            let Some(memo) = direct_reset_divider_memo_sig.get() else {
                 return view().into_element();
             };
+            if !memo.show {
+                return view().into_element();
+            }
+            let on_undo = if memo.can_undo {
+                memo.active_session_id.clone().map(|sid| {
+                    let b_undo = bridge.clone();
+                    let bid_undo = memo.bot_id.clone();
+                    Rc::new(move || {
+                        b_undo.send(BotSpaceCommand::CancelDirectContextReset {
+                            bot_id: bid_undo.clone(),
+                            session_id: sid.clone(),
+                        });
+                    }) as Rc<dyn Fn()>
+                })
+            } else {
+                None
+            };
+            render_context_reset_divider(true, on_undo, memo.locale, memo.theme).into_element()
+        })
+    };
 
-            let theme = memo.theme;
-            let locale = memo.locale;
-            let pal = bot_palette(memo.tile_color, theme.dark);
-            let active_session_id = &memo.active_session_id;
+    let optimistic_entries_view = {
+        let bridge = bridge.clone();
+        each(
+            direct_optimistic_memo_sig,
+            |item: &DirectOptimisticItem| item.send_key,
+            move |item_sig: ReadSignal<DirectOptimisticItem>, _| {
+                let bridge = bridge.clone();
+                let inner = dynamic(move || {
+                    let item = item_sig.get();
+                    let user_max_w = user_bubble_max_w_length(&item.appearance);
+                    render_optimistic_user_row(
+                        &item.msg,
+                        &item.known_entities,
+                        &item.bot_visuals,
+                        item.locale,
+                        &item.appearance,
+                        bridge.clone(),
+                        px(item.top_gap_px),
+                        item.same_as_prev,
+                        item.same_as_next,
+                        user_max_w,
+                        item.theme,
+                    )
+                });
+                bind_room_fade_rise(view().w_full().min_w(px(0.0)).child(inner), 150.0, 5.0)
+            },
+        )
+    };
 
-            let content_max_w = content_max_w_length(&memo.appearance);
-            let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
-            let user_max_w = user_bubble_max_w_length(&memo.appearance);
+    let has_live_turn_memo = computed(move || direct_live_turn_memo_sig.with(Option::is_some));
+    let live_turn_is_streaming_memo = computed(move || {
+        direct_live_turn_memo_sig.with(|m| {
+            matches!(
+                m.as_ref().map(|t| &t.phase),
+                Some(DirectLiveTurnPhase::Streaming { .. })
+            )
+        })
+    });
 
-            let mut stream = view()
-                .w_full()
-                .min_w(px(0.0))
-                .max_w(content_max_w)
-                .px(px(24.0));
-
-            let rendered_count = memo.entries.len();
-            let known_entities = &memo.known_entities;
-            let bot_visuals = &memo.bot_visuals;
-            let mut last_ts: Option<i64> = None;
-
-            for pos in 0..memo.entries.len() {
-                let entry = &memo.entries[pos];
-                let kind = entry.kind();
-                let ts_ms = entry.ts_ms();
-
-                let show_time = match last_ts {
-                    None => kind != DirectEntryKind::System,
-                    Some(prev) => ts_ms.saturating_sub(prev) > 15 * 60 * 1_000,
-                };
-
-                let same_as_prev = !show_time
-                    && pos > 0
-                    && memo.entries[pos - 1].kind() == kind
-                    && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form);
-                let next_has_time_break = pos + 1 < memo.entries.len()
-                    && memo.entries[pos + 1].ts_ms().saturating_sub(ts_ms) > 15 * 60 * 1_000;
-                let same_as_next = if pos + 1 < memo.entries.len() {
-                    !next_has_time_break
-                        && memo.entries[pos + 1].kind() == kind
-                        && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form)
-                } else {
-                    kind == DirectEntryKind::User && !memo.optimistic_messages.is_empty()
-                };
-
-                if show_time {
-                    stream = stream.child(render_time_divider(ts_ms, theme));
-                }
-                if kind != DirectEntryKind::System {
-                    last_ts = Some(ts_ms);
-                }
-
-                let top_gap = if show_time || pos == 0 {
-                    px(4.0)
-                } else if same_as_prev {
-                    px(3.0)
-                } else {
-                    px(13.0)
-                };
-
-                match entry {
-                    DirectStreamEntry::UiSurface { surface, .. } => {
-                        let sid = surface.payload.surface_id.as_str();
-                        let snap_key = format!("{sid}:{}", surface.payload.revision);
-                        let snapshot_state = memo.ui_surface_snapshots.get(&snap_key);
-                        let inline_state = memo.ui_surface_inline_states.get(sid);
-                        let is_canvas_active =
-                            memo.active_canvas_surface_id.as_deref() == Some(sid);
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(top_gap)
-                                .flex_row()
-                                .justify_start()
-                                .child(render_bot_ui_surface_card(
-                                    surface,
-                                    active_session_id.clone(),
-                                    memo.bot_id.clone(),
-                                    pal,
-                                    theme,
-                                    &memo.appearance,
-                                    locale,
-                                    bot_max_w,
-                                    bridge.clone(),
-                                    ui_surface_forms,
-                                    reply_quote,
-                                    snapshot_state,
-                                    inline_state,
-                                    memo.inline_canvas_capable,
-                                    is_canvas_active,
-                                )),
-                        );
-                    }
-                    DirectStreamEntry::StreamingBot {
-                        text: live_text, ..
-                    } => {
+    let live_turn_view = {
+        let bridge = bridge.clone();
+        when(has_live_turn_memo, move || {
+            let bridge = bridge.clone();
+            let body = when(live_turn_is_streaming_memo, move || {
+                let bridge = bridge.clone();
+                let stream_bubbles = dynamic(move || {
+                    let Some(turn) = direct_live_turn_memo_sig.get() else {
+                        return view().into_element();
+                    };
+                    let DirectLiveTurnPhase::Streaming {
+                        bubbles,
+                        known_entities,
+                        bot_visuals,
+                    } = turn.phase
+                    else {
+                        return view().into_element();
+                    };
+                    let theme = turn.theme;
+                    let pal = bot_palette(turn.tile_color, theme.dark);
+                    let bot_max_w = bot_bubble_max_w_length(&turn.appearance);
+                    let total = bubbles.len();
+                    let mut stack = view().w_full().min_w(px(0.0)).pt(px(turn.top_gap_px));
+                    for (b_idx, live_text) in bubbles.into_iter().enumerate() {
                         let md_view = render_bot_markdown_with_tokens(
-                            live_text,
+                            &live_text,
                             true,
-                            known_entities,
-                            bot_visuals,
+                            &known_entities,
+                            &bot_visuals,
                             theme,
-                            &memo.appearance,
+                            &turn.appearance,
                             bridge.clone(),
                         );
-
                         let mut bubble = view()
                             .flex_shrink(1.0)
                             .min_w(px(0.0))
@@ -7849,619 +9275,71 @@ pub fn render_direct_chat_stage(
                             .py(px(10.0))
                             .rounded(px(19.0))
                             .bg(theme.bot_bubble_bg)
+                            .border(px(1.0))
+                            .border_color(with_alpha(pal.accent, 0.20))
                             .child(md_view);
-                        if same_as_prev {
+                        if b_idx > 0 || turn.same_as_prev {
                             bubble = bubble.rounded_tl(px(7.0));
                         }
-                        if same_as_next {
+                        if b_idx + 1 < total {
                             bubble = bubble.rounded_bl(px(7.0));
                         } else {
                             bubble = bubble.rounded_bl(px(5.0));
                         }
                         bubble = attach_bubble_context_menu(
                             bubble,
-                            format!("direct:stream:{pos}"),
-                            memo.bot_name.clone(),
+                            format!("direct:stream:{b_idx}"),
+                            turn.bot_name.clone(),
                             String::new(),
-                            live_text.clone(),
+                            live_text,
                             bubble_selections,
                             bubble_context_menu,
                             bridge.clone(),
                         );
-
-                        stream = stream.child(
+                        stack = stack.child(
                             view()
                                 .w_full()
                                 .min_w(px(0.0))
-                                .pt(top_gap)
+                                .pt(if b_idx == 0 { px(0.0) } else { px(3.0) })
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(bubble),
                         );
                     }
-                    DirectStreamEntry::BotBubble {
-                        text: bubble_text, ..
-                    } => {
-                        let msg_key = format!("direct:bot:{pos}");
-                        let copy_txt = bubble_text.clone();
-                        let quote_excerpt = make_quote_excerpt(bubble_text);
-                        let sender_name = memo.bot_name.clone();
-                        let b_copy = bridge.clone();
-                        let md_view = render_bot_markdown_with_tokens(
-                            bubble_text,
-                            false,
-                            known_entities,
-                            bot_visuals,
-                            theme,
-                            &memo.appearance,
-                            bridge.clone(),
-                        );
+                    stack.into_element()
+                });
+                bind_room_soft_reveal(
+                    view().w_full().min_w(px(0.0)).child(stream_bubbles),
+                    0.72,
+                    140.0,
+                )
+            })
+            .otherwise(move || {
+                dynamic(move || {
+                    let Some(turn) = direct_live_turn_memo_sig.get() else {
+                        return view().into_element();
+                    };
+                    let pal = bot_palette(turn.tile_color, turn.theme.dark);
+                    render_typing_indicator(pal.accent, turn.theme, avatar_clock).into_element()
+                })
+            });
+            bind_room_fade_rise(view().w_full().min_w(px(0.0)).child(body), 180.0, 6.0)
+        })
+    };
 
-                        let mut bubble = view()
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .max_w(bot_max_w)
-                            .overflow_hidden()
-                            .px(px(15.0))
-                            .py(px(10.0))
-                            .rounded(px(19.0))
-                            .bg(theme.bot_bubble_bg)
-                            .child(md_view);
-                        if same_as_prev {
-                            bubble = bubble.rounded_tl(px(7.0));
-                        }
-                        if same_as_next {
-                            bubble = bubble.rounded_bl(px(7.0));
-                        } else {
-                            bubble = bubble.rounded_bl(px(5.0));
-                        }
-                        bubble = attach_bubble_context_menu(
-                            bubble,
-                            msg_key.clone(),
-                            sender_name.clone(),
-                            quote_excerpt.clone(),
-                            copy_txt.clone(),
-                            bubble_selections,
-                            bubble_context_menu,
-                            bridge.clone(),
-                        );
-
-                        let key_enter = msg_key.clone();
-                        let key_leave = msg_key.clone();
-                        let key_op = msg_key.clone();
-                        let key_pe = msg_key;
-                        let actions = view()
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .opacity(move || {
-                                if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
-                                    0.85_f32
-                                } else {
-                                    0.0_f32
-                                }
-                            })
-                            .pointer_events(move || {
-                                if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
-                                    PointerEvents::Auto
-                                } else {
-                                    PointerEvents::None
-                                }
-                            })
-                            .transition_all()
-                            .duration(130.0)
-                            .hover(|s| s.opacity(1.0))
-                            .child(icon_btn(
-                                icons::reply(),
-                                24.0,
-                                12.0,
-                                theme.fg_muted,
-                                theme.surface_hover,
-                                None,
-                                move || {
-                                    reply_quote
-                                        .set(Some((sender_name.clone(), quote_excerpt.clone())))
-                                },
-                            ))
-                            .child(icon_btn(
-                                icons::copy(),
-                                24.0,
-                                12.0,
-                                theme.fg_muted,
-                                theme.surface_hover,
-                                None,
-                                move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
-                            ));
-
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(top_gap)
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .on_mouse_enter(move |_ev: &MouseEvent| {
-                                    hovered_msg_key.set(Some(key_enter.clone()));
-                                })
-                                .on_mouse_leave(move |_ev: &MouseEvent| {
-                                    if hovered_msg_key.with_untracked(|k| {
-                                        k.as_deref() == Some(key_leave.as_str())
-                                    }) {
-                                        hovered_msg_key.set(None);
-                                    }
-                                })
-                                .child(bubble)
-                                .child(actions),
-                        );
-                    }
-                    DirectStreamEntry::UserMessage {
-                        item_id,
-                        text: msg_text,
-                        attachments,
-                        reaction,
-                        ..
-                    } => {
-                        let msg_key = format!("direct:user:{item_id}");
-                        let excerpt = if !msg_text.trim().is_empty() {
-                            make_quote_excerpt(msg_text)
-                        } else {
-                            attachments
-                                .first()
-                                .map(|a| format!("[{}]", a.label))
-                                .unwrap_or_default()
-                        };
-                        let you_label = locale.tr("You", "你", "你").to_string();
-                        let mut bubble = view()
-                            .min_w(px(0.0))
-                            .max_w(relative(1.0))
-                            .overflow_hidden()
-                            .px(px(14.0))
-                            .py(px(9.5))
-                            .rounded(px(19.0))
-                            .bg(theme.user_bubble_bg)
-                            .gap(px(6.0));
-                        if same_as_prev {
-                            bubble = bubble.rounded_tr(px(7.0));
-                        }
-                        if same_as_next {
-                            bubble = bubble.rounded_br(px(7.0));
-                        } else {
-                            bubble = bubble.rounded_br(px(5.0));
-                        }
-
-                        if !msg_text.trim().is_empty() || !attachments.is_empty() {
-                            bubble = bubble.child(render_user_message_with_tokens_and_attachments(
-                                msg_text,
-                                attachments,
-                                known_entities,
-                                bot_visuals,
-                                locale,
-                                theme,
-                                &memo.appearance,
-                                bridge.clone(),
-                            ));
-                        }
-
-                        bubble = attach_bubble_context_menu(
-                            bubble,
-                            msg_key.clone(),
-                            you_label.clone(),
-                            excerpt.clone(),
-                            msg_text.clone(),
-                            bubble_selections,
-                            bubble_context_menu,
-                            bridge.clone(),
-                        );
-
-                        let mut bubble_wrap = view()
-                            .relative()
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .max_w(user_max_w)
-                            .child(bubble);
-
-                        let has_reaction = reaction.is_some();
-                        if let Some(emoji) = reaction.as_ref() {
-                            bubble_wrap = bubble_wrap.child(
-                                view()
-                                    .absolute()
-                                    .bottom(px(-10.0))
-                                    .right(px(8.0))
-                                    .h(px(22.0))
-                                    .min_w(px(22.0))
-                                    .px(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme.surface_elevated)
-                                    .shadow_2xs()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(text(emoji.clone()).text_size(px(12.5))),
-                            );
-                        }
-
-                        let key_enter = msg_key.clone();
-                        let key_leave = msg_key.clone();
-                        let mut row = view()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.0))
-                            .on_mouse_enter(move |_ev: &MouseEvent| {
-                                hovered_msg_key.set(Some(key_enter.clone()));
-                            })
-                            .on_mouse_leave(move |_ev: &MouseEvent| {
-                                if hovered_msg_key
-                                    .with_untracked(|k| k.as_deref() == Some(key_leave.as_str()))
-                                {
-                                    hovered_msg_key.set(None);
-                                }
-                            });
-
-                        if !excerpt.is_empty() {
-                            let key_op = msg_key.clone();
-                            let key_pe = msg_key;
-                            row = row.child(
-                                view()
-                                    .flex_shrink_0()
-                                    .opacity(move || {
-                                        if hovered_msg_key
-                                            .with(|k| k.as_deref() == Some(key_op.as_str()))
-                                        {
-                                            0.85_f32
-                                        } else {
-                                            0.0_f32
-                                        }
-                                    })
-                                    .pointer_events(move || {
-                                        if hovered_msg_key
-                                            .with(|k| k.as_deref() == Some(key_pe.as_str()))
-                                        {
-                                            PointerEvents::Auto
-                                        } else {
-                                            PointerEvents::None
-                                        }
-                                    })
-                                    .transition_all()
-                                    .duration(130.0)
-                                    .hover(|s| s.opacity(1.0))
-                                    .child(icon_btn(
-                                        icons::reply(),
-                                        24.0,
-                                        12.0,
-                                        theme.fg_muted,
-                                        theme.surface_hover,
-                                        None,
-                                        move || {
-                                            reply_quote
-                                                .set(Some((you_label.clone(), excerpt.clone())))
-                                        },
-                                    )),
-                            );
-                        }
-
-                        let mut block = view()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .pt(top_gap)
-                            .pb(if has_reaction { px(12.0) } else { px(0.0) })
-                            .flex_col()
-                            .items_end();
-                        if let Some(strip) = render_user_message_thumbnail_strip(
-                            msg_text,
-                            attachments,
-                            theme,
-                            bridge.clone(),
-                        ) {
-                            block = block.child(view().max_w(user_max_w).child(strip));
-                        }
-                        stream = stream.child(block.child(row.child(bubble_wrap)));
-                    }
-                    DirectStreamEntry::AgentMessage {
-                        item_id,
-                        text: msg_text,
-                        ..
-                    } => {
-                        let msg_key = format!("direct:agent:{item_id}");
-                        let copy_txt = msg_text.clone();
-                        let quote_excerpt = make_quote_excerpt(msg_text);
-                        let sender_name = memo.bot_name.clone();
-                        let b_copy = bridge.clone();
-                        let md_view = render_bot_markdown_with_tokens(
-                            msg_text,
-                            false,
-                            known_entities,
-                            bot_visuals,
-                            theme,
-                            &memo.appearance,
-                            bridge.clone(),
-                        );
-
-                        let mut bubble = view()
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .max_w(bot_max_w)
-                            .overflow_hidden()
-                            .px(px(15.0))
-                            .py(px(10.0))
-                            .rounded(px(19.0))
-                            .bg(theme.bot_bubble_bg)
-                            .child(md_view);
-                        if same_as_prev {
-                            bubble = bubble.rounded_tl(px(7.0));
-                        }
-                        if same_as_next {
-                            bubble = bubble.rounded_bl(px(7.0));
-                        } else {
-                            bubble = bubble.rounded_bl(px(5.0));
-                        }
-                        bubble = attach_bubble_context_menu(
-                            bubble,
-                            msg_key.clone(),
-                            sender_name.clone(),
-                            quote_excerpt.clone(),
-                            copy_txt.clone(),
-                            bubble_selections,
-                            bubble_context_menu,
-                            bridge.clone(),
-                        );
-
-                        let key_enter = msg_key.clone();
-                        let key_leave = msg_key.clone();
-                        let key_op = msg_key.clone();
-                        let key_pe = msg_key;
-                        let actions = view()
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .opacity(move || {
-                                if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
-                                    0.85_f32
-                                } else {
-                                    0.0_f32
-                                }
-                            })
-                            .pointer_events(move || {
-                                if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
-                                    PointerEvents::Auto
-                                } else {
-                                    PointerEvents::None
-                                }
-                            })
-                            .transition_all()
-                            .duration(130.0)
-                            .hover(|s| s.opacity(1.0))
-                            .child(icon_btn(
-                                icons::reply(),
-                                24.0,
-                                12.0,
-                                theme.fg_muted,
-                                theme.surface_hover,
-                                None,
-                                move || {
-                                    reply_quote
-                                        .set(Some((sender_name.clone(), quote_excerpt.clone())))
-                                },
-                            ))
-                            .child(icon_btn(
-                                icons::copy(),
-                                24.0,
-                                12.0,
-                                theme.fg_muted,
-                                theme.surface_hover,
-                                None,
-                                move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
-                            ));
-
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(top_gap)
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .on_mouse_enter(move |_ev: &MouseEvent| {
-                                    hovered_msg_key.set(Some(key_enter.clone()));
-                                })
-                                .on_mouse_leave(move |_ev: &MouseEvent| {
-                                    if hovered_msg_key.with_untracked(|k| {
-                                        k.as_deref() == Some(key_leave.as_str())
-                                    }) {
-                                        hovered_msg_key.set(None);
-                                    }
-                                })
-                                .child(bubble)
-                                .child(actions),
-                        );
-                    }
-                    DirectStreamEntry::AvatarUpdated {
-                        item_id,
-                        event,
-                        target_visual,
-                        ..
-                    } => {
-                        stream = stream.child(view().w_full().pt(px(10.0)).child(
-                            render_inline_avatar_updated_card(
-                                item_id,
-                                event,
-                                &memo.bot_id,
-                                target_visual.as_ref(),
-                                locale,
-                                theme,
-                                bridge.clone(),
-                                inspector_open,
-                                inspector_tab,
-                                avatar_clock,
-                            ),
-                        ));
-                    }
-                    DirectStreamEntry::LiveCoPilotSummary {
-                        item_id, summary, ..
-                    } => {
-                        stream = stream.child(view().w_full().min_w(px(0.0)).pt(px(10.0)).child(
-                            render_live_copilot_summary_card(
-                                item_id,
-                                summary,
-                                &memo.bot_id,
-                                pal,
-                                bot_max_w,
-                                locale,
-                                theme,
-                                bridge.clone(),
-                                live_summary_collapsed,
-                            ),
-                        ));
-                    }
-                    DirectStreamEntry::BotEvent {
-                        event,
-                        target_visual,
-                        ..
-                    } => {
-                        if event.kind == BotTimelineEventKind::ContextReset {
-                            stream = stream
-                                .child(render_context_reset_divider(false, None, locale, theme));
-                        } else {
-                            stream = stream.child(view().w_full().pt(px(8.0)).child(
-                                render_inline_bot_event_pill(
-                                    event,
-                                    target_visual.as_ref(),
-                                    locale,
-                                    theme,
-                                    bridge.clone(),
-                                    inspector_open,
-                                    inspector_tab,
-                                ),
-                            ));
-                        }
-                    }
-                    DirectStreamEntry::Elicitation {
-                        request,
-                        resolution,
-                        ..
-                    } => {
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(top_gap)
-                                .flex_row()
-                                .justify_start()
-                                .child(render_bot_elicitation_card(
-                                    request,
-                                    resolution.as_ref(),
-                                    memo.bot_id.clone(),
-                                    &memo.bot_name,
-                                    pal,
-                                    theme,
-                                    locale,
-                                    bot_max_w,
-                                    bridge.clone(),
-                                    elicitation_drafts,
-                                    elicitation_errors,
-                                )),
-                        );
-                    }
-                    DirectStreamEntry::Error { message, .. } => {
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(px(10.0))
-                                .flex_row()
-                                .justify_center()
-                                .child(
-                                    view()
-                                        .flex_shrink(1.0)
-                                        .min_w(px(0.0))
-                                        .max_w(relative(1.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(14.0))
-                                        .bg(with_alpha(theme.danger, 0.10))
-                                        .child(
-                                            svg(icons::alert_triangle())
-                                                .size(px(13.0))
-                                                .flex_shrink_0()
-                                                .text_color(theme.danger),
-                                        )
-                                        .child(
-                                            text(message.clone())
-                                                .flex_shrink(1.0)
-                                                .min_w(px(0.0))
-                                                .text_size(px(12.0))
-                                                .text_color(theme.danger),
-                                        ),
-                                ),
-                        );
-                    }
-                }
-            }
-
-            // Optimistic outgoing user messages rendered immediately on Send until
-            // the runtime persists and echoes them into `direct_timeline`.
-            let optimistic_len = memo.optimistic_messages.len();
-            if memo.show_pending_reset_divider {
-                let on_undo = if memo.can_undo_pending_reset {
-                    active_session_id.clone().map(|sid| {
-                        let b_undo = bridge.clone();
-                        let bid_undo = memo.bot_id.clone();
-                        Rc::new(move || {
-                            b_undo.send(BotSpaceCommand::CancelDirectContextReset {
-                                bot_id: bid_undo.clone(),
-                                session_id: sid.clone(),
-                            });
-                        }) as Rc<dyn Fn()>
-                    })
-                } else {
-                    None
-                };
-                stream = stream.child(render_context_reset_divider(true, on_undo, locale, theme));
-            }
-            let last_persisted_is_user = !memo.show_pending_reset_divider
-                && memo.entries.last().map(DirectStreamEntry::kind) == Some(DirectEntryKind::User);
-            for (opt_idx, opt_msg) in memo.optimistic_messages.iter().enumerate() {
-                let same_as_prev = if opt_idx == 0 {
-                    last_persisted_is_user
-                } else {
-                    true
-                };
-                let same_as_next = opt_idx + 1 < optimistic_len;
-                let top_gap = if rendered_count == 0 && opt_idx == 0 {
-                    px(4.0)
-                } else if same_as_prev {
-                    px(3.0)
-                } else {
-                    px(13.0)
-                };
-                stream = stream.child(render_optimistic_user_row(
-                    opt_msg,
-                    known_entities,
-                    bot_visuals,
-                    locale,
-                    &memo.appearance,
-                    bridge.clone(),
-                    top_gap,
-                    same_as_prev,
-                    same_as_next,
-                    user_max_w,
-                    theme,
-                ));
-            }
-
-            // Inline Needs-You cards and Offer cards are rendered outside `stream_view`
-            // in `direct_needs_you_view` and `direct_offers_view` (backed by isolated
-            // memos) so cross-topic/worker approvals and streaming updates never
-            // rebuild historical message bubbles or drop button clicks mid-stream.
+    let footer_view = {
+        let bridge = bridge.clone();
+        let dispatch_starter = dispatch_direct_send.clone();
+        dynamic(move || {
+            let Some(memo) = direct_footer_memo_sig.get() else {
+                return view().into_element();
+            };
+            let theme = memo.theme;
+            let locale = memo.locale;
+            let pal = bot_palette(memo.tile_color, theme.dark);
+            let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
+            let mut footer = view().w_full().min_w(px(0.0));
 
             // Ephemeral zero-pollution `/btw` side question response card
             if let Some(btw) = memo.btw.as_ref() {
@@ -8473,7 +9351,7 @@ pub fn render_direct_chat_stage(
                 let sid_fork = btw.session_id.clone();
                 let q_fork = btw.question.clone();
                 let a_fork = btw.answer.clone();
-                stream = stream.child(
+                footer = footer.child(
                     view()
                         .w_full()
                         .min_w(px(0.0))
@@ -8579,13 +9457,6 @@ pub fn render_direct_chat_stage(
                 );
             }
 
-            // Immediate 3-dot generating indicator (appears immediately on send
-            // and stays visible until the first streamed token, a blocking approval/form
-            // prompt, or final reply arrives)
-            if memo.show_typing {
-                stream = stream.child(render_typing_indicator(theme, avatar_clock));
-            }
-
             // Proactive greeting quick-reply chips: right after a newly created Bot
             // sends its opening hello and before the user has typed their first turn,
             // offer lightweight one-tap replies directly under the greeting bubble.
@@ -8664,11 +9535,13 @@ pub fn render_direct_chat_stage(
                             ),
                     );
                 }
-                stream = stream.child(chips_row);
+                footer = footer.child(chips_row);
             }
 
-            // Empty state hero with live pettable floating character + conversational starters
-            if let Some(hero) = memo.empty_hero.as_ref() {
+            if memo.is_loading {
+                footer = footer.child(render_direct_loading_skeleton(theme, avatar_clock));
+            } else if let Some(hero) = memo.empty_hero.as_ref() {
+                // Empty state hero with live pettable floating character + conversational starters
                 let starters = [
                     (
                         icons::clock(),
@@ -8753,7 +9626,7 @@ pub fn render_direct_chat_stage(
                 let hero_avatar = hero.avatar.clone();
                 let hero_expr = hero.expression;
                 let hero_dark = theme.dark;
-                stream = stream.child(
+                footer = footer.child(
                     view()
                         .w_full()
                         .pt(px(44.0))
@@ -8823,9 +9696,20 @@ pub fn render_direct_chat_stage(
                 );
             }
 
-            stream.into_element()
+            footer.into_element()
         })
     };
+
+    let stream_view = view()
+        .w_full()
+        .min_w(px(0.0))
+        .max_w(move || content_max_w_length(&direct_appearance_memo.get()))
+        .px(px(24.0))
+        .child(persisted_entries_view)
+        .child(reset_divider_view)
+        .child(optimistic_entries_view)
+        .child(live_turn_view)
+        .child(footer_view);
 
     // 2a. Isolated Needs-You tray (security approvals pinned expanded at top;
     //     work-item input prompts grouped in a collapsible sticky dock above the
@@ -28884,6 +29768,569 @@ mod tests {
                 .values()
                 .any(|t| t.contains("First chunk, second chunk, third chunk!")),
             "settled persisted message text should remain visible immediately after handoff"
+        );
+    }
+
+    #[test]
+    fn direct_entrance_tracker_suppresses_initial_load_topic_switch_and_stream_handoffs() {
+        use vibex_core::{BotAvatarColor, BotId, VibexSessionId};
+
+        use crate::{bridge::BotSpaceSnapshot, theme::SpaceTheme};
+
+        let bot_id = BotId::parse("bot_direct_entr").unwrap();
+        let sid_1 = Some(VibexSessionId::parse("session_direct_entr_1").unwrap());
+        let sid_2 = Some(VibexSessionId::parse("session_direct_entr_2").unwrap());
+        let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+
+        let make_item = |key: &str, entry: super::DirectStreamEntry| super::DirectPersistedItem {
+            key: key.to_string(),
+            entry,
+            show_time: false,
+            same_as_prev: false,
+            same_as_next: false,
+            top_gap_px: 4.0,
+            bot_id: bot_id.clone(),
+            bot_name: "Alpha".into(),
+            tile_color: BotAvatarColor::Indigo,
+            active_session_id: sid_1.clone(),
+            known_entities: Vec::new(),
+            bot_visuals: Vec::new(),
+            ui_surface_snapshot: None,
+            ui_surface_inline_state: None,
+            inline_canvas_capable: false,
+            is_canvas_active: false,
+            appearance: Default::default(),
+            locale: Default::default(),
+            theme,
+        };
+
+        let tracker = super::DirectEntranceTracker::default();
+
+        // While loading, stay unseeded so the first loaded history batch does not cascade.
+        tracker.observe_persisted(&sid_1, &[], true, false);
+        let initial = vec![make_item(
+            "agent:m1",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "m1".into(),
+                text: "Hello".into(),
+                ts_ms: 1_000,
+            },
+        )];
+        tracker.observe_persisted(&sid_1, &initial, false, false);
+        assert!(!tracker.take_entrance("agent:m1"));
+
+        // Live streaming followed by finalized AgentMessage suppresses entrance replay.
+        tracker.observe_streaming(&sid_1, true);
+        let mut with_handoff = initial.clone();
+        with_handoff.push(make_item(
+            "agent:m2",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "m2".into(),
+                text: "Streamed answer".into(),
+                ts_ms: 1_100,
+            },
+        ));
+        tracker.observe_persisted(&sid_1, &with_handoff, false, false);
+        tracker.observe_streaming(&sid_1, false);
+        assert!(
+            !tracker.take_entrance("agent:m2"),
+            "streaming-to-final Direct Bot handoff must not replay entrance animation"
+        );
+
+        // A genuinely new non-streamed Bot message animates cleanly.
+        with_handoff.push(make_item(
+            "agent:m3",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "m3".into(),
+                text: "Proactive note".into(),
+                ts_ms: 1_200,
+            },
+        ));
+        tracker.observe_persisted(&sid_1, &with_handoff, false, false);
+        assert!(tracker.take_entrance("agent:m3"));
+
+        // Switching to a different topic session re-seeds without cascading existing rows.
+        let topic2_initial = vec![make_item(
+            "agent:t2_m1",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "t2_m1".into(),
+                text: "Topic 2 history".into(),
+                ts_ms: 2_000,
+            },
+        )];
+        tracker.observe_persisted(&sid_2, &topic2_initial, false, false);
+        assert!(!tracker.take_entrance("agent:t2_m1"));
+    }
+
+    #[test]
+    fn direct_chat_streaming_and_header_behavior_keep_history_and_avatar_mounted() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentMessageDeltaPayload, AgentMessagePayload, AgentSessionSafety, BotAutonomyPreset,
+            BotAvatar, BotAvatarColor, BotExecutionPolicy, BotExpressionState, BotId,
+            BotLookAroundConfig, BotMemoryConfig, BotRecord, BotReplyStyle, BotStatusSnapshot,
+            SessionToolSettings, TimelineItemId, TimelinePayload, UserMessagePayload,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_direct_stable").unwrap();
+        let peer_bot_id = BotId::parse("bot_direct_peer").unwrap();
+        let sid = VibexSessionId::parse("session_direct_stable").unwrap();
+
+        let make_status = |id: &BotId, name: &str, color: BotAvatarColor| BotStatusSnapshot {
+            bot: BotRecord {
+                id: id.clone(),
+                slug: name.to_lowercase(),
+                name: name.into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar {
+                    tile_color: color,
+                    ..BotAvatar::default()
+                },
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        };
+
+        // Start in loading state (empty timeline, direct_timeline_loading = true) so
+        // Empty Hero must stay hidden while the top 68px floating avatar mounts immediately.
+        let mut initial_snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            direct_timeline_loading: true,
+            ..Default::default()
+        };
+        initial_snap
+            .statuses
+            .push(make_status(&bot_id, "Alpha", BotAvatarColor::Indigo));
+        initial_snap
+            .statuses
+            .push(make_status(&peer_bot_id, "Beta", BotAvatarColor::Emerald));
+        initial_snap
+            .selected_session_by_bot
+            .insert(bot_id.clone(), sid.clone());
+
+        let (bridge, _rx) = BotSpaceBridge::new(initial_snap.clone());
+        type DirectStableSetup = (BotId, VibexSessionId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static DIRECT_STABLE_SETUP: RefCell<Option<DirectStableSetup>> = const { RefCell::new(None) };
+        }
+        DIRECT_STABLE_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((bot_id.clone(), sid.clone(), initial_snap, bridge));
+        });
+
+        #[component]
+        fn DirectStreamStableStage() -> impl IntoElement {
+            let (bot_id, sid, snap, bridge) = DIRECT_STABLE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("direct stable setup");
+            let snapshot = signal(snap);
+            let composer_text = signal(String::new());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            let sid_loaded = sid.clone();
+            let sid_s1 = sid.clone();
+            let sid_s2 = sid.clone();
+            let sid_final = sid;
+
+            let mk =
+                |session_id: &VibexSessionId, seq: i64, ts_ms: i64, payload: TimelinePayload| {
+                    let mut item = make_item(seq, ts_ms, payload);
+                    item.id =
+                        TimelineItemId::parse(format!("timeline_direct_stable_{seq}")).unwrap();
+                    item.session_id = session_id.clone();
+                    item
+                };
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    button()
+                        .on_press(move || {
+                            let s_id = sid_loaded.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.direct_timeline_loading = false;
+                                s.direct_timeline.push(mk(
+                                    &s_id,
+                                    1,
+                                    1_000,
+                                    TimelinePayload::UserMessage(UserMessagePayload {
+                                        text: "Check @Beta status".into(),
+                                        ..Default::default()
+                                    }),
+                                ));
+                                s.direct_timeline.push(mk(
+                                    &s_id,
+                                    2,
+                                    1_100,
+                                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                                        text: "PERSISTED_HISTORY_DIRECT_SENTINEL".into(),
+                                        is_final: true,
+                                    }),
+                                ));
+                            });
+                        })
+                        .child(text("__direct_p1_loaded__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            composer_text.set("typing changes gaze".to_string());
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.left_sidebar_visible = !s.left_sidebar_visible;
+                                s.statuses[0].expression = BotExpressionState::Working;
+                                s.direct_session_running = Some(true);
+                                s.direct_timeline.push(mk(
+                                    &sid_s1,
+                                    3,
+                                    1_200,
+                                    TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                                        text_delta: "Stream part 1 ".into(),
+                                        chunk_index: 0,
+                                        phase: None,
+                                    }),
+                                ));
+                            });
+                        })
+                        .child(text("__direct_p2_stream_1__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.direct_timeline.push(mk(
+                                    &sid_s2,
+                                    4,
+                                    1_250,
+                                    TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                                        text_delta: "and part 2!".into(),
+                                        chunk_index: 1,
+                                        phase: None,
+                                    }),
+                                ));
+                            });
+                        })
+                        .child(text("__direct_p3_stream_2__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.statuses[0].expression = BotExpressionState::Idle;
+                                s.direct_session_running = Some(false);
+                                s.direct_timeline.push(mk(
+                                    &sid_final,
+                                    5,
+                                    1_300,
+                                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                                        text: "Stream part 1 and part 2!".into(),
+                                        is_final: true,
+                                    }),
+                                ));
+                            });
+                        })
+                        .child(text("__direct_p4_final__")),
+                )
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<DirectStreamStableStage>(|| ());
+        core.mount_root(&root);
+
+        let mut kinds = HashMap::<NodeId, ViewKind>::new();
+        let mut parents = HashMap::<NodeId, NodeId>::new();
+        let mut frames = HashMap::<NodeId, (f32, f32)>::new();
+        let mut texts = HashMap::<NodeId, String>::new();
+        let mut pressable = HashSet::<NodeId>::new();
+        let mut live_nodes = HashSet::<NodeId>::new();
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    kinds: &mut HashMap<NodeId, ViewKind>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    frames: &mut HashMap<NodeId, (f32, f32)>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>,
+                    live_nodes: &mut HashSet<NodeId>| {
+            for _ in 0..8 {
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Create { id, kind } => {
+                            kinds.insert(id, kind);
+                            live_nodes.insert(id);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                        }
+                        MountItem::Frame { id, frame } => {
+                            frames.insert(id, (frame.size.width.0, frame.size.height.0));
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            live_nodes.remove(&id);
+                            frames.remove(&id);
+                            texts.remove(&id);
+                            parents.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let find_btn = |label: &str,
+                        parents: &HashMap<NodeId, NodeId>,
+                        texts: &HashMap<NodeId, String>,
+                        pressable: &HashSet<NodeId>|
+         -> NodeId {
+            let mut cur = texts
+                .iter()
+                .find(|(_, t)| t.as_str() == label)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| panic!("missing button label {label}"));
+            for _ in 0..8 {
+                if pressable.contains(&cur) {
+                    return cur;
+                }
+                cur = *parents.get(&cur).expect("button ancestor");
+            }
+            panic!("no pressable ancestor for {label}")
+        };
+
+        // Phase 0: Loading state suppresses Empty Hero flash and keeps the top 68px Bot avatar canvas mounted.
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        assert!(
+            !texts
+                .values()
+                .any(|t| t.contains("Say hi, delegate a task")),
+            "empty hero must not flash while direct_timeline_loading is true"
+        );
+        let top_avatar_canvases: Vec<NodeId> = live_nodes
+            .iter()
+            .copied()
+            .filter(|id| {
+                kinds.get(id) == Some(&ViewKind::Canvas)
+                    && frames
+                        .get(id)
+                        .is_some_and(|&(w, h)| (w - 68.0).abs() < 1.0 && (h - 68.0).abs() < 1.0)
+            })
+            .collect();
+        assert_eq!(
+            top_avatar_canvases.len(),
+            1,
+            "expected top floating 68px Bot avatar canvas during loading state"
+        );
+        let top_avatar_canvas_id = top_avatar_canvases[0];
+
+        // Phase 1: Initial history lands (including an inline @Beta token).
+        let p1 = find_btn("__direct_p1_loaded__", &parents, &texts, &pressable);
+        core.component_event(p1, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        let history_text_id = texts
+            .iter()
+            .find(|(_, t)| t.contains("PERSISTED_HISTORY_DIRECT_SENTINEL"))
+            .map(|(&id, _)| id)
+            .expect("persisted history message mounted");
+        assert!(
+            live_nodes.contains(&top_avatar_canvas_id),
+            "top floating Bot avatar must stay mounted when initial history finishes loading"
+        );
+        assert_eq!(
+            live_nodes
+                .iter()
+                .filter(|id| kinds.get(id) == Some(&ViewKind::Image))
+                .count(),
+            0,
+            "inline @Bot avatars must render synchronously via Canvas, not ViewKind::Image"
+        );
+
+        // Phase 2 & 3: Typing (gaze change), sidebar toggle, Working expression, and streaming chunks.
+        let p2 = find_btn("__direct_p2_stream_1__", &parents, &texts, &pressable);
+        core.component_event(p2, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        let p3 = find_btn("__direct_p3_stream_2__", &parents, &texts, &pressable);
+        core.component_event(p3, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+
+        assert!(
+            live_nodes.contains(&top_avatar_canvas_id),
+            "top 68px Bot avatar canvas must NEVER unmount across typing gaze, sidebar toggle, or streaming"
+        );
+        assert!(
+            live_nodes.contains(&history_text_id),
+            "persisted Direct Bot history row must NEVER unmount during streaming deltas"
+        );
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("Stream part 1 and part 2!")),
+            "streaming Direct Bot reply should update in place"
+        );
+
+        // Phase 4: Finalized AgentMessage settles cleanly with history & top avatar untouched.
+        let p4 = find_btn("__direct_p4_final__", &parents, &texts, &pressable);
+        core.component_event(p4, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        assert!(live_nodes.contains(&top_avatar_canvas_id));
+        assert!(live_nodes.contains(&history_text_id));
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("Stream part 1 and part 2!")),
+            "finalized Direct Bot message should stay visible after streaming handoff"
         );
     }
 }

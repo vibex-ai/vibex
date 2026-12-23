@@ -721,7 +721,32 @@ pub fn bot_avatar_live_passive_reactive_motion(
     show_working_halo: bool,
     clock: AvatarLiveClock,
 ) -> impl IntoElement {
-    let motion_state = std::rc::Rc::new(motion_state);
+    bot_avatar_live_passive_reactive_behavior(
+        seed_key,
+        avatar,
+        move || (motion_state(), base_mood, gaze),
+        size_px,
+        dark,
+        show_working_halo,
+        clock,
+    )
+}
+
+/// Renders a live 30fps passive volumetric Bot avatar whose full conversation
+/// behavior (`AvatarMotionState`, `AvatarMood`, `Option<GazeTarget>`) updates
+/// reactively in place inside the canvas painter without ever remounting the
+/// avatar node or interrupting surrounding button transitions.
+#[allow(clippy::too_many_arguments)]
+pub fn bot_avatar_live_passive_reactive_behavior(
+    seed_key: &str,
+    avatar: &BotAvatar,
+    behavior: impl Fn() -> (AvatarMotionState, AvatarMood, Option<GazeTarget>) + 'static,
+    size_px: f32,
+    dark: bool,
+    show_working_halo: bool,
+    clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let behavior = std::rc::Rc::new(behavior);
     let pal = bot_palette(avatar.tile_color, dark);
     let mut root = view()
         .relative()
@@ -732,7 +757,7 @@ pub fn bot_avatar_live_passive_reactive_motion(
         .pointer_events(PointerEvents::None);
 
     if show_working_halo {
-        let state_halo = motion_state.clone();
+        let state_halo = behavior.clone();
         let halo_pad = 4.0_f32;
         let halo_size = size_px + halo_pad * 2.0;
         let accent = pal.accent;
@@ -744,7 +769,7 @@ pub fn bot_avatar_live_passive_reactive_motion(
                 .pointer_events(PointerEvents::None)
                 .child(
                     canvas(move || {
-                        let target_state = state_halo();
+                        let (target_state, _, _) = state_halo();
                         let active = matches!(
                             target_state,
                             AvatarMotionState::Working | AvatarMotionState::Thinking
@@ -817,7 +842,7 @@ pub fn bot_avatar_live_passive_reactive_motion(
             let reduced = crate::effective_reduce_motion();
             let t = clock.time_secs.get();
             clock.observe_repaint();
-            let target_state = motion_state();
+            let (target_state, base_mood, gaze) = behavior();
             let mood = if !reduced && t < clock.cheering_until.get() {
                 AvatarMood::Cheering
             } else if !reduced && t < clock.happy_until.get() {
