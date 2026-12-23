@@ -587,7 +587,7 @@ pub fn direct_topic_display_title(
     {
         return preview;
     }
-    locale.tr("New topic", "新话题", "新話題").to_string()
+    locale.tr("New session", "新会话", "新會話").to_string()
 }
 
 /// Resolves `(primary_label, optional_secondary_preview)` for a Bot home session row.
@@ -759,7 +759,11 @@ mod tests {
         summary.title = "Nova Topic".to_string();
         assert_eq!(
             direct_topic_display_title(&summary, "Nova", BotSpaceLocale::En),
-            "New topic"
+            "New session"
+        );
+        assert_eq!(
+            direct_topic_display_title(&summary, "Nova", BotSpaceLocale::ZhCn),
+            "新会话"
         );
 
         // Internal system provenance envelopes and [[QUIET]] must never leak
@@ -771,7 +775,7 @@ mod tests {
         summary.message_count = 0;
         assert_eq!(
             direct_topic_display_title(&summary, "Nova", BotSpaceLocale::En),
-            "New topic"
+            "New session"
         );
         assert_eq!(
             home_session_display_label(&summary, "Nova", BotSpaceLocale::En),

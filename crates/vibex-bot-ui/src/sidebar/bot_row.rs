@@ -4,7 +4,7 @@
 //! - Strict status slot separation (avatar badge = abnormal/attention only;
 //!   working = trailing pulsing dot; paused = muted row opacity + leading pause icon)
 //! - 5-tier second-line priority summary (NeedsYou -> Active Work -> Pending Wait -> Preview -> Description)
-//! - `+ New topic` revealed on hover or active selection; dedicated right-edge fold toggle
+//! - Hover-only trailing overlay (`+ New topic` + fold chevron) so rows stay full-width and uniform
 
 use std::{
     collections::{HashMap, HashSet},
@@ -362,19 +362,6 @@ pub(crate) fn render_bot_row(
             &expanded_bots,
             &collapsed_bots,
         );
-    let has_subtopics = topics.iter().any(|t| !t.is_home);
-    let has_active_work = !s.active_workers.is_empty()
-        || s.managed_sessions.iter().any(|ms| {
-            ms.custody_state == BotManagedSessionState::Controlled
-                || matches!(
-                    ms.session_state,
-                    AgentSessionState::Running | AgentSessionState::Initializing
-                )
-        });
-    let active_subtopic_count = topics
-        .iter()
-        .filter(|t| !t.is_home && t.archived_at_ms.is_none())
-        .count();
     let collapsed_status = if !topics_expanded {
         collapsed_subtopics_status(topics, true, |sid| snap.is_sending_session(sid))
     } else {
@@ -432,6 +419,7 @@ pub(crate) fn render_bot_row(
                 delete_armed: false,
             }));
         })
+        .relative()
         .w_full()
         .px(px(9.0))
         .py(px(7.0))
@@ -621,6 +609,13 @@ pub(crate) fn render_bot_row(
                     } else {
                         theme.fg_muted
                     })
+                    .opacity(move || {
+                        if !multi_select_active && row_hovered.get() {
+                            0.0_f32
+                        } else {
+                            1.0_f32
+                        }
+                    })
             },
         ));
 
@@ -668,36 +663,50 @@ pub(crate) fn render_bot_row(
         .gap(px(5.0))
         .child(preview_lead);
 
-    // Working slot in trailing preview edge (keeps avatar badge reserved for attention/error).
-    if is_working {
-        preview_row = preview_row.child(
-            view()
-                .flex_shrink_0()
-                .size(px(6.5))
-                .rounded_full()
-                .bg(accent_col)
-                .animate_pulse(),
-        );
-    }
-
-    if unread > 0 {
-        preview_row = preview_row.child(
-            view()
-                .flex_shrink_0()
-                .min_w(px(16.0))
-                .h(px(16.0))
-                .px(px(4.5))
-                .rounded_full()
-                .bg(theme.success)
-                .items_center()
-                .justify_center()
-                .child(
-                    text(unread.to_string())
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(contrast_fg(theme.success)),
-                ),
-        );
+    // Working slot + unread badge in trailing preview edge (yields cleanly under the hover overlay).
+    if is_working || unread > 0 {
+        let mut trailing_status = view()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .opacity(move || {
+                if !multi_select_active && row_hovered.get() {
+                    0.0_f32
+                } else {
+                    1.0_f32
+                }
+            });
+        if is_working {
+            trailing_status = trailing_status.child(
+                view()
+                    .flex_shrink_0()
+                    .size(px(6.5))
+                    .rounded_full()
+                    .bg(accent_col)
+                    .animate_pulse(),
+            );
+        }
+        if unread > 0 {
+            trailing_status = trailing_status.child(
+                view()
+                    .flex_shrink_0()
+                    .min_w(px(16.0))
+                    .h(px(16.0))
+                    .px(px(4.5))
+                    .rounded_full()
+                    .bg(theme.success)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(unread.to_string())
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(contrast_fg(theme.success)),
+                    ),
+            );
+        }
+        preview_row = preview_row.child(trailing_status);
     }
 
     main_hit = main_hit.child(av_box).child(
@@ -714,96 +723,100 @@ pub(crate) fn render_bot_row(
         let bid_new_topic = s.bot.id.clone();
         let b_new_topic = bridge.clone();
         let bid_toggle = s.bot.id.clone();
-        let mut actions = view()
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .gap(px(1.5))
-            .child(when(
-                move || row_hovered.get() || is_active_chat,
-                move || {
-                    let bid = bid_new_topic.clone();
-                    let b = b_new_topic.clone();
-                    icon_btn(
+        let overlay_bg = if is_highlighted {
+            row_bg
+        } else {
+            theme.surface_hover
+        };
+        let btn_hover_bg = with_alpha(theme.fg, 0.08);
+        row = row.child(when(
+            move || row_hovered.get(),
+            move || {
+                let bid_new = bid_new_topic.clone();
+                let b_new = b_new_topic.clone();
+                let bid_fold = bid_toggle.clone();
+                let mut fold_btn = button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        signals.toggle_bot_topics(&bid_fold, topics_expanded);
+                    })
+                    .h(px(24.0))
+                    .min_w(px(24.0))
+                    .px(px(4.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(btn_hover_bg));
+
+                if !topics_expanded {
+                    match collapsed_status {
+                        CollapsedSubtopicStatus::NeedsYou => {
+                            fold_btn = fold_btn.child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.warning)
+                                    .animate_pulse(),
+                            );
+                        }
+                        CollapsedSubtopicStatus::Running => {
+                            fold_btn = fold_btn.child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(accent_col)
+                                    .animate_pulse(),
+                            );
+                        }
+                        CollapsedSubtopicStatus::None => {}
+                    }
+                }
+
+                fold_btn = fold_btn.child(
+                    svg(if topics_expanded {
+                        icons::chevron_down()
+                    } else {
+                        icons::chevron_right()
+                    })
+                    .size(px(12.0))
+                    .text_color(theme.fg_muted),
+                );
+
+                view()
+                    .absolute()
+                    .z_index(2)
+                    .right(px(6.0))
+                    .top(px(4.0))
+                    .bottom(px(4.0))
+                    .pl(px(10.0))
+                    .pr(px(2.0))
+                    .rounded(px(8.0))
+                    .bg(overlay_bg)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(icon_btn(
                         icons::plus(),
-                        20.0,
-                        11.0,
+                        24.0,
+                        12.0,
                         theme.fg_muted,
-                        theme.surface_hover,
+                        btn_hover_bg,
                         None,
                         move || {
                             signals.close_menus();
-                            signals.expand_bot_topics(&bid);
-                            b.send(BotSpaceCommand::CreateDirectTopic {
-                                bot_id: bid.clone(),
+                            signals.expand_bot_topics(&bid_new);
+                            b_new.send(BotSpaceCommand::CreateDirectTopic {
+                                bot_id: bid_new.clone(),
                                 title: None,
                             });
                         },
-                    )
-                },
-            ));
-
-        if has_subtopics || has_active_work || is_active_chat || topics_expanded {
-            let mut fold_btn = button()
-                .on_press(move || {
-                    signals.close_menus();
-                    signals.toggle_bot_topics(&bid_toggle, topics_expanded);
-                })
-                .h(px(26.0))
-                .min_w(px(20.0))
-                .px(px(3.0))
-                .rounded(px(6.0))
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(3.0))
-                .cursor_pointer()
-                .hover(move |st| st.bg(theme.surface_hover));
-
-            if !topics_expanded {
-                match collapsed_status {
-                    CollapsedSubtopicStatus::NeedsYou => {
-                        fold_btn = fold_btn.child(
-                            view()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(theme.warning)
-                                .animate_pulse(),
-                        );
-                    }
-                    CollapsedSubtopicStatus::Running => {
-                        fold_btn = fold_btn.child(
-                            view()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(accent_col)
-                                .animate_pulse(),
-                        );
-                    }
-                    CollapsedSubtopicStatus::None => {}
-                }
-                if active_subtopic_count > 0 {
-                    fold_btn = fold_btn.child(
-                        text(active_subtopic_count.to_string())
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
-                    );
-                }
-            }
-
-            fold_btn = fold_btn.child(
-                svg(if topics_expanded {
-                    icons::chevron_down()
-                } else {
-                    icons::chevron_right()
-                })
-                .size(px(11.0))
-                .text_color(theme.fg_muted),
-            );
-            actions = actions.child(fold_btn);
-        }
-        row = row.child(actions);
+                    ))
+                    .child(fold_btn)
+            },
+        ));
     }
 
     let mut container = view().w_full().gap(px(1.5)).child(row);
@@ -1227,16 +1240,12 @@ pub(crate) fn render_mirrored_bot_row(
         &expanded_bots,
         &collapsed_bots,
     );
-    let has_subtopics = topics.iter().any(|t| !t.is_home);
-    let active_subtopic_count = topics
-        .iter()
-        .filter(|t| !t.is_home && t.archived_at_ms.is_none())
-        .count();
     let collapsed_status = if !topics_expanded {
         collapsed_subtopics_status(topics, section.is_online, |_| false)
     } else {
         CollapsedSubtopicStatus::None
     };
+    let row_hovered = signal(false);
 
     let title_row = view()
         .w_full()
@@ -1268,6 +1277,7 @@ pub(crate) fn render_mirrored_bot_row(
                     } else {
                         theme.fg_muted
                     })
+                    .opacity(move || if row_hovered.get() { 0.0_f32 } else { 1.0_f32 })
             },
         ));
 
@@ -1312,34 +1322,43 @@ pub(crate) fn render_mirrored_bot_row(
         .justify_between()
         .gap(px(5.0))
         .child(preview_lead);
-    if is_working {
-        preview_row = preview_row.child(
-            view()
-                .flex_shrink_0()
-                .size(px(6.5))
-                .rounded_full()
-                .bg(accent_col)
-                .animate_pulse(),
-        );
-    }
-    if unread > 0 {
-        preview_row = preview_row.child(
-            view()
-                .flex_shrink_0()
-                .min_w(px(16.0))
-                .h(px(16.0))
-                .px(px(4.5))
-                .rounded_full()
-                .bg(theme.success)
-                .items_center()
-                .justify_center()
-                .child(
-                    text(unread.to_string())
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(contrast_fg(theme.success)),
-                ),
-        );
+    if is_working || unread > 0 {
+        let mut trailing_status = view()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .opacity(move || if row_hovered.get() { 0.0_f32 } else { 1.0_f32 });
+        if is_working {
+            trailing_status = trailing_status.child(
+                view()
+                    .flex_shrink_0()
+                    .size(px(6.5))
+                    .rounded_full()
+                    .bg(accent_col)
+                    .animate_pulse(),
+            );
+        }
+        if unread > 0 {
+            trailing_status = trailing_status.child(
+                view()
+                    .flex_shrink_0()
+                    .min_w(px(16.0))
+                    .h(px(16.0))
+                    .px(px(4.5))
+                    .rounded_full()
+                    .bg(theme.success)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(unread.to_string())
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(contrast_fg(theme.success)),
+                    ),
+            );
+        }
+        preview_row = preview_row.child(trailing_status);
     }
 
     let rt_select = runtime_id.to_string();
@@ -1370,7 +1389,12 @@ pub(crate) fn render_mirrored_bot_row(
                 .child(preview_row),
         );
 
+    let bid_toggle = s.bot.id.clone();
+    let btn_hover_bg = with_alpha(theme.fg, 0.08);
     let mut row = view()
+        .relative()
+        .on_mouse_enter(move |_ev: &MouseEvent| row_hovered.set(true))
+        .on_mouse_leave(move |_ev: &MouseEvent| row_hovered.set(false))
         .w_full()
         .px(px(9.0))
         .py(px(7.0))
@@ -1393,72 +1417,79 @@ pub(crate) fn render_mirrored_bot_row(
         .duration(130.0)
         .ease_out()
         .hover(move |st| st.bg(theme.surface_hover))
-        .child(main_hit);
+        .child(main_hit)
+        .child(when(
+            move || row_hovered.get(),
+            move || {
+                let bid_fold = bid_toggle.clone();
+                let mut fold_btn = button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        signals.toggle_bot_topics(&bid_fold, topics_expanded);
+                    })
+                    .h(px(24.0))
+                    .min_w(px(24.0))
+                    .px(px(4.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(btn_hover_bg));
+
+                if !topics_expanded {
+                    match collapsed_status {
+                        CollapsedSubtopicStatus::NeedsYou => {
+                            fold_btn = fold_btn.child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.warning)
+                                    .animate_pulse(),
+                            );
+                        }
+                        CollapsedSubtopicStatus::Running => {
+                            fold_btn = fold_btn.child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(accent_col)
+                                    .animate_pulse(),
+                            );
+                        }
+                        CollapsedSubtopicStatus::None => {}
+                    }
+                }
+
+                fold_btn = fold_btn.child(
+                    svg(if topics_expanded {
+                        icons::chevron_down()
+                    } else {
+                        icons::chevron_right()
+                    })
+                    .size(px(12.0))
+                    .text_color(theme.fg_muted),
+                );
+
+                view()
+                    .absolute()
+                    .z_index(2)
+                    .right(px(6.0))
+                    .top(px(4.0))
+                    .bottom(px(4.0))
+                    .pl(px(10.0))
+                    .pr(px(2.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_hover)
+                    .flex_row()
+                    .items_center()
+                    .child(fold_btn)
+            },
+        ));
 
     if is_paused {
         row = row.opacity(0.62);
-    }
-
-    if has_subtopics || topics_expanded {
-        let bid_toggle = s.bot.id.clone();
-        let mut fold_btn = button()
-            .on_press(move || {
-                signals.close_menus();
-                signals.toggle_bot_topics(&bid_toggle, topics_expanded);
-            })
-            .h(px(26.0))
-            .min_w(px(20.0))
-            .px(px(3.0))
-            .rounded(px(6.0))
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(3.0))
-            .cursor_pointer()
-            .hover(move |st| st.bg(theme.surface_hover));
-
-        if !topics_expanded {
-            match collapsed_status {
-                CollapsedSubtopicStatus::NeedsYou => {
-                    fold_btn = fold_btn.child(
-                        view()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(theme.warning)
-                            .animate_pulse(),
-                    );
-                }
-                CollapsedSubtopicStatus::Running => {
-                    fold_btn = fold_btn.child(
-                        view()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(accent_col)
-                            .animate_pulse(),
-                    );
-                }
-                CollapsedSubtopicStatus::None => {}
-            }
-            if active_subtopic_count > 0 {
-                fold_btn = fold_btn.child(
-                    text(active_subtopic_count.to_string())
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_muted),
-                );
-            }
-        }
-
-        fold_btn = fold_btn.child(
-            svg(if topics_expanded {
-                icons::chevron_down()
-            } else {
-                icons::chevron_right()
-            })
-            .size(px(11.0))
-            .text_color(theme.fg_muted),
-        );
-        row = row.child(fold_btn);
     }
 
     let mut container = view().w_full().gap(px(1.5)).child(row);

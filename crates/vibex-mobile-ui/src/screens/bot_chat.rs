@@ -262,7 +262,7 @@ pub fn bot_topic_display_title(topic: &BotDirectTopicView) -> String {
     }
     let trimmed = topic.title.trim();
     if trimmed.is_empty() {
-        copy::text("Untitled topic", "未命名旁聊", "未命名旁聊").to_owned()
+        copy::text("New session", "新会话", "新會話").to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -2430,32 +2430,37 @@ fn bot_sidebar_topics_list(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::sidebar_text_muted),
                                     )
-                                    .child(
-                                        button()
-                                            .test_id(&new_topic_test_id)
-                                            .accessibility_label(copy::text(
-                                                "New topic",
-                                                "新建旁聊",
-                                                "新增旁聊",
-                                            ))
-                                            .h(px(28.0))
-                                            .min_w(px(28.0))
-                                            .px(px(6.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                            .items_center()
-                                            .justify_center()
-                                            .active(|style| style.bg(theme::row_pressed_bg()))
-                                            .on_press(move || {
-                                                crate::motion::tick();
-                                                on_create_topic(&create_bot_id, None);
-                                            })
-                                            .child(
-                                                svg(icon!("plus"))
-                                                    .size(px(13.0))
-                                                    .text_color(theme::sidebar_text_muted),
-                                            ),
-                                    ),
+                                    .child(when(
+                                        move || row.with(|r| r.active),
+                                        move || {
+                                            let on_create_topic = on_create_topic.clone();
+                                            let create_bot_id = create_bot_id.clone();
+                                            button()
+                                                .test_id(&new_topic_test_id)
+                                                .accessibility_label(copy::text(
+                                                    "New topic",
+                                                    "新建旁聊",
+                                                    "新增旁聊",
+                                                ))
+                                                .h(px(28.0))
+                                                .min_w(px(28.0))
+                                                .px(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                .items_center()
+                                                .justify_center()
+                                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                                .on_press(move || {
+                                                    crate::motion::tick();
+                                                    on_create_topic(&create_bot_id, None);
+                                                })
+                                                .child(
+                                                    svg(icon!("plus"))
+                                                        .size(px(13.0))
+                                                        .text_color(theme::sidebar_text_muted),
+                                                )
+                                        },
+                                    )),
                             )
                             .child(each(
                                 move || row.with(|r| sidebar_visible_topics(&r.topics)),
@@ -3435,17 +3440,9 @@ fn full_sidebar_bot_entry(
             collapsed_bots.with(|col| row.with(|r| is_full_bot_topics_expanded(r, exp, col)))
         })
     });
-    let show_fold_toggle = computed(move || {
-        let expanded = topics_expanded.get();
-        row.with(|r| {
-            r.topics_supported
-                && (expanded
-                    || r.active
-                    || r.topics.iter().any(|t| !t.is_home)
-                    || r.active_workers > 0
-                    || r.managed_session_count > 0)
-        })
-    });
+    // Show the expand/collapse chevron uniformly on every Bot row by default
+    // (mobile has no hover), and reveal the `+` create action only when selected.
+    let show_fold_toggle = computed(move || row.with(|r| r.topics_supported));
     let collapsed_status = computed(move || {
         if topics_expanded.get() {
             CollapsedSubtopicStatus::None
@@ -3732,10 +3729,7 @@ fn full_sidebar_bot_entry(
                         .items_center()
                         .gap(px(2.0))
                         .child(when(
-                            move || {
-                                let expanded = topics_expanded.get();
-                                row.with(|r| r.topics_supported && (r.active || expanded))
-                            },
+                            move || row.with(|r| r.topics_supported && r.active),
                             {
                                 let on_create_topic = on_create_topic.clone();
                                 let create_id = create_id.clone();
@@ -4670,11 +4664,11 @@ mod tests {
 
         assert_eq!(bot_topic_display_title(&home), "Main chat");
         assert_eq!(bot_topic_display_title(&side_named), "Deploy checklist");
-        assert_eq!(bot_topic_display_title(&side_unnamed), "Untitled topic");
+        assert_eq!(bot_topic_display_title(&side_unnamed), "New session");
 
         copy::set_preference(copy::LanguagePreference::SimplifiedChinese);
         assert_eq!(bot_topic_display_title(&home), "主聊");
-        assert_eq!(bot_topic_display_title(&side_unnamed), "未命名旁聊");
+        assert_eq!(bot_topic_display_title(&side_unnamed), "新会话");
         copy::set_preference(previous);
 
         let (active, archived) = partition_direct_topics(&[

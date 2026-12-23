@@ -3167,6 +3167,24 @@ fn current_local_snooze_presets(
     build_local_snooze_presets(now_utc_ms, offset_minutes, locale)
 }
 
+fn is_default_bot_topic_title(title: &str, bot_name: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bot_trimmed = bot_name.trim();
+    if !bot_trimmed.is_empty() {
+        let expected_home = format!("{bot_trimmed} Home");
+        let expected_topic = format!("{bot_trimmed} Topic");
+        if trimmed.eq_ignore_ascii_case(&expected_home)
+            || trimmed.eq_ignore_ascii_case(&expected_topic)
+        {
+            return true;
+        }
+    }
+    trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("topic")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_bot_direct_topics(
     status: &BotStatusSnapshot,
@@ -3184,7 +3202,7 @@ fn project_bot_direct_topics(
         .collect();
     let home_session_id = status.bot.home_session_id.as_ref().map(|id| id.as_str());
     let main_chat_label = locale.text("Main chat", "主对话", "主對話");
-    let untitled_topic_label = locale.text("Topic", "旁聊", "旁聊");
+    let untitled_topic_label = locale.text("New session", "新会话", "新會話");
 
     if topics.is_empty() {
         let Some(home_sid) = home_session_id else {
@@ -3267,10 +3285,18 @@ fn project_bot_direct_topics(
             let trimmed = topic.title.trim();
             let title = if is_home {
                 main_chat_label.to_owned()
-            } else if trimmed.is_empty() {
-                untitled_topic_label.to_owned()
-            } else {
+            } else if !is_default_bot_topic_title(trimmed, &status.bot.name)
+                && !vibex_core::is_internal_provenance_envelope_text(trimmed)
+            {
                 trimmed.to_owned()
+            } else if let Some(preview) = topic
+                .preview
+                .as_deref()
+                .and_then(vibex_core::sanitize_bot_preview_text)
+            {
+                preview
+            } else {
+                untitled_topic_label.to_owned()
             };
             BotDirectTopicView {
                 bot_id: status.bot.id.as_str().to_owned(),
@@ -4490,6 +4516,33 @@ mod tests {
         assert!(!banner.active_topic_is_home);
         assert!(!banner.active_topic_is_archived);
         assert_eq!(banner.topic_count, 3);
+
+        // Backend default "{bot_name} Topic" placeholder displays as localized "New session" / "新会话".
+        let fresh_side = VibexSessionId::new();
+        let fresh_topics = vec![
+            sample_topic_summary(&status.bot.id, &home_sid, true, "Nova Home", 100, None),
+            sample_topic_summary(&status.bot.id, &fresh_side, false, "Nova Topic", 500, None),
+        ];
+        let fresh_en = project_bot_direct_topics(
+            &status,
+            &fresh_topics,
+            Some(fresh_side.as_str()),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            vibex_ui::locale::Locale::En,
+        );
+        assert_eq!(fresh_en[1].title, "New session");
+        let fresh_zh = project_bot_direct_topics(
+            &status,
+            &fresh_topics,
+            Some(fresh_side.as_str()),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            vibex_ui::locale::Locale::ZhCn,
+        );
+        assert_eq!(fresh_zh[1].title, "新会话");
     }
 
     #[test]

@@ -7388,7 +7388,29 @@ fn collapsing_projects_docks_projects_to_bottom_and_expands_desktop_style_bot_si
     app.wait_for("Running 1 background task").unwrap();
     app.wait_for("Persistent engineering Bot").unwrap();
 
-    // 3. Per-Bot topic fold toggle collapses and re-expands Nova's direct topic sub-list.
+    // 3. Every Bot row exposes the fold chevron by default, while `+` new-topic appears only on the selected Bot.
+    app.wait_for("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-new-topic-bot-nova")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topics-toggle-bot-echo")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .shows("id:mobile-sidebar-bot-new-topic-bot-echo")
+    );
+
+    // Expanding an unselected Bot still keeps its `+` button hidden until selected.
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-echo")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .shows("id:mobile-sidebar-bot-new-topic-bot-echo")
+    );
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-echo")
+        .unwrap();
+
+    // Per-Bot topic fold toggle collapses and re-expands Nova's direct topic sub-list.
     app.wait_for("id:mobile-sidebar-bot-topic-sess-nova-home")
         .unwrap();
     app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")

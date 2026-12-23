@@ -5227,7 +5227,9 @@ pub fn render_direct_chat_stage(
                         if active_topic_is_home {
                             snap.locale.tr("Main", "主话题", "主話題").to_string()
                         } else {
-                            snap.locale.tr("New Topic", "新话题", "新話題").to_string()
+                            snap.locale
+                                .tr("New session", "新会话", "新會話")
+                                .to_string()
                         }
                     });
                 let active_topic_raw_title = active_topic
