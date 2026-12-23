@@ -1199,25 +1199,74 @@ impl BotShellState {
         self.events_task = None;
         self.event_refresh_debounce_task = None;
         self.pending_event_refresh_detail = false;
+        self.detail_task = None;
+        self.room_detail_task = None;
+        self.routine_task = None;
+        self.closed_items_task = None;
+        self.live_capabilities_task = None;
+        self.live_capabilities_probing = false;
+        self.live_platform_capabilities = None;
+        self.active_live_copilot = None;
+        self.mutation_task = None;
+        self.action_task = None;
+        self.attachment_picker_task = None;
         self.card_action_tasks.clear();
         self.suppressed_cards.clear();
         self.optimistic_card_backups.clear();
         self.selected_session_by_bot.clear();
         self.home_sessions_by_bot.clear();
         self.selected_home_sessions.clear();
+        self.selected_memory = None;
+        self.selected_dream_report = None;
+        self.selected_routines.clear();
+        self.selected_routine_runs.clear();
+        self.selected_suggestions.clear();
+        self.selected_today_digest = None;
+        self.selected_closed_items_bot_id = None;
+        self.selected_closed_items.clear();
+        self.peer_instances.clear();
+        self.selected_remote_grants.clear();
+        self.selected_remote_delegations.clear();
+        self.remote_peer_bots.clear();
+        self.remote_peer_workspaces.clear();
+        self.room_unreachable_members.clear();
+        self.nsh_workspace_bot_id = None;
+        self.nsh_workspace_dir.clear();
+        self.nsh_workspace_files.clear();
+        self.nsh_file_preview = None;
+        self.nsh_idle_review_open = false;
+        self.pending_reply_quote = None;
+        self.pending_dictation_insert = None;
         self.selected_btw_by_session.clear();
         self.selected_room_messages.clear();
         self.room_messages_cache.clear();
         self.loading_room_messages_id = None;
         self.room_streaming_replies.clear();
         self.settling_room_streaming_replies.clear();
+        self.bot_previews.clear();
+        self.bot_last_activity_ms.clear();
+        self.room_previews.clear();
         self.unread_session_counts.clear();
         self.unread_bot_counts.clear();
+        self.unread_room_counts.clear();
+        self.bot_unread_watermarks.clear();
+        self.noop_sessions.clear();
+        self.optimistic_bot_runtimes.clear();
         self.session_to_bot.clear();
+        self.linked_sessions.clear();
+        self.fresh_chat_undo_targets.clear();
+        self.dismissed_idle_bot_ids.clear();
+        self.export_notice = None;
+        self.copy_notice = None;
+        self.action_error = None;
+        self.creating_bot = None;
+        self.creating_bot_created_id = None;
         self.sending_session_ids.clear();
         self.sending_bot_ids.clear();
+        self.sending_room_ids.clear();
         self.session_send_tasks.clear();
         self.bot_send_tasks.clear();
+        self.room_send_tasks.clear();
         self.in_flight_queue_steers.clear();
         self.pending_queue_steer_after_interrupt.clear();
         self.queue_steer_tasks.clear();
@@ -1230,6 +1279,8 @@ impl BotShellState {
         self.home_sessions_refresh_task = None;
         self.btw_tasks.clear();
         self.topic_mutation_task = None;
+        self.bot_owned_workspace_ids.clear();
+        self.bot_home_workspace_ids.clear();
         self.all_managed_sessions.clear();
         self.bot_created_session_ids.clear();
         self.bot_controlled_session_ids.clear();
@@ -5029,15 +5080,29 @@ impl VibexWorkbench {
     }
 
     pub(super) fn toggle_bot_space_pin(&mut self, key: String, cx: &mut Context<Self>) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         let pins = &mut self.ui_state.bot_sidebar.pinned_keys;
-        if let Some(pos) = pins.iter().position(|k| k == &key) {
+        let next_pinned = if let Some(pos) = pins.iter().position(|k| k == &key) {
             pins.remove(pos);
+            false
         } else {
-            pins.push(key);
-        }
+            pins.push(key.clone());
+            true
+        };
         self.ui_state.bot_sidebar.normalize();
         self.queue_ui_state();
-        self.publish_sidebar_invalidation();
+        if self.remote_client.is_some() {
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned {
+                    key,
+                    pinned: next_pinned,
+                },
+                cx,
+            );
+        } else {
+            self.publish_sidebar_invalidation();
+        }
         cx.notify();
     }
 
@@ -5046,18 +5111,28 @@ impl VibexWorkbench {
         if trimmed.is_empty() {
             return;
         }
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         let id = format!("grp-{}", uuid::Uuid::new_v4().simple());
         self.ui_state
             .bot_sidebar
             .groups
             .push(vibex_desktop_model::BotCustomGroupState {
-                id,
-                name: trimmed,
+                id: id.clone(),
+                name: trimmed.clone(),
                 collapsed: false,
             });
         self.ui_state.bot_sidebar.normalize();
         self.queue_ui_state();
-        self.publish_sidebar_invalidation();
+        if self.remote_client.is_some() {
+            self.enqueue_remote_sidebar_mutation_with_created_group(
+                vibex_core::RemoteSidebarOrganizationMutation::CreateBotGroup { name: trimmed },
+                id,
+                cx,
+            );
+        } else {
+            self.publish_sidebar_invalidation();
+        }
         cx.notify();
     }
 
@@ -5071,6 +5146,8 @@ impl VibexWorkbench {
         if trimmed.is_empty() {
             return;
         }
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         if let Some(group) = self
             .ui_state
             .bot_sidebar
@@ -5078,15 +5155,27 @@ impl VibexWorkbench {
             .iter_mut()
             .find(|g| g.id == group_id)
         {
-            group.name = trimmed;
+            group.name = trimmed.clone();
             self.ui_state.bot_sidebar.normalize();
             self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            if self.remote_client.is_some() {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::RenameBotGroup {
+                        group_id,
+                        name: trimmed,
+                    },
+                    cx,
+                );
+            } else {
+                self.publish_sidebar_invalidation();
+            }
             cx.notify();
         }
     }
 
     pub(super) fn delete_bot_sidebar_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         let before = self.ui_state.bot_sidebar.groups.len();
         self.ui_state
             .bot_sidebar
@@ -5099,7 +5188,14 @@ impl VibexWorkbench {
                 .retain(|_, assigned| assigned != &group_id);
             self.ui_state.bot_sidebar.normalize();
             self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            if self.remote_client.is_some() {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup { group_id },
+                    cx,
+                );
+            } else {
+                self.publish_sidebar_invalidation();
+            }
             cx.notify();
         }
     }
@@ -5110,6 +5206,8 @@ impl VibexWorkbench {
         delta: i32,
         cx: &mut Context<Self>,
     ) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         let groups = &mut self.ui_state.bot_sidebar.groups;
         let Some(idx) = groups.iter().position(|g| g.id == group_id) else {
             return;
@@ -5125,7 +5223,14 @@ impl VibexWorkbench {
             groups.swap(idx, next_idx);
             self.ui_state.bot_sidebar.normalize();
             self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            if self.remote_client.is_some() {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { group_id, delta },
+                    cx,
+                );
+            } else {
+                self.publish_sidebar_invalidation();
+            }
             cx.notify();
         }
     }
@@ -5135,6 +5240,8 @@ impl VibexWorkbench {
         group_id: String,
         cx: &mut Context<Self>,
     ) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         if let Some(group) = self
             .ui_state
             .bot_sidebar
@@ -5143,8 +5250,19 @@ impl VibexWorkbench {
             .find(|g| g.id == group_id)
         {
             group.collapsed = !group.collapsed;
+            let collapsed = group.collapsed;
             self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            if self.remote_client.is_some() {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed {
+                        group_id,
+                        collapsed,
+                    },
+                    cx,
+                );
+            } else {
+                self.publish_sidebar_invalidation();
+            }
             cx.notify();
         }
     }
@@ -5155,21 +5273,35 @@ impl VibexWorkbench {
         group_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         let key = bot_id.as_str().to_string();
-        match group_id {
+        let resolved_group_id = match group_id {
             Some(gid) if self.ui_state.bot_sidebar.groups.iter().any(|g| g.id == gid) => {
                 self.ui_state
                     .bot_sidebar
                     .bot_group_assignments
-                    .insert(key, gid);
+                    .insert(key.clone(), gid.clone());
+                Some(gid)
             }
             _ => {
                 self.ui_state.bot_sidebar.bot_group_assignments.remove(&key);
+                None
             }
-        }
+        };
         self.ui_state.bot_sidebar.normalize();
         self.queue_ui_state();
-        self.publish_sidebar_invalidation();
+        if self.remote_client.is_some() {
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup {
+                    bot_id: key,
+                    group_id: resolved_group_id,
+                },
+                cx,
+            );
+        } else {
+            self.publish_sidebar_invalidation();
+        }
         cx.notify();
     }
 
@@ -5179,13 +5311,18 @@ impl VibexWorkbench {
         tag: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         let key = bot_id.as_str().to_string();
         let clean = tag
             .map(|t| t.trim().chars().take(24).collect::<String>())
             .filter(|t| !t.is_empty());
-        match clean {
+        match clean.clone() {
             Some(value) => {
-                self.ui_state.bot_sidebar.bot_tags.insert(key, value);
+                self.ui_state
+                    .bot_sidebar
+                    .bot_tags
+                    .insert(key.clone(), value);
             }
             None => {
                 self.ui_state.bot_sidebar.bot_tags.remove(&key);
@@ -5193,7 +5330,17 @@ impl VibexWorkbench {
         }
         self.ui_state.bot_sidebar.normalize();
         self.queue_ui_state();
-        self.publish_sidebar_invalidation();
+        if self.remote_client.is_some() {
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetBotTag {
+                    bot_id: key,
+                    tag: clean,
+                },
+                cx,
+            );
+        } else {
+            self.publish_sidebar_invalidation();
+        }
         cx.notify();
     }
 
@@ -8375,5 +8522,78 @@ mod tests {
             .map(|(body, _)| body)
             .expect("session_removal_new_session_pending block should remain inspectable");
         assert!(pending_guard.contains("!this.bot_shell.bot_mode"));
+    }
+
+    #[test]
+    fn reset_for_backend_switch_scrubs_cross_instance_bot_caches() {
+        let bot_id = BotId::new();
+        let workspace_id = WorkspaceId::new();
+        let session_id = VibexSessionId::parse("session_switch_leak").expect("session id");
+        let mut shell = BotShellState {
+            nsh_workspace_bot_id: Some(bot_id.clone()),
+            nsh_workspace_dir: "/srv/instance-a".to_string(),
+            nsh_idle_review_open: true,
+            selected_closed_items_bot_id: Some(bot_id.clone()),
+            action_error: Some("stale error".to_string()),
+            copy_notice: Some("copied".to_string()),
+            export_notice: Some("exported".to_string()),
+            live_capabilities_probing: true,
+            has_applied_backend_snapshot: true,
+            snapshot_stale_after_switch: false,
+            ..Default::default()
+        };
+        shell
+            .bot_previews
+            .insert(bot_id.clone(), "Instance A preview".to_string());
+        shell.bot_last_activity_ms.insert(bot_id.clone(), 42);
+        shell
+            .room_previews
+            .insert("room-a".to_string(), "Room A".to_string());
+        shell.unread_room_counts.insert("room-a".to_string(), 3);
+        shell.bot_unread_watermarks.insert("s1".to_string(), 9);
+        shell.noop_sessions.insert(session_id.clone());
+        shell
+            .fresh_chat_undo_targets
+            .insert(bot_id.clone(), session_id.clone());
+        shell.dismissed_idle_bot_ids.insert(bot_id);
+        shell.sending_room_ids.insert("room-a".to_string());
+        shell.bot_owned_workspace_ids.insert(workspace_id.clone());
+        shell.bot_home_workspace_ids.insert(workspace_id);
+
+        shell.reset_for_backend_switch();
+
+        assert!(shell.bot_previews.is_empty());
+        assert!(shell.bot_last_activity_ms.is_empty());
+        assert!(shell.room_previews.is_empty());
+        assert!(shell.unread_room_counts.is_empty());
+        assert!(shell.bot_unread_watermarks.is_empty());
+        assert!(shell.noop_sessions.is_empty());
+        assert!(shell.fresh_chat_undo_targets.is_empty());
+        assert!(shell.dismissed_idle_bot_ids.is_empty());
+        assert!(shell.sending_room_ids.is_empty());
+        assert!(shell.bot_owned_workspace_ids.is_empty());
+        assert!(shell.bot_home_workspace_ids.is_empty());
+        assert!(shell.nsh_workspace_bot_id.is_none());
+        assert!(shell.nsh_workspace_dir.is_empty());
+        assert!(!shell.nsh_idle_review_open);
+        assert!(shell.selected_closed_items_bot_id.is_none());
+        assert!(shell.action_error.is_none());
+        assert!(shell.copy_notice.is_none());
+        assert!(shell.export_notice.is_none());
+        assert!(!shell.live_capabilities_probing);
+        assert!(!shell.has_applied_backend_snapshot);
+        assert!(shell.snapshot_stale_after_switch);
+
+        // Guard against future regressions dropping Bot sidebar authority switching in `app.rs`.
+        let app_source = include_str!("app.rs");
+        let activate_body = app_source
+            .split_once("    fn activate_sidebar_authority(&mut self, authority: &str, cx: &mut Context<Self>) {")
+            .and_then(|(_, tail)| tail.split_once("\n        self.delegated_collapsed_ids ="))
+            .map(|(body, _)| body)
+            .expect("activate_sidebar_authority should remain inspectable");
+        assert!(
+            activate_body.contains("self.ui_state.bot_sidebar.switch_authority(authority);"),
+            "activate_sidebar_authority must switch bot_sidebar authority alongside sidebar"
+        );
     }
 }

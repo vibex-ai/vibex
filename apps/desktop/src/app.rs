@@ -7784,6 +7784,48 @@ fn remote_sidebar_mutation_is_queue_mutation(
     )
 }
 
+fn remote_sidebar_mutation_is_bot_sidebar_mutation(
+    mutation: &vibex_core::RemoteSidebarOrganizationMutation,
+) -> bool {
+    matches!(
+        mutation,
+        vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::CreateBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::RenameBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
+    )
+}
+
+fn remap_remote_sidebar_bot_group_id(
+    mutation: &mut vibex_core::RemoteSidebarOrganizationMutation,
+    from: &str,
+    to: &str,
+) {
+    match mutation {
+        vibex_core::RemoteSidebarOrganizationMutation::RenameBotGroup { group_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup { group_id }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed {
+            group_id, ..
+        }
+        | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { group_id, .. }
+            if group_id == from =>
+        {
+            *group_id = to.to_string();
+        }
+        vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup {
+            group_id: Some(group_id),
+            ..
+        } if group_id == from => {
+            *group_id = to.to_string();
+        }
+        _ => {}
+    }
+}
+
 fn sidebar_animation_id(scope: &'static str, state: SidebarAnimationState) -> ElementId {
     ElementId::Name(
         format!(
@@ -21524,11 +21566,20 @@ impl VibexWorkbench {
             .filter(|(parent, side)| parent != side)
             .map(|(parent, side)| (side.clone(), parent.clone()))
             .collect();
+        let parked_bot_sidebar = self.ui_state.bot_sidebar.state_for(authority);
+        view.bot_pinned_keys = parked_bot_sidebar.pinned_keys;
+        view.bot_custom_groups = parked_bot_sidebar.groups;
+        view.bot_group_assignments = parked_bot_sidebar.bot_group_assignments;
+        view.bot_tags = parked_bot_sidebar.bot_tags;
         sidebar_organization_revision(&mut view);
         view
     }
 
     fn sidebar_organization_view(&self) -> SidebarOrganizationView {
+        let active_bot_sidebar = self
+            .ui_state
+            .bot_sidebar
+            .state_for(self.ui_state.sidebar.active_authority());
         let mut view = SidebarOrganizationView {
             revision: 0,
             organization: self.ui_state.sidebar.organization.clone(),
@@ -21595,10 +21646,10 @@ impl VibexWorkbench {
                     (!tools.is_empty()).then(|| (session_id.clone(), tools))
                 })
                 .collect(),
-            bot_pinned_keys: self.ui_state.bot_sidebar.pinned_keys.clone(),
-            bot_custom_groups: self.ui_state.bot_sidebar.groups.clone(),
-            bot_group_assignments: self.ui_state.bot_sidebar.bot_group_assignments.clone(),
-            bot_tags: self.ui_state.bot_sidebar.bot_tags.clone(),
+            bot_pinned_keys: active_bot_sidebar.pinned_keys,
+            bot_custom_groups: active_bot_sidebar.groups,
+            bot_group_assignments: active_bot_sidebar.bot_group_assignments,
+            bot_tags: active_bot_sidebar.bot_tags,
         };
         // Keep the remote order complete even when a newly-created Worktree has
         // not been written to the persisted preference list yet. This lets a
@@ -22323,6 +22374,21 @@ impl VibexWorkbench {
         self.ui_state.sidebar.project_appearances = view.project_appearances;
         self.ui_state.sidebar.worktree_titles = view.worktree_titles;
         self.ui_state.sidebar.project_location_preferences = view.project_location_preferences;
+        if snapshot.bot_sidebar_synced {
+            let active_authority = self.ui_state.sidebar.active_authority().to_string();
+            let bot_pinned_keys = view.bot_pinned_keys.clone();
+            let bot_custom_groups = view.bot_custom_groups.clone();
+            let bot_group_assignments = view.bot_group_assignments.clone();
+            let bot_tags = view.bot_tags.clone();
+            self.ui_state
+                .bot_sidebar
+                .mutate_state_for(&active_authority, |bot_state| {
+                    bot_state.pinned_keys = bot_pinned_keys;
+                    bot_state.groups = bot_custom_groups;
+                    bot_state.bot_group_assignments = bot_group_assignments;
+                    bot_state.bot_tags = bot_tags;
+                });
+        }
         let actively_viewed = self
             .actively_viewed_project_session_id()
             .map(|id| id.as_str().to_string());
@@ -22438,6 +22504,20 @@ impl VibexWorkbench {
                 arrangement.project_location_preferences =
                     view.project_location_preferences.clone();
             });
+        if snapshot.bot_sidebar_synced {
+            let bot_pinned_keys = view.bot_pinned_keys.clone();
+            let bot_custom_groups = view.bot_custom_groups.clone();
+            let bot_group_assignments = view.bot_group_assignments.clone();
+            let bot_tags = view.bot_tags.clone();
+            self.ui_state
+                .bot_sidebar
+                .mutate_state_for(authority, |bot_state| {
+                    bot_state.pinned_keys = bot_pinned_keys;
+                    bot_state.groups = bot_custom_groups;
+                    bot_state.bot_group_assignments = bot_group_assignments;
+                    bot_state.bot_tags = bot_tags;
+                });
+        }
         self.sidebar_mirrors
             .update_organization(runtime_id, snapshot.clone());
         self.sidebar_store.invalidate_projection(runtime_id);
@@ -24526,21 +24606,47 @@ impl VibexWorkbench {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
-        let known_group_ids = pending
-            .local_created_group_id
-            .as_deref()
-            .map(|local_id| {
-                self.ui_state
-                    .sidebar
-                    .arrangement_for(&authority)
-                    .organization
-                    .groups
-                    .keys()
-                    .filter(|id| id.as_str() != local_id)
-                    .cloned()
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
+        let is_bot_group_create = matches!(
+            &pending.mutation,
+            vibex_core::RemoteSidebarOrganizationMutation::CreateBotGroup { .. }
+        );
+        let known_group_ids = if !is_bot_group_create {
+            pending
+                .local_created_group_id
+                .as_deref()
+                .map(|local_id| {
+                    self.ui_state
+                        .sidebar
+                        .arrangement_for(&authority)
+                        .organization
+                        .groups
+                        .keys()
+                        .filter(|id| id.as_str() != local_id)
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
+        let known_bot_group_ids = if is_bot_group_create {
+            pending
+                .local_created_group_id
+                .as_deref()
+                .map(|local_id| {
+                    self.ui_state
+                        .bot_sidebar
+                        .state_for(&authority)
+                        .groups
+                        .into_iter()
+                        .map(|group| group.id)
+                        .filter(|id| id.as_str() != local_id)
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         let known_queued_message_ids = if pending.local_enqueued_message_id.is_some() {
             if self.active_remote_runtime_id().as_deref() == Some(runtime_id.as_str())
                 && self.ui_state.sidebar.active_authority() == authority
@@ -24570,6 +24676,8 @@ impl VibexWorkbench {
             _ => None,
         };
         let is_queue_mutation = remote_sidebar_mutation_is_queue_mutation(&pending.mutation);
+        let is_bot_sidebar_mutation =
+            remote_sidebar_mutation_is_bot_sidebar_mutation(&pending.mutation);
         let is_unread_mutation = matches!(
             &pending.mutation,
             vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread { .. }
@@ -24660,7 +24768,43 @@ impl VibexWorkbench {
                                     },
                                 );
                             }
-                            if let Some(local_id) = local_created_group_id.as_deref()
+                            if is_bot_group_create
+                                && let Some(local_id) = local_created_group_id.as_deref()
+                                && let Some(server_id) = snapshot
+                                    .bot_custom_groups
+                                    .iter()
+                                    .find(|group| !known_bot_group_ids.contains(&group.id))
+                                    .map(|group| group.id.clone())
+                                && server_id != local_id
+                            {
+                                this.ui_state
+                                    .bot_sidebar
+                                    .mutate_state_for(&authority, |bot_state| {
+                                        for group in &mut bot_state.groups {
+                                            if group.id == local_id {
+                                                group.id = server_id.clone();
+                                            }
+                                        }
+                                        for assigned in bot_state.bot_group_assignments.values_mut()
+                                        {
+                                            if assigned == local_id {
+                                                *assigned = server_id.clone();
+                                            }
+                                        }
+                                    });
+                                this.sidebar_store.for_each_pending_mutation_mut(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        remap_remote_sidebar_bot_group_id(
+                                            &mut queued.mutation,
+                                            local_id,
+                                            &server_id,
+                                        );
+                                    },
+                                );
+                            }
+                            if !is_bot_group_create
+                                && let Some(local_id) = local_created_group_id.as_deref()
                                 && let Some(server_id) = snapshot
                                     .groups
                                     .iter()
@@ -24850,6 +24994,26 @@ impl VibexWorkbench {
                                         !matches!(
                                             queued.mutation,
                                             vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread { .. }
+                                        )
+                                    },
+                                );
+                                if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                                    this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
+                                }
+                            } else if is_bot_sidebar_mutation
+                                && matches!(
+                                    error.code.as_str(),
+                                    "unsupported_mutation"
+                                        | "invalid_request"
+                                        | "method_not_found"
+                                        | "remote_sidebar_organization_shell_unavailable"
+                                )
+                            {
+                                this.sidebar_store.retain_pending_mutations(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        !remote_sidebar_mutation_is_bot_sidebar_mutation(
+                                            &queued.mutation,
                                         )
                                     },
                                 );
@@ -25146,8 +25310,12 @@ impl VibexWorkbench {
                             mutation,
                             vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
                         ) {
-                            self.ui_state.bot_sidebar.pinned_keys = view.bot_pinned_keys.clone();
-                            self.ui_state.bot_sidebar.normalize();
+                            let pinned_keys = view.bot_pinned_keys.clone();
+                            self.ui_state
+                                .bot_sidebar
+                                .mutate_state_for(authority, |bot_state| {
+                                    bot_state.pinned_keys = pinned_keys;
+                                });
                         }
                         if matches!(
                             mutation,
@@ -25158,17 +25326,25 @@ impl VibexWorkbench {
                                 | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { .. }
                                 | vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup { .. }
                         ) {
-                            self.ui_state.bot_sidebar.groups = view.bot_custom_groups.clone();
-                            self.ui_state.bot_sidebar.bot_group_assignments =
-                                view.bot_group_assignments.clone();
-                            self.ui_state.bot_sidebar.normalize();
+                            let groups = view.bot_custom_groups.clone();
+                            let assignments = view.bot_group_assignments.clone();
+                            self.ui_state
+                                .bot_sidebar
+                                .mutate_state_for(authority, |bot_state| {
+                                    bot_state.groups = groups;
+                                    bot_state.bot_group_assignments = assignments;
+                                });
                         }
                         if matches!(
                             mutation,
                             vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
                         ) {
-                            self.ui_state.bot_sidebar.bot_tags = view.bot_tags.clone();
-                            self.ui_state.bot_sidebar.normalize();
+                            let bot_tags = view.bot_tags.clone();
+                            self.ui_state
+                                .bot_sidebar
+                                .mutate_state_for(authority, |bot_state| {
+                                    bot_state.bot_tags = bot_tags;
+                                });
                         }
                         if effect.organization || effect.navigation {
                             self.queue_ui_state();
@@ -25270,9 +25446,13 @@ impl VibexWorkbench {
                                 mutation,
                                 vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
                             ) {
-                                self.ui_state.bot_sidebar.pinned_keys =
-                                    view.bot_pinned_keys.clone();
-                                self.ui_state.bot_sidebar.normalize();
+                                let pinned_keys = view.bot_pinned_keys.clone();
+                                self.ui_state.bot_sidebar.mutate_state_for(
+                                    authority,
+                                    |bot_state| {
+                                        bot_state.pinned_keys = pinned_keys;
+                                    },
+                                );
                             }
                             if matches!(
                                 mutation,
@@ -25283,17 +25463,26 @@ impl VibexWorkbench {
                                     | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { .. }
                                     | vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup { .. }
                             ) {
-                                self.ui_state.bot_sidebar.groups = view.bot_custom_groups.clone();
-                                self.ui_state.bot_sidebar.bot_group_assignments =
-                                    view.bot_group_assignments.clone();
-                                self.ui_state.bot_sidebar.normalize();
+                                let groups = view.bot_custom_groups.clone();
+                                let assignments = view.bot_group_assignments.clone();
+                                self.ui_state
+                                    .bot_sidebar
+                                    .mutate_state_for(authority, |bot_state| {
+                                        bot_state.groups = groups;
+                                        bot_state.bot_group_assignments = assignments;
+                                    });
                             }
                             if matches!(
                                 mutation,
                                 vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
                             ) {
-                                self.ui_state.bot_sidebar.bot_tags = view.bot_tags.clone();
-                                self.ui_state.bot_sidebar.normalize();
+                                let bot_tags = view.bot_tags.clone();
+                                self.ui_state.bot_sidebar.mutate_state_for(
+                                    authority,
+                                    |bot_state| {
+                                        bot_state.bot_tags = bot_tags;
+                                    },
+                                );
                             }
                             self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;
                             self.ui_state.sidebar.workspace_order = view.workspace_order.clone();
@@ -25871,6 +26060,10 @@ impl VibexWorkbench {
             state.workbench.active_tab = "agent".to_string();
         }
         self.ui_state = state;
+        let active_authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state
+            .bot_sidebar
+            .switch_authority(&active_authority);
         if !self.ui_state.bot_sidebar.enabled {
             self.bot_shell.bot_mode = false;
         } else if !self.bot_shell.mode_manually_chosen {
@@ -42919,6 +43112,7 @@ impl VibexWorkbench {
     /// folders.
     fn activate_sidebar_authority(&mut self, authority: &str, cx: &mut Context<Self>) {
         if self.ui_state.sidebar.active_authority() == authority {
+            self.ui_state.bot_sidebar.switch_authority(authority);
             self.restore_parked_optimistic_submissions(authority);
             self.restore_parked_unread_state(authority);
             return;
@@ -42930,6 +43124,7 @@ impl VibexWorkbench {
         self.park_active_optimistic_submissions(&previous_authority);
         self.park_active_unread_state(&previous_authority);
         self.ui_state.sidebar.switch_authority(authority);
+        self.ui_state.bot_sidebar.switch_authority(authority);
         self.restore_parked_composer_queue(authority);
         self.restore_parked_optimistic_submissions(authority);
         self.restore_parked_unread_state(authority);
@@ -82987,6 +83182,8 @@ impl VibexWorkbench {
     }
 
     fn reset_bot_sidebar_organization(&mut self, cx: &mut Context<Self>) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         let sb = &mut self.ui_state.bot_sidebar;
         let changed = !sb.pinned_keys.is_empty()
             || !sb.groups.is_empty()
@@ -82996,12 +83193,40 @@ impl VibexWorkbench {
         if !changed {
             return;
         }
-        sb.pinned_keys.clear();
-        sb.groups.clear();
+        let prev_pins = std::mem::take(&mut sb.pinned_keys);
+        let prev_groups = std::mem::take(&mut sb.groups);
         sb.bot_group_assignments.clear();
-        sb.bot_tags.clear();
+        let prev_tags = std::mem::take(&mut sb.bot_tags);
         sb.inspector_width = None;
+        sb.normalize();
         self.queue_ui_state();
+        if self.remote_client.is_some() {
+            for key in prev_pins {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned {
+                        key,
+                        pinned: false,
+                    },
+                    cx,
+                );
+            }
+            for group in prev_groups {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup {
+                        group_id: group.id,
+                    },
+                    cx,
+                );
+            }
+            for bot_id in prev_tags.into_keys() {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { bot_id, tag: None },
+                    cx,
+                );
+            }
+        } else {
+            self.publish_sidebar_invalidation();
+        }
         cx.notify();
     }
 
@@ -137160,12 +137385,16 @@ impl FoundationSettings {
                     wb.ui_state.sidebar.organization.show_bot_created_worktrees;
                 let bot_show_unread_badge = wb.ui_state.bot_sidebar.show_unread_badge;
                 let bot_inspector_width = wb.ui_state.bot_sidebar.inspector_width.unwrap_or(360);
-                let bot_sidebar_pinned_count = wb.ui_state.bot_sidebar.pinned_keys.len();
-                let bot_sidebar_group_count = wb.ui_state.bot_sidebar.groups.len();
+                let active_bot_sidebar = wb
+                    .ui_state
+                    .bot_sidebar
+                    .state_for(wb.ui_state.sidebar.active_authority());
+                let bot_sidebar_pinned_count = active_bot_sidebar.pinned_keys.len();
+                let bot_sidebar_group_count = active_bot_sidebar.groups.len();
                 let bot_sidebar_has_organization = bot_sidebar_pinned_count > 0
                     || bot_sidebar_group_count > 0
-                    || !wb.ui_state.bot_sidebar.bot_group_assignments.is_empty()
-                    || !wb.ui_state.bot_sidebar.bot_tags.is_empty()
+                    || !active_bot_sidebar.bot_group_assignments.is_empty()
+                    || !active_bot_sidebar.bot_tags.is_empty()
                     || wb.ui_state.bot_sidebar.inspector_width.is_some();
                 let editor_autosave = wb.ui_state.preview.editor_autosave;
                 let editor_autosave_delay_ms = wb.ui_state.preview.editor_autosave_delay_ms;

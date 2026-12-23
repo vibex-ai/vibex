@@ -581,6 +581,7 @@ impl SidebarOrganizationView {
                 .collect(),
             side_chat_parents: self.side_chat_parents.clone(),
             active_control_tools: self.active_control_tools.clone(),
+            bot_sidebar_synced: true,
             bot_pinned_keys: normalize_bot_pinned_keys(&self.bot_pinned_keys),
             bot_custom_groups: {
                 let (groups, _) = normalize_bot_custom_groups(
@@ -807,6 +808,11 @@ impl SidebarOrganizationView {
     pub fn from_desktop_ui_state(state: &crate::DesktopUiStateV1) -> Self {
         let sidebar = &state.sidebar;
         let arrangement = sidebar.arrangement_for(crate::SidebarUiState::LOCAL_AUTHORITY);
+        let bot_state = state
+            .bot_sidebar
+            .state_for(crate::SidebarUiState::LOCAL_AUTHORITY);
+        let (bot_custom_groups, bot_group_assignments) =
+            normalize_bot_custom_groups(&bot_state.groups, &bot_state.bot_group_assignments);
         let mut view = Self {
             revision: 0,
             organization: arrangement.organization,
@@ -902,18 +908,10 @@ impl SidebarOrganizationView {
                 .map(|(parent, side)| (side.clone(), parent.clone()))
                 .collect(),
             active_control_tools: BTreeMap::new(),
-            bot_pinned_keys: normalize_bot_pinned_keys(&state.bot_sidebar.pinned_keys),
-            bot_custom_groups: normalize_bot_custom_groups(
-                &state.bot_sidebar.groups,
-                &state.bot_sidebar.bot_group_assignments,
-            )
-            .0,
-            bot_group_assignments: normalize_bot_custom_groups(
-                &state.bot_sidebar.groups,
-                &state.bot_sidebar.bot_group_assignments,
-            )
-            .1,
-            bot_tags: normalize_bot_tags(&state.bot_sidebar.bot_tags),
+            bot_pinned_keys: normalize_bot_pinned_keys(&bot_state.pinned_keys),
+            bot_custom_groups,
+            bot_group_assignments,
+            bot_tags: normalize_bot_tags(&bot_state.bot_tags),
         };
         view.refresh_revision();
         view
@@ -989,13 +987,18 @@ impl SidebarOrganizationView {
         } else {
             crate::ComposerQueueSendMode::Manual
         };
-        state.bot_sidebar.pinned_keys = normalize_bot_pinned_keys(&self.bot_pinned_keys);
+        let bot_pinned_keys = normalize_bot_pinned_keys(&self.bot_pinned_keys);
         let (clean_groups, clean_assignments) =
             normalize_bot_custom_groups(&self.bot_custom_groups, &self.bot_group_assignments);
-        state.bot_sidebar.groups = clean_groups;
-        state.bot_sidebar.bot_group_assignments = clean_assignments;
-        state.bot_sidebar.bot_tags = normalize_bot_tags(&self.bot_tags);
-        state.bot_sidebar.normalize();
+        let bot_tags = normalize_bot_tags(&self.bot_tags);
+        state
+            .bot_sidebar
+            .mutate_state_for(crate::SidebarUiState::LOCAL_AUTHORITY, |bot_state| {
+                bot_state.pinned_keys = bot_pinned_keys;
+                bot_state.groups = clean_groups;
+                bot_state.bot_group_assignments = clean_assignments;
+                bot_state.bot_tags = bot_tags;
+            });
     }
 
     /// Whether this arrangement says anything at all about where rows go.
@@ -4964,6 +4967,78 @@ mod tests {
                 .get("bot-cloud")
                 .map(String::as_str),
             Some("DevOps")
+        );
+    }
+
+    #[test]
+    fn desktop_ui_state_bot_sync_targets_local_authority_when_remote_is_active() {
+        let mut state = crate::DesktopUiStateV1::default();
+        state.bot_sidebar.pinned_keys = vec!["bot:local-1".to_string()];
+        state.bot_sidebar.groups = vec![crate::BotCustomGroupState {
+            id: "grp-local".to_string(),
+            name: "Local Group".to_string(),
+            collapsed: false,
+        }];
+        state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("local-1".to_string(), "grp-local".to_string());
+        state
+            .bot_sidebar
+            .bot_tags
+            .insert("local-1".to_string(), "LocalTag".to_string());
+
+        state.sidebar.switch_authority("server:remote-a");
+        state.bot_sidebar.switch_authority("server:remote-a");
+        state.bot_sidebar.pinned_keys = vec!["bot:remote-1".to_string()];
+        state.bot_sidebar.groups = vec![crate::BotCustomGroupState {
+            id: "grp-remote".to_string(),
+            name: "Remote Group".to_string(),
+            collapsed: false,
+        }];
+        state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("remote-1".to_string(), "grp-remote".to_string());
+        state
+            .bot_sidebar
+            .bot_tags
+            .insert("remote-1".to_string(), "RemoteTag".to_string());
+
+        // Headless/local sidebar view must read LOCAL_AUTHORITY, never the active remote.
+        let mut local_view = SidebarOrganizationView::from_desktop_ui_state(&state);
+        assert!(local_view.to_remote().bot_sidebar_synced);
+        assert_eq!(local_view.bot_pinned_keys, vec!["bot:local-1".to_string()]);
+        assert_eq!(local_view.bot_custom_groups.len(), 1);
+        assert_eq!(local_view.bot_custom_groups[0].id, "grp-local");
+        assert_eq!(
+            local_view.bot_tags.get("local-1").map(String::as_str),
+            Some("LocalTag")
+        );
+        assert!(!local_view.bot_tags.contains_key("remote-1"));
+
+        // Applying a local mutation back must leave the active remote untouched.
+        local_view.bot_custom_groups.clear();
+        local_view.bot_group_assignments.clear();
+        local_view.apply_to_desktop_ui_state(&mut state);
+
+        assert_eq!(state.bot_sidebar.active_authority(), "server:remote-a");
+        assert_eq!(state.bot_sidebar.groups.len(), 1);
+        assert_eq!(state.bot_sidebar.groups[0].id, "grp-remote");
+        assert_eq!(
+            state
+                .bot_sidebar
+                .bot_tags
+                .get("remote-1")
+                .map(String::as_str),
+            Some("RemoteTag")
+        );
+        assert!(
+            state
+                .bot_sidebar
+                .state_for(crate::SidebarUiState::LOCAL_AUTHORITY)
+                .groups
+                .is_empty()
         );
     }
 }

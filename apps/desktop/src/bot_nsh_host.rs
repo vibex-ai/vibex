@@ -864,10 +864,12 @@ impl VibexWorkbench {
                 .filter(|b| b.archived_at_ms.is_none())
                 .all(|b| b.paused);
 
-        let pinned_keys = self.ui_state.bot_sidebar.pinned_keys.clone();
-        let custom_groups: Vec<BotSidebarGroup> = self
+        let active_bot_sidebar = self
             .ui_state
             .bot_sidebar
+            .state_for(self.ui_state.sidebar.active_authority());
+        let pinned_keys = active_bot_sidebar.pinned_keys;
+        let custom_groups: Vec<BotSidebarGroup> = active_bot_sidebar
             .groups
             .iter()
             .map(|g| BotSidebarGroup {
@@ -876,16 +878,12 @@ impl VibexWorkbench {
                 collapsed: g.collapsed,
             })
             .collect();
-        let bot_group_assignments: HashMap<BotId, String> = self
-            .ui_state
-            .bot_sidebar
+        let bot_group_assignments: HashMap<BotId, String> = active_bot_sidebar
             .bot_group_assignments
             .iter()
             .filter_map(|(bid, gid)| BotId::parse(bid).ok().map(|id| (id, gid.clone())))
             .collect();
-        let bot_tags: HashMap<BotId, String> = self
-            .ui_state
-            .bot_sidebar
+        let bot_tags: HashMap<BotId, String> = active_bot_sidebar
             .bot_tags
             .iter()
             .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag.clone())))

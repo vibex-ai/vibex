@@ -67,24 +67,24 @@ use vibex_ui::{
 
 /// Default snooze window (1 hour) when a user taps the generic `Snooze` button.
 const DEFAULT_SNOOZE_MS: i64 = 60 * 60 * 1000;
-/// Persistent storage key for user-defined horizontal ordering in the mobile Bots strip.
-const BOT_ORDER_KEY: &str = "vibex.mobile.bot_order.v1";
-/// Persistent storage key for whether the mobile sidebar Bots strip is collapsed.
-const BOT_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.bot_sidebar_collapsed.v1";
-/// Persistent storage key for whether the mobile sidebar Projects section is
+/// Per-host storage prefix for user-defined horizontal ordering in the mobile Bots strip.
+const BOT_ORDER_PREFIX: &str = "vibex.mobile.bot_order.v2:";
+/// Per-host storage prefix for whether the mobile sidebar Bots strip is collapsed.
+const BOT_SIDEBAR_COLLAPSED_PREFIX: &str = "vibex.mobile.bot_sidebar_collapsed.v2:";
+/// Per-host storage prefix for whether the mobile sidebar Projects section is
 /// collapsed to the bottom dock so Bots expand to full height.
-const PROJECTS_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.projects_sidebar_collapsed.v1";
-/// Persistent storage key for Bot IDs whose topic sub-trees are expanded in
+const PROJECTS_SIDEBAR_COLLAPSED_PREFIX: &str = "vibex.mobile.projects_sidebar_collapsed.v2:";
+/// Per-host storage prefix for Bot IDs whose topic sub-trees are expanded in
 /// Full Bot Mode (defaults to empty so every Bot starts collapsed).
-const BOT_SIDEBAR_EXPANDED_BOTS_KEY: &str = "vibex.mobile.bot_sidebar_expanded_bots.v1";
-/// Persistent storage key for pinned Bot & Group Room favorites (`"bot:{id}"` / `"room:{id}"`).
-const BOT_PINNED_KEYS_KEY: &str = "vibex.mobile.bot_pinned_keys.v1";
-/// Persistent storage key for user-defined collapsible Bot sidebar groups.
-const BOT_CUSTOM_GROUPS_KEY: &str = "vibex.mobile.bot_custom_groups.v1";
-/// Persistent storage key for per-Bot custom group assignments.
-const BOT_GROUP_ASSIGNMENTS_KEY: &str = "vibex.mobile.bot_group_assignments.v1";
-/// Persistent storage key for per-Bot short display tags.
-const BOT_TAGS_KEY: &str = "vibex.mobile.bot_tags.v1";
+const BOT_SIDEBAR_EXPANDED_BOTS_PREFIX: &str = "vibex.mobile.bot_sidebar_expanded_bots.v2:";
+/// Per-host storage prefix for pinned Bot & Group Room favorites (`"bot:{id}"` / `"room:{id}"`).
+const BOT_PINNED_KEYS_PREFIX: &str = "vibex.mobile.bot_pinned_keys.v2:";
+/// Per-host storage prefix for user-defined collapsible Bot sidebar groups.
+const BOT_CUSTOM_GROUPS_PREFIX: &str = "vibex.mobile.bot_custom_groups.v2:";
+/// Per-host storage prefix for per-Bot custom group assignments.
+const BOT_GROUP_ASSIGNMENTS_PREFIX: &str = "vibex.mobile.bot_group_assignments.v2:";
+/// Per-host storage prefix for per-Bot short display tags.
+const BOT_TAGS_PREFIX: &str = "vibex.mobile.bot_tags.v2:";
 /// Per-host storage prefix remembering whether Vibex Bot was enabled on last run.
 const BOT_FEATURE_ENABLED_PREFIX: &str = "vibex.mobile.bot_feature_enabled.v1:";
 
@@ -328,6 +328,13 @@ impl BotController {
     ) -> Self {
         let avatar_clock = MobileAvatarClock::new(alive.clone());
         let initial_feature_enabled = load_bot_feature_enabled(&host_id);
+        let initial_bot_order = load_bot_order(&host_id);
+        let initial_pinned_keys = load_bot_pinned_keys(&host_id);
+        let (initial_custom_groups, initial_group_assignments) = load_bot_custom_groups(&host_id);
+        let initial_bot_tags = load_bot_tags(&host_id);
+        let initial_sidebar_collapsed = load_bot_sidebar_collapsed(&host_id);
+        let initial_projects_collapsed = load_projects_sidebar_collapsed(&host_id);
+        let initial_expanded_bot_ids = load_expanded_bot_ids(&host_id);
         let presets = vibex_ui::bot_avatar::gallery_presets();
         let (default_preset_id, default_color_id) = presets
             .first()
@@ -366,31 +373,25 @@ impl BotController {
             local_unread_sessions: Rc::new(RefCell::new(BTreeMap::new())),
             active_session: Rc::new(RefCell::new(None)),
             activity_bot_id: Rc::new(RefCell::new(None)),
-            bot_order: Rc::new(RefCell::new(load_bot_order())),
+            bot_order: Rc::new(RefCell::new(initial_bot_order)),
             avatar_clock,
             cache: Rc::new(RefCell::new(BotCache::default())),
             sidebar_bots: signal(Vec::new()),
             sidebar_rooms: signal(Vec::new()),
-            pinned_keys: signal(load_bot_pinned_keys()),
+            pinned_keys: signal(initial_pinned_keys),
             pending_pin_overrides: Rc::new(RefCell::new(BTreeMap::new())),
             host_bot_pins_unsupported: Rc::new(Cell::new(false)),
-            custom_groups: {
-                let (groups, _) = load_bot_custom_groups();
-                signal(groups)
-            },
-            bot_group_assignments: {
-                let (_, assignments) = load_bot_custom_groups();
-                signal(assignments)
-            },
+            custom_groups: signal(initial_custom_groups),
+            bot_group_assignments: signal(initial_group_assignments),
             pending_group_ops: Rc::new(Cell::new(0)),
             host_bot_groups_unsupported: Rc::new(Cell::new(false)),
             local_group_seq: Rc::new(Cell::new(1)),
-            bot_tags: signal(load_bot_tags()),
+            bot_tags: signal(initial_bot_tags),
             pending_tag_ops: Rc::new(Cell::new(0)),
             host_bot_tags_unsupported: Rc::new(Cell::new(false)),
-            sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
-            projects_collapsed: signal(load_projects_sidebar_collapsed()),
-            expanded_bot_ids: signal(load_expanded_bot_ids()),
+            sidebar_collapsed: signal(initial_sidebar_collapsed),
+            projects_collapsed: signal(initial_projects_collapsed),
+            expanded_bot_ids: signal(initial_expanded_bot_ids),
             managed_session_badges: signal(BTreeMap::new()),
             needs_you_count: signal(0),
             room_active: signal(None),
@@ -628,14 +629,16 @@ impl BotController {
     /// Reconciles Desktop's authoritative `bot_pinned_keys` from the latest
     /// sidebar organization snapshot while preserving any in-flight optimistic
     /// mobile pin toggles (or local pins if connected to an older host).
-    pub(crate) fn sync_pinned_keys_from_host(&self, host_keys: &[String]) {
-        if self.host_bot_pins_unsupported.get() {
+    pub(crate) fn sync_pinned_keys_from_host(&self, host_keys: &[String], host_synced: bool) {
+        if host_synced {
+            self.host_bot_pins_unsupported.set(false);
+        } else if self.host_bot_pins_unsupported.get() || host_keys.is_empty() {
             return;
         }
         let pending = self.pending_pin_overrides.borrow().clone();
         let next = merge_host_and_pending_pinned_keys(host_keys, &pending);
         if self.pinned_keys.get_untracked() != next {
-            save_bot_pinned_keys(&next);
+            save_bot_pinned_keys(self.host_id.as_str(), &next);
             self.pinned_keys.set(next);
         }
     }
@@ -655,7 +658,7 @@ impl BotController {
             current = normalize_bot_pinned_keys(&current);
             true
         };
-        save_bot_pinned_keys(&current);
+        save_bot_pinned_keys(self.host_id.as_str(), &current);
         self.pinned_keys.set(current);
         if !self.host_bot_pins_unsupported.get() {
             self.pending_pin_overrides
@@ -682,8 +685,16 @@ impl BotController {
         &self,
         host_groups: &[RemoteBotSidebarGroup],
         host_assignments: &BTreeMap<String, String>,
+        host_synced: bool,
     ) {
-        if self.host_bot_groups_unsupported.get() || self.pending_group_ops.get() > 0 {
+        if self.pending_group_ops.get() > 0 {
+            return;
+        }
+        if host_synced {
+            self.host_bot_groups_unsupported.set(false);
+        } else if self.host_bot_groups_unsupported.get()
+            || (host_groups.is_empty() && host_assignments.is_empty())
+        {
             return;
         }
         let raw_groups: Vec<BotCustomGroupView> = host_groups
@@ -699,7 +710,7 @@ impl BotController {
         let groups_changed = self.custom_groups.get_untracked() != clean_groups;
         let assignments_changed = self.bot_group_assignments.get_untracked() != clean_assignments;
         if groups_changed || assignments_changed {
-            save_bot_custom_groups(&clean_groups, &clean_assignments);
+            save_bot_custom_groups(self.host_id.as_str(), &clean_groups, &clean_assignments);
             if groups_changed {
                 self.custom_groups.set(clean_groups);
             }
@@ -753,7 +764,7 @@ impl BotController {
         });
         let assignments = self.bot_group_assignments.get_untracked();
         let (clean_groups, clean_assignments) = normalize_bot_custom_groups(&groups, &assignments);
-        save_bot_custom_groups(&clean_groups, &clean_assignments);
+        save_bot_custom_groups(self.host_id.as_str(), &clean_groups, &clean_assignments);
         self.custom_groups.set(clean_groups);
         self.dispatch_group_mutation(
             RemoteSidebarOrganizationMutation::CreateBotGroup { name: trimmed },
@@ -780,7 +791,7 @@ impl BotController {
         }
         group.name = trimmed.clone();
         let assignments = self.bot_group_assignments.get_untracked();
-        save_bot_custom_groups(&groups, &assignments);
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
         self.custom_groups.set(groups);
         self.dispatch_group_mutation(
             RemoteSidebarOrganizationMutation::RenameBotGroup {
@@ -804,7 +815,7 @@ impl BotController {
         }
         let mut assignments = self.bot_group_assignments.get_untracked();
         assignments.retain(|_, assigned| assigned != group_id);
-        save_bot_custom_groups(&groups, &assignments);
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
         self.custom_groups.set(groups);
         self.bot_group_assignments.set(assignments);
         self.dispatch_group_mutation(
@@ -830,7 +841,7 @@ impl BotController {
         }
         group.collapsed = collapsed;
         let assignments = self.bot_group_assignments.get_untracked();
-        save_bot_custom_groups(&groups, &assignments);
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
         self.custom_groups.set(groups);
         self.dispatch_group_mutation(
             RemoteSidebarOrganizationMutation::SetBotGroupCollapsed {
@@ -863,7 +874,7 @@ impl BotController {
         };
         groups.swap(idx, next_idx);
         let assignments = self.bot_group_assignments.get_untracked();
-        save_bot_custom_groups(&groups, &assignments);
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
         self.custom_groups.set(groups);
         self.dispatch_group_mutation(
             RemoteSidebarOrganizationMutation::MoveBotGroup {
@@ -903,7 +914,7 @@ impl BotController {
         if !changed {
             return;
         }
-        save_bot_custom_groups(&groups, &assignments);
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
         self.bot_group_assignments.set(assignments);
         self.dispatch_group_mutation(
             RemoteSidebarOrganizationMutation::AssignBotGroup {
@@ -916,13 +927,22 @@ impl BotController {
 
     /// Reconciles Desktop's authoritative per-Bot short display tags while
     /// preserving in-flight mobile edits or local-only tags on older hosts.
-    pub(crate) fn sync_bot_tags_from_host(&self, host_tags: &BTreeMap<String, String>) {
-        if self.host_bot_tags_unsupported.get() || self.pending_tag_ops.get() > 0 {
+    pub(crate) fn sync_bot_tags_from_host(
+        &self,
+        host_tags: &BTreeMap<String, String>,
+        host_synced: bool,
+    ) {
+        if self.pending_tag_ops.get() > 0 {
+            return;
+        }
+        if host_synced {
+            self.host_bot_tags_unsupported.set(false);
+        } else if self.host_bot_tags_unsupported.get() || host_tags.is_empty() {
             return;
         }
         let clean = normalize_bot_tags(host_tags);
         if self.bot_tags.get_untracked() != clean {
-            save_bot_tags(&clean);
+            save_bot_tags(self.host_id.as_str(), &clean);
             self.bot_tags.set(clean);
             self.reproject_overview();
         }
@@ -957,7 +977,7 @@ impl BotController {
         if !changed {
             return;
         }
-        save_bot_tags(&tags);
+        save_bot_tags(self.host_id.as_str(), &tags);
         self.bot_tags.set(tags);
         self.reproject_overview();
         if !self.host_bot_tags_unsupported.get() {
@@ -2747,7 +2767,7 @@ impl BotController {
             return;
         };
         *self.bot_order.borrow_mut() = next_order.clone();
-        save_bot_order(&next_order);
+        save_bot_order(self.host_id.as_str(), &next_order);
         self.reproject_overview();
     }
 
@@ -3953,29 +3973,32 @@ impl BotController {
             sidebar_collapsed: self.sidebar_collapsed,
             on_toggle_sidebar_collapsed: {
                 let collapsed = self.sidebar_collapsed;
+                let host_id = self.host_id.clone();
                 Rc::new(move || {
                     let next = !collapsed.get_untracked();
                     collapsed.set(next);
-                    save_bot_sidebar_collapsed(next);
+                    save_bot_sidebar_collapsed(host_id.as_str(), next);
                 })
             },
             projects_collapsed: self.projects_collapsed,
             on_toggle_projects_collapsed: {
                 let projects_collapsed = self.projects_collapsed;
                 let bot_collapsed = self.sidebar_collapsed;
+                let host_id = self.host_id.clone();
                 Rc::new(move || {
                     let next = !projects_collapsed.get_untracked();
                     projects_collapsed.set(next);
-                    save_projects_sidebar_collapsed(next);
+                    save_projects_sidebar_collapsed(host_id.as_str(), next);
                     if next && bot_collapsed.get_untracked() {
                         bot_collapsed.set(false);
-                        save_bot_sidebar_collapsed(false);
+                        save_bot_sidebar_collapsed(host_id.as_str(), false);
                     }
                 })
             },
             expanded_bot_ids: self.expanded_bot_ids,
             on_set_bot_topics_expanded: {
                 let expanded_bot_ids = self.expanded_bot_ids;
+                let host_id = self.host_id.clone();
                 Rc::new(move |bot_id: &str, expanded: bool| {
                     let mut updated = expanded_bot_ids.get_untracked();
                     let changed = if expanded {
@@ -3984,7 +4007,7 @@ impl BotController {
                         updated.remove(bot_id)
                     };
                     if changed {
-                        save_expanded_bot_ids(&updated);
+                        save_expanded_bot_ids(host_id.as_str(), &updated);
                         expanded_bot_ids.set(updated);
                     }
                 })
@@ -4807,52 +4830,71 @@ fn now_utc_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-fn load_bot_order() -> Vec<String> {
-    Storage::get_item(BOT_ORDER_KEY)
+fn bot_order_key(host_id: &str) -> String {
+    format!("{BOT_ORDER_PREFIX}{host_id}")
+}
+
+fn load_bot_order(host_id: &str) -> Vec<String> {
+    Storage::get_item(&bot_order_key(host_id))
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
         .unwrap_or_default()
 }
 
-fn save_bot_order(order: &[String]) {
+fn save_bot_order(host_id: &str, order: &[String]) {
     if let Ok(serialized) = serde_json::to_string(order) {
-        let _ = Storage::set_item(BOT_ORDER_KEY, serialized);
+        let _ = Storage::set_item(bot_order_key(host_id), serialized);
     }
 }
 
-fn load_bot_sidebar_collapsed() -> bool {
-    Storage::get_item(BOT_SIDEBAR_COLLAPSED_KEY)
+fn bot_sidebar_collapsed_key(host_id: &str) -> String {
+    format!("{BOT_SIDEBAR_COLLAPSED_PREFIX}{host_id}")
+}
+
+fn load_bot_sidebar_collapsed(host_id: &str) -> bool {
+    Storage::get_item(&bot_sidebar_collapsed_key(host_id))
         .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
 
-fn save_bot_sidebar_collapsed(collapsed: bool) {
-    let _ = Storage::set_item(BOT_SIDEBAR_COLLAPSED_KEY, if collapsed { "1" } else { "0" });
-}
-
-fn load_projects_sidebar_collapsed() -> bool {
-    Storage::get_item(PROJECTS_SIDEBAR_COLLAPSED_KEY)
-        .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-fn save_projects_sidebar_collapsed(collapsed: bool) {
+fn save_bot_sidebar_collapsed(host_id: &str, collapsed: bool) {
     let _ = Storage::set_item(
-        PROJECTS_SIDEBAR_COLLAPSED_KEY,
+        bot_sidebar_collapsed_key(host_id),
         if collapsed { "1" } else { "0" },
     );
 }
 
-fn load_expanded_bot_ids() -> BTreeSet<String> {
-    Storage::get_item(BOT_SIDEBAR_EXPANDED_BOTS_KEY)
+fn projects_sidebar_collapsed_key(host_id: &str) -> String {
+    format!("{PROJECTS_SIDEBAR_COLLAPSED_PREFIX}{host_id}")
+}
+
+fn load_projects_sidebar_collapsed(host_id: &str) -> bool {
+    Storage::get_item(&projects_sidebar_collapsed_key(host_id))
+        .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn save_projects_sidebar_collapsed(host_id: &str, collapsed: bool) {
+    let _ = Storage::set_item(
+        projects_sidebar_collapsed_key(host_id),
+        if collapsed { "1" } else { "0" },
+    );
+}
+
+fn expanded_bot_ids_key(host_id: &str) -> String {
+    format!("{BOT_SIDEBAR_EXPANDED_BOTS_PREFIX}{host_id}")
+}
+
+fn load_expanded_bot_ids(host_id: &str) -> BTreeSet<String> {
+    Storage::get_item(&expanded_bot_ids_key(host_id))
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
         .map(|ids| ids.into_iter().collect())
         .unwrap_or_default()
 }
 
-fn save_expanded_bot_ids(ids: &BTreeSet<String>) {
+fn save_expanded_bot_ids(host_id: &str, ids: &BTreeSet<String>) {
     let vec: Vec<&String> = ids.iter().collect();
     if let Ok(serialized) = serde_json::to_string(&vec) {
-        let _ = Storage::set_item(BOT_SIDEBAR_EXPANDED_BOTS_KEY, serialized);
+        let _ = Storage::set_item(expanded_bot_ids_key(host_id), serialized);
     }
 }
 
@@ -4899,16 +4941,20 @@ fn merge_host_and_pending_pinned_keys(
     normalize_bot_pinned_keys(&merged)
 }
 
-fn load_bot_pinned_keys() -> Vec<String> {
-    Storage::get_item(BOT_PINNED_KEYS_KEY)
+fn bot_pinned_keys_key(host_id: &str) -> String {
+    format!("{BOT_PINNED_KEYS_PREFIX}{host_id}")
+}
+
+fn load_bot_pinned_keys(host_id: &str) -> Vec<String> {
+    Storage::get_item(&bot_pinned_keys_key(host_id))
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
         .map(|keys| normalize_bot_pinned_keys(&keys))
         .unwrap_or_default()
 }
 
-fn save_bot_pinned_keys(keys: &[String]) {
+fn save_bot_pinned_keys(host_id: &str, keys: &[String]) {
     if let Ok(serialized) = serde_json::to_string(keys) {
-        let _ = Storage::set_item(BOT_PINNED_KEYS_KEY, serialized);
+        let _ = Storage::set_item(bot_pinned_keys_key(host_id), serialized);
     }
 }
 
@@ -4957,8 +5003,16 @@ fn normalize_bot_custom_groups(
     (clean_groups, clean_assignments)
 }
 
-fn load_bot_custom_groups() -> (Vec<BotCustomGroupView>, BTreeMap<String, String>) {
-    let groups = Storage::get_item(BOT_CUSTOM_GROUPS_KEY)
+fn bot_custom_groups_key(host_id: &str) -> String {
+    format!("{BOT_CUSTOM_GROUPS_PREFIX}{host_id}")
+}
+
+fn bot_group_assignments_key(host_id: &str) -> String {
+    format!("{BOT_GROUP_ASSIGNMENTS_PREFIX}{host_id}")
+}
+
+fn load_bot_custom_groups(host_id: &str) -> (Vec<BotCustomGroupView>, BTreeMap<String, String>) {
+    let groups = Storage::get_item(&bot_custom_groups_key(host_id))
         .and_then(|raw| serde_json::from_str::<Vec<PersistedBotCustomGroup>>(&raw).ok())
         .map(|items| {
             items
@@ -4971,13 +5025,17 @@ fn load_bot_custom_groups() -> (Vec<BotCustomGroupView>, BTreeMap<String, String
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let assignments = Storage::get_item(BOT_GROUP_ASSIGNMENTS_KEY)
+    let assignments = Storage::get_item(&bot_group_assignments_key(host_id))
         .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
         .unwrap_or_default();
     normalize_bot_custom_groups(&groups, &assignments)
 }
 
-fn save_bot_custom_groups(groups: &[BotCustomGroupView], assignments: &BTreeMap<String, String>) {
+fn save_bot_custom_groups(
+    host_id: &str,
+    groups: &[BotCustomGroupView],
+    assignments: &BTreeMap<String, String>,
+) {
     let payload: Vec<PersistedBotCustomGroup> = groups
         .iter()
         .map(|g| PersistedBotCustomGroup {
@@ -4987,10 +5045,10 @@ fn save_bot_custom_groups(groups: &[BotCustomGroupView], assignments: &BTreeMap<
         })
         .collect();
     if let Ok(serialized) = serde_json::to_string(&payload) {
-        let _ = Storage::set_item(BOT_CUSTOM_GROUPS_KEY, serialized);
+        let _ = Storage::set_item(bot_custom_groups_key(host_id), serialized);
     }
     if let Ok(serialized) = serde_json::to_string(assignments) {
-        let _ = Storage::set_item(BOT_GROUP_ASSIGNMENTS_KEY, serialized);
+        let _ = Storage::set_item(bot_group_assignments_key(host_id), serialized);
     }
 }
 
@@ -5009,16 +5067,20 @@ fn normalize_bot_tags(tags: &BTreeMap<String, String>) -> BTreeMap<String, Strin
         .collect()
 }
 
-fn load_bot_tags() -> BTreeMap<String, String> {
-    Storage::get_item(BOT_TAGS_KEY)
+fn bot_tags_key(host_id: &str) -> String {
+    format!("{BOT_TAGS_PREFIX}{host_id}")
+}
+
+fn load_bot_tags(host_id: &str) -> BTreeMap<String, String> {
+    Storage::get_item(&bot_tags_key(host_id))
         .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
         .map(|tags| normalize_bot_tags(&tags))
         .unwrap_or_default()
 }
 
-fn save_bot_tags(tags: &BTreeMap<String, String>) {
+fn save_bot_tags(host_id: &str, tags: &BTreeMap<String, String>) {
     if let Ok(serialized) = serde_json::to_string(tags) {
-        let _ = Storage::set_item(BOT_TAGS_KEY, serialized);
+        let _ = Storage::set_item(bot_tags_key(host_id), serialized);
     }
 }
 
@@ -5037,6 +5099,24 @@ fn save_bot_feature_enabled(host_id: &str, enabled: bool) {
         bot_feature_enabled_key(host_id),
         if enabled { "1" } else { "0" },
     );
+}
+
+/// Removes every per-host Bot sidebar preference stored for `host_id` when a
+/// paired runtime is forgotten so deleted-host state never lingers.
+pub(crate) fn clear_host_storage(host_id: &str) {
+    for key in [
+        bot_order_key(host_id),
+        bot_sidebar_collapsed_key(host_id),
+        projects_sidebar_collapsed_key(host_id),
+        expanded_bot_ids_key(host_id),
+        bot_pinned_keys_key(host_id),
+        bot_custom_groups_key(host_id),
+        bot_group_assignments_key(host_id),
+        bot_tags_key(host_id),
+        bot_feature_enabled_key(host_id),
+    ] {
+        Storage::remove_item(&key);
+    }
 }
 
 fn bot_avatar_accent_hex(color: BotAvatarColor) -> Option<u32> {
@@ -7103,5 +7183,103 @@ mod tests {
         assert_eq!(projected.soul_excerpt, soul.trim());
         assert!(projected.excerpt.contains("\n\n"));
         assert!(projected.excerpt.contains("fn keep_me() {}"));
+    }
+
+    #[component]
+    fn BotHostStorageIsolationProbe() -> impl IntoElement {
+        let host_a = "test-bot-isolation-host-a";
+        let host_b = "test-bot-isolation-host-b";
+        clear_host_storage(host_a);
+        clear_host_storage(host_b);
+
+        save_bot_order(host_a, &["bot-a1".to_owned(), "bot-a2".to_owned()]);
+        save_bot_sidebar_collapsed(host_a, true);
+        save_projects_sidebar_collapsed(host_a, true);
+        save_expanded_bot_ids(host_a, &BTreeSet::from(["bot-a1".to_owned()]));
+        save_bot_pinned_keys(host_a, &["bot:bot-a1".to_owned()]);
+        save_bot_custom_groups(
+            host_a,
+            &[BotCustomGroupView {
+                id: "grp-a".to_owned(),
+                name: "Host A Group".to_owned(),
+                collapsed: false,
+            }],
+            &BTreeMap::from([("bot-a1".to_owned(), "grp-a".to_owned())]),
+        );
+        save_bot_tags(
+            host_a,
+            &BTreeMap::from([("bot-a1".to_owned(), "Ops".to_owned())]),
+        );
+        save_bot_feature_enabled(host_a, true);
+
+        // Host B starts completely clean — nothing from Host A bleeds over.
+        assert!(load_bot_order(host_b).is_empty());
+        assert!(!load_bot_sidebar_collapsed(host_b));
+        assert!(!load_projects_sidebar_collapsed(host_b));
+        assert!(load_expanded_bot_ids(host_b).is_empty());
+        assert!(load_bot_pinned_keys(host_b).is_empty());
+        assert_eq!(
+            load_bot_custom_groups(host_b),
+            (Vec::new(), BTreeMap::new())
+        );
+        assert!(load_bot_tags(host_b).is_empty());
+        assert!(!load_bot_feature_enabled(host_b));
+
+        // Mutating Host B leaves Host A completely intact.
+        save_bot_custom_groups(
+            host_b,
+            &[BotCustomGroupView {
+                id: "grp-b".to_owned(),
+                name: "Host B Group".to_owned(),
+                collapsed: true,
+            }],
+            &BTreeMap::from([("bot-b1".to_owned(), "grp-b".to_owned())]),
+        );
+        save_bot_pinned_keys(host_b, &["bot:bot-b1".to_owned()]);
+        save_bot_tags(
+            host_b,
+            &BTreeMap::from([("bot-b1".to_owned(), "QA".to_owned())]),
+        );
+
+        let (groups_a, assign_a) = load_bot_custom_groups(host_a);
+        assert_eq!(groups_a.len(), 1);
+        assert_eq!(groups_a[0].id, "grp-a");
+        assert_eq!(assign_a.get("bot-a1").map(String::as_str), Some("grp-a"));
+        assert_eq!(load_bot_pinned_keys(host_a), vec!["bot:bot-a1".to_owned()]);
+        assert_eq!(
+            load_bot_tags(host_a).get("bot-a1").map(String::as_str),
+            Some("Ops")
+        );
+
+        // Deleting/unpairing Host A clears only Host A and keeps Host B intact.
+        clear_host_storage(host_a);
+        assert!(load_bot_order(host_a).is_empty());
+        assert!(!load_projects_sidebar_collapsed(host_a));
+        assert_eq!(
+            load_bot_custom_groups(host_a),
+            (Vec::new(), BTreeMap::new())
+        );
+        assert!(load_bot_tags(host_a).is_empty());
+
+        let (groups_b, assign_b) = load_bot_custom_groups(host_b);
+        assert_eq!(groups_b.len(), 1);
+        assert_eq!(groups_b[0].id, "grp-b");
+        assert_eq!(assign_b.get("bot-b1").map(String::as_str), Some("grp-b"));
+        assert_eq!(load_bot_pinned_keys(host_b), vec!["bot:bot-b1".to_owned()]);
+        assert_eq!(
+            load_bot_tags(host_b).get("bot-b1").map(String::as_str),
+            Some("QA")
+        );
+
+        clear_host_storage(host_b);
+        text("bot-host-storage-isolation-ok")
+    }
+
+    #[test]
+    fn bot_host_storage_isolation_keeps_instances_independent_and_clears_only_target() {
+        let config =
+            nsh_engine::EngineConfig::new(nsh_engine::Root::of::<BotHostStorageIsolationProbe>());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("bot-host-storage-isolation-ok").unwrap();
     }
 }

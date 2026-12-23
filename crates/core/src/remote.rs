@@ -6325,6 +6325,13 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// Mirrors Desktop's `ui_state.bot_sidebar.bot_tags`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bot_tags: std::collections::BTreeMap<String, String>,
+    /// True when the publishing host populates authoritative Bot sidebar
+    /// organization fields (`bot_pinned_keys`, `bot_custom_groups`,
+    /// `bot_group_assignments`, `bot_tags`). Older hosts omit this field
+    /// (`false`), allowing clients to distinguish "host genuinely has empty
+    /// Bot organization" from "older host does not publish Bot organization".
+    #[serde(default)]
+    pub bot_sidebar_synced: bool,
 }
 
 /// One user-defined collapsible group in the Bots sidebar.

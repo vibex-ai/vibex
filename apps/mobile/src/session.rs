@@ -161,11 +161,22 @@ const DRAFTS_KEY: &str = "vibex.mobile.drafts.v1";
 /// before the per-runtime file cache (`remote_cache`) replaced it. It is
 /// removed on start, which also gives its share of the storage quota back.
 const LEGACY_TIMELINE_CACHE_KEY: &str = "vibex.mobile.timeline.v1";
-/// Where the sessions the reader pinned are kept.
-const PINS_KEY: &str = "vibex.mobile.pins.v1";
+/// Per-host storage prefix for sessions the reader pinned on that runtime.
+const PINS_KEY_PREFIX: &str = "vibex.mobile.pins.v2:";
 /// Per-host storage prefix remembering the last opened conversation (Project
 /// session, Bot direct chat, or Bot group room) across mobile cold starts.
 const LAST_ACTIVE_TARGET_PREFIX: &str = "vibex.mobile.last_active_target.v1:";
+
+fn pins_key(host_id: &str) -> String {
+    format!("{PINS_KEY_PREFIX}{host_id}")
+}
+
+/// Removes per-host session preferences (`pins`, `last_active_target`) when a
+/// paired runtime is forgotten.
+pub(crate) fn clear_host_storage(host_id: &str) {
+    Storage::remove_item(&pins_key(host_id));
+    Storage::remove_item(&last_active_target_key(host_id));
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LastActiveTarget {
@@ -1271,6 +1282,7 @@ impl SessionService {
         );
         let usage =
             crate::usage::UsageController::new(backend.clone(), runtime_signal, alive.clone());
+        let initial_pins = load_pins(&host_id);
         let service = Self {
             bundle_host_id: Rc::new(host_id),
             web,
@@ -1302,7 +1314,7 @@ impl SessionService {
             sessions: signal(Vec::new()),
             session_records,
             active: signal(None),
-            pinned: signal(load_pins()),
+            pinned: signal(initial_pins),
             unread,
             auto_continue_sessions: signal(Vec::new()),
             timeline: signal(Vec::new()),
@@ -11556,6 +11568,7 @@ impl SessionService {
                         service.bots.sync_custom_groups_from_host(
                             &snapshot.bot_custom_groups,
                             &snapshot.bot_group_assignments,
+                            snapshot.bot_sidebar_synced,
                         );
                     }
                     Err(error) => {
@@ -11581,7 +11594,10 @@ impl SessionService {
                     Ok(()) => {
                         service.bots.finish_bot_tag_sync(true);
                         let snapshot = service.sidebar_snapshot.borrow().clone();
-                        service.bots.sync_bot_tags_from_host(&snapshot.bot_tags);
+                        service.bots.sync_bot_tags_from_host(
+                            &snapshot.bot_tags,
+                            snapshot.bot_sidebar_synced,
+                        );
                     }
                     Err(error) => {
                         let unsupported = error.kind == BackendErrorKind::Unsupported
@@ -11794,12 +11810,14 @@ impl SessionService {
                 self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
             }
             self.bots
-                .sync_pinned_keys_from_host(&snapshot.bot_pinned_keys);
+                .sync_pinned_keys_from_host(&snapshot.bot_pinned_keys, snapshot.bot_sidebar_synced);
             self.bots.sync_custom_groups_from_host(
                 &snapshot.bot_custom_groups,
                 &snapshot.bot_group_assignments,
+                snapshot.bot_sidebar_synced,
             );
-            self.bots.sync_bot_tags_from_host(&snapshot.bot_tags);
+            self.bots
+                .sync_bot_tags_from_host(&snapshot.bot_tags, snapshot.bot_sidebar_synced);
             self.bots.sync_sessions_and_unread();
             self.forge.set_feature_enabled(snapshot.repo_hub_enabled);
         }
@@ -12609,7 +12627,7 @@ impl SessionService {
 
     fn persist_pins(&self) {
         if let Ok(text) = serde_json::to_string(&self.pinned.get_untracked()) {
-            let _ = Storage::set_item(PINS_KEY, text);
+            let _ = Storage::set_item(pins_key(self.bundle_host_id.as_str()), text);
         }
     }
 
@@ -12990,9 +13008,7 @@ impl SessionService {
         self.persist_drafts();
         self.pinned
             .update(|pinned| pinned.retain(|candidate| candidate != id));
-        if let Ok(text) = serde_json::to_string(&self.pinned.get_untracked()) {
-            let _ = Storage::set_item(PINS_KEY, text);
-        }
+        self.persist_pins();
         if self.active.get_untracked().as_deref() != Some(id) {
             return;
         }
@@ -19347,8 +19363,8 @@ fn image_mime(name: &str) -> &'static str {
     }
 }
 
-fn load_pins() -> Vec<String> {
-    Storage::get_item(PINS_KEY)
+fn load_pins(host_id: &str) -> Vec<String> {
+    Storage::get_item(&pins_key(host_id))
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }

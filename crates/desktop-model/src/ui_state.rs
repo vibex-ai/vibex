@@ -2650,16 +2650,15 @@ pub struct BotCustomGroupState {
     pub collapsed: bool,
 }
 
-/// Persisted organization preferences for the Bots sidebar (workspace enable
-/// switch, pinned favorites, custom Bot groups, per-Bot group assignment, short
-/// Bot tags, unread badge visibility, and right inspector drawer width).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-authority Bot sidebar organization state (pinned favorites, custom
+/// collapsible Bot groups, Bot-to-group assignments, and short Bot display tags).
+///
+/// Strictly isolated per runtime authority (`local`, `server:<id>`, etc.) so
+/// switching between instances never leaks or overwrites another instance's
+/// Bot groups, pins, or tags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct BotSidebarUiState {
-    /// Whether Bot workspace mode and sidebar switcher are enabled (while the
-    /// Developer Bot beta flag is active).
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub enabled: bool,
+pub struct BotSidebarAuthorityState {
     #[serde(default)]
     pub pinned_keys: Vec<String>,
     #[serde(default)]
@@ -2668,29 +2667,16 @@ pub struct BotSidebarUiState {
     pub bot_group_assignments: BTreeMap<String, String>,
     #[serde(default)]
     pub bot_tags: BTreeMap<String, String>,
-    #[serde(default)]
-    pub inspector_width: Option<u32>,
-    /// Whether the `Projects | Bots` sidebar switcher shows unread count badges
-    /// on the Bots tab.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub show_unread_badge: bool,
 }
 
-impl Default for BotSidebarUiState {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            pinned_keys: Vec::new(),
-            groups: Vec::new(),
-            bot_group_assignments: BTreeMap::new(),
-            bot_tags: BTreeMap::new(),
-            inspector_width: None,
-            show_unread_badge: true,
-        }
+impl BotSidebarAuthorityState {
+    pub fn is_empty(&self) -> bool {
+        self.pinned_keys.is_empty()
+            && self.groups.is_empty()
+            && self.bot_group_assignments.is_empty()
+            && self.bot_tags.is_empty()
     }
-}
 
-impl BotSidebarUiState {
     pub fn normalize(&mut self) {
         let mut seen_pins = BTreeSet::new();
         self.pinned_keys.retain_mut(|key| {
@@ -2721,7 +2707,7 @@ impl BotSidebarUiState {
             seen_group_ids = self.groups.iter().map(|g| g.id.clone()).collect();
         }
 
-        let normalized_assignments: BTreeMap<String, String> = self
+        self.bot_group_assignments = self
             .bot_group_assignments
             .iter()
             .filter_map(|(bot_id, group_id)| {
@@ -2734,9 +2720,8 @@ impl BotSidebarUiState {
                 }
             })
             .collect();
-        self.bot_group_assignments = normalized_assignments;
 
-        let normalized_tags: BTreeMap<String, String> = self
+        self.bot_tags = self
             .bot_tags
             .iter()
             .filter_map(|(bot_id, tag)| {
@@ -2750,8 +2735,169 @@ impl BotSidebarUiState {
             })
             .take(512)
             .collect();
-        self.bot_tags = normalized_tags;
+    }
+}
 
+/// Persisted organization preferences for the Bots sidebar (workspace enable
+/// switch, per-authority pinned favorites / custom Bot groups / assignments /
+/// short Bot tags, unread badge visibility, and right inspector drawer width).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSidebarUiState {
+    /// Whether Bot workspace mode and sidebar switcher are enabled (while the
+    /// Developer Bot beta flag is active).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// Runtime authority currently loaded into the live `pinned_keys`, `groups`,
+    /// `bot_group_assignments`, and `bot_tags` fields. `None` means
+    /// [`SidebarUiState::LOCAL_AUTHORITY`] for backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement_authority: Option<String>,
+    #[serde(default)]
+    pub pinned_keys: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<BotCustomGroupState>,
+    #[serde(default)]
+    pub bot_group_assignments: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bot_tags: BTreeMap<String, String>,
+    /// Parked per-authority Bot sidebar states for authorities other than
+    /// [`Self::active_authority`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub authority_states: BTreeMap<String, BotSidebarAuthorityState>,
+    #[serde(default)]
+    pub inspector_width: Option<u32>,
+    /// Whether the `Projects | Bots` sidebar switcher shows unread count badges
+    /// on the Bots tab.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_unread_badge: bool,
+}
+
+impl Default for BotSidebarUiState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            arrangement_authority: None,
+            pinned_keys: Vec::new(),
+            groups: Vec::new(),
+            bot_group_assignments: BTreeMap::new(),
+            bot_tags: BTreeMap::new(),
+            authority_states: BTreeMap::new(),
+            inspector_width: None,
+            show_unread_badge: true,
+        }
+    }
+}
+
+impl BotSidebarUiState {
+    /// Authority whose Bot organization is currently loaded into the live fields.
+    pub fn active_authority(&self) -> &str {
+        self.arrangement_authority
+            .as_deref()
+            .unwrap_or(SidebarUiState::LOCAL_AUTHORITY)
+    }
+
+    /// Snapshot of the currently active authority's Bot sidebar organization.
+    pub fn live_state(&self) -> BotSidebarAuthorityState {
+        BotSidebarAuthorityState {
+            pinned_keys: self.pinned_keys.clone(),
+            groups: self.groups.clone(),
+            bot_group_assignments: self.bot_group_assignments.clone(),
+            bot_tags: self.bot_tags.clone(),
+        }
+    }
+
+    /// Replaces the currently active authority's live Bot sidebar fields.
+    pub fn set_live_state(&mut self, state: BotSidebarAuthorityState) {
+        self.pinned_keys = state.pinned_keys;
+        self.groups = state.groups;
+        self.bot_group_assignments = state.bot_group_assignments;
+        self.bot_tags = state.bot_tags;
+    }
+
+    /// Parks the live Bot sidebar state under the outgoing authority and loads
+    /// the isolated state remembered for `authority`.
+    pub fn switch_authority(&mut self, authority: &str) {
+        let authority = authority.trim();
+        if authority.is_empty() || self.active_authority() == authority {
+            return;
+        }
+        let previous = self.active_authority().to_string();
+        let mut live = self.live_state();
+        live.normalize();
+        if live.is_empty() {
+            self.authority_states.remove(&previous);
+        } else {
+            self.authority_states.insert(previous, live);
+        }
+        let next = self.authority_states.remove(authority).unwrap_or_default();
+        self.set_live_state(next);
+        self.arrangement_authority = Some(authority.to_string());
+        self.normalize();
+    }
+
+    /// Returns the Bot sidebar organization remembered for `authority` (live
+    /// when `authority` is active, parked otherwise).
+    pub fn state_for(&self, authority: &str) -> BotSidebarAuthorityState {
+        let authority = authority.trim();
+        if authority.is_empty() || self.active_authority() == authority {
+            return self.live_state();
+        }
+        self.authority_states
+            .get(authority)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Mutates the Bot sidebar organization owned by `authority` without
+    /// touching any other authority's state.
+    pub fn mutate_state_for(
+        &mut self,
+        authority: &str,
+        mutate: impl FnOnce(&mut BotSidebarAuthorityState),
+    ) {
+        let authority = authority.trim();
+        if authority.is_empty() {
+            return;
+        }
+        if self.active_authority() == authority {
+            let mut state = self.live_state();
+            mutate(&mut state);
+            state.normalize();
+            self.set_live_state(state);
+            return;
+        }
+        let mut state = self.authority_states.remove(authority).unwrap_or_default();
+        mutate(&mut state);
+        state.normalize();
+        if !state.is_empty() {
+            self.authority_states.insert(authority.to_string(), state);
+        }
+        self.normalize_authority_states();
+    }
+
+    fn normalize_authority_states(&mut self) {
+        let active_authority = self.active_authority().to_string();
+        self.authority_states = std::mem::take(&mut self.authority_states)
+            .into_iter()
+            .filter_map(|(authority, mut state)| {
+                let authority = bounded_required(&authority, 128)?;
+                if authority == active_authority {
+                    return None;
+                }
+                state.normalize();
+                (!state.is_empty()).then_some((authority, state))
+            })
+            .take(SidebarUiState::AUTHORITY_ARRANGEMENT_LIMIT)
+            .collect();
+    }
+
+    pub fn normalize(&mut self) {
+        self.arrangement_authority = bounded_optional(self.arrangement_authority.take(), 128);
+        let mut live = self.live_state();
+        live.normalize();
+        self.set_live_state(live);
+        self.normalize_authority_states();
         self.inspector_width = self.inspector_width.map(|w| w.clamp(280, 560));
     }
 }
@@ -6762,6 +6908,99 @@ mod tests {
         );
         assert!(!sb.bot_tags.contains_key("bot_2"));
         assert_eq!(sb.inspector_width, Some(560));
+    }
+
+    #[test]
+    fn bot_sidebar_ui_state_isolates_groups_pins_and_tags_per_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut state = DesktopUiStateV1::default();
+        assert_eq!(
+            state.bot_sidebar.active_authority(),
+            SidebarUiState::LOCAL_AUTHORITY
+        );
+
+        // Local instance creates a group, pin, and tag.
+        state.bot_sidebar.groups.push(BotCustomGroupState {
+            id: "grp-local".to_string(),
+            name: "Local Team".to_string(),
+            collapsed: false,
+        });
+        state
+            .bot_sidebar
+            .pinned_keys
+            .push("bot:local-1".to_string());
+        state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("local-1".to_string(), "grp-local".to_string());
+        state
+            .bot_sidebar
+            .bot_tags
+            .insert("local-1".to_string(), "LocalTag".to_string());
+
+        // Switching to remote instance B starts clean (zero bleed from local).
+        state.bot_sidebar.switch_authority("server:remote-b");
+        assert!(state.bot_sidebar.groups.is_empty());
+        assert!(state.bot_sidebar.pinned_keys.is_empty());
+        assert!(state.bot_sidebar.bot_group_assignments.is_empty());
+        assert!(state.bot_sidebar.bot_tags.is_empty());
+
+        // Creating and then deleting a group on remote B must never touch local.
+        state.bot_sidebar.groups.push(BotCustomGroupState {
+            id: "grp-remote".to_string(),
+            name: "Remote Ops".to_string(),
+            collapsed: false,
+        });
+        state
+            .bot_sidebar
+            .pinned_keys
+            .push("bot:remote-1".to_string());
+        state.bot_sidebar.groups.clear();
+
+        // Parked local state remains completely intact.
+        let local_parked = state.bot_sidebar.state_for(SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(local_parked.groups.len(), 1);
+        assert_eq!(local_parked.groups[0].id, "grp-local");
+        assert_eq!(local_parked.pinned_keys, vec!["bot:local-1"]);
+        assert_eq!(
+            local_parked.bot_tags.get("local-1").map(String::as_str),
+            Some("LocalTag")
+        );
+
+        // Mutating parked local state must not touch active remote B.
+        state
+            .bot_sidebar
+            .mutate_state_for(SidebarUiState::LOCAL_AUTHORITY, |local| {
+                local.pinned_keys.push("room:local-room".to_string());
+            });
+        assert_eq!(state.bot_sidebar.pinned_keys, vec!["bot:remote-1"]);
+
+        // Persist and reload: switching back to local restores everything cleanly.
+        store.save(&state).unwrap();
+        let mut reloaded = store.load_or_default(3_000).unwrap().state;
+        assert_eq!(reloaded.bot_sidebar.active_authority(), "server:remote-b");
+        assert_eq!(reloaded.bot_sidebar.pinned_keys, vec!["bot:remote-1"]);
+
+        reloaded
+            .bot_sidebar
+            .switch_authority(SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(reloaded.bot_sidebar.groups.len(), 1);
+        assert_eq!(reloaded.bot_sidebar.groups[0].name, "Local Team");
+        assert_eq!(
+            reloaded.bot_sidebar.pinned_keys,
+            vec!["bot:local-1", "room:local-room"]
+        );
+        assert_eq!(
+            reloaded
+                .bot_sidebar
+                .bot_group_assignments
+                .get("local-1")
+                .map(String::as_str),
+            Some("grp-local")
+        );
     }
 
     /// A group's split workspace moved into `PaneLayout`, flattened into the
