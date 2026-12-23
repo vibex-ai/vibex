@@ -20,6 +20,14 @@ use vibex_core::{
     TimelineRedactionState, TimelineSource, VibexError, VibexResult, VibexSessionId,
 };
 
+/// `catalogSource` of a command catalog that the session's own live runtime
+/// announced. Only this one says what the session itself accepts right now.
+pub const LIVE_SESSION_COMMAND_CATALOG_SOURCE: &str = "acp-session-runtime";
+
+/// `catalogSource` of a catalog that another live session of the same Agent,
+/// Profile and Workspace announced, served while this session has none.
+pub const CACHED_SESSION_COMMAND_CATALOG_SOURCE: &str = "acp-session-runtime-cached";
+
 #[derive(Debug, Clone)]
 pub struct ProviderCreateRequest {
     pub session_id: VibexSessionId,
@@ -709,6 +717,15 @@ pub trait AgentProvider: Send + Sync {
             diagnostics: Vec::new(),
         })
     }
+
+    /// Lets a provider that keeps command catalogs pick up the one the
+    /// session in `request` has announced by now.
+    ///
+    /// Called after every turn, because an Agent announces its commands once
+    /// the session is live, which is usually during its first turn. It must be
+    /// cheap and must never start or wake a session. Providers without a cache
+    /// ignore it.
+    async fn remember_live_command_catalog(&self, _request: &AgentCommandDiscoverRequest) {}
 
     async fn execute_command(
         &self,

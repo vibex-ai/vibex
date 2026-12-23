@@ -25,7 +25,8 @@ pub(crate) mod terminal_settings;
 pub(crate) mod test_support;
 
 pub use adapter::{
-    AgentProvider, AgentUsageTelemetryEvent, ProviderCreateRequest, ProviderElicitationResolution,
+    AgentProvider, AgentUsageTelemetryEvent, CACHED_SESSION_COMMAND_CATALOG_SOURCE,
+    LIVE_SESSION_COMMAND_CATALOG_SOURCE, ProviderCreateRequest, ProviderElicitationResolution,
     ProviderEvent, ProviderGoalControlResult, ProviderPermissionResolution,
     ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
     ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle, ProviderSteerOutcome,
