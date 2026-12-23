@@ -3204,71 +3204,209 @@ fn timeline_view(
         bot_chat_active,
     };
     let list_ref = element_ref();
-    effect(move || {
-        if let Some(id) = reveal.get()
-            && position_for(&|entry| entry.id == id).is_some()
-        {
-            set_timeout(std::time::Duration::from_millis(16), move || {
-                if reveal.get_untracked().as_ref() == Some(&id)
-                    && let Some(index) = position_for(&|entry| entry.id == id)
-                {
-                    reveal.set(None);
-                    // A find's match is aimed at, not centred: a row taller
-                    // than the viewport cannot be shown whole, and the word
-                    // the reader typed may sit anywhere inside it. Placing the
-                    // match a quarter down the page puts it in view even in a
-                    // long answer, which is the case the bar exists for.
-                    let aim = find_query.with_untracked(|query| {
-                        source.with_untracked(|entries| {
-                            entries
-                                .iter()
-                                .find(|entry| entry.id == id)
-                                .map_or(0.0, |entry| {
-                                    find::match_aim(&searchable_text(entry), query)
-                                })
-                        })
-                    });
-                    let row_height = 72.0;
-                    let view = window().height.0;
-                    let offset = -(aim * row_height - view * 0.25).max(0.0);
+    let away_from_end = signal(false);
+    // Keep bottom-anchoring synchronous while a newly opened session measures
+    // its initial rows, settles post-cache authoritative reloads, and settles
+    // async composer/header chrome so `follow_end_animated` cannot leave an
+    // animated pin mid-flight above the bottom.
+    const SESSION_OPEN_SETTLE_MS: u64 = 800;
+    let opening_settle = signal(true);
+    let user_interacted_scroll: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let open_settle_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+    let list_reload_epoch = signal(0u64);
+    let platform_scrolled_node: Rc<Cell<Option<nsh_core::NodeId>>> = Rc::new(Cell::new(None));
+    #[derive(Clone, Copy)]
+    struct ScrollMetrics {
+        node: nsh_core::NodeId,
+        offset_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+    }
+    let last_scroll_metrics: Rc<Cell<Option<ScrollMetrics>>> = Rc::new(Cell::new(None));
+    let last_open_snap: Rc<Cell<Option<(nsh_core::NodeId, i32, i32)>>> = Rc::new(Cell::new(None));
+    let open_bottom_rev = signal(0u64);
+    let has_visible_rows = computed(move || !visible.with(Vec::is_empty));
+    // Key the transcript virtual list by `(active_session, reload_epoch)` so
+    // switching between cached sessions (or applying a disjoint full-window
+    // reload before the reader scrolls) mounts a fresh `List` with
+    // `anchored_end = NaN` instead of inheriting the prior session's scroll
+    // offset and measured `anchored_end`.
+    let list_session_key = computed(move || {
+        if !has_visible_rows.get() {
+            Vec::new()
+        } else {
+            vec![(active.get().unwrap_or_default(), list_reload_epoch.get())]
+        }
+    });
+    {
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let open_settle_gen = open_settle_gen.clone();
+        effect(move || {
+            if let Some(id) = reveal.get()
+                && position_for(&|entry| entry.id == id).is_some()
+            {
+                let user_interacted_scroll = user_interacted_scroll.clone();
+                let open_settle_gen = open_settle_gen.clone();
+                set_timeout(std::time::Duration::from_millis(16), move || {
+                    if reveal.get_untracked().as_ref() == Some(&id)
+                        && let Some(index) = position_for(&|entry| entry.id == id)
+                    {
+                        reveal.set(None);
+                        user_interacted_scroll.set(true);
+                        opening_settle.set(false);
+                        open_settle_gen.set(open_settle_gen.get().wrapping_add(1));
+                        // A find's match is aimed at, not centred: a row taller
+                        // than the viewport cannot be shown whole, and the word
+                        // the reader typed may sit anywhere inside it. Placing the
+                        // match a quarter down the page puts it in view even in a
+                        // long answer, which is the case the bar exists for.
+                        let aim = find_query.with_untracked(|query| {
+                            source.with_untracked(|entries| {
+                                entries
+                                    .iter()
+                                    .find(|entry| entry.id == id)
+                                    .map_or(0.0, |entry| {
+                                        find::match_aim(&searchable_text(entry), query)
+                                    })
+                            })
+                        });
+                        let row_height = 72.0;
+                        let view = window().height.0;
+                        let offset = -(aim * row_height - view * 0.25).max(0.0);
+                        list_ref.scroll_to_index(
+                            index as u32,
+                            Percentage(0.5),
+                            px(offset),
+                            !crate::motion::reduce_motion(),
+                        );
+                    }
+                });
+            }
+        });
+    }
+    {
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let open_settle_gen = open_settle_gen.clone();
+        effect(move || {
+            if let Some(sequence) = jump_to_message.get() {
+                if let Some(index) = position_for(&|entry| {
+                    entry.kind == EntryKind::User && entry.last_sequence == sequence
+                }) {
+                    user_interacted_scroll.set(true);
+                    opening_settle.set(false);
+                    open_settle_gen.set(open_settle_gen.get().wrapping_add(1));
                     list_ref.scroll_to_index(
                         index as u32,
-                        Percentage(0.5),
-                        px(offset),
+                        Percentage(0.0),
+                        px(0.0),
                         !crate::motion::reduce_motion(),
                     );
                 }
-            });
-        }
-    });
-    effect(move || {
-        if let Some(sequence) = jump_to_message.get() {
-            if let Some(index) = position_for(&|entry| {
-                entry.kind == EntryKind::User && entry.last_sequence == sequence
-            }) {
-                list_ref.scroll_to_index(
-                    index as u32,
-                    Percentage(0.0),
-                    px(0.0),
-                    !crate::motion::reduce_motion(),
-                );
+                jump_to_message.set(None);
             }
-            jump_to_message.set(None);
-        }
-    });
+        });
+    }
     effect(move || {
         if !find_open.get() {
             find_query.set(String::new());
             find_cursor.set(0);
         }
     });
-    effect(move || {
-        active.get();
-        find_query.set(String::new());
-        find_cursor.set(0);
-        reveal.set(None);
-    });
-    let away_from_end = signal(false);
+    {
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let open_settle_gen = open_settle_gen.clone();
+        let platform_scrolled_node = platform_scrolled_node.clone();
+        let last_scroll_metrics = last_scroll_metrics.clone();
+        let last_open_snap = last_open_snap.clone();
+        effect(move || {
+            active.get();
+            find_query.set(String::new());
+            find_cursor.set(0);
+            reveal.set(None);
+            away_from_end.set(false);
+            user_interacted_scroll.set(false);
+            platform_scrolled_node.set(None);
+            last_scroll_metrics.set(None);
+            last_open_snap.set(None);
+            opening_settle.set(true);
+            open_settle_gen.set(open_settle_gen.get().wrapping_add(1));
+        });
+    }
+    {
+        let prev_session_keys: Rc<RefCell<(Option<String>, std::collections::HashSet<String>)>> =
+            Rc::new(RefCell::new((None, std::collections::HashSet::new())));
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let open_settle_gen = open_settle_gen.clone();
+        let platform_scrolled_node = platform_scrolled_node.clone();
+        let last_scroll_metrics = last_scroll_metrics.clone();
+        let last_open_snap = last_open_snap.clone();
+        effect(move || {
+            let current_active = active.get();
+            let current_keys: std::collections::HashSet<String> = visible.with(|indices| {
+                source.with(|entries| {
+                    indices
+                        .iter()
+                        .filter_map(|&index| entries.get(index))
+                        .map(|entry| {
+                            entry
+                                .render_key
+                                .as_deref()
+                                .unwrap_or(entry.id.as_str())
+                                .to_owned()
+                        })
+                        .collect()
+                })
+            });
+            let mut prev = prev_session_keys.borrow_mut();
+            let same_session = prev.0 == current_active;
+            let disjoint_replacement = same_session
+                && !prev.1.is_empty()
+                && !current_keys.is_empty()
+                && prev.1.is_disjoint(&current_keys);
+            prev.0 = current_active;
+            prev.1 = current_keys;
+            drop(prev);
+            if disjoint_replacement
+                && !user_interacted_scroll.get()
+                && !away_from_end.get_untracked()
+            {
+                platform_scrolled_node.set(None);
+                last_scroll_metrics.set(None);
+                last_open_snap.set(None);
+                opening_settle.set(true);
+                open_settle_gen.set(open_settle_gen.get().wrapping_add(1));
+                list_reload_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
+            }
+        });
+    }
+    {
+        let open_settle_gen = open_settle_gen.clone();
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        effect(move || {
+            let _active_id = active.get();
+            let _epoch = list_reload_epoch.get();
+            let ready = matches!(status.get(), ConversationState::Ready);
+            let has_rows = has_visible_rows.get();
+            if !opening_settle.get_untracked() || user_interacted_scroll.get() {
+                return;
+            }
+            let generation = open_settle_gen.get().wrapping_add(1);
+            open_settle_gen.set(generation);
+            if !ready || !has_rows {
+                return;
+            }
+            let open_settle_gen = open_settle_gen.clone();
+            let user_interacted_scroll = user_interacted_scroll.clone();
+            set_timeout(
+                std::time::Duration::from_millis(SESSION_OPEN_SETTLE_MS),
+                move || {
+                    if open_settle_gen.get() == generation && !user_interacted_scroll.get() {
+                        opening_settle.set(false);
+                    }
+                },
+            );
+        });
+    }
     effect(move || {
         let rev = scroll_to_end_rev.get();
         if rev == 0 {
@@ -3310,20 +3448,110 @@ fn timeline_view(
     let scroll_watch_rev = signal(0u64);
     {
         let last_scroll_unscrollable = last_scroll_unscrollable.clone();
+        let last_scroll_metrics = last_scroll_metrics.clone();
+        let user_interacted_scroll = user_interacted_scroll.clone();
         watch_scroll(
             move || list_ref.node(),
             move |event: &ScrollEvent| {
                 let Some(node) = list_ref.node() else {
                     return;
                 };
+                let overflow = (event.content_size.height.0 - event.size.height.0).max(0.0);
+                let gap = overflow - event.offset.y.0;
+                last_scroll_metrics.set(Some(ScrollMetrics {
+                    node,
+                    offset_y: event.offset.y.0,
+                    content_height: event.content_size.height.0,
+                    viewport_height: event.size.height.0,
+                }));
+                if overflow <= 120.0 || gap <= 120.0 {
+                    away_from_end.set(false);
+                }
                 let unscrollable = event.size.height.0 > 0.0
                     && event.content_size.height.0 - event.size.height.0 <= 1.0;
                 if last_scroll_unscrollable.get() != Some((node, unscrollable)) {
                     last_scroll_unscrollable.set(Some((node, unscrollable)));
                     scroll_watch_rev.update(|rev| *rev = rev.wrapping_add(1));
                 }
+                if opening_settle.get_untracked()
+                    && !user_interacted_scroll.get()
+                    && event.size.height.0 > 0.0
+                    && overflow > 0.0
+                    && gap > 2.0
+                {
+                    open_bottom_rev.update(|rev| *rev = rev.wrapping_add(1));
+                }
             },
         );
+    }
+    // Safety net during session-open settle: if an overlapping authoritative
+    // reload or multi-pass measurement still leaves the platform scroll offset
+    // short of `overflow` after layout settles (and the reader has not touched
+    // the list), issue one non-animated `scroll_to_end(false)` to close the gap.
+    {
+        let open_bottom_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let platform_scrolled_node = platform_scrolled_node.clone();
+        let last_scroll_metrics = last_scroll_metrics.clone();
+        let last_open_snap = last_open_snap.clone();
+        effect(move || {
+            let _rev = open_bottom_rev.get();
+            if !opening_settle.get() || user_interacted_scroll.get() {
+                open_bottom_gen.set(open_bottom_gen.get().wrapping_add(1));
+                return;
+            }
+            let Some(node_at_schedule) = list_ref.node() else {
+                return;
+            };
+            if platform_scrolled_node.get() != Some(node_at_schedule) {
+                return;
+            }
+            let generation = open_bottom_gen.get().wrapping_add(1);
+            open_bottom_gen.set(generation);
+            let open_bottom_gen = open_bottom_gen.clone();
+            let user_interacted_scroll = user_interacted_scroll.clone();
+            let last_scroll_metrics = last_scroll_metrics.clone();
+            let last_open_snap = last_open_snap.clone();
+            spawn(async move {
+                if list_ref.measure().await.is_none() {
+                    return;
+                }
+                if open_bottom_gen.get() != generation
+                    || !opening_settle.get_untracked()
+                    || user_interacted_scroll.get()
+                {
+                    return;
+                }
+                let Some(current_node) = list_ref.node() else {
+                    return;
+                };
+                if current_node != node_at_schedule {
+                    return;
+                }
+                let Some(metrics) = last_scroll_metrics.get() else {
+                    return;
+                };
+                if metrics.node != current_node || metrics.viewport_height <= 0.0 {
+                    return;
+                }
+                let overflow = (metrics.content_height - metrics.viewport_height).max(0.0);
+                let gap = overflow - metrics.offset_y;
+                if overflow <= 0.0 || gap <= 2.0 {
+                    return;
+                }
+                let snap_key = (
+                    current_node,
+                    overflow.round() as i32,
+                    metrics.offset_y.round() as i32,
+                );
+                if last_open_snap.get() == Some(snap_key) {
+                    return;
+                }
+                last_open_snap.set(Some(snap_key));
+                list_ref.scroll_to_end(false);
+                away_from_end.set(false);
+            });
+        });
     }
     let last_auto_older_snapshot: AutoOlderSnapshot = Rc::new(RefCell::new(None));
     let auto_older_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
@@ -3553,22 +3781,40 @@ fn timeline_view(
                     // are prepended above it.
                     .child({
                         let actions = row_actions.clone();
+                        let entrance_tracker = entrance_tracker.clone();
+                        let on_load_older = on_load_older.clone();
+                        let platform_scrolled_node = platform_scrolled_node.clone();
+                        let user_interacted_scroll = user_interacted_scroll.clone();
+                        let open_settle_gen = open_settle_gen.clone();
                         view()
                             .relative()
                             .flex_1()
                             .min_h(px(0.0))
-                            .child(
-                                list(
-                                    move || visible.with(Vec::len),
-                                    move |at: Position| entry_row(at, actions.clone()),
-                                )
-                                .header(when(
-                                    move || show_older_row.get(),
-                                    move || older_history_row(loading_older),
-                                ))
-                                .keys({
+                            .child(each(
+                                list_session_key,
+                                |key| key.clone(),
+                                move |_, _| {
+                                    let actions = actions.clone();
                                     let entrance_tracker = entrance_tracker.clone();
-                                    move || {
+                                    let on_load_older_start = on_load_older.clone();
+                                    let on_load_older_prefetch = on_load_older.clone();
+                                    let on_load_older_scroll = on_load_older.clone();
+                                    let on_load_older_drag = on_load_older.clone();
+                                    let platform_scrolled_node = platform_scrolled_node.clone();
+                                    let user_interacted_scroll_scroll =
+                                        user_interacted_scroll.clone();
+                                    let user_interacted_scroll_drag =
+                                        user_interacted_scroll.clone();
+                                    let open_settle_gen = open_settle_gen.clone();
+                                    list(
+                                        move || visible.with(Vec::len),
+                                        move |at: Position| entry_row(at, actions.clone()),
+                                    )
+                                    .header(when(
+                                        move || show_older_row.get(),
+                                        move || older_history_row(loading_older),
+                                    ))
+                                    .keys(move || {
                                         let active_id = active.get_untracked();
                                         visible.with(|indices| {
                                             source.with(|entries| {
@@ -3600,42 +3846,38 @@ fn timeline_view(
                                                 keys
                                             })
                                         })
-                                    }
-                                })
-                                .estimated_item_size(px(72.0))
-                                .element_ref(&list_ref)
-                                .test_id("transcript")
-                                .alignment(ListAlignment::Bottom)
-                                .follow_end(px(120.0))
-                                .follow_end_animated(move || !crate::motion::reduce_motion())
-                                .load_more_at_start_threshold(0.35)
-                                .on_load_more_at_start({
-                                    let on_load_older = on_load_older.clone();
-                                    move || {
+                                    })
+                                    .estimated_item_size(px(72.0))
+                                    .element_ref(&list_ref)
+                                    .test_id("transcript")
+                                    .alignment(ListAlignment::Bottom)
+                                    .follow_end(px(120.0))
+                                    .follow_end_animated(move || {
+                                        !crate::motion::reduce_motion() && !opening_settle.get()
+                                    })
+                                    .load_more_at_start_threshold(0.35)
+                                    .on_load_more_at_start(move || {
                                         if has_older.get_untracked()
                                             && !loading_older.get_untracked()
                                         {
-                                            on_load_older();
+                                            on_load_older_start();
                                         }
-                                    }
-                                })
-                                // Proactive lookahead (`nsh 0.10.0`): while the
-                                // reader scrolls upward toward older history,
-                                // `on_prefetch` reports rows past the top of
-                                // the render window. Reaching index `0` only
-                                // occurs when traveling upward (`lead < 0`), so
-                                // starting the older-page fetch here loads the
-                                // next page before reaching `OLDER_TRIGGER`,
-                                // and upcoming remote Markdown images warm at
-                                // lowest priority before scrolling into view.
-                                .on_prefetch({
-                                    let on_load_older = on_load_older.clone();
-                                    move |range: &std::ops::RangeInclusive<usize>| {
+                                    })
+                                    // Proactive lookahead (`nsh 0.10.0`): while the
+                                    // reader scrolls upward toward older history,
+                                    // `on_prefetch` reports rows past the top of
+                                    // the render window. Reaching index `0` only
+                                    // occurs when traveling upward (`lead < 0`), so
+                                    // starting the older-page fetch here loads the
+                                    // next page before reaching `OLDER_TRIGGER`,
+                                    // and upcoming remote Markdown images warm at
+                                    // lowest priority before scrolling into view.
+                                    .on_prefetch(move |range: &std::ops::RangeInclusive<usize>| {
                                         if *range.start() == 0
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
                                         {
-                                            on_load_older();
+                                            on_load_older_prefetch();
                                         }
                                         visible.with_untracked(|indices| {
                                             source.with_untracked(|entries| {
@@ -3665,27 +3907,43 @@ fn timeline_view(
                                                 }
                                             });
                                         });
-                                    }
-                                })
-                                // The bar floats over the list rather than
-                                // sitting above it, so its height is the
-                                // list's own leading space: the first row
-                                // still clears the bar, while a message
-                                // scrolled up travels on under it. When the
-                                // group tabs or the connection strip are
-                                // shown they have taken that room already,
-                                // and the list starts under them.
-                                .content_padding_top(move || {
-                                    if strip_above.get() {
-                                        px(0.0)
-                                    } else {
-                                        px(top_bar_inset_for(bot_chat_active.get()))
-                                    }
-                                })
-                                .content_padding_bottom(px(theme::SPACING_SM))
-                                .on_scroll({
-                                    let on_load_older = on_load_older.clone();
-                                    move |event: &ScrollEvent| {
+                                    })
+                                    // The bar floats over the list rather than
+                                    // sitting above it, so its height is the
+                                    // list's own leading space: the first row
+                                    // still clears the bar, while a message
+                                    // scrolled up travels on under it. When the
+                                    // group tabs or the connection strip are
+                                    // shown they have taken that room already,
+                                    // and the list starts under them.
+                                    .content_padding_top(move || {
+                                        if strip_above.get() {
+                                            px(0.0)
+                                        } else {
+                                            px(top_bar_inset_for(bot_chat_active.get()))
+                                        }
+                                    })
+                                    .content_padding_bottom(px(theme::SPACING_SM))
+                                    .on_scroll(move |event: &ScrollEvent| {
+                                        let overflow = (event.content_size.height.0
+                                            - event.size.height.0)
+                                            .max(0.0);
+                                        let gap = overflow - event.offset.y.0;
+                                        if let Some(node) = list_ref.node() {
+                                            let first_for_node = platform_scrolled_node
+                                                .replace(Some(node))
+                                                != Some(node);
+                                            if first_for_node
+                                                && opening_settle.get_untracked()
+                                                && !user_interacted_scroll_scroll.get()
+                                                && event.size.height.0 > 0.0
+                                                && overflow > 0.0
+                                                && gap > 2.0
+                                            {
+                                                open_bottom_rev
+                                                    .update(|rev| *rev = rev.wrapping_add(1));
+                                            }
+                                        }
                                         // Only a transcript with somewhere to go
                                         // offers the way back to its end. A page
                                         // holding one short message has no scroll
@@ -3693,11 +3951,7 @@ fn timeline_view(
                                         // can make the arithmetic below come out
                                         // positive — which put a "jump to latest"
                                         // button on a page that was already at it.
-                                        let overflow =
-                                            event.content_size.height.0 - event.size.height.0;
-                                        away_from_end.set(
-                                            overflow > 120.0 && overflow - event.offset.y.0 > 120.0,
-                                        );
+                                        away_from_end.set(overflow > 120.0 && gap > 120.0);
                                         // Reading near the top is the ask: fetch the
                                         // next page then, not when a button is
                                         // pressed. `loading_older` is the guard, so
@@ -3707,23 +3961,26 @@ fn timeline_view(
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
                                         {
-                                            on_load_older();
+                                            on_load_older_scroll();
                                         }
-                                    }
-                                })
-                                .on_scroll_drag_start({
-                                    let on_load_older = on_load_older.clone();
-                                    move |offset: &Point<Points>| {
+                                    })
+                                    .on_scroll_drag_start(move |offset: &Point<Points>| {
+                                        user_interacted_scroll_drag.set(true);
+                                        if opening_settle.get_untracked() {
+                                            opening_settle.set(false);
+                                            open_settle_gen
+                                                .set(open_settle_gen.get().wrapping_add(1));
+                                        }
                                         if offset.y.0 <= OLDER_TRIGGER
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
                                         {
-                                            on_load_older();
+                                            on_load_older_drag();
                                         }
-                                    }
-                                })
-                                .flex_1(),
-                            )
+                                    })
+                                    .flex_1()
+                                },
+                            ))
                             // The transcript runs out under the prompt card
                             // rather than being cut by it. The top needs no
                             // strip of its own: the glass over the page does

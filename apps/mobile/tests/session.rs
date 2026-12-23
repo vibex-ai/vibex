@@ -6889,3 +6889,316 @@ fn usage_heatmap_renders_non_zero_canvas_in_recent_and_full_year_modes() {
         "full-year heatmap canvas must preserve full width & height inside horizontal scroll: {full_bounds:?}"
     );
 }
+
+fn tall_markdown_transcript(session: &str, count: usize, revision: &str) -> Vec<TimelineEntry> {
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let is_last = index + 1 == count;
+        let id = format!("{session}:{revision}:row:{index}");
+        if index % 3 == 0 && !is_last {
+            entries.push(entry(
+                &id,
+                EntryKind::User,
+                "",
+                &format!("User prompt {index} in {session} ({revision})"),
+            ));
+        } else {
+            let body = if is_last {
+                format!(
+                    "### Final Answer for {session} ({revision})\n\n\
+                     First detailed paragraph explaining the architecture, scroll measurement, and bottom alignment invariants so the row spans many wrapped lines on a phone screen.\n\n\
+                     - Item one with enough text to wrap onto multiple lines inside a 390pt viewport.\n\
+                     - Item two confirming the full Markdown block is significantly taller than the 72pt estimate.\n\
+                     - Item three verifying the final line reaches the bottom edge cleanly.\n\n\
+                     TAIL_MARKER_{session}_{revision}"
+                )
+            } else {
+                format!(
+                    "Detailed agent response {index} in {session} ({revision}).\n\n\
+                     This paragraph intentionally wraps across several lines on a 390pt mobile viewport so that intrinsic row measurements substantially exceed the 72pt estimated item size.\n\n\
+                     Second paragraph for row {index} adding realistic vertical height to reproduce variable-height transcript measurements."
+                )
+            };
+            let mut answer = entry(&id, EntryKind::Agent, "Claude", &body);
+            answer.conclusion = is_last;
+            entries.push(answer);
+        }
+    }
+    entries
+}
+
+#[component]
+fn SessionSwitchBottomShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let session_list = vec![
+        SessionSummary {
+            id: "s1".to_owned(),
+            title: "Session One".to_owned(),
+            agent: "Claude".to_owned(),
+            meta: "1m".to_owned(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: "p1".to_owned(),
+            project_name: "vibex".to_owned(),
+            workspace_id: "w1".to_owned(),
+            workspace_label: "main".to_owned(),
+        },
+        SessionSummary {
+            id: "s2".to_owned(),
+            title: "Session Two".to_owned(),
+            agent: "Codex".to_owned(),
+            meta: "2m".to_owned(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: "p1".to_owned(),
+            project_name: "vibex".to_owned(),
+            workspace_id: "w1".to_owned(),
+            workspace_label: "main".to_owned(),
+        },
+        SessionSummary {
+            id: "s3".to_owned(),
+            title: "Session Three".to_owned(),
+            agent: "Gemini".to_owned(),
+            meta: "3m".to_owned(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: "p1".to_owned(),
+            project_name: "vibex".to_owned(),
+            workspace_id: "w1".to_owned(),
+            workspace_label: "main".to_owned(),
+        },
+        SessionSummary {
+            id: "s4".to_owned(),
+            title: "Session Four".to_owned(),
+            agent: "Claude".to_owned(),
+            meta: "4m".to_owned(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: "p1".to_owned(),
+            project_name: "vibex".to_owned(),
+            workspace_id: "w1".to_owned(),
+            workspace_label: "main".to_owned(),
+        },
+    ];
+    host.sessions.set(session_list);
+    let active = host.active;
+    let timeline = host.timeline;
+    let conversation = host.conversation;
+    let has_older = host.has_older;
+    let plan = host.plan;
+    let predicted_input = host.predicted_input;
+    active.set(Some("s1".to_owned()));
+    has_older.set(true);
+    timeline.set(tall_markdown_transcript("s1", 24, "v1"));
+    host.on_select = Rc::new(move |id: &str| {
+        // Mirrors `open_session_marking`: clears chrome, then either restores
+        // cached history synchronously (`s1..s3`) or enters `Loading` (`s4`).
+        active.set(Some(id.to_owned()));
+        plan.set(None);
+        predicted_input.set(None);
+        timeline.set(Vec::new());
+        if id == "s4" {
+            has_older.set(false);
+            conversation.set(ConversationState::Loading);
+            return;
+        }
+        let rows = match id {
+            "s1" => tall_markdown_transcript("s1", 24, "v1"),
+            "s2" => tall_markdown_transcript("s2", 18, "v1"),
+            _ => tall_markdown_transcript("s3", 22, "v1"),
+        };
+        has_older.set(true);
+        conversation.set(ConversationState::Ready);
+        timeline.set(rows);
+    });
+    let reloaded = signal(0u32);
+    view()
+        .relative()
+        .size_full()
+        .child(session::session(host))
+        .child(
+            view()
+                .test_id("trigger-full-reload")
+                .absolute()
+                .bottom(px(8.0))
+                .left(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    let rev = reloaded.get_untracked() + 1;
+                    reloaded.set(rev);
+                    let id = active.get_untracked().unwrap_or_else(|| "s3".to_owned());
+                    // Disjoint full-window replacement (fewer rows than cached)
+                    // as returned by `reload()` after a stale cache restore.
+                    timeline.set(tall_markdown_transcript(&id, 15, &format!("reload{rev}")));
+                })
+                .child(text(move || format!("reloaded={}", reloaded.get()))),
+        )
+        .child(
+            view()
+                .test_id("trigger-partial-reload")
+                .absolute()
+                .bottom(px(28.0))
+                .left(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    let id = active.get_untracked().unwrap_or_else(|| "s3".to_owned());
+                    // Keeps the first two existing rows (partial overlap) while
+                    // replacing the remaining tail with unmeasured tall rows.
+                    let prefix: Vec<TimelineEntry> =
+                        timeline.with_untracked(|rows| rows.iter().take(2).cloned().collect());
+                    let mut next = prefix;
+                    next.extend(tall_markdown_transcript(&id, 10, "partial"));
+                    timeline.set(next);
+                })
+                .child(text("partial-reload")),
+        )
+        .child(
+            view()
+                .test_id("trigger-async-chrome")
+                .absolute()
+                .bottom(px(48.0))
+                .left(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    // Simulates plan + predicted prompt arriving asynchronously
+                    // right after opening a session, shrinking the list viewport.
+                    plan.set(Some(PlanView {
+                        title: "Verify mobile scroll".to_owned(),
+                        completed: 1,
+                        current: 1,
+                        steps: vec![PlanStepView {
+                            title: "Verify scroll bottom anchor".to_owned(),
+                            state: PlanStepState::Running,
+                        }],
+                    }));
+                    predicted_input.set(Some(
+                        vibex_mobile_ui::screens::session::PredictedInputView {
+                            item_id: SharedString::from("pred-1"),
+                            text: SharedString::from(
+                                "Run clippy and verify the mobile transcript lands at the bottom",
+                            ),
+                        },
+                    ));
+                })
+                .child(text("async-chrome")),
+        )
+        .child(
+            view()
+                .test_id("finish-s4-load")
+                .absolute()
+                .bottom(px(68.0))
+                .left(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    has_older.set(true);
+                    conversation.set(ConversationState::Ready);
+                    timeline.set(tall_markdown_transcript("s4", 20, "v1"));
+                })
+                .child(text("finish-s4")),
+        )
+        .child(
+            view()
+                .test_id("append-live-row")
+                .absolute()
+                .bottom(px(8.0))
+                .right(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    let id = active.get_untracked().unwrap_or_else(|| "s3".to_owned());
+                    timeline.update(|rows| {
+                        let mut live = entry(
+                            &format!("{id}:live:{}", rows.len()),
+                            EntryKind::Agent,
+                            "Claude",
+                            "LIVE_APPENDED_ROW with extra text after user scrolled up.",
+                        );
+                        live.conclusion = true;
+                        rows.push(live);
+                    });
+                })
+                .child(text("append-live")),
+        )
+}
+
+#[test]
+fn entering_sessions_with_tall_rows_always_lands_at_exact_bottom() {
+    let assert_at_bottom = |app: &mut Headless, label: &str, marker: &str| {
+        app.wait_for(marker).unwrap();
+        let probe = app.scroll("id:transcript", px(400.0));
+        assert!(
+            probe.is_err(),
+            "{label}: expected transcript to land at the exact bottom, but scrolling down succeeded (was not at bottom)"
+        );
+        assert!(
+            !app.screen().shows("Jump to latest"),
+            "{label}: Jump to latest button should not show when at bottom"
+        );
+    };
+
+    let mut config = EngineConfig::new(Root::of::<SessionSwitchBottomShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Cold open with tall multi-paragraph Markdown rows.
+    assert_at_bottom(&mut app, "cold open s1", "TAIL_MARKER_s1_v1");
+
+    // 2. Switch from measured longer s1 -> cached shorter s2 via the Sessions drawer.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("Session Two").unwrap();
+    app.press("Session Two").unwrap();
+    assert_at_bottom(&mut app, "cached switch s1 -> s2", "TAIL_MARKER_s2_v1");
+
+    // 3. Scroll up in s2, then switch to cached longer s3.
+    app.scroll("id:transcript", px(-600.0)).unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("Session Three").unwrap();
+    app.press("Session Three").unwrap();
+    assert_at_bottom(
+        &mut app,
+        "cached switch from scrolled-up s2 -> s3",
+        "TAIL_MARKER_s3_v1",
+    );
+
+    // 4. Post-cache disjoint full reload arrives while user has not scrolled s3.
+    app.press("id:trigger-full-reload").unwrap();
+    app.wait_for("reloaded=1").unwrap();
+    assert_at_bottom(
+        &mut app,
+        "post-cache disjoint full reload on s3",
+        "TAIL_MARKER_s3_reload1",
+    );
+
+    // 5. Post-cache partial-overlap reload arrives while user has not scrolled s3.
+    app.press("id:trigger-partial-reload").unwrap();
+    assert_at_bottom(
+        &mut app,
+        "post-cache partial-overlap reload on s3",
+        "TAIL_MARKER_s3_partial",
+    );
+
+    // 6. Async bottom chrome (plan + predicted prompt) shrinks the list viewport
+    //    right after open: list must remain flush at the bottom.
+    app.press("id:trigger-async-chrome").unwrap();
+    assert_at_bottom(
+        &mut app,
+        "async composer chrome arrival on s3",
+        "TAIL_MARKER_s3_partial",
+    );
+
+    // 7. Uncached session switch (`Loading` -> populated) lands at the exact bottom.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("Session Four").unwrap();
+    app.press("Session Four").unwrap();
+    app.wait_for("Loading conversation…").unwrap();
+    app.press("id:finish-s4-load").unwrap();
+    assert_at_bottom(&mut app, "uncached load s4", "TAIL_MARKER_s4_v1");
+
+    // 8. Once the user scrolls up manually, subsequent live rows must NOT snap
+    //    the viewport back down to the bottom.
+    app.scroll("id:transcript", px(-700.0)).unwrap();
+    app.press("id:append-live-row").unwrap();
+    assert!(
+        app.scroll("id:transcript", px(100.0)).is_ok(),
+        "manual scroll-up must remain away from the bottom after a live update"
+    );
+}
