@@ -463,7 +463,7 @@ impl RelayClientRuntime {
         *self.inner.stop_tx.lock().await = Some(stop_tx);
         let runtime = self.clone();
         *task = Some(tokio::spawn(async move {
-            runtime.run_loop(stop_rx).await;
+            Box::pin(runtime.run_loop(stop_rx)).await;
         }));
         drop(task);
 
@@ -542,9 +542,7 @@ impl RelayClientRuntime {
             ))
             .await;
 
-            let exit = self
-                .connect_once(settings.clone(), &ws_url, &mut stop_rx)
-                .await;
+            let exit = Box::pin(self.connect_once(settings.clone(), &ws_url, &mut stop_rx)).await;
             match exit {
                 RelayLoopExit::Stopped => return,
                 RelayLoopExit::Fatal { code, message } => {
@@ -966,7 +964,7 @@ impl RelayClientRuntime {
                         // what comes back here is plaintext (pairing, peer
                         // errors), which the Relay carries on its control
                         // queue, outside the flow window.
-                        let responses = self.handle_peer_inbound(peer, &mut sessions).await;
+                        let responses = Box::pin(self.handle_peer_inbound(peer, &mut sessions)).await;
                         for response in responses {
                             let Ok(encoded) = serde_json::to_string(&response) else {
                                 return RelayLoopExit::disconnected(
@@ -989,7 +987,8 @@ impl RelayClientRuntime {
                         continue;
                     }
                     if let Ok(bridge) = serde_json::from_str::<RelayBridgeMessage>(&message) {
-                        let response = self.handle_bridge_message(bridge, &mut sessions).await;
+                        let response =
+                            Box::pin(self.handle_bridge_message(bridge, &mut sessions)).await;
                         let Ok(encoded) = serde_json::to_string(&response) else {
                             return RelayLoopExit::disconnected(
                                 "Relay bridge response could not be encoded",
@@ -1194,16 +1193,15 @@ impl RelayClientRuntime {
                     session.remote_context.as_ref(),
                 ) {
                     if let Some(message) = opened_json_message(binary.as_ref(), &plaintext) {
-                        match gateway
-                            .relay_process_json(
-                                context,
-                                message,
-                                &session.subscriptions,
-                                session.remote_auth.as_ref(),
-                                None,
-                                &mut session.attachment_tasks,
-                            )
-                            .await
+                        match Box::pin(gateway.relay_process_json(
+                            context,
+                            message,
+                            &session.subscriptions,
+                            session.remote_auth.as_ref(),
+                            None,
+                            &mut session.attachment_tasks,
+                        ))
+                        .await
                         {
                             Ok(mut messages) if messages.len() == 1 => {
                                 let reply = RelayRemoteOutbound::reply(messages.remove(0));
@@ -1266,9 +1264,9 @@ impl RelayClientRuntime {
                         plaintext.business_payload_json,
                     );
                     match request {
-                        Ok(request) => {
-                            serde_json::to_value(self.inner.dispatcher.dispatch(request).await)
-                        }
+                        Ok(request) => serde_json::to_value(
+                            Box::pin(self.inner.dispatcher.dispatch(request)).await,
+                        ),
                         Err(error) => Err(error),
                     }
                 };
@@ -1424,7 +1422,7 @@ impl RelayClientRuntime {
             message: peer.message,
         };
         if !matches!(bridge.message, RelayControlMessage::Encrypted(_)) {
-            let response = self.handle_bridge_message(bridge, sessions).await;
+            let response = Box::pin(self.handle_bridge_message(bridge, sessions)).await;
             return vec![RelayPeerMessage {
                 room_id: response.room_id,
                 sender_peer_id: settings.pc_peer_id,
@@ -1432,8 +1430,7 @@ impl RelayClientRuntime {
                 message: response.message,
             }];
         }
-        self.handle_encrypted_peer_message(bridge, recipient_peer_id, sessions)
-            .await
+        Box::pin(self.handle_encrypted_peer_message(bridge, recipient_peer_id, sessions)).await
     }
 
     async fn handle_encrypted_peer_message(
@@ -1507,22 +1504,21 @@ impl RelayClientRuntime {
                 message,
                 RemoteJsonMessageV2::Control(vibex_core::RemoteControlMessageV2::Hello(_))
             );
-            let result = gateway
-                .relay_process_json(
-                    context,
-                    message,
-                    &session.subscriptions,
-                    session.remote_auth.as_ref(),
-                    session.outbound_sender.as_ref(),
-                    &mut session.attachment_tasks,
-                )
-                .await
-                .map(|messages| {
-                    messages
-                        .into_iter()
-                        .map(RelayRemoteOutbound::reply)
-                        .collect::<Vec<_>>()
-                });
+            let result = Box::pin(gateway.relay_process_json(
+                context,
+                message,
+                &session.subscriptions,
+                session.remote_auth.as_ref(),
+                session.outbound_sender.as_ref(),
+                &mut session.attachment_tasks,
+            ))
+            .await
+            .map(|messages| {
+                messages
+                    .into_iter()
+                    .map(RelayRemoteOutbound::reply)
+                    .collect::<Vec<_>>()
+            });
             // A hello the gateway accepted set the device's capabilities:
             // batch its live events if it reads `event_batch` frames.
             if is_hello && result.is_ok() {

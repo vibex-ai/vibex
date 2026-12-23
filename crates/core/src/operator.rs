@@ -4068,3726 +4068,3834 @@ fn model_provider_metadata_schema(nullable: bool) -> serde_json::Value {
     })
 }
 
+static OPERATOR_TOOL_REGISTRY: std::sync::OnceLock<Vec<OperatorToolDescriptor>> =
+    std::sync::OnceLock::new();
+
+fn operator_tool_registry_ref() -> &'static [OperatorToolDescriptor] {
+    OPERATOR_TOOL_REGISTRY
+        .get_or_init(|| {
+            let rt_sel = runtime_selection_schema();
+            let safety = safety_schema();
+            let mut tools = Vec::with_capacity(168);
+            push_operator_tools_part_1(&mut tools, &rt_sel, &safety);
+            push_operator_tools_part_2(&mut tools, &rt_sel, &safety);
+            push_operator_tools_part_3(&mut tools, &rt_sel, &safety);
+            push_operator_tools_part_4(&mut tools, &rt_sel, &safety);
+            push_operator_tools_part_5(&mut tools, &rt_sel, &safety);
+            push_operator_tools_part_6(&mut tools, &rt_sel, &safety);
+            push_operator_tools_part_7(&mut tools, &rt_sel, &safety);
+            push_operator_tools_part_8(&mut tools, &rt_sel, &safety);
+            push_operator_tools_part_9(&mut tools, &rt_sel, &safety);
+            tools
+        })
+        .as_slice()
+}
+
 pub fn operator_tool_descriptor(name: &str) -> Option<OperatorToolDescriptor> {
-    operator_tool_registry()
-        .into_iter()
+    operator_tool_registry_ref()
+        .iter()
         .find(|tool| tool.name == name)
+        .cloned()
 }
 
 pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
+    operator_tool_registry_ref().to_vec()
+}
+
+#[inline(never)]
+fn push_operator_tools_part_1(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    rt_sel: &serde_json::Value,
+    safety: &serde_json::Value,
+) {
     use serde_json::json;
     use tool_names::*;
-    let rt_sel = runtime_selection_schema();
-    let safety = safety_schema();
+    tools.push(OperatorToolDescriptor {
+        name: LIST_SESSIONS,
+        description: "List agent sessions visible to this operator principal.",
+        required_scope: OperatorScope::SessionsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "includeArchived": { "type": "boolean" },
+                "timelineLimit": { "type": "integer", "minimum": 0, "maximum": 500 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GET_SESSION,
+        description: "Get authoritative metadata for a single agent session.",
+        required_scope: OperatorScope::SessionsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: session_ref_schema(false),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FETCH_TIMELINE,
+        description: "Fetch paginated timeline items for a session. Pass inlineAttachments=true to embed bounded base64 data URIs for local user-message attachments.",
+        required_scope: OperatorScope::SessionsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["fetch"],
+            "properties": {
+                "fetch": {
+                    "type": "object",
+                    "required": ["sessionId", "limit"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "afterSequence": { "type": ["integer", "null"] },
+                        "beforeSequence": { "type": ["integer", "null"] },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                        "maxTurns": { "type": "integer", "minimum": 1 },
+                        "maxBytes": { "type": "integer", "minimum": 1 }
+                    }
+                },
+                "inlineAttachments": { "type": "boolean" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: READ_TIMELINE_ATTACHMENT,
+        description: "Read the binary/image or text content of an attachment on a specific timeline item in an authorized session.",
+        required_scope: OperatorScope::SessionsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["sessionId", "sequence"],
+            "properties": {
+                "sessionId": { "type": "string" },
+                "sequence": { "type": "integer", "minimum": 1 },
+                "attachmentIndex": { "type": "integer", "minimum": 0 },
+                "maxBytes": { "type": "integer", "minimum": 1, "maximum": 20971520 },
+                "includeText": { "type": "boolean" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_SESSION,
+        description: "Create a new agent session and optionally enqueue an initial prompt. Wrap session parameters under `create` (`runtime`, `workspaceRoot`, `workspaceMode`).",
+        required_scope: OperatorScope::SessionsWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["create"],
+            "properties": {
+                "create": {
+                    "type": "object",
+                    "description": "Required wrapper for new session parameters.",
+                    "required": ["runtime", "workspaceRoot", "workspaceMode"],
+                    "properties": {
+                        "runtime": rt_sel.clone(),
+                        "workspaceRoot": { "type": "string", "description": "Absolute workspace directory path permitted for this principal." },
+                        "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
+                        "title": { "type": ["string", "null"] },
+                        "safety": safety.clone(),
+                        "sessionId": { "type": "string" },
+                        "deferRuntimeMaterialization": { "type": "boolean" }
+                    }
+                },
+                "initialPrompt": { "type": "string" },
+                "mentions": { "type": "array", "items": { "type": "object" } },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": MAX_OPERATOR_WAIT_MS },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: SEND_MESSAGE,
+        description: "Send a prompt to an existing session with optional @mentions, deliveryMode (`queue` safe default when running, or `steer` to interrupt and dispatch immediately), and bounded wait. Idle sessions always dispatch immediately. Returns explicit delivery disposition (`dispatched` | `queued` | `steered`), `interruptedPreviousTurn`, and queue position when queued.",
+        required_scope: OperatorScope::SessionsPrompt,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "Shorthand target session ID (use with top-level `text`)." },
+                "text": { "type": "string", "description": "Shorthand prompt text (use with top-level `sessionId`)." },
+                "desiredRuntime": rt_sel.clone(),
+                "attachments": { "type": "array", "items": { "type": "object" } },
+                "reasoningEffort": { "type": "string" },
+                "mentions": { "type": "array", "items": { "type": "object" } },
+                "deliveryMode": {
+                    "type": "string",
+                    "enum": ["queue", "steer"],
+                    "default": "queue",
+                    "description": "Delivery policy when the session already has a running turn: `queue` (default) appends to the session pre-send queue and dispatches when the turn completes; `steer` interrupts the active turn and dispatches immediately. For idle sessions, both modes dispatch immediately."
+                },
+                "send": {
+                    "type": "object",
+                    "description": "Full message envelope alternative to top-level `sessionId`/`text`.",
+                    "required": ["sessionId", "messageIdempotencyKey", "desiredRuntime", "text"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "messageIdempotencyKey": { "type": "string" },
+                        "desiredRuntime": rt_sel.clone(),
+                        "text": { "type": "string" },
+                        "attachments": { "type": "array", "items": { "type": "object" } },
+                        "mentions": { "type": "array", "items": { "type": "object" } },
+                        "reasoningEffort": { "type": "string" }
+                    }
+                },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": MAX_OPERATOR_WAIT_MS },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_MESSAGE_QUEUE,
+        description: "Inspect a session's pre-send message queue (or all allowed sessions' queues when `sessionId` is omitted), including 1-based queue order, message content, scheduled delivery kind (`after_turn` | `scheduled`), `scheduledAtMs`, `desiredRuntime`, and per-session `paused`/`manualMode` flags.",
+        required_scope: OperatorScope::SessionsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": ["string", "null"], "description": "Optional target session ID. Omit to list queues across all allowed sessions." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_MESSAGE_QUEUE,
+        description: "Control a session's pre-send message queue: remove one queued message, clear all queued messages for the session, edit a queued message in place, reorder (`move`), promote and send immediately (`send_now`), pause/resume queue advancement (`set_paused`), or toggle manual send mode (`set_manual`). Emits `message_queue_changed` operator events.",
+        required_scope: OperatorScope::SessionsPrompt,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["sessionId", "action"],
+            "properties": {
+                "sessionId": { "type": "string", "description": "Target session ID." },
+                "action": {
+                    "type": "string",
+                    "enum": ["remove", "clear", "edit", "move", "send_now", "set_paused", "set_manual"],
+                    "description": "Queue control action."
+                },
+                "messageId": { "type": ["integer", "null"], "minimum": 1, "description": "Queued message ID (required for `remove`, `edit`, `move`, `send_now`)." },
+                "beforeMessageId": { "type": ["integer", "null"], "minimum": 1, "description": "For `move`: place `messageId` before this message ID, or omit/null to move to the end of the session's queue." },
+                "text": { "type": ["string", "null"], "description": "For `edit`: replacement prompt text." },
+                "attachments": { "type": "array", "items": { "type": "object" }, "description": "For `edit`: replacement attachments." },
+                "mentions": { "type": "array", "items": { "type": "object" }, "description": "For `edit`: replacement @mentions." },
+                "paused": { "type": ["boolean", "null"], "description": "For `set_paused`: true to pause queue advancement, false to resume." },
+                "manual": { "type": ["boolean", "null"], "description": "For `set_manual`: true for manual send mode, false for automatic queue release." },
+                "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_SCHEDULED_MESSAGES,
+        description: "List pending scheduled messages queued for future delivery into existing sessions (or a single session when `sessionId` is provided). Distinct from `vibex_list_scheduled_tasks` / `vibex_list_automations`, which schedule new runs instead of delivering a message into an existing session.",
+        required_scope: OperatorScope::SessionsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": ["string", "null"], "description": "Optional target session ID. Omit to list pending scheduled messages across all allowed sessions." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_SCHEDULED_MESSAGE,
+        description: "Schedule a one-shot message to be delivered into an existing session at `scheduledAtMs` (future Unix epoch milliseconds). Reuses `desiredRuntime` from `vibex_send_message`. When due, delivery obeys the session's pre-send queue rules (if a turn is running, it waits in queue without interrupting). Distinct from `vibex_create_scheduled_task` and `vibex_create_automation`.",
+        required_scope: OperatorScope::SessionsPrompt,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["sessionId", "text", "scheduledAtMs"],
+            "properties": {
+                "sessionId": { "type": "string", "description": "Target existing session ID." },
+                "text": { "type": "string", "description": "Prompt text to deliver when the scheduled time arrives." },
+                "scheduledAtMs": { "type": "integer", "minimum": 1, "description": "Future Unix epoch timestamp in milliseconds when the message becomes due." },
+                "desiredRuntime": rt_sel.clone(),
+                "reasoningEffort": { "type": ["string", "null"], "description": "Optional reasoning effort override (applied to `desiredRuntime` or the session's active runtime selection)." },
+                "attachments": { "type": "array", "items": { "type": "object" }, "description": "Optional message attachments." },
+                "mentions": { "type": "array", "items": { "type": "object" }, "description": "Optional @mentions." },
+                "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_SCHEDULED_MESSAGE,
+        description: "Manage a pending scheduled message on an existing session: `reschedule` (change `scheduledAtMs`, optionally also updating content), `edit` (update text/attachments/mentions, optionally also updating `scheduledAtMs`), `cancel` (remove before sending), `clear_schedule` (convert to an ordinary after-turn queued message), or `send_now` (promote and send immediately). Distinct from scheduled tasks and automations.",
+        required_scope: OperatorScope::SessionsPrompt,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["sessionId", "messageId", "action"],
+            "properties": {
+                "sessionId": { "type": "string", "description": "Target session ID." },
+                "messageId": { "type": "integer", "minimum": 1, "description": "Pending scheduled message ID." },
+                "action": {
+                    "type": "string",
+                    "enum": ["reschedule", "edit", "cancel", "clear_schedule", "send_now"],
+                    "description": "Scheduled message management action."
+                },
+                "scheduledAtMs": { "type": ["integer", "null"], "minimum": 1, "description": "Future Unix epoch timestamp in milliseconds (required for `reschedule`; optional for `edit`)." },
+                "text": { "type": ["string", "null"], "description": "Replacement prompt text (for `edit`, or optionally alongside `reschedule`)." },
+                "attachments": { "type": "array", "items": { "type": "object" }, "description": "Replacement attachments (for `edit`, or optionally alongside `reschedule`)." },
+                "mentions": { "type": "array", "items": { "type": "object" }, "description": "Replacement @mentions (for `edit`, or optionally alongside `reschedule`)." },
+                "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CONTINUE_TURN,
+        description: "Continue an interrupted or incomplete turn on a session.",
+        required_scope: OperatorScope::SessionsPrompt,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["continueTurn"],
+            "properties": {
+                "continueTurn": {
+                    "type": "object",
+                    "required": ["sessionId"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "correlationId": { "type": ["string", "null"] }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: INTERRUPT,
+        description: "Interrupt the currently running turn on a session.",
+        required_scope: OperatorScope::SessionsInterrupt,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: session_ref_schema(true),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORK_SESSION,
+        description: "Fork an existing session through a target timeline sequence.",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["fork"],
+            "properties": {
+                "fork": {
+                    "type": "object",
+                    "required": ["sourceSessionId", "throughSequence"],
+                    "properties": {
+                        "sourceSessionId": { "type": "string" },
+                        "throughSequence": { "type": "integer" },
+                        "expectedSourceEndSequence": { "type": ["integer", "null"] }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RENAME_SESSION,
+        description: "Rename a session title.",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["rename"],
+            "properties": {
+                "rename": {
+                    "type": "object",
+                    "required": ["sessionId", "title"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "title": { "type": "string" }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: ARCHIVE_SESSION,
+        description: "Archive a session.",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: session_ref_schema(true),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: UNARCHIVE_SESSION,
+        description: "Unarchive an archived session.",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: session_ref_schema(true),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_SESSION,
+        description: "Permanently soft-delete a session (requires explicit sessions.delete scope).",
+        required_scope: OperatorScope::SessionsDelete,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: session_ref_schema(true),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GET_SIDEBAR_ORGANIZATION,
+        description: "Read the sidebar organization snapshot (pinned sessions, folders, and item placements).",
+        required_scope: OperatorScope::SessionsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({ "type": "object", "properties": {} }),
+    });
+}
 
-    vec![
-        OperatorToolDescriptor {
-            name: LIST_SESSIONS,
-            description: "List agent sessions visible to this operator principal.",
-            required_scope: OperatorScope::SessionsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "includeArchived": { "type": "boolean" },
-                    "timelineLimit": { "type": "integer", "minimum": 0, "maximum": 500 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GET_SESSION,
-            description: "Get authoritative metadata for a single agent session.",
-            required_scope: OperatorScope::SessionsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: session_ref_schema(false),
-        },
-        OperatorToolDescriptor {
-            name: FETCH_TIMELINE,
-            description: "Fetch paginated timeline items for a session. Pass inlineAttachments=true to embed bounded base64 data URIs for local user-message attachments.",
-            required_scope: OperatorScope::SessionsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["fetch"],
-                "properties": {
-                    "fetch": {
-                        "type": "object",
-                        "required": ["sessionId", "limit"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "afterSequence": { "type": ["integer", "null"] },
-                            "beforeSequence": { "type": ["integer", "null"] },
-                            "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
-                            "maxTurns": { "type": "integer", "minimum": 1 },
-                            "maxBytes": { "type": "integer", "minimum": 1 }
-                        }
-                    },
-                    "inlineAttachments": { "type": "boolean" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: READ_TIMELINE_ATTACHMENT,
-            description: "Read the binary/image or text content of an attachment on a specific timeline item in an authorized session.",
-            required_scope: OperatorScope::SessionsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["sessionId", "sequence"],
-                "properties": {
-                    "sessionId": { "type": "string" },
-                    "sequence": { "type": "integer", "minimum": 1 },
-                    "attachmentIndex": { "type": "integer", "minimum": 0 },
-                    "maxBytes": { "type": "integer", "minimum": 1, "maximum": 20971520 },
-                    "includeText": { "type": "boolean" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_SESSION,
-            description: "Create a new agent session and optionally enqueue an initial prompt. Wrap session parameters under `create` (`runtime`, `workspaceRoot`, `workspaceMode`).",
-            required_scope: OperatorScope::SessionsWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["create"],
-                "properties": {
-                    "create": {
-                        "type": "object",
-                        "description": "Required wrapper for new session parameters.",
-                        "required": ["runtime", "workspaceRoot", "workspaceMode"],
-                        "properties": {
-                            "runtime": rt_sel.clone(),
-                            "workspaceRoot": { "type": "string", "description": "Absolute workspace directory path permitted for this principal." },
-                            "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
-                            "title": { "type": ["string", "null"] },
-                            "safety": safety.clone(),
-                            "sessionId": { "type": "string" },
-                            "deferRuntimeMaterialization": { "type": "boolean" }
-                        }
-                    },
-                    "initialPrompt": { "type": "string" },
-                    "mentions": { "type": "array", "items": { "type": "object" } },
-                    "waitMs": { "type": "integer", "minimum": 0, "maximum": MAX_OPERATOR_WAIT_MS },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: SEND_MESSAGE,
-            description: "Send a prompt to an existing session with optional @mentions, deliveryMode (`queue` safe default when running, or `steer` to interrupt and dispatch immediately), and bounded wait. Idle sessions always dispatch immediately. Returns explicit delivery disposition (`dispatched` | `queued` | `steered`), `interruptedPreviousTurn`, and queue position when queued.",
-            required_scope: OperatorScope::SessionsPrompt,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "sessionId": { "type": "string", "description": "Shorthand target session ID (use with top-level `text`)." },
-                    "text": { "type": "string", "description": "Shorthand prompt text (use with top-level `sessionId`)." },
-                    "desiredRuntime": rt_sel.clone(),
-                    "attachments": { "type": "array", "items": { "type": "object" } },
-                    "reasoningEffort": { "type": "string" },
-                    "mentions": { "type": "array", "items": { "type": "object" } },
-                    "deliveryMode": {
-                        "type": "string",
-                        "enum": ["queue", "steer"],
-                        "default": "queue",
-                        "description": "Delivery policy when the session already has a running turn: `queue` (default) appends to the session pre-send queue and dispatches when the turn completes; `steer` interrupts the active turn and dispatches immediately. For idle sessions, both modes dispatch immediately."
-                    },
-                    "send": {
-                        "type": "object",
-                        "description": "Full message envelope alternative to top-level `sessionId`/`text`.",
-                        "required": ["sessionId", "messageIdempotencyKey", "desiredRuntime", "text"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "messageIdempotencyKey": { "type": "string" },
-                            "desiredRuntime": rt_sel.clone(),
-                            "text": { "type": "string" },
-                            "attachments": { "type": "array", "items": { "type": "object" } },
-                            "mentions": { "type": "array", "items": { "type": "object" } },
-                            "reasoningEffort": { "type": "string" }
-                        }
-                    },
-                    "waitMs": { "type": "integer", "minimum": 0, "maximum": MAX_OPERATOR_WAIT_MS },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_MESSAGE_QUEUE,
-            description: "Inspect a session's pre-send message queue (or all allowed sessions' queues when `sessionId` is omitted), including 1-based queue order, message content, scheduled delivery kind (`after_turn` | `scheduled`), `scheduledAtMs`, `desiredRuntime`, and per-session `paused`/`manualMode` flags.",
-            required_scope: OperatorScope::SessionsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "sessionId": { "type": ["string", "null"], "description": "Optional target session ID. Omit to list queues across all allowed sessions." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_MESSAGE_QUEUE,
-            description: "Control a session's pre-send message queue: remove one queued message, clear all queued messages for the session, edit a queued message in place, reorder (`move`), promote and send immediately (`send_now`), pause/resume queue advancement (`set_paused`), or toggle manual send mode (`set_manual`). Emits `message_queue_changed` operator events.",
-            required_scope: OperatorScope::SessionsPrompt,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["sessionId", "action"],
-                "properties": {
-                    "sessionId": { "type": "string", "description": "Target session ID." },
-                    "action": {
-                        "type": "string",
-                        "enum": ["remove", "clear", "edit", "move", "send_now", "set_paused", "set_manual"],
-                        "description": "Queue control action."
-                    },
-                    "messageId": { "type": ["integer", "null"], "minimum": 1, "description": "Queued message ID (required for `remove`, `edit`, `move`, `send_now`)." },
-                    "beforeMessageId": { "type": ["integer", "null"], "minimum": 1, "description": "For `move`: place `messageId` before this message ID, or omit/null to move to the end of the session's queue." },
-                    "text": { "type": ["string", "null"], "description": "For `edit`: replacement prompt text." },
-                    "attachments": { "type": "array", "items": { "type": "object" }, "description": "For `edit`: replacement attachments." },
-                    "mentions": { "type": "array", "items": { "type": "object" }, "description": "For `edit`: replacement @mentions." },
-                    "paused": { "type": ["boolean", "null"], "description": "For `set_paused`: true to pause queue advancement, false to resume." },
-                    "manual": { "type": ["boolean", "null"], "description": "For `set_manual`: true for manual send mode, false for automatic queue release." },
-                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_SCHEDULED_MESSAGES,
-            description: "List pending scheduled messages queued for future delivery into existing sessions (or a single session when `sessionId` is provided). Distinct from `vibex_list_scheduled_tasks` / `vibex_list_automations`, which schedule new runs instead of delivering a message into an existing session.",
-            required_scope: OperatorScope::SessionsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "sessionId": { "type": ["string", "null"], "description": "Optional target session ID. Omit to list pending scheduled messages across all allowed sessions." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_SCHEDULED_MESSAGE,
-            description: "Schedule a one-shot message to be delivered into an existing session at `scheduledAtMs` (future Unix epoch milliseconds). Reuses `desiredRuntime` from `vibex_send_message`. When due, delivery obeys the session's pre-send queue rules (if a turn is running, it waits in queue without interrupting). Distinct from `vibex_create_scheduled_task` and `vibex_create_automation`.",
-            required_scope: OperatorScope::SessionsPrompt,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["sessionId", "text", "scheduledAtMs"],
-                "properties": {
-                    "sessionId": { "type": "string", "description": "Target existing session ID." },
-                    "text": { "type": "string", "description": "Prompt text to deliver when the scheduled time arrives." },
-                    "scheduledAtMs": { "type": "integer", "minimum": 1, "description": "Future Unix epoch timestamp in milliseconds when the message becomes due." },
-                    "desiredRuntime": rt_sel.clone(),
-                    "reasoningEffort": { "type": ["string", "null"], "description": "Optional reasoning effort override (applied to `desiredRuntime` or the session's active runtime selection)." },
-                    "attachments": { "type": "array", "items": { "type": "object" }, "description": "Optional message attachments." },
-                    "mentions": { "type": "array", "items": { "type": "object" }, "description": "Optional @mentions." },
-                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_SCHEDULED_MESSAGE,
-            description: "Manage a pending scheduled message on an existing session: `reschedule` (change `scheduledAtMs`, optionally also updating content), `edit` (update text/attachments/mentions, optionally also updating `scheduledAtMs`), `cancel` (remove before sending), `clear_schedule` (convert to an ordinary after-turn queued message), or `send_now` (promote and send immediately). Distinct from scheduled tasks and automations.",
-            required_scope: OperatorScope::SessionsPrompt,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["sessionId", "messageId", "action"],
-                "properties": {
-                    "sessionId": { "type": "string", "description": "Target session ID." },
-                    "messageId": { "type": "integer", "minimum": 1, "description": "Pending scheduled message ID." },
-                    "action": {
-                        "type": "string",
-                        "enum": ["reschedule", "edit", "cancel", "clear_schedule", "send_now"],
-                        "description": "Scheduled message management action."
-                    },
-                    "scheduledAtMs": { "type": ["integer", "null"], "minimum": 1, "description": "Future Unix epoch timestamp in milliseconds (required for `reschedule`; optional for `edit`)." },
-                    "text": { "type": ["string", "null"], "description": "Replacement prompt text (for `edit`, or optionally alongside `reschedule`)." },
-                    "attachments": { "type": "array", "items": { "type": "object" }, "description": "Replacement attachments (for `edit`, or optionally alongside `reschedule`)." },
-                    "mentions": { "type": "array", "items": { "type": "object" }, "description": "Replacement @mentions (for `edit`, or optionally alongside `reschedule`)." },
-                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CONTINUE_TURN,
-            description: "Continue an interrupted or incomplete turn on a session.",
-            required_scope: OperatorScope::SessionsPrompt,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["continueTurn"],
-                "properties": {
-                    "continueTurn": {
-                        "type": "object",
-                        "required": ["sessionId"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "correlationId": { "type": ["string", "null"] }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: INTERRUPT,
-            description: "Interrupt the currently running turn on a session.",
-            required_scope: OperatorScope::SessionsInterrupt,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: session_ref_schema(true),
-        },
-        OperatorToolDescriptor {
-            name: FORK_SESSION,
-            description: "Fork an existing session through a target timeline sequence.",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["fork"],
-                "properties": {
-                    "fork": {
-                        "type": "object",
-                        "required": ["sourceSessionId", "throughSequence"],
-                        "properties": {
-                            "sourceSessionId": { "type": "string" },
-                            "throughSequence": { "type": "integer" },
-                            "expectedSourceEndSequence": { "type": ["integer", "null"] }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RENAME_SESSION,
-            description: "Rename a session title.",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["rename"],
-                "properties": {
-                    "rename": {
-                        "type": "object",
-                        "required": ["sessionId", "title"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "title": { "type": "string" }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: ARCHIVE_SESSION,
-            description: "Archive a session.",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: session_ref_schema(true),
-        },
-        OperatorToolDescriptor {
-            name: UNARCHIVE_SESSION,
-            description: "Unarchive an archived session.",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: session_ref_schema(true),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_SESSION,
-            description: "Permanently soft-delete a session (requires explicit sessions.delete scope).",
-            required_scope: OperatorScope::SessionsDelete,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: session_ref_schema(true),
-        },
-        OperatorToolDescriptor {
-            name: GET_SIDEBAR_ORGANIZATION,
-            description: "Read the sidebar organization snapshot (pinned sessions, folders, and item placements).",
-            required_scope: OperatorScope::SessionsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({ "type": "object", "properties": {} }),
-        },
-        OperatorToolDescriptor {
-            name: PIN_SESSION,
-            description: "Pin or unpin an authorized session in the sidebar.",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["sessionId", "pinned"],
-                "properties": {
-                    "sessionId": { "type": "string" },
-                    "pinned": { "type": "boolean" },
-                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_FOLDER,
-            description: "Create a sidebar organization folder (optionally scoped to a project, workspace, or parent folder).",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["name"],
-                "properties": {
-                    "name": { "type": "string", "minLength": 1 },
-                    "projectId": { "type": ["string", "null"] },
-                    "workspaceId": { "type": ["string", "null"] },
-                    "parentFolderId": { "type": ["string", "null"] },
-                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RENAME_FOLDER,
-            description: "Rename a sidebar organization folder.",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["folderId", "name"],
-                "properties": {
-                    "folderId": { "type": "string", "minLength": 1 },
-                    "name": { "type": "string", "minLength": 1 },
-                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_FOLDER,
-            description: "Delete a sidebar organization folder.",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["folderId"],
-                "properties": {
-                    "folderId": { "type": "string", "minLength": 1 },
-                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MOVE_SIDEBAR_ITEMS,
-            description: "Move or reorder sidebar items (sessions, folders, projects, groups) relative to an optional anchor item.",
-            required_scope: OperatorScope::SessionsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["items", "position"],
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": sidebar_item_ref_schema()
-                    },
-                    "anchor": {
-                        "oneOf": [
-                            sidebar_item_ref_schema(),
-                            { "type": "null" }
-                        ]
-                    },
-                    "position": { "type": "string", "enum": ["before", "after", "into"] },
-                    "projectId": { "type": ["string", "null"] },
-                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_RUNTIME_OPTIONS,
-            description: "List selectable Agent/AuthSource/Model runtime options and optional session selection state.",
-            required_scope: OperatorScope::SessionsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": { "sessionId": { "type": "string" } }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: SET_RUNTIME,
-            description: "Update the desired runtime selection for a session with optimistic revision checks.",
-            required_scope: OperatorScope::RuntimeSelect,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["sessionId", "expectedRevision", "expectedSelectionRevision", "desired"],
-                "properties": {
-                    "sessionId": { "type": "string" },
-                    "expectedRevision": { "type": "integer" },
-                    "expectedSelectionRevision": { "type": "integer" },
-                    "desired": rt_sel,
-                    "interaction": { "type": "string", "enum": ["seamless"] },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: POLL_EVENTS,
-            description: "Poll durable operator events since a sequence cursor and optionally advance principal ack cursor.",
-            required_scope: OperatorScope::EventsRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "sinceSeq": { "type": "integer", "minimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
-                    "ack": { "type": "boolean" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GET_USAGE,
-            description: "Query aggregated token usage statistics and/or live token usage for a session.",
-            required_scope: OperatorScope::UsageRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "statistics": {
-                        "type": "object",
-                        "description": "Optional aggregated usage statistics filter.",
-                        "properties": {
-                            "range": { "type": "string", "enum": ["today", "last7_days", "last30_days", "all_time"] },
-                            "agentIds": { "type": "array", "items": { "type": "string" } },
-                            "projectIds": { "type": "array", "items": { "type": "string" } },
-                            "providerProfileIds": { "type": "array", "items": { "type": "string" } },
-                            "modelIds": { "type": "array", "items": { "type": "string" } },
-                            "sessionIds": { "type": "array", "items": { "type": "string" } },
-                            "dimension": { "type": "string", "enum": ["time", "agent", "project", "model_provider", "model"] },
-                            "trendMetric": { "type": "string", "enum": ["requests", "total_tokens", "input_tokens", "output_tokens", "cached_tokens"] },
-                            "sortMetric": { "type": "string", "enum": ["requests", "total_tokens", "input_tokens", "output_tokens", "cached_tokens", "cache_hit_rate", "last_activity"] },
-                            "sortDirection": { "type": "string", "enum": ["ascending", "descending"] },
-                            "timeZone": {
-                                "type": "object",
-                                "required": ["kind"],
-                                "properties": {
-                                    "kind": { "type": "string", "enum": ["system", "fixed_offset"] },
-                                    "offset_minutes": { "type": "integer" }
-                                }
-                            }
-                        }
-                    },
-                    "sessionId": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELEGATE_SESSION,
-            description: "Delegate a subtask from a parent session to a child or existing session. Wrap parameters under `delegate`.",
-            required_scope: OperatorScope::DelegationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["delegate"],
-                "properties": {
-                    "delegate": {
-                        "type": "object",
-                        "required": ["parentSessionId", "task"],
-                        "properties": {
-                            "parentSessionId": { "type": "string" },
-                            "task": { "type": "string" },
-                            "title": { "type": "string" },
-                            "runtimeOptionRef": { "type": "string" },
-                            "reasoningEffort": { "type": "string" },
-                            "modeId": { "type": "string" },
-                            "configValues": { "type": "object", "additionalProperties": { "type": "string" } },
-                            "existingSessionId": { "type": "string" },
-                            "completionPolicy": { "type": "string", "enum": ["single_turn_legacy", "owner_review"] },
-                            "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
-                            "attachments": { "type": "array", "items": { "type": "object" } },
-                            "contextRefs": { "type": "array", "items": { "type": "object" } },
-                            "mentions": { "type": "array", "items": { "type": "object" } }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GET_TEAM_SNAPSHOT,
-            description: "Get the team tasks, executions, inbox events, and tree snapshot rooted at a session.",
-            required_scope: OperatorScope::TeamRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["snapshot"],
-                "properties": {
-                    "snapshot": {
-                        "type": "object",
-                        "required": ["sessionId"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "afterEventCursor": { "type": "integer" },
-                            "taskCursor": { "type": "string" },
-                            "executionCursor": { "type": "string" },
-                            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
-                        }
-                    }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GET_SESSION_TREE,
-            description: "Read a page of the session ownership tree.",
-            required_scope: OperatorScope::TeamRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "tree": {
-                        "type": "object",
-                        "properties": {
-                            "parentSessionId": { "type": "string" },
-                            "cursor": { "type": "string" },
-                            "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                            "includeArchived": { "type": "boolean" }
-                        }
-                    }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CONTROL_TEAM_TASK,
-            description: "Accept, cancel, or interrupt a delegated team task.",
-            required_scope: OperatorScope::DelegationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["control"],
-                "properties": {
-                    "control": {
-                        "type": "object",
-                        "required": ["sessionId", "taskId", "action"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "taskId": { "type": "string" },
-                            "action": {
-                                "type": "object",
-                                "required": ["kind"],
-                                "properties": {
-                                    "kind": { "type": "string", "enum": ["accept", "cancel", "interrupt"] },
-                                    "cascade": { "type": "boolean" }
-                                }
-                            },
-                            "expectedRevision": { "type": "integer", "minimum": 0 }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CONTROL_GOAL,
-            description: "Mutate or control a session goal (set, edit, pause, resume, clear).",
-            required_scope: OperatorScope::DelegationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["goal"],
-                "properties": {
-                    "goal": {
-                        "type": "object",
-                        "required": ["sessionId", "action"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "action": { "type": "string", "enum": ["set", "edit", "pause", "resume", "clear"] },
-                            "objective": { "type": "string" },
-                            "expectedRevision": { "type": "integer", "minimum": 0 },
-                            "correlationId": { "type": ["string", "null"] }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: ACKNOWLEDGE_TEAM_EVENTS,
-            description: "Acknowledge team inbox events for a session.",
-            required_scope: OperatorScope::DelegationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["ack"],
-                "properties": {
-                    "ack": {
-                        "type": "object",
-                        "required": ["sessionId", "eventIds"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "eventIds": { "type": "array", "items": { "type": "string" } }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_PENDING_APPROVALS,
-            description: "List pending permission and elicitation requests for one session or all allowed sessions.",
-            required_scope: OperatorScope::ApprovalsRead,
-            mutating: false,
-            exempt_from_rate_limit: true,
-            input_schema: json!({
-                "type": "object",
-                "properties": { "sessionId": { "type": "string" } }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RESOLVE_PERMISSION,
-            description: "Resolve a pending permission request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `response` OR a nested `resolve` object matching `ResolvePermissionRequest` (`{ sessionId, requestId, resolution: PermissionResolution }`).",
-            required_scope: OperatorScope::ApprovalsResolve,
-            mutating: true,
-            exempt_from_rate_limit: true,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "sessionId": { "type": "string", "description": "Shorthand top-level session ID (use with requestId and response)." },
-                    "requestId": { "type": "string", "description": "Shorthand top-level permission request ID." },
-                    "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
-                    "providerResolutionId": { "type": ["string", "null"] },
-                    "note": { "type": ["string", "null"] },
-                    "resolve": {
-                        "type": "object",
-                        "description": "Full `ResolvePermissionRequest` payload carrying a `PermissionResolution` under `resolution`.",
-                        "required": ["sessionId", "requestId", "resolution"],
-                        "properties": {
-                            "sessionId": { "type": "string" },
-                            "requestId": { "type": "string" },
-                            "resolution": {
-                                "type": "object",
-                                "description": "`PermissionResolution` object.",
-                                "required": [
-                                    "requestId",
-                                    "sessionId",
-                                    "response",
-                                    "responderDeviceId",
-                                    "providerResolutionId",
-                                    "note",
-                                    "resolvedAtMs"
-                                ],
-                                "properties": {
-                                    "requestId": { "type": "string" },
-                                    "sessionId": { "type": "string" },
-                                    "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
-                                    "responderDeviceId": { "type": ["string", "null"] },
-                                    "providerResolutionId": { "type": ["string", "null"] },
-                                    "note": { "type": ["string", "null"] },
-                                    "resolvedAtMs": { "type": "integer", "description": "Unix timestamp in ms; values <= 0 are filled by the server." },
-                                    "responder": { "type": ["object", "null"], "description": "Optional responder attribution (overridden by the authenticated operator principal)." }
-                                }
-                            }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RESOLVE_ELICITATION,
-            description: "Resolve a pending elicitation request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `action`, `answers` OR a nested `resolve` object matching `ResolveElicitationRequest` (`{ sessionId, requestId, resolution: ElicitationResolution }`).",
-            required_scope: OperatorScope::ApprovalsResolve,
-            mutating: true,
-            exempt_from_rate_limit: true,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "sessionId": { "type": "string", "description": "Shorthand top-level session ID (use with requestId and action)." },
-                    "requestId": { "type": "string", "description": "Shorthand top-level elicitation request ID." },
-                    "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
-                    "answers": {
-                        "type": "object",
-                        "description": "Map of fieldId -> tagged `ElicitationAnswerValue` (`{ type: string|integer|number|boolean|string_array, value }`).",
-                        "additionalProperties": {
+#[inline(never)]
+fn push_operator_tools_part_2(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    rt_sel: &serde_json::Value,
+    _safety: &serde_json::Value,
+) {
+    use serde_json::json;
+    use tool_names::*;
+    tools.push(OperatorToolDescriptor {
+        name: PIN_SESSION,
+        description: "Pin or unpin an authorized session in the sidebar.",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["sessionId", "pinned"],
+            "properties": {
+                "sessionId": { "type": "string" },
+                "pinned": { "type": "boolean" },
+                "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_FOLDER,
+        description: "Create a sidebar organization folder (optionally scoped to a project, workspace, or parent folder).",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "projectId": { "type": ["string", "null"] },
+                "workspaceId": { "type": ["string", "null"] },
+                "parentFolderId": { "type": ["string", "null"] },
+                "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RENAME_FOLDER,
+        description: "Rename a sidebar organization folder.",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["folderId", "name"],
+            "properties": {
+                "folderId": { "type": "string", "minLength": 1 },
+                "name": { "type": "string", "minLength": 1 },
+                "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_FOLDER,
+        description: "Delete a sidebar organization folder.",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["folderId"],
+            "properties": {
+                "folderId": { "type": "string", "minLength": 1 },
+                "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MOVE_SIDEBAR_ITEMS,
+        description: "Move or reorder sidebar items (sessions, folders, projects, groups) relative to an optional anchor item.",
+        required_scope: OperatorScope::SessionsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["items", "position"],
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": sidebar_item_ref_schema()
+                },
+                "anchor": {
+                    "oneOf": [
+                        sidebar_item_ref_schema(),
+                        { "type": "null" }
+                    ]
+                },
+                "position": { "type": "string", "enum": ["before", "after", "into"] },
+                "projectId": { "type": ["string", "null"] },
+                "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_RUNTIME_OPTIONS,
+        description: "List selectable Agent/AuthSource/Model runtime options and optional session selection state.",
+        required_scope: OperatorScope::SessionsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": { "sessionId": { "type": "string" } }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: SET_RUNTIME,
+        description: "Update the desired runtime selection for a session with optimistic revision checks.",
+        required_scope: OperatorScope::RuntimeSelect,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["sessionId", "expectedRevision", "expectedSelectionRevision", "desired"],
+            "properties": {
+                "sessionId": { "type": "string" },
+                "expectedRevision": { "type": "integer" },
+                "expectedSelectionRevision": { "type": "integer" },
+                "desired": rt_sel.clone(),
+                "interaction": { "type": "string", "enum": ["seamless"] },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: POLL_EVENTS,
+        description: "Poll durable operator events since a sequence cursor and optionally advance principal ack cursor.",
+        required_scope: OperatorScope::EventsRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "sinceSeq": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "ack": { "type": "boolean" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GET_USAGE,
+        description: "Query aggregated token usage statistics and/or live token usage for a session.",
+        required_scope: OperatorScope::UsageRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "statistics": {
+                    "type": "object",
+                    "description": "Optional aggregated usage statistics filter.",
+                    "properties": {
+                        "range": { "type": "string", "enum": ["today", "last7_days", "last30_days", "all_time"] },
+                        "agentIds": { "type": "array", "items": { "type": "string" } },
+                        "projectIds": { "type": "array", "items": { "type": "string" } },
+                        "providerProfileIds": { "type": "array", "items": { "type": "string" } },
+                        "modelIds": { "type": "array", "items": { "type": "string" } },
+                        "sessionIds": { "type": "array", "items": { "type": "string" } },
+                        "dimension": { "type": "string", "enum": ["time", "agent", "project", "model_provider", "model"] },
+                        "trendMetric": { "type": "string", "enum": ["requests", "total_tokens", "input_tokens", "output_tokens", "cached_tokens"] },
+                        "sortMetric": { "type": "string", "enum": ["requests", "total_tokens", "input_tokens", "output_tokens", "cached_tokens", "cache_hit_rate", "last_activity"] },
+                        "sortDirection": { "type": "string", "enum": ["ascending", "descending"] },
+                        "timeZone": {
                             "type": "object",
-                            "required": ["type", "value"],
+                            "required": ["kind"],
                             "properties": {
-                                "type": { "type": "string", "enum": ["string", "integer", "number", "boolean", "string_array"] },
-                                "value": {}
+                                "kind": { "type": "string", "enum": ["system", "fixed_offset"] },
+                                "offset_minutes": { "type": "integer" }
                             }
                         }
-                    },
-                    "resolve": {
+                    }
+                },
+                "sessionId": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELEGATE_SESSION,
+        description: "Delegate a subtask from a parent session to a child or existing session. Wrap parameters under `delegate`.",
+        required_scope: OperatorScope::DelegationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["delegate"],
+            "properties": {
+                "delegate": {
+                    "type": "object",
+                    "required": ["parentSessionId", "task"],
+                    "properties": {
+                        "parentSessionId": { "type": "string" },
+                        "task": { "type": "string" },
+                        "title": { "type": "string" },
+                        "runtimeOptionRef": { "type": "string" },
+                        "reasoningEffort": { "type": "string" },
+                        "modeId": { "type": "string" },
+                        "configValues": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "existingSessionId": { "type": "string" },
+                        "completionPolicy": { "type": "string", "enum": ["single_turn_legacy", "owner_review"] },
+                        "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
+                        "attachments": { "type": "array", "items": { "type": "object" } },
+                        "contextRefs": { "type": "array", "items": { "type": "object" } },
+                        "mentions": { "type": "array", "items": { "type": "object" } }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GET_TEAM_SNAPSHOT,
+        description: "Get the team tasks, executions, inbox events, and tree snapshot rooted at a session.",
+        required_scope: OperatorScope::TeamRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["snapshot"],
+            "properties": {
+                "snapshot": {
+                    "type": "object",
+                    "required": ["sessionId"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "afterEventCursor": { "type": "integer" },
+                        "taskCursor": { "type": "string" },
+                        "executionCursor": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    }
+                }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GET_SESSION_TREE,
+        description: "Read a page of the session ownership tree.",
+        required_scope: OperatorScope::TeamRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "tree": {
+                    "type": "object",
+                    "properties": {
+                        "parentSessionId": { "type": "string" },
+                        "cursor": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                        "includeArchived": { "type": "boolean" }
+                    }
+                }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CONTROL_TEAM_TASK,
+        description: "Accept, cancel, or interrupt a delegated team task.",
+        required_scope: OperatorScope::DelegationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["control"],
+            "properties": {
+                "control": {
+                    "type": "object",
+                    "required": ["sessionId", "taskId", "action"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "taskId": { "type": "string" },
+                        "action": {
+                            "type": "object",
+                            "required": ["kind"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["accept", "cancel", "interrupt"] },
+                                "cascade": { "type": "boolean" }
+                            }
+                        },
+                        "expectedRevision": { "type": "integer", "minimum": 0 }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CONTROL_GOAL,
+        description: "Mutate or control a session goal (set, edit, pause, resume, clear).",
+        required_scope: OperatorScope::DelegationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["goal"],
+            "properties": {
+                "goal": {
+                    "type": "object",
+                    "required": ["sessionId", "action"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "action": { "type": "string", "enum": ["set", "edit", "pause", "resume", "clear"] },
+                        "objective": { "type": "string" },
+                        "expectedRevision": { "type": "integer", "minimum": 0 },
+                        "correlationId": { "type": ["string", "null"] }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: ACKNOWLEDGE_TEAM_EVENTS,
+        description: "Acknowledge team inbox events for a session.",
+        required_scope: OperatorScope::DelegationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["ack"],
+            "properties": {
+                "ack": {
+                    "type": "object",
+                    "required": ["sessionId", "eventIds"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "eventIds": { "type": "array", "items": { "type": "string" } }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_PENDING_APPROVALS,
+        description: "List pending permission and elicitation requests for one session or all allowed sessions.",
+        required_scope: OperatorScope::ApprovalsRead,
+        mutating: false,
+        exempt_from_rate_limit: true,
+        input_schema: json!({
+            "type": "object",
+            "properties": { "sessionId": { "type": "string" } }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RESOLVE_PERMISSION,
+        description: "Resolve a pending permission request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `response` OR a nested `resolve` object matching `ResolvePermissionRequest` (`{ sessionId, requestId, resolution: PermissionResolution }`).",
+        required_scope: OperatorScope::ApprovalsResolve,
+        mutating: true,
+        exempt_from_rate_limit: true,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "Shorthand top-level session ID (use with requestId and response)." },
+                "requestId": { "type": "string", "description": "Shorthand top-level permission request ID." },
+                "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
+                "providerResolutionId": { "type": ["string", "null"] },
+                "note": { "type": ["string", "null"] },
+                "resolve": {
+                    "type": "object",
+                    "description": "Full `ResolvePermissionRequest` payload carrying a `PermissionResolution` under `resolution`.",
+                    "required": ["sessionId", "requestId", "resolution"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "requestId": { "type": "string" },
+                        "resolution": {
+                            "type": "object",
+                            "description": "`PermissionResolution` object.",
+                            "required": [
+                                "requestId",
+                                "sessionId",
+                                "response",
+                                "responderDeviceId",
+                                "providerResolutionId",
+                                "note",
+                                "resolvedAtMs"
+                            ],
+                            "properties": {
+                                "requestId": { "type": "string" },
+                                "sessionId": { "type": "string" },
+                                "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
+                                "responderDeviceId": { "type": ["string", "null"] },
+                                "providerResolutionId": { "type": ["string", "null"] },
+                                "note": { "type": ["string", "null"] },
+                                "resolvedAtMs": { "type": "integer", "description": "Unix timestamp in ms; values <= 0 are filled by the server." },
+                                "responder": { "type": ["object", "null"], "description": "Optional responder attribution (overridden by the authenticated operator principal)." }
+                            }
+                        }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RESOLVE_ELICITATION,
+        description: "Resolve a pending elicitation request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `action`, `answers` OR a nested `resolve` object matching `ResolveElicitationRequest` (`{ sessionId, requestId, resolution: ElicitationResolution }`).",
+        required_scope: OperatorScope::ApprovalsResolve,
+        mutating: true,
+        exempt_from_rate_limit: true,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "Shorthand top-level session ID (use with requestId and action)." },
+                "requestId": { "type": "string", "description": "Shorthand top-level elicitation request ID." },
+                "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
+                "answers": {
+                    "type": "object",
+                    "description": "Map of fieldId -> tagged `ElicitationAnswerValue` (`{ type: string|integer|number|boolean|string_array, value }`).",
+                    "additionalProperties": {
                         "type": "object",
-                        "description": "Full `ResolveElicitationRequest` payload carrying an `ElicitationResolution` under `resolution`.",
-                        "required": ["sessionId", "requestId", "resolution"],
+                        "required": ["type", "value"],
                         "properties": {
-                            "sessionId": { "type": "string" },
-                            "requestId": { "type": "string" },
-                            "resolution": {
-                                "type": "object",
-                                "description": "`ElicitationResolution` object.",
-                                "required": [
-                                    "requestId",
-                                    "sessionId",
-                                    "action",
-                                    "responderDeviceId",
-                                    "resolvedAtMs"
-                                ],
-                                "properties": {
-                                    "requestId": { "type": "string" },
-                                    "sessionId": { "type": "string" },
-                                    "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
-                                    "answers": {
+                            "type": { "type": "string", "enum": ["string", "integer", "number", "boolean", "string_array"] },
+                            "value": {}
+                        }
+                    }
+                },
+                "resolve": {
+                    "type": "object",
+                    "description": "Full `ResolveElicitationRequest` payload carrying an `ElicitationResolution` under `resolution`.",
+                    "required": ["sessionId", "requestId", "resolution"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "requestId": { "type": "string" },
+                        "resolution": {
+                            "type": "object",
+                            "description": "`ElicitationResolution` object.",
+                            "required": [
+                                "requestId",
+                                "sessionId",
+                                "action",
+                                "responderDeviceId",
+                                "resolvedAtMs"
+                            ],
+                            "properties": {
+                                "requestId": { "type": "string" },
+                                "sessionId": { "type": "string" },
+                                "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
+                                "answers": {
+                                    "type": "object",
+                                    "description": "Map of fieldId -> tagged `ElicitationAnswerValue` (`{ type, value }`).",
+                                    "additionalProperties": {
                                         "type": "object",
-                                        "description": "Map of fieldId -> tagged `ElicitationAnswerValue` (`{ type, value }`).",
-                                        "additionalProperties": {
-                                            "type": "object",
-                                            "required": ["type", "value"],
-                                            "properties": {
-                                                "type": { "type": "string", "enum": ["string", "integer", "number", "boolean", "string_array"] },
-                                                "value": {}
-                                            }
+                                        "required": ["type", "value"],
+                                        "properties": {
+                                            "type": { "type": "string", "enum": ["string", "integer", "number", "boolean", "string_array"] },
+                                            "value": {}
                                         }
-                                    },
-                                    "responderDeviceId": { "type": ["string", "null"] },
-                                    "resolvedAtMs": { "type": "integer", "description": "Unix timestamp in ms; values <= 0 are filled by the server." }
-                                }
+                                    }
+                                },
+                                "responderDeviceId": { "type": ["string", "null"] },
+                                "resolvedAtMs": { "type": "integer", "description": "Unix timestamp in ms; values <= 0 are filled by the server." }
                             }
                         }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_WORKSPACES,
-            description: "List projects and workspaces permitted for this operator principal (returns `workspaceId` values required by file and git tools).",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({ "type": "object", "properties": {} }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_FILES,
-            description: "List files in a workspace directory tree. Wrap parameters under `tree` with `workspaceId` (from vibex_list_workspaces) and `includeHidden`.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["tree"],
-                "properties": {
-                    "tree": {
-                        "type": "object",
-                        "required": ["workspaceId", "includeHidden"],
-                        "properties": {
-                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                            "path": { "type": ["string", "null"] },
-                            "maxDepth": { "type": ["integer", "null"], "minimum": 1 },
-                            "includeHidden": { "type": "boolean" }
-                        }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_WORKSPACES,
+        description: "List projects and workspaces permitted for this operator principal (returns `workspaceId` values required by file and git tools).",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({ "type": "object", "properties": {} }),
+    });
+}
+
+#[inline(never)]
+fn push_operator_tools_part_3(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    _rt_sel: &serde_json::Value,
+    _safety: &serde_json::Value,
+) {
+    use serde_json::json;
+    use tool_names::*;
+    tools.push(OperatorToolDescriptor {
+        name: LIST_FILES,
+        description: "List files in a workspace directory tree. Wrap parameters under `tree` with `workspaceId` (from vibex_list_workspaces) and `includeHidden`.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["tree"],
+            "properties": {
+                "tree": {
+                    "type": "object",
+                    "required": ["workspaceId", "includeHidden"],
+                    "properties": {
+                        "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                        "path": { "type": ["string", "null"] },
+                        "maxDepth": { "type": ["integer", "null"], "minimum": 1 },
+                        "includeHidden": { "type": "boolean" }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: READ_FILE,
-            description: "Read file contents from an allowed workspace. Wrap parameters under `read` with `workspaceId` (from vibex_list_workspaces) and workspace-relative `path`.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["read"],
-                "properties": {
-                    "read": {
-                        "type": "object",
-                        "required": ["workspaceId", "path"],
-                        "properties": {
-                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                            "path": { "type": "string", "description": "Workspace-relative file path." },
-                            "maxBytes": { "type": ["integer", "null"], "minimum": 1 }
-                        }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: READ_FILE,
+        description: "Read file contents from an allowed workspace. Wrap parameters under `read` with `workspaceId` (from vibex_list_workspaces) and workspace-relative `path`.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["read"],
+            "properties": {
+                "read": {
+                    "type": "object",
+                    "required": ["workspaceId", "path"],
+                    "properties": {
+                        "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                        "path": { "type": "string", "description": "Workspace-relative file path." },
+                        "maxBytes": { "type": ["integer", "null"], "minimum": 1 }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: SEARCH_FILES,
-            description: "Search file names or file contents in an allowed workspace. Wrap parameters under `search` with `workspaceId`, `query`, and `includeContent`.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["search"],
-                "properties": {
-                    "search": {
-                        "type": "object",
-                        "required": ["workspaceId", "query", "includeContent"],
-                        "properties": {
-                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                            "query": { "type": "string" },
-                            "includeContent": { "type": "boolean" },
-                            "caseSensitive": { "type": "boolean" },
-                            "wholeWord": { "type": "boolean" },
-                            "regex": { "type": "boolean" },
-                            "limit": { "type": ["integer", "null"], "minimum": 1 }
-                        }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: SEARCH_FILES,
+        description: "Search file names or file contents in an allowed workspace. Wrap parameters under `search` with `workspaceId`, `query`, and `includeContent`.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["search"],
+            "properties": {
+                "search": {
+                    "type": "object",
+                    "required": ["workspaceId", "query", "includeContent"],
+                    "properties": {
+                        "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                        "query": { "type": "string" },
+                        "includeContent": { "type": "boolean" },
+                        "caseSensitive": { "type": "boolean" },
+                        "wholeWord": { "type": "boolean" },
+                        "regex": { "type": "boolean" },
+                        "limit": { "type": ["integer", "null"], "minimum": 1 }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: WRITE_FILE,
-            description: "Write file contents inside an allowed workspace. Wrap parameters under `write` with `workspaceId`, `path`, `content`, and `createIfMissing`.",
-            required_scope: OperatorScope::FilesWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["write"],
-                "properties": {
-                    "write": {
-                        "type": "object",
-                        "required": ["workspaceId", "path", "content", "createIfMissing"],
-                        "properties": {
-                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                            "path": { "type": "string", "description": "Workspace-relative file path." },
-                            "content": { "type": "string" },
-                            "createIfMissing": { "type": "boolean" },
-                            "expectedRevision": { "type": "string" },
-                            "encoding": { "type": "string", "enum": ["utf8", "utf8_bom", "binary"] },
-                            "lineEnding": { "type": "string", "enum": ["none", "lf", "crlf", "mixed"] }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_DIRECTORY,
-            description: "Create a directory (including missing parent directories) inside an allowed workspace.",
-            required_scope: OperatorScope::FilesWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "path"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative directory path to create." },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RENAME_PATH,
-            description: "Rename or move a file or directory inside an allowed workspace.",
-            required_scope: OperatorScope::FilesWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "path", "newPath"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "path": { "type": "string", "minLength": 1, "description": "Existing workspace-relative file or directory path." },
-                    "newPath": { "type": "string", "minLength": 1, "description": "Target workspace-relative path." },
-                    "overwrite": { "type": "boolean" },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_PATH,
-            description: "Delete a file or directory inside an allowed workspace (pass recursive=true to delete a non-empty directory).",
-            required_scope: OperatorScope::FilesWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "path"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative file or directory path to delete." },
-                    "recursive": { "type": "boolean" },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_STATUS,
-            description: "Get git working tree status for an allowed workspace.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId"],
-                "properties": { "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." } }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_DIFF,
-            description: "Get staged or unstaged git diff for a path in an allowed workspace. Wrap parameters under `diff`.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["diff"],
-                "properties": {
-                    "diff": {
-                        "type": "object",
-                        "required": ["workspaceId", "path", "staged"],
-                        "properties": {
-                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                            "path": { "type": "string" },
-                            "staged": { "type": "boolean" }
-                        }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: WRITE_FILE,
+        description: "Write file contents inside an allowed workspace. Wrap parameters under `write` with `workspaceId`, `path`, `content`, and `createIfMissing`.",
+        required_scope: OperatorScope::FilesWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["write"],
+            "properties": {
+                "write": {
+                    "type": "object",
+                    "required": ["workspaceId", "path", "content", "createIfMissing"],
+                    "properties": {
+                        "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                        "path": { "type": "string", "description": "Workspace-relative file path." },
+                        "content": { "type": "string" },
+                        "createIfMissing": { "type": "boolean" },
+                        "expectedRevision": { "type": "string" },
+                        "encoding": { "type": "string", "enum": ["utf8", "utf8_bom", "binary"] },
+                        "lineEnding": { "type": "string", "enum": ["none", "lf", "crlf", "mixed"] }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_DIRECTORY,
+        description: "Create a directory (including missing parent directories) inside an allowed workspace.",
+        required_scope: OperatorScope::FilesWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "path"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "path": { "type": "string", "minLength": 1, "description": "Workspace-relative directory path to create." },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RENAME_PATH,
+        description: "Rename or move a file or directory inside an allowed workspace.",
+        required_scope: OperatorScope::FilesWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "path", "newPath"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "path": { "type": "string", "minLength": 1, "description": "Existing workspace-relative file or directory path." },
+                "newPath": { "type": "string", "minLength": 1, "description": "Target workspace-relative path." },
+                "overwrite": { "type": "boolean" },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_PATH,
+        description: "Delete a file or directory inside an allowed workspace (pass recursive=true to delete a non-empty directory).",
+        required_scope: OperatorScope::FilesWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "path"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "path": { "type": "string", "minLength": 1, "description": "Workspace-relative file or directory path to delete." },
+                "recursive": { "type": "boolean" },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_STATUS,
+        description: "Get git working tree status for an allowed workspace.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId"],
+            "properties": { "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." } }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_DIFF,
+        description: "Get staged or unstaged git diff for a path in an allowed workspace. Wrap parameters under `diff`.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["diff"],
+            "properties": {
+                "diff": {
+                    "type": "object",
+                    "required": ["workspaceId", "path", "staged"],
+                    "properties": {
+                        "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                        "path": { "type": "string" },
+                        "staged": { "type": "boolean" }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_LOG,
-            description: "Get git commit history for an allowed workspace. Wrap parameters under `history`.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["history"],
-                "properties": {
-                    "history": {
-                        "type": "object",
-                        "required": ["workspaceId"],
-                        "properties": {
-                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                            "limit": { "type": ["integer", "null"], "minimum": 1 },
-                            "beforeCommit": { "type": ["string", "null"] },
-                            "refName": { "type": ["string", "null"] },
-                            "author": { "type": ["string", "null"] },
-                            "query": { "type": ["string", "null"] },
-                            "authoredAfterMs": { "type": ["integer", "null"] },
-                            "authoredBeforeMs": { "type": ["integer", "null"] }
-                        }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_LOG,
+        description: "Get git commit history for an allowed workspace. Wrap parameters under `history`.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["history"],
+            "properties": {
+                "history": {
+                    "type": "object",
+                    "required": ["workspaceId"],
+                    "properties": {
+                        "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                        "limit": { "type": ["integer", "null"], "minimum": 1 },
+                        "beforeCommit": { "type": ["string", "null"] },
+                        "refName": { "type": ["string", "null"] },
+                        "author": { "type": ["string", "null"] },
+                        "query": { "type": ["string", "null"] },
+                        "authoredAfterMs": { "type": ["integer", "null"] },
+                        "authoredBeforeMs": { "type": ["integer", "null"] }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_COMMIT_DETAIL,
-            description: "Inspect a specific git commit's metadata, changed files, and optional unified patch.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "commitHash"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "commitHash": { "type": "string", "description": "Commit hash or ref to inspect." },
-                    "includePatch": { "type": "boolean", "description": "Include unified patch text (default false)." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_BLAME,
-            description: "Run git blame on a workspace file, optionally restricted to a 1-based line range.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "path"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "path": { "type": "string", "description": "Repository-relative file path." },
-                    "startLine": { "type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive start line." },
-                    "endLine": { "type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive end line." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_LIST_BRANCHES,
-            description: "List local git branches (with ahead/behind counts) and configured remotes for an allowed workspace.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_STAGE,
-            description: "Stage one or more repository-relative paths in an allowed workspace (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "paths"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative file paths to stage." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_UNSTAGE,
-            description: "Unstage one or more staged paths in an allowed workspace (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "paths"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative file paths to unstage." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_DISCARD,
-            description: "Discard unstaged working-tree changes or delete untracked files for specified paths (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "paths"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative paths whose unstaged changes should be discarded." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_COMMIT,
-            description: "Create a git commit in an allowed workspace (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "message"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "message": { "type": "string", "description": "Commit message." },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of paths to commit; empty commits staged index." },
-                    "amend": { "type": "boolean", "description": "Amend the previous commit (default false)." },
-                    "pushAfter": { "type": "boolean", "description": "Push to remote immediately after committing (default false)." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_BRANCH_CREATE,
-            description: "Create a new git branch and optionally check it out (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "name"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "name": { "type": "string", "description": "New branch name." },
-                    "baseRef": { "type": ["string", "null"], "description": "Optional base commit or branch ref." },
-                    "checkout": { "type": "boolean", "description": "Check out the new branch after creation (default false)." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_BRANCH_CHECKOUT,
-            description: "Check out an existing git branch in an allowed workspace (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "name"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "name": { "type": "string", "description": "Branch name to check out." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_REMOTE_ACTION,
-            description: "Run git fetch, pull, or push against a configured remote in an allowed workspace (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "kind"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "kind": { "type": "string", "enum": ["fetch", "pull", "push"], "description": "Remote action kind." },
-                    "remote": { "type": ["string", "null"], "description": "Optional remote name (defaults to upstream or origin)." },
-                    "branch": { "type": ["string", "null"], "description": "Optional branch name." },
-                    "pullStrategy": {
-                        "type": ["string", "null"],
-                        "enum": ["fast_forward_only", "rebase", "merge", null],
-                        "description": "Optional pull strategy when `kind` is `pull` (defaults to `fast_forward_only`)."
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_MERGE,
-            description: "Merge a ref into the current branch, or continue/abort an in-progress merge (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "action": { "type": "string", "enum": ["merge", "continue", "abort"], "description": "Merge action (default `merge`)." },
-                    "sourceRef": { "type": ["string", "null"], "description": "Branch or commit ref to merge (required when action is `merge`)." },
-                    "noFf": { "type": "boolean", "description": "Force a merge commit even if fast-forward is possible." },
-                    "squash": { "type": "boolean", "description": "Squash merged changes into index without committing." },
-                    "message": { "type": ["string", "null"], "description": "Optional merge commit message." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_REBASE,
-            description: "Rebase the current branch onto a target ref, or continue/skip/abort an in-progress rebase (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "action": { "type": "string", "enum": ["rebase", "continue", "skip", "abort"], "description": "Rebase action (default `rebase`)." },
-                    "ontoRef": { "type": ["string", "null"], "description": "Upstream branch or commit ref (required when action is `rebase`)." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GIT_STASH,
-            description: "List, push, apply, pop, or drop git stash entries in an allowed workspace (requires `git.write`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "action"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "action": { "type": "string", "enum": ["list", "push", "apply", "pop", "drop"], "description": "Stash action." },
-                    "message": { "type": ["string", "null"], "description": "Optional stash message when action is `push`." },
-                    "includeUntracked": { "type": "boolean", "description": "Include untracked files when action is `push`." },
-                    "stashRef": { "type": ["string", "null"], "description": "Optional stash ref such as `stash@{0}` for apply/pop/drop." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_LIST_PRS,
-            description: "List pull requests / merge requests for an allowed workspace or repository.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
-                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
-                    "state": { "type": "string", "enum": ["open", "closed", "merged", "all"] },
-                    "author": { "type": ["string", "null"] },
-                    "label": { "type": ["string", "null"] },
-                    "search": { "type": ["string", "null"] },
-                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_GET_PR,
-            description: "Get pull request / merge request detail, checks, and timeline comments for an allowed workspace or repository.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["number"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
-                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
-                    "number": { "type": "integer", "minimum": 1 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_LIST_ISSUES,
-            description: "List repository issues for an allowed workspace or repository.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
-                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
-                    "state": { "type": "string", "enum": ["open", "closed", "all"] },
-                    "assignee": { "type": ["string", "null"] },
-                    "label": { "type": ["string", "null"] },
-                    "search": { "type": ["string", "null"] },
-                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_GET_ISSUE,
-            description: "Get issue detail and timeline comments for an allowed workspace or repository.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["number"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
-                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
-                    "number": { "type": "integer", "minimum": 1 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_LIST_CI_RUNS,
-            description: "List recent CI workflow / pipeline runs for an allowed workspace or repository.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
-                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
-                    "branch": { "type": ["string", "null"] },
-                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_GET_FAILED_LOG,
-            description: "Fetch the secret-redacted tail of failed CI logs for a workflow / pipeline run.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["runId"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
-                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
-                    "runId": { "type": "integer", "minimum": 1 },
-                    "maxBytes": { "type": ["integer", "null"], "minimum": 256, "maximum": 65536 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_GET_STATUS,
-            description: "Inspect Forge readiness, bound repository, and current branch PR/CI status for an allowed workspace.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "branch": { "type": ["string", "null"], "description": "Optional branch override." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_GET_PR_DIFF,
-            description: "Fetch changed files and bounded unified diff patches for a pull request / merge request.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["number"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"] },
-                    "repo": { "type": ["object", "null"] },
-                    "number": { "type": "integer", "minimum": 1 },
-                    "headSha": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_STAGE_REVIEW_DRAFT,
-            description: "Stage a local uncommitted PR review comment draft in SQLite without publishing externally.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["repoKey", "prNumber", "headSha", "filePath", "body"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"] },
-                    "repoKey": { "type": "string", "minLength": 1 },
-                    "prNumber": { "type": "integer", "minimum": 1 },
-                    "headSha": { "type": "string", "minLength": 1 },
-                    "filePath": { "type": "string", "minLength": 1 },
-                    "lineNumber": { "type": ["integer", "null"], "minimum": 1 },
-                    "side": { "type": ["string", "null"], "enum": ["LEFT", "RIGHT", null] },
-                    "body": { "type": "string", "minLength": 1 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_LINK_SESSION,
-            description: "Bind a coding session to a Forge PR or Issue locally in forge_session_links.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["sessionId", "repoKey", "entityKind", "entityNumber"],
-                "properties": {
-                    "sessionId": { "type": "string", "minLength": 1 },
-                    "repoKey": { "type": "string", "minLength": 1 },
-                    "entityKind": { "type": "string", "enum": ["pr", "issue"] },
-                    "entityNumber": { "type": "integer", "minimum": 1 },
-                    "strength": { "type": ["string", "null"], "enum": ["strong", "suggested", null] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_POST_COMMENT,
-            description: "Post a comment to a pull request or issue (requires `git.write`; recorded in `forge_action_ledger`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["repo", "entityKind", "number", "body"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID for allowlist checks." },
-                    "repo": { "type": "object", "description": "Target ForgeRepoRef." },
-                    "entityKind": { "type": "string", "enum": ["pr", "issue"] },
-                    "number": { "type": "integer", "minimum": 1 },
-                    "body": { "type": "string", "minLength": 1 },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_CREATE_PR,
-            description: "Create a pull request / merge request for an allowed workspace (requires `git.write`; recorded in `forge_action_ledger`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId", "repo", "title", "baseRef", "headRef"],
-                "properties": {
-                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
-                    "repo": { "type": "object", "description": "Target ForgeRepoRef." },
-                    "title": { "type": "string", "minLength": 1 },
-                    "body": { "type": "string" },
-                    "baseRef": { "type": "string", "minLength": 1 },
-                    "headRef": { "type": "string", "minLength": 1 },
-                    "draft": { "type": "boolean" },
-                    "labels": { "type": "array", "items": { "type": "string" } },
-                    "sessionId": { "type": ["string", "null"] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_SUBMIT_REVIEW,
-            description: "Submit a pull request review (`comment` or `request_changes`; automated `approve` is forbidden by §5.3 safety invariant unless explicitly confirmed by a human).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["repo", "prNumber", "event"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"] },
-                    "repo": { "type": "object" },
-                    "prNumber": { "type": "integer", "minimum": 1 },
-                    "event": { "type": "string", "enum": ["comment", "request_changes"] },
-                    "body": { "type": "string" },
-                    "includeLocalDrafts": { "type": "boolean" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_CREATE_ISSUE,
-            description: "Create a Forge issue in an allowed workspace repository (requires `git.write`; recorded in `forge_action_ledger`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["repo", "title"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"] },
-                    "repo": { "type": "object" },
-                    "title": { "type": "string", "minLength": 1 },
-                    "body": { "type": "string" },
-                    "labels": { "type": "array", "items": { "type": "string" } },
-                    "assignees": { "type": "array", "items": { "type": "string" } },
-                    "sessionId": { "type": ["string", "null"] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_RERUN_CI,
-            description: "Rerun failed jobs for a CI workflow run (requires `git.write`; recorded in `forge_action_ledger`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["repo", "runId"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"] },
-                    "repo": { "type": "object" },
-                    "runId": { "type": "integer", "minimum": 1 },
-                    "failedOnly": { "type": "boolean" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_MERGE_PR,
-            description: "Merge a pull request with pinned `expectedHeadSha` and explicit human approval confirmation (requires `git.write`, `expectedHeadSha`, `humanApproved: true`, and `idempotencyKey`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["repo", "prNumber", "method", "expectedHeadSha", "humanApproved", "idempotencyKey"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"] },
-                    "repo": { "type": "object" },
-                    "prNumber": { "type": "integer", "minimum": 1 },
-                    "method": { "type": "string", "enum": ["merge", "squash", "rebase"] },
-                    "expectedHeadSha": { "type": "string", "minLength": 7 },
-                    "deleteBranch": { "type": "boolean" },
-                    "humanApproved": { "type": "boolean", "description": "Must be true, confirming explicit human approval." },
-                    "idempotencyKey": { "type": "string", "minLength": 1 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FORGE_CLOSE_PR,
-            description: "Close a pull request / merge request with explicit human approval confirmation (requires `git.write`, `humanApproved: true`, and `idempotencyKey`).",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["repo", "prNumber", "humanApproved", "idempotencyKey"],
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"] },
-                    "repo": { "type": "object" },
-                    "prNumber": { "type": "integer", "minimum": 1 },
-                    "comment": { "type": ["string", "null"] },
-                    "humanApproved": { "type": "boolean", "description": "Must be true, confirming explicit human approval." },
-                    "idempotencyKey": { "type": "string", "minLength": 1 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_AUTOMATIONS,
-            description: "List automation graphs in allowed workspaces.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["list"],
-                "properties": {
-                    "list": {
-                        "type": "object",
-                        "required": ["includeDeleted"],
-                        "properties": {
-                            "workspaceId": { "type": ["string", "null"] },
-                            "status": { "type": ["string", "null"], "enum": ["active", "paused", "deleted", null] },
-                            "includeDeleted": { "type": "boolean" },
-                            "limit": { "type": ["integer", "null"], "minimum": 1 }
-                        }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_COMMIT_DETAIL,
+        description: "Inspect a specific git commit's metadata, changed files, and optional unified patch.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "commitHash"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "commitHash": { "type": "string", "description": "Commit hash or ref to inspect." },
+                "includePatch": { "type": "boolean", "description": "Include unified patch text (default false)." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_BLAME,
+        description: "Run git blame on a workspace file, optionally restricted to a 1-based line range.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "path"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "path": { "type": "string", "description": "Repository-relative file path." },
+                "startLine": { "type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive start line." },
+                "endLine": { "type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive end line." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_LIST_BRANCHES,
+        description: "List local git branches (with ahead/behind counts) and configured remotes for an allowed workspace.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_STAGE,
+        description: "Stage one or more repository-relative paths in an allowed workspace (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "paths"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative file paths to stage." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_UNSTAGE,
+        description: "Unstage one or more staged paths in an allowed workspace (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "paths"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative file paths to unstage." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_DISCARD,
+        description: "Discard unstaged working-tree changes or delete untracked files for specified paths (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "paths"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative paths whose unstaged changes should be discarded." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_COMMIT,
+        description: "Create a git commit in an allowed workspace (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "message"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "message": { "type": "string", "description": "Commit message." },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of paths to commit; empty commits staged index." },
+                "amend": { "type": "boolean", "description": "Amend the previous commit (default false)." },
+                "pushAfter": { "type": "boolean", "description": "Push to remote immediately after committing (default false)." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_BRANCH_CREATE,
+        description: "Create a new git branch and optionally check it out (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "name"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "name": { "type": "string", "description": "New branch name." },
+                "baseRef": { "type": ["string", "null"], "description": "Optional base commit or branch ref." },
+                "checkout": { "type": "boolean", "description": "Check out the new branch after creation (default false)." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_BRANCH_CHECKOUT,
+        description: "Check out an existing git branch in an allowed workspace (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "name"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "name": { "type": "string", "description": "Branch name to check out." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+}
+
+#[inline(never)]
+fn push_operator_tools_part_4(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    _rt_sel: &serde_json::Value,
+    _safety: &serde_json::Value,
+) {
+    use serde_json::json;
+    use tool_names::*;
+    tools.push(OperatorToolDescriptor {
+        name: GIT_REMOTE_ACTION,
+        description: "Run git fetch, pull, or push against a configured remote in an allowed workspace (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "kind"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "kind": { "type": "string", "enum": ["fetch", "pull", "push"], "description": "Remote action kind." },
+                "remote": { "type": ["string", "null"], "description": "Optional remote name (defaults to upstream or origin)." },
+                "branch": { "type": ["string", "null"], "description": "Optional branch name." },
+                "pullStrategy": {
+                    "type": ["string", "null"],
+                    "enum": ["fast_forward_only", "rebase", "merge", null],
+                    "description": "Optional pull strategy when `kind` is `pull` (defaults to `fast_forward_only`)."
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_MERGE,
+        description: "Merge a ref into the current branch, or continue/abort an in-progress merge (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "action": { "type": "string", "enum": ["merge", "continue", "abort"], "description": "Merge action (default `merge`)." },
+                "sourceRef": { "type": ["string", "null"], "description": "Branch or commit ref to merge (required when action is `merge`)." },
+                "noFf": { "type": "boolean", "description": "Force a merge commit even if fast-forward is possible." },
+                "squash": { "type": "boolean", "description": "Squash merged changes into index without committing." },
+                "message": { "type": ["string", "null"], "description": "Optional merge commit message." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_REBASE,
+        description: "Rebase the current branch onto a target ref, or continue/skip/abort an in-progress rebase (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "action": { "type": "string", "enum": ["rebase", "continue", "skip", "abort"], "description": "Rebase action (default `rebase`)." },
+                "ontoRef": { "type": ["string", "null"], "description": "Upstream branch or commit ref (required when action is `rebase`)." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GIT_STASH,
+        description: "List, push, apply, pop, or drop git stash entries in an allowed workspace (requires `git.write`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "action"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "action": { "type": "string", "enum": ["list", "push", "apply", "pop", "drop"], "description": "Stash action." },
+                "message": { "type": ["string", "null"], "description": "Optional stash message when action is `push`." },
+                "includeUntracked": { "type": "boolean", "description": "Include untracked files when action is `push`." },
+                "stashRef": { "type": ["string", "null"], "description": "Optional stash ref such as `stash@{0}` for apply/pop/drop." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_LIST_PRS,
+        description: "List pull requests / merge requests for an allowed workspace or repository.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                "state": { "type": "string", "enum": ["open", "closed", "merged", "all"] },
+                "author": { "type": ["string", "null"] },
+                "label": { "type": ["string", "null"] },
+                "search": { "type": ["string", "null"] },
+                "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+                "cursor": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_GET_PR,
+        description: "Get pull request / merge request detail, checks, and timeline comments for an allowed workspace or repository.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["number"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                "number": { "type": "integer", "minimum": 1 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_LIST_ISSUES,
+        description: "List repository issues for an allowed workspace or repository.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                "state": { "type": "string", "enum": ["open", "closed", "all"] },
+                "assignee": { "type": ["string", "null"] },
+                "label": { "type": ["string", "null"] },
+                "search": { "type": ["string", "null"] },
+                "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+                "cursor": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_GET_ISSUE,
+        description: "Get issue detail and timeline comments for an allowed workspace or repository.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["number"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                "number": { "type": "integer", "minimum": 1 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_LIST_CI_RUNS,
+        description: "List recent CI workflow / pipeline runs for an allowed workspace or repository.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                "branch": { "type": ["string", "null"] },
+                "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_GET_FAILED_LOG,
+        description: "Fetch the secret-redacted tail of failed CI logs for a workflow / pipeline run.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["runId"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                "runId": { "type": "integer", "minimum": 1 },
+                "maxBytes": { "type": ["integer", "null"], "minimum": 256, "maximum": 65536 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_GET_STATUS,
+        description: "Inspect Forge readiness, bound repository, and current branch PR/CI status for an allowed workspace.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "branch": { "type": ["string", "null"], "description": "Optional branch override." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_GET_PR_DIFF,
+        description: "Fetch changed files and bounded unified diff patches for a pull request / merge request.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["number"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"] },
+                "repo": { "type": ["object", "null"] },
+                "number": { "type": "integer", "minimum": 1 },
+                "headSha": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_STAGE_REVIEW_DRAFT,
+        description: "Stage a local uncommitted PR review comment draft in SQLite without publishing externally.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["repoKey", "prNumber", "headSha", "filePath", "body"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"] },
+                "repoKey": { "type": "string", "minLength": 1 },
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "headSha": { "type": "string", "minLength": 1 },
+                "filePath": { "type": "string", "minLength": 1 },
+                "lineNumber": { "type": ["integer", "null"], "minimum": 1 },
+                "side": { "type": ["string", "null"], "enum": ["LEFT", "RIGHT", null] },
+                "body": { "type": "string", "minLength": 1 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_LINK_SESSION,
+        description: "Bind a coding session to a Forge PR or Issue locally in forge_session_links.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["sessionId", "repoKey", "entityKind", "entityNumber"],
+            "properties": {
+                "sessionId": { "type": "string", "minLength": 1 },
+                "repoKey": { "type": "string", "minLength": 1 },
+                "entityKind": { "type": "string", "enum": ["pr", "issue"] },
+                "entityNumber": { "type": "integer", "minimum": 1 },
+                "strength": { "type": ["string", "null"], "enum": ["strong", "suggested", null] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_POST_COMMENT,
+        description: "Post a comment to a pull request or issue (requires `git.write`; recorded in `forge_action_ledger`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["repo", "entityKind", "number", "body"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID for allowlist checks." },
+                "repo": { "type": "object", "description": "Target ForgeRepoRef." },
+                "entityKind": { "type": "string", "enum": ["pr", "issue"] },
+                "number": { "type": "integer", "minimum": 1 },
+                "body": { "type": "string", "minLength": 1 },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_CREATE_PR,
+        description: "Create a pull request / merge request for an allowed workspace (requires `git.write`; recorded in `forge_action_ledger`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId", "repo", "title", "baseRef", "headRef"],
+            "properties": {
+                "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                "repo": { "type": "object", "description": "Target ForgeRepoRef." },
+                "title": { "type": "string", "minLength": 1 },
+                "body": { "type": "string" },
+                "baseRef": { "type": "string", "minLength": 1 },
+                "headRef": { "type": "string", "minLength": 1 },
+                "draft": { "type": "boolean" },
+                "labels": { "type": "array", "items": { "type": "string" } },
+                "sessionId": { "type": ["string", "null"] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_SUBMIT_REVIEW,
+        description: "Submit a pull request review (`comment` or `request_changes`; automated `approve` is forbidden by §5.3 safety invariant unless explicitly confirmed by a human).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["repo", "prNumber", "event"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"] },
+                "repo": { "type": "object" },
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "event": { "type": "string", "enum": ["comment", "request_changes"] },
+                "body": { "type": "string" },
+                "includeLocalDrafts": { "type": "boolean" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_CREATE_ISSUE,
+        description: "Create a Forge issue in an allowed workspace repository (requires `git.write`; recorded in `forge_action_ledger`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["repo", "title"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"] },
+                "repo": { "type": "object" },
+                "title": { "type": "string", "minLength": 1 },
+                "body": { "type": "string" },
+                "labels": { "type": "array", "items": { "type": "string" } },
+                "assignees": { "type": "array", "items": { "type": "string" } },
+                "sessionId": { "type": ["string", "null"] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_RERUN_CI,
+        description: "Rerun failed jobs for a CI workflow run (requires `git.write`; recorded in `forge_action_ledger`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["repo", "runId"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"] },
+                "repo": { "type": "object" },
+                "runId": { "type": "integer", "minimum": 1 },
+                "failedOnly": { "type": "boolean" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+}
+
+#[inline(never)]
+fn push_operator_tools_part_5(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    _rt_sel: &serde_json::Value,
+    safety: &serde_json::Value,
+) {
+    use serde_json::json;
+    use tool_names::*;
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_MERGE_PR,
+        description: "Merge a pull request with pinned `expectedHeadSha` and explicit human approval confirmation (requires `git.write`, `expectedHeadSha`, `humanApproved: true`, and `idempotencyKey`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["repo", "prNumber", "method", "expectedHeadSha", "humanApproved", "idempotencyKey"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"] },
+                "repo": { "type": "object" },
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "method": { "type": "string", "enum": ["merge", "squash", "rebase"] },
+                "expectedHeadSha": { "type": "string", "minLength": 7 },
+                "deleteBranch": { "type": "boolean" },
+                "humanApproved": { "type": "boolean", "description": "Must be true, confirming explicit human approval." },
+                "idempotencyKey": { "type": "string", "minLength": 1 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FORGE_CLOSE_PR,
+        description: "Close a pull request / merge request with explicit human approval confirmation (requires `git.write`, `humanApproved: true`, and `idempotencyKey`).",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["repo", "prNumber", "humanApproved", "idempotencyKey"],
+            "properties": {
+                "workspaceId": { "type": ["string", "null"] },
+                "repo": { "type": "object" },
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "comment": { "type": ["string", "null"] },
+                "humanApproved": { "type": "boolean", "description": "Must be true, confirming explicit human approval." },
+                "idempotencyKey": { "type": "string", "minLength": 1 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_AUTOMATIONS,
+        description: "List automation graphs in allowed workspaces.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["list"],
+            "properties": {
+                "list": {
+                    "type": "object",
+                    "required": ["includeDeleted"],
+                    "properties": {
+                        "workspaceId": { "type": ["string", "null"] },
+                        "status": { "type": ["string", "null"], "enum": ["active", "paused", "deleted", null] },
+                        "includeDeleted": { "type": "boolean" },
+                        "limit": { "type": ["integer", "null"], "minimum": 1 }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_AUTOMATION,
-            description: "Create an automation graph in an allowed workspace.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["create"],
-                "properties": {
-                    "create": {
-                        "type": "object",
-                        "required": ["title", "workspaceRoot", "workspaceMode", "trigger", "nodes", "edges"],
-                        "properties": {
-                            "title": { "type": "string" },
-                            "description": { "type": ["string", "null"] },
-                            "projectId": { "type": ["string", "null"] },
-                            "workspaceId": { "type": ["string", "null"] },
-                            "workspaceRoot": { "type": "string" },
-                            "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
-                            "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
-                            "providerProfileId": { "type": ["string", "null"] },
-                            "trigger": automation_trigger_schema(),
-                            "nodes": { "type": "array", "items": automation_node_schema(&safety) },
-                            "edges": { "type": "array", "items": automation_edge_schema() }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: UPDATE_AUTOMATION,
-            description: "Update an automation graph's metadata or status.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["update"],
-                "properties": {
-                    "update": {
-                        "type": "object",
-                        "required": ["id"],
-                        "properties": {
-                            "id": { "type": "string" },
-                            "title": { "type": ["string", "null"] },
-                            "description": { "type": ["string", "null"] },
-                            "clearDescription": { "type": "boolean" },
-                            "projectId": { "type": ["string", "null"] },
-                            "clearProjectId": { "type": "boolean" },
-                            "workspaceId": { "type": ["string", "null"] },
-                            "clearWorkspaceId": { "type": "boolean" },
-                            "workspaceRoot": { "type": ["string", "null"] },
-                            "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
-                            "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
-                            "clearProviderKind": { "type": "boolean" },
-                            "providerProfileId": { "type": ["string", "null"] },
-                            "clearProviderProfileId": { "type": "boolean" },
-                            "trigger": automation_trigger_schema(),
-                            "status": { "type": ["string", "null"], "enum": ["active", "paused", "deleted", null] }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: PAUSE_AUTOMATION,
-            description: "Pause an automation graph.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["graphId"],
-                "properties": {
-                    "graphId": { "type": "string" },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RESUME_AUTOMATION,
-            description: "Resume a paused automation graph.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["graphId"],
-                "properties": {
-                    "graphId": { "type": "string" },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: ARCHIVE_AUTOMATION,
-            description: "Archive an automation graph.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["graphId"],
-                "properties": {
-                    "graphId": { "type": "string" },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RUN_AUTOMATION,
-            description: "Start a manual run of an automation graph.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["start"],
-                "properties": {
-                    "start": {
-                        "type": "object",
-                        "required": ["graphId", "trigger"],
-                        "properties": {
-                            "graphId": { "type": "string" },
-                            "trigger": { "type": "string", "enum": ["manual", "scheduled_task", "recovery"] }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_AUTOMATION_RUNS,
-            description: "List runs of automation graphs in allowed workspaces.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["list"],
-                "properties": {
-                    "list": {
-                        "type": "object",
-                        "properties": {
-                            "graphId": { "type": ["string", "null"] },
-                            "status": {
-                                "type": ["string", "null"],
-                                "enum": [
-                                    "queued",
-                                    "running",
-                                    "waiting_for_approval",
-                                    "succeeded",
-                                    "failed",
-                                    "canceled",
-                                    "recovered",
-                                    null
-                                ]
-                            },
-                            "limit": { "type": ["integer", "null"], "minimum": 1 }
-                        }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_AUTOMATION,
+        description: "Create an automation graph in an allowed workspace.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["create"],
+            "properties": {
+                "create": {
+                    "type": "object",
+                    "required": ["title", "workspaceRoot", "workspaceMode", "trigger", "nodes", "edges"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "description": { "type": ["string", "null"] },
+                        "projectId": { "type": ["string", "null"] },
+                        "workspaceId": { "type": ["string", "null"] },
+                        "workspaceRoot": { "type": "string" },
+                        "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
+                        "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
+                        "providerProfileId": { "type": ["string", "null"] },
+                        "trigger": automation_trigger_schema(),
+                        "nodes": { "type": "array", "items": automation_node_schema(safety) },
+                        "edges": { "type": "array", "items": automation_edge_schema() }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: UPDATE_AUTOMATION,
+        description: "Update an automation graph's metadata or status.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["update"],
+            "properties": {
+                "update": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": ["string", "null"] },
+                        "description": { "type": ["string", "null"] },
+                        "clearDescription": { "type": "boolean" },
+                        "projectId": { "type": ["string", "null"] },
+                        "clearProjectId": { "type": "boolean" },
+                        "workspaceId": { "type": ["string", "null"] },
+                        "clearWorkspaceId": { "type": "boolean" },
+                        "workspaceRoot": { "type": ["string", "null"] },
+                        "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                        "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
+                        "clearProviderKind": { "type": "boolean" },
+                        "providerProfileId": { "type": ["string", "null"] },
+                        "clearProviderProfileId": { "type": "boolean" },
+                        "trigger": automation_trigger_schema(),
+                        "status": { "type": ["string", "null"], "enum": ["active", "paused", "deleted", null] }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: PAUSE_AUTOMATION,
+        description: "Pause an automation graph.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["graphId"],
+            "properties": {
+                "graphId": { "type": "string" },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RESUME_AUTOMATION,
+        description: "Resume a paused automation graph.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["graphId"],
+            "properties": {
+                "graphId": { "type": "string" },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: ARCHIVE_AUTOMATION,
+        description: "Archive an automation graph.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["graphId"],
+            "properties": {
+                "graphId": { "type": "string" },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RUN_AUTOMATION,
+        description: "Start a manual run of an automation graph.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["start"],
+            "properties": {
+                "start": {
+                    "type": "object",
+                    "required": ["graphId", "trigger"],
+                    "properties": {
+                        "graphId": { "type": "string" },
+                        "trigger": { "type": "string", "enum": ["manual", "scheduled_task", "recovery"] }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_AUTOMATION_RUNS,
+        description: "List runs of automation graphs in allowed workspaces.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["list"],
+            "properties": {
+                "list": {
+                    "type": "object",
+                    "properties": {
+                        "graphId": { "type": ["string", "null"] },
+                        "status": {
+                            "type": ["string", "null"],
+                            "enum": [
+                                "queued",
+                                "running",
+                                "waiting_for_approval",
+                                "succeeded",
+                                "failed",
+                                "canceled",
+                                "recovered",
+                                null
+                            ]
+                        },
+                        "limit": { "type": ["integer", "null"], "minimum": 1 }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CANCEL_AUTOMATION_RUN,
-            description: "Cancel a running automation graph execution.",
-            required_scope: OperatorScope::AutomationManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["cancel"],
-                "properties": {
-                    "cancel": {
-                        "type": "object",
-                        "required": ["runId"],
-                        "properties": { "runId": { "type": "string" } }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_SCHEDULED_TASKS,
-            description: "List scheduled tasks in allowed workspaces.",
-            required_scope: OperatorScope::ScheduledManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["list"],
-                "properties": {
-                    "list": {
-                        "type": "object",
-                        "required": ["includeDeleted"],
-                        "properties": {
-                            "workspaceId": { "type": ["string", "null"] },
-                            "status": { "type": ["string", "null"], "enum": ["active", "paused", "deleted", null] },
-                            "includeDeleted": { "type": "boolean" },
-                            "limit": { "type": ["integer", "null"], "minimum": 1 }
-                        }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CANCEL_AUTOMATION_RUN,
+        description: "Cancel a running automation graph execution.",
+        required_scope: OperatorScope::AutomationManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["cancel"],
+            "properties": {
+                "cancel": {
+                    "type": "object",
+                    "required": ["runId"],
+                    "properties": { "runId": { "type": "string" } }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_SCHEDULED_TASKS,
+        description: "List scheduled tasks in allowed workspaces.",
+        required_scope: OperatorScope::ScheduledManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["list"],
+            "properties": {
+                "list": {
+                    "type": "object",
+                    "required": ["includeDeleted"],
+                    "properties": {
+                        "workspaceId": { "type": ["string", "null"] },
+                        "status": { "type": ["string", "null"], "enum": ["active", "paused", "deleted", null] },
+                        "includeDeleted": { "type": "boolean" },
+                        "limit": { "type": ["integer", "null"], "minimum": 1 }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_SCHEDULED_TASK,
-            description: "Create a scheduled task in an allowed workspace.",
-            required_scope: OperatorScope::ScheduledManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["create"],
-                "properties": {
-                    "create": {
-                        "type": "object",
-                        "required": ["title", "prompt", "workspaceRoot", "workspaceMode", "providerKind", "schedule"],
-                        "properties": {
-                            "title": { "type": "string" },
-                            "prompt": { "type": "string" },
-                            "projectId": { "type": ["string", "null"] },
-                            "workspaceId": { "type": ["string", "null"] },
-                            "workspaceRoot": { "type": "string" },
-                            "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
-                            "providerKind": { "type": "string", "enum": ["codex", "claude", "acp"] },
-                            "providerProfileId": { "type": ["string", "null"] },
-                            "schedule": scheduled_task_schedule_schema(),
-                            "safety": safety.clone(),
-                            "nextRunAtMs": { "type": ["integer", "null"] }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: UPDATE_SCHEDULED_TASK,
-            description: "Update a scheduled task.",
-            required_scope: OperatorScope::ScheduledManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["update"],
-                "properties": {
-                    "update": {
-                        "type": "object",
-                        "required": ["id"],
-                        "properties": {
-                            "id": { "type": "string" },
-                            "title": { "type": ["string", "null"] },
-                            "prompt": { "type": ["string", "null"] },
-                            "projectId": { "type": ["string", "null"] },
-                            "clearProjectId": { "type": "boolean" },
-                            "workspaceId": { "type": ["string", "null"] },
-                            "clearWorkspaceId": { "type": "boolean" },
-                            "workspaceRoot": { "type": ["string", "null"] },
-                            "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
-                            "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
-                            "providerProfileId": { "type": ["string", "null"] },
-                            "clearProviderProfileId": { "type": "boolean" },
-                            "schedule": scheduled_task_schedule_schema(),
-                            "safety": safety,
-                            "nextRunAtMs": { "type": ["integer", "null"] },
-                            "clearNextRunAtMs": { "type": "boolean" }
-                        }
-                    },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: SET_SCHEDULED_TASK_STATUS,
-            description: "Set a scheduled task's status (active or paused).",
-            required_scope: OperatorScope::ScheduledManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["taskId", "status"],
-                "properties": {
-                    "taskId": { "type": "string" },
-                    "status": { "type": "string", "enum": ["active", "paused"] },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_SCHEDULED_TASK,
-            description: "Soft-delete a scheduled task.",
-            required_scope: OperatorScope::ScheduledManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["taskId"],
-                "properties": {
-                    "taskId": { "type": "string" },
-                    "idempotencyKey": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_SCHEDULED_TASK_RUNS,
-            description: "List execution runs of scheduled tasks in allowed workspaces.",
-            required_scope: OperatorScope::ScheduledManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["list"],
-                "properties": {
-                    "list": {
-                        "type": "object",
-                        "properties": {
-                            "taskId": { "type": ["string", "null"] },
-                            "sessionId": { "type": ["string", "null"] },
-                            "status": {
-                                "type": ["string", "null"],
-                                "enum": ["queued", "running", "succeeded", "failed", "skipped", "canceled", null]
-                            },
-                            "limit": { "type": ["integer", "null"], "minimum": 1 }
-                        }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_SCHEDULED_TASK,
+        description: "Create a scheduled task in an allowed workspace.",
+        required_scope: OperatorScope::ScheduledManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["create"],
+            "properties": {
+                "create": {
+                    "type": "object",
+                    "required": ["title", "prompt", "workspaceRoot", "workspaceMode", "providerKind", "schedule"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "projectId": { "type": ["string", "null"] },
+                        "workspaceId": { "type": ["string", "null"] },
+                        "workspaceRoot": { "type": "string" },
+                        "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
+                        "providerKind": { "type": "string", "enum": ["codex", "claude", "acp"] },
+                        "providerProfileId": { "type": ["string", "null"] },
+                        "schedule": scheduled_task_schedule_schema(),
+                        "safety": safety.clone(),
+                        "nextRunAtMs": { "type": ["integer", "null"] }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: UPDATE_SCHEDULED_TASK,
+        description: "Update a scheduled task.",
+        required_scope: OperatorScope::ScheduledManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["update"],
+            "properties": {
+                "update": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": ["string", "null"] },
+                        "prompt": { "type": ["string", "null"] },
+                        "projectId": { "type": ["string", "null"] },
+                        "clearProjectId": { "type": "boolean" },
+                        "workspaceId": { "type": ["string", "null"] },
+                        "clearWorkspaceId": { "type": "boolean" },
+                        "workspaceRoot": { "type": ["string", "null"] },
+                        "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                        "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
+                        "providerProfileId": { "type": ["string", "null"] },
+                        "clearProviderProfileId": { "type": "boolean" },
+                        "schedule": scheduled_task_schedule_schema(),
+                        "safety": safety.clone(),
+                        "nextRunAtMs": { "type": ["integer", "null"] },
+                        "clearNextRunAtMs": { "type": "boolean" }
+                    }
+                },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: SET_SCHEDULED_TASK_STATUS,
+        description: "Set a scheduled task's status (active or paused).",
+        required_scope: OperatorScope::ScheduledManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["taskId", "status"],
+            "properties": {
+                "taskId": { "type": "string" },
+                "status": { "type": "string", "enum": ["active", "paused"] },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_SCHEDULED_TASK,
+        description: "Soft-delete a scheduled task.",
+        required_scope: OperatorScope::ScheduledManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["taskId"],
+            "properties": {
+                "taskId": { "type": "string" },
+                "idempotencyKey": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_SCHEDULED_TASK_RUNS,
+        description: "List execution runs of scheduled tasks in allowed workspaces.",
+        required_scope: OperatorScope::ScheduledManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["list"],
+            "properties": {
+                "list": {
+                    "type": "object",
+                    "properties": {
+                        "taskId": { "type": ["string", "null"] },
+                        "sessionId": { "type": ["string", "null"] },
+                        "status": {
+                            "type": ["string", "null"],
+                            "enum": ["queued", "running", "succeeded", "failed", "skipped", "canceled", null]
+                        },
+                        "limit": { "type": ["integer", "null"], "minimum": 1 }
                     }
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_PROVIDERS,
-            description: "List shared model provider profiles, legacy agent provider profiles, agent provider bindings, model routes/route groups, route bindings, and agent default model sources.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "includeHidden": { "type": "boolean", "description": "Include internal/hidden model provider profiles (default false)." },
-                    "agentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for bindings and defaults." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_MODEL_PROVIDER,
-            description: "Create a shared ModelProviderProfile (endpoints, proxy policy, credentials metadata, configured models, headers) and refresh the model gateway catalog.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["create"],
-                "properties": {
-                    "create": {
-                        "type": "object",
-                        "required": ["displayName", "endpoints", "proxyPolicy", "credentials", "configuredModels", "headers", "status"],
-                        "properties": {
-                            "displayName": { "type": "string" },
-                            "vendorHint": { "type": ["string", "null"] },
-                            "endpoints": { "type": "array", "items": model_provider_endpoint_schema() },
-                            "proxyPolicy": model_provider_proxy_policy_schema(false),
-                            "credentials": { "type": "array", "items": { "type": "object" }, "description": "List of ModelProviderCredentialReference entries (may be empty `[]` and added later via `vibex_mutate_provider_secret`)." },
-                            "configuredModels": { "type": "array", "items": model_provider_catalog_entry_schema() },
-                            "defaultModelId": { "type": ["string", "null"] },
-                            "headers": { "type": "array", "items": model_provider_header_schema() },
-                            "metadata": model_provider_metadata_schema(false),
-                            "status": { "type": "string", "enum": ["enabled", "disabled"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_PROVIDERS,
+        description: "List shared model provider profiles, legacy agent provider profiles, agent provider bindings, model routes/route groups, route bindings, and agent default model sources.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "includeHidden": { "type": "boolean", "description": "Include internal/hidden model provider profiles (default false)." },
+                "agentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for bindings and defaults." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_MODEL_PROVIDER,
+        description: "Create a shared ModelProviderProfile (endpoints, proxy policy, credentials metadata, configured models, headers) and refresh the model gateway catalog.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["create"],
+            "properties": {
+                "create": {
+                    "type": "object",
+                    "required": ["displayName", "endpoints", "proxyPolicy", "credentials", "configuredModels", "headers", "status"],
+                    "properties": {
+                        "displayName": { "type": "string" },
+                        "vendorHint": { "type": ["string", "null"] },
+                        "endpoints": { "type": "array", "items": model_provider_endpoint_schema() },
+                        "proxyPolicy": model_provider_proxy_policy_schema(false),
+                        "credentials": { "type": "array", "items": { "type": "object" }, "description": "List of ModelProviderCredentialReference entries (may be empty `[]` and added later via `vibex_mutate_provider_secret`)." },
+                        "configuredModels": { "type": "array", "items": model_provider_catalog_entry_schema() },
+                        "defaultModelId": { "type": ["string", "null"] },
+                        "headers": { "type": "array", "items": model_provider_header_schema() },
+                        "metadata": model_provider_metadata_schema(false),
+                        "status": { "type": "string", "enum": ["enabled", "disabled"] }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+}
+
+#[inline(never)]
+fn push_operator_tools_part_6(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    _rt_sel: &serde_json::Value,
+    _safety: &serde_json::Value,
+) {
+    use serde_json::json;
+    use tool_names::*;
+    tools.push(OperatorToolDescriptor {
+        name: UPDATE_MODEL_PROVIDER,
+        description: "Partially update an existing shared ModelProviderProfile by `id` + `expectedRevision` (only supplied fields are changed; set `vendorHint` or `defaultModelId` to `null` to clear). Also accepts the legacy `update: { profile, expectedRevision }` wrapper (partial or full `profile`). Refreshes the model gateway catalog.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "description": "Provide top-level `id` and `expectedRevision` plus any mutable fields to patch, or the backwards-compatible `update` wrapper.",
+            "properties": {
+                "id": { "type": ["string", "null"], "description": "Target ModelProviderProfile ID (alias: `modelProviderProfileId`). Required unless `update` is provided." },
+                "expectedRevision": { "type": ["integer", "null"], "description": "Optimistic concurrency revision matching the profile's current `revision`. Required unless `update` is provided." },
+                "displayName": { "type": ["string", "null"], "description": "Optional replacement display name." },
+                "vendorHint": { "type": ["string", "null"], "description": "Optional vendor hint; omit to keep current value, pass `null` to clear." },
+                "endpoints": { "type": ["array", "null"], "items": model_provider_endpoint_schema(), "description": "Optional replacement list of ModelProviderEndpoint objects." },
+                "proxyPolicy": model_provider_proxy_policy_schema(true),
+                "credentials": { "type": ["array", "null"], "items": { "type": "object" }, "description": "Optional replacement list of ModelProviderCredentialReference entries." },
+                "configuredModels": { "type": ["array", "null"], "items": model_provider_catalog_entry_schema(), "description": "Optional replacement list of configured models." },
+                "defaultModelId": { "type": ["string", "null"], "description": "Optional default model ID; omit to keep current value, pass `null` to clear." },
+                "headers": { "type": ["array", "null"], "items": model_provider_header_schema(), "description": "Optional replacement list of ModelProviderHeaderReference entries." },
+                "metadata": model_provider_metadata_schema(true),
+                "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null], "description": "Optional status (`enabled` or `disabled`)." },
+                "update": {
+                    "type": ["object", "null"],
+                    "description": "Backwards-compatible wrapper `{ profile, expectedRevision }`; `profile` only requires `id` and any fields to patch (a full ModelProviderProfile is also accepted).",
+                    "required": ["profile", "expectedRevision"],
+                    "properties": {
+                        "profile": {
+                            "type": "object",
+                            "required": ["id"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "displayName": { "type": ["string", "null"] },
+                                "vendorHint": { "type": ["string", "null"] },
+                                "endpoints": { "type": ["array", "null"], "items": model_provider_endpoint_schema() },
+                                "proxyPolicy": model_provider_proxy_policy_schema(true),
+                                "credentials": { "type": ["array", "null"], "items": { "type": "object" } },
+                                "configuredModels": { "type": ["array", "null"], "items": model_provider_catalog_entry_schema() },
+                                "defaultModelId": { "type": ["string", "null"] },
+                                "headers": { "type": ["array", "null"], "items": model_provider_header_schema() },
+                                "metadata": model_provider_metadata_schema(true),
+                                "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] }
+                            }
+                        },
+                        "expectedRevision": { "type": "integer" }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_MODEL_PROVIDER,
+        description: "Delete a shared ModelProviderProfile and its bindings, refreshing the model gateway catalog.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["modelProviderProfileId"],
+            "properties": {
+                "modelProviderProfileId": { "type": "string" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MUTATE_PROVIDER_SECRET,
+        description: "Set, rotate, or clear a credential secret value on a shared ModelProviderProfile (secret values are write-only and never returned).",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["modelProviderProfileId", "credentialId", "touched", "clear"],
+            "properties": {
+                "modelProviderProfileId": { "type": "string" },
+                "credentialId": { "type": "string" },
+                "touched": { "type": "boolean" },
+                "clear": { "type": "boolean" },
+                "value": { "type": ["string", "null"] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: TEST_MODEL_PROVIDER,
+        description: "Test connectivity and authentication for a shared ModelProviderProfile.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["modelProviderProfileId"],
+            "properties": {
+                "modelProviderProfileId": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: FETCH_MODEL_PROVIDER_MODELS,
+        description: "Fetch live model catalog entries from a shared ModelProviderProfile endpoint.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["modelProviderProfileId"],
+            "properties": {
+                "modelProviderProfileId": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: BIND_MODEL_PROVIDER,
+        description: "Create or update an AgentModelProviderBinding attaching a shared ModelProviderProfile to an Agent.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["create", "update"] },
+                "create": { "type": ["object", "null"], "description": "AgentModelProviderBindingCreateRequest when action is `create`." },
+                "update": { "type": ["object", "null"], "description": "AgentModelProviderBindingUpdateRequest when action is `update`." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_PROVIDER_PROFILE,
+        description: "Create an agent ProviderProfile record (kind, displayName, baseUrl, defaultModel, configuredModels, etc.).",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["create"],
+            "properties": {
+                "create": {
+                    "type": "object",
+                    "required": ["kind", "displayName", "secretReferences"],
+                    "properties": {
+                        "agentId": { "type": ["string", "null"] },
+                        "kind": { "type": "string" },
+                        "displayName": { "type": "string" },
+                        "accountAlias": { "type": ["string", "null"] },
+                        "baseUrl": { "type": ["string", "null"] },
+                        "defaultModel": { "type": ["string", "null"] },
+                        "smallModel": { "type": ["string", "null"] },
+                        "largeModel": { "type": ["string", "null"] },
+                        "configuredModels": { "type": "array", "items": { "type": "object" } },
+                        "reasoningEffort": { "type": ["string", "null"] },
+                        "secretReferences": { "type": "array", "items": { "type": "object" } }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: UPDATE_PROVIDER_PROFILE,
+        description: "Update an existing agent ProviderProfile record.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["update"],
+            "properties": {
+                "update": {
+                    "type": "object",
+                    "required": ["providerProfileId"],
+                    "properties": {
+                        "providerProfileId": { "type": "string" },
+                        "displayName": { "type": ["string", "null"] },
+                        "status": { "type": ["string", "null"] },
+                        "accountAlias": { "type": ["string", "null"] },
+                        "baseUrl": { "type": ["string", "null"] },
+                        "defaultModel": { "type": ["string", "null"] },
+                        "smallModel": { "type": ["string", "null"] },
+                        "largeModel": { "type": ["string", "null"] },
+                        "configuredModels": { "type": ["array", "null"], "items": { "type": "object" } },
+                        "reasoningEffort": { "type": ["string", "null"] }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_PROVIDER_PROFILE,
+        description: "Delete an agent ProviderProfile by ID.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["providerProfileId"],
+            "properties": {
+                "providerProfileId": { "type": "string" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_MODEL_ROUTE,
+        description: "Create a ModelRoute (either a `provider_group` route group or a `model_group` model route) and refresh the model gateway catalog.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["route"],
+            "properties": {
+                "route": {
+                    "type": "object",
+                    "description": "ModelRoute object (`id`, `displayName`, `kind`: `provider_group`|`model_group`, `members`, `strategy`, optional `agentModelId`, `rules`, `classifier`, `enabled`)."
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: UPDATE_MODEL_ROUTE,
+        description: "Update a ModelRoute or route group with optimistic concurrency (`expectedRevision`) and refresh the model gateway catalog.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["update"],
+            "properties": {
+                "update": {
+                    "type": "object",
+                    "required": ["route", "expectedRevision"],
+                    "properties": {
+                        "route": { "type": "object", "description": "Updated ModelRoute object." },
+                        "expectedRevision": { "type": "integer" }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_MODEL_ROUTE,
+        description: "Delete a ModelRoute or route group and all its Agent bindings, refreshing the model gateway catalog.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["modelRouteId"],
+            "properties": {
+                "modelRouteId": { "type": "string" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: BIND_MODEL_ROUTE,
+        description: "Bind, unbind, or set as default a ModelRoute / route group for an Agent, refreshing the model gateway catalog.",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action", "agentId", "modelRouteId"],
+            "properties": {
+                "action": { "type": "string", "enum": ["bind", "unbind", "set_default"] },
+                "agentId": { "type": "string" },
+                "modelRouteId": { "type": "string" },
+                "makeDefault": { "type": "boolean", "description": "When action is `bind`, also make this route the Agent default." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: SET_AGENT_MODEL_SOURCE_DEFAULT,
+        description: "Set or clear an Agent's unified default model source (shared provider or route group) for a scope (defaults to global).",
+        required_scope: OperatorScope::ProvidersManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["agentId"],
+            "properties": {
+                "agentId": { "type": "string" },
+                "scope": { "type": ["object", "null"], "description": "Optional ProviderProfileDefaultScope (defaults to global)." },
+                "source": { "type": ["object", "null"], "description": "AgentModelSourceRef to set, or null/omitted to clear." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_AGENTS,
+        description: "List installed/configured Agents, built-in catalog entries, managed install state, and Agent account auth contexts.",
+        required_scope: OperatorScope::AgentsManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "includeDisabled": { "type": "boolean" },
+                "refreshDiscovery": { "type": "boolean", "description": "When true, re-probes installed CLIs instead of returning cached discovery." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_CUSTOM_AGENT,
+        description: "Register a custom ACP Agent definition. Wrap parameters under `create` (`CustomAgentCreateRequest`).",
+        required_scope: OperatorScope::AgentsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["create"],
+            "properties": {
+                "create": {
+                    "type": "object",
+                    "description": "CustomAgentCreateRequest payload.",
+                    "required": ["agentId", "label", "command"],
+                    "properties": {
+                        "agentId": {
+                            "type": "string",
+                            "description": "Unique custom Agent ID (e.g. `my-acp-agent`; must not collide with built-in or existing custom Agent IDs)."
+                        },
+                        "label": {
+                            "type": "string",
+                            "description": "Non-empty display label for the custom Agent."
+                        },
+                        "description": {
+                            "type": ["string", "null"],
+                            "description": "Optional human-readable description."
+                        },
+                        "command": agent_command_config_schema(
+                            false,
+                            "AgentCommandConfig launch command (`{ command, args }`).",
+                        ),
+                        "env": {
+                            "type": "object",
+                            "default": {},
+                            "additionalProperties": { "type": "string" },
+                            "description": "Environment variables map (`{ KEY: VALUE }`; keys must be non-empty and must not contain `=`)."
                         }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: UPDATE_MODEL_PROVIDER,
-            description: "Partially update an existing shared ModelProviderProfile by `id` + `expectedRevision` (only supplied fields are changed; set `vendorHint` or `defaultModelId` to `null` to clear). Also accepts the legacy `update: { profile, expectedRevision }` wrapper (partial or full `profile`). Refreshes the model gateway catalog.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "description": "Provide top-level `id` and `expectedRevision` plus any mutable fields to patch, or the backwards-compatible `update` wrapper.",
-                "properties": {
-                    "id": { "type": ["string", "null"], "description": "Target ModelProviderProfile ID (alias: `modelProviderProfileId`). Required unless `update` is provided." },
-                    "expectedRevision": { "type": ["integer", "null"], "description": "Optimistic concurrency revision matching the profile's current `revision`. Required unless `update` is provided." },
-                    "displayName": { "type": ["string", "null"], "description": "Optional replacement display name." },
-                    "vendorHint": { "type": ["string", "null"], "description": "Optional vendor hint; omit to keep current value, pass `null` to clear." },
-                    "endpoints": { "type": ["array", "null"], "items": model_provider_endpoint_schema(), "description": "Optional replacement list of ModelProviderEndpoint objects." },
-                    "proxyPolicy": model_provider_proxy_policy_schema(true),
-                    "credentials": { "type": ["array", "null"], "items": { "type": "object" }, "description": "Optional replacement list of ModelProviderCredentialReference entries." },
-                    "configuredModels": { "type": ["array", "null"], "items": model_provider_catalog_entry_schema(), "description": "Optional replacement list of configured models." },
-                    "defaultModelId": { "type": ["string", "null"], "description": "Optional default model ID; omit to keep current value, pass `null` to clear." },
-                    "headers": { "type": ["array", "null"], "items": model_provider_header_schema(), "description": "Optional replacement list of ModelProviderHeaderReference entries." },
-                    "metadata": model_provider_metadata_schema(true),
-                    "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null], "description": "Optional status (`enabled` or `disabled`)." },
-                    "update": {
-                        "type": ["object", "null"],
-                        "description": "Backwards-compatible wrapper `{ profile, expectedRevision }`; `profile` only requires `id` and any fields to patch (a full ModelProviderProfile is also accepted).",
-                        "required": ["profile", "expectedRevision"],
-                        "properties": {
-                            "profile": {
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_CUSTOM_AGENT,
+        description: "Delete a previously registered custom ACP Agent.",
+        required_scope: OperatorScope::AgentsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["agentId"],
+            "properties": {
+                "agentId": { "type": "string" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: UPDATE_AGENT_CONFIG,
+        description: "Update an Agent's enablement, display label/description override, ordering, launch command, env vars, or params. Wrap parameters under `update`.",
+        required_scope: OperatorScope::AgentsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["update"],
+            "properties": {
+                "update": {
+                    "type": "object",
+                    "description": "AgentUpdateConfigRequest payload. Only supplied fields are updated.",
+                    "required": ["agentId"],
+                    "properties": {
+                        "agentId": { "type": "string", "description": "Target Agent ID." },
+                        "added": { "type": ["boolean", "null"] },
+                        "enabled": { "type": ["boolean", "null"] },
+                        "labelOverride": { "type": ["string", "null"] },
+                        "descriptionOverride": { "type": ["string", "null"] },
+                        "orderIndex": { "type": ["integer", "null"] },
+                        "command": agent_command_config_schema(
+                            true,
+                            "Optional AgentCommandConfig launch command override (`{ command, args }`).",
+                        ),
+                        "env": {
+                            "type": ["object", "null"],
+                            "additionalProperties": { "type": "string" },
+                            "description": "Optional replacement environment variables map (`{ KEY: VALUE }`)."
+                        },
+                        "params": { "description": "Optional arbitrary JSON parameters object." }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_AGENT_INSTALL,
+        description: "Install/upgrade, check updates for, roll back, or uninstall a Vibex-managed Agent runtime.",
+        required_scope: OperatorScope::AgentsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["agentId", "action"],
+            "properties": {
+                "agentId": { "type": "string" },
+                "action": { "type": "string", "enum": ["install", "check_update", "rollback", "uninstall"] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+}
+
+#[inline(never)]
+fn push_operator_tools_part_7(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    _rt_sel: &serde_json::Value,
+    _safety: &serde_json::Value,
+) {
+    use serde_json::json;
+    use tool_names::*;
+    tools.push(OperatorToolDescriptor {
+        name: AGENT_AUTH_STATUS,
+        description: "Query an Agent's account authentication context, available auth methods, and optional in-flight authentication operation status.",
+        required_scope: OperatorScope::AgentsManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["agentId"],
+            "properties": {
+                "agentId": { "type": "string" },
+                "providerProfileId": { "type": ["string", "null"] },
+                "refreshMethods": { "type": "boolean" },
+                "ensureDefaultContext": { "type": "boolean" },
+                "operationId": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: AGENT_AUTH_LOGIN,
+        description: "Start an Agent account authentication flow using one of the method IDs reported by `vibex_agent_auth_status`.",
+        required_scope: OperatorScope::AgentsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["agentId", "methodId"],
+            "properties": {
+                "agentId": { "type": "string" },
+                "methodId": { "type": "string", "minLength": 1 },
+                "authContextId": { "type": ["string", "null"] },
+                "expectedContextRevision": { "type": ["integer", "null"] },
+                "operationId": { "type": ["string", "null"] },
+                "clientHandlesBrowser": { "type": "boolean" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: AGENT_AUTH_ACTION,
+        description: "Verify, cancel, refresh models, preview/execute logout, or forward OAuth callback for an Agent account authentication context.",
+        required_scope: OperatorScope::AgentsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["verify", "cancel", "refresh_models", "logout_preview", "logout", "forward_callback"] },
+                "agentId": { "type": ["string", "null"], "description": "Optional Agent ID used to resolve its default authContextId when `authContextId` is omitted." },
+                "authContextId": { "type": ["string", "null"] },
+                "expectedContextRevision": { "type": ["integer", "null"] },
+                "operationId": { "type": ["string", "null"] },
+                "confirmedAffectedSessionCount": { "type": ["integer", "null"], "minimum": 0 },
+                "forceLogout": { "type": "boolean", "description": "When action is `logout` and `confirmedAffectedSessionCount` is omitted, confirm using current preview count." },
+                "callback": { "type": ["object", "null"], "description": "Required `AgentAuthCallbackForwardRequest` when action is `forward_callback`." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_STATUS,
+        description: "Read Operator Access listener status, bound endpoint, configuration, and active principal count.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: false,
+        exempt_from_rate_limit: true,
+        input_schema: json!({
+            "type": "object",
+            "properties": {}
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_UPDATE_CONFIG,
+        description: "Update Operator Access configuration and start/stop/rebind the HTTP/MCP listener. Pass full `config` or partial patch fields such as `enabled`, `listenHost`, `listenPort`, `publicMode`, `allowedHosts`, `allowedOrigins`, `rateLimitPerMinute`, `eventRetentionDays`, `auditRetentionDays`.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "config": { "type": ["object", "null"] },
+                "enabled": { "type": ["boolean", "null"] },
+                "listenHost": { "type": ["string", "null"] },
+                "listenPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+                "publicMode": { "type": ["boolean", "null"] },
+                "allowedHosts": { "type": ["array", "null"], "items": { "type": "string" } },
+                "allowedOrigins": { "type": ["array", "null"], "items": { "type": "string" } },
+                "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
+                "eventRetentionDays": { "type": ["integer", "null"], "minimum": 1 },
+                "auditRetentionDays": { "type": ["integer", "null"], "minimum": 1 },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_LIST_PRINCIPALS,
+        description: "List all Operator Access service principals (masked token preview, scopes, allowlists, approval policy, webhook status).",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {}
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_GET_PRINCIPAL,
+        description: "Fetch a single Operator Access principal by `principalId`.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["principalId"],
+            "properties": {
+                "principalId": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_ISSUE_TOKEN,
+        description: "Issue a new Operator Access service principal and bearer token. Supports `preset` + `extraScopes`, or explicit `customScopes`, plus allowlists, `approvalPolicy`, `rateLimitPerMinute`, and webhook configuration.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["displayName"],
+            "properties": {
+                "displayName": { "type": "string" },
+                "preset": { "type": "string", "enum": ["observer", "operator", "approver", "admin"], "default": "observer" },
+                "extraScopes": { "type": "array", "items": { "type": "string" } },
+                "customScopes": { "type": ["array", "null"], "items": { "type": "string" } },
+                "ttlDays": { "type": "integer", "minimum": 1, "maximum": 3650, "default": 30 },
+                "workspaceAllowlist": { "type": "array", "items": { "type": "string" } },
+                "agentAllowlist": { "type": "array", "items": { "type": "string" } },
+                "approvalPolicy": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "rules": { "type": "array", "items": { "type": "object" } },
+                        "defaultDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] },
+                        "elicitationDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] }
+                    }
+                },
+                "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
+                "webhookUrl": { "type": ["string", "null"] },
+                "webhookSecret": { "type": ["string", "null"] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_UPDATE_PRINCIPAL,
+        description: "Update an existing Operator Access principal's displayName, scopes, workspace/agent allowlists, approvalPolicy, rate limit, or webhook settings.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["principalId"],
+            "properties": {
+                "principalId": { "type": "string" },
+                "displayName": { "type": ["string", "null"] },
+                "scopes": { "type": ["array", "null"], "items": { "type": "string" } },
+                "workspaceAllowlist": { "type": ["array", "null"], "items": { "type": "string" } },
+                "agentAllowlist": { "type": ["array", "null"], "items": { "type": "string" } },
+                "approvalPolicy": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "rules": { "type": "array", "items": { "type": "object" } },
+                        "defaultDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] },
+                        "elicitationDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] }
+                    }
+                },
+                "clearApprovalPolicy": { "type": "boolean" },
+                "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
+                "clearRateLimit": { "type": "boolean" },
+                "webhookUrl": { "type": ["string", "null"] },
+                "clearWebhook": { "type": "boolean" },
+                "webhookSecret": { "type": ["string", "null"] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_REVEAL_TOKEN,
+        description: "Reveal the active bearer token secret for an Operator Access principal (when stored and active).",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["principalId"],
+            "properties": {
+                "principalId": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_ROTATE_TOKEN,
+        description: "Rotate an Operator Access principal's bearer token with an optional grace overlap window and TTL extension.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["principalId"],
+            "properties": {
+                "principalId": { "type": "string" },
+                "overlapSeconds": { "type": "integer", "minimum": 0, "default": 300 },
+                "extendTtlDays": { "type": ["integer", "null"], "minimum": 1, "maximum": 3650 },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_REVOKE_PRINCIPAL,
+        description: "Revoke an Operator Access principal and terminate its active bearer tokens and event streams.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: true,
+        exempt_from_rate_limit: true,
+        input_schema: json!({
+            "type": "object",
+            "required": ["principalId"],
+            "properties": {
+                "principalId": { "type": "string" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_DELETE_PRINCIPAL,
+        description: "Permanently delete an Operator Access principal and its tokens.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["principalId"],
+            "properties": {
+                "principalId": { "type": "string" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPERATOR_LIST_AUDIT,
+        description: "Query recent Operator Access audit log records, optionally filtered by `principalId`.",
+        required_scope: OperatorScope::OperatorAdmin,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "principalId": { "type": ["string", "null"] },
+                "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_REMOTE_INSTANCES,
+        description: "List paired remote runtime instances (redacted, without credentials/keys), the active runtime ID, and saved SSH and WSL connection profiles.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {}
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_REMOTE_INSTANCE,
+        description: "Add (via pairing code/link), rename, switch active runtime, or remove a saved remote runtime instance.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["add_pairing_code", "rename", "switch", "remove"] },
+                "instanceId": { "type": ["string", "null"], "description": "Target instance ID (`local` or a paired remote runtime ID). Required for rename/switch/remove." },
+                "displayName": { "type": ["string", "null"], "description": "Display name for rename or optional override on add_pairing_code." },
+                "pairingInput": { "type": ["string", "null"], "description": "Pairing code or vibex:// pairing link. Required for add_pairing_code." },
+                "allowInsecureLocalDev": { "type": "boolean" },
+                "activate": { "type": "boolean" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_SSH_CONNECTION,
+        description: "List, discover (~/.ssh/config), upsert, delete, inspect status, connect, disconnect, or provision SSH remote Vibex connections.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["list_profiles", "discover_config", "upsert_profile", "delete_profile", "status", "connect", "disconnect", "provision"] },
+                "profileId": { "type": ["string", "null"] },
+                "sshConfigPath": { "type": ["string", "null"], "description": "Optional path to an OpenSSH config file for discover_config (defaults to ~/.ssh/config)." },
+                "profile": { "type": ["object", "null"], "description": "SSH connection profile payload for upsert_profile." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_WSL_CONNECTION,
+        description: "List, discover distros, upsert, delete, inspect status, connect, disconnect, or provision WSL remote Vibex connections.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["list_profiles", "discover_distros", "upsert_profile", "delete_profile", "status", "connect", "disconnect", "provision"] },
+                "profileId": { "type": ["string", "null"] },
+                "profile": { "type": ["object", "null"], "description": "WSL connection profile payload for upsert_profile." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CLONE_SESSIONS,
+        description: "Clone a single session, batch of sessions, session group, sidebar folder subtree, or entire project into a target workspace on this runtime or a paired remote instance (reusing v0.1.10 session clone bundles in batches of up to 32).",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["scope"],
+            "properties": {
+                "scope": { "type": "string", "enum": ["single", "batch", "group", "folder", "project"] },
+                "sessionIds": { "type": "array", "items": { "type": "string" }, "description": "Required for scope `single` (1 ID) or `batch` (1+ IDs)." },
+                "groupId": { "type": ["string", "null"], "description": "Required when scope is `group`." },
+                "folderId": { "type": ["string", "null"], "description": "Required when scope is `folder`." },
+                "projectId": { "type": ["string", "null"], "description": "Project ID when scope is `project` (or pass `sourceWorkspaceId`)." },
+                "sourceWorkspaceId": { "type": ["string", "null"], "description": "Alternative to `projectId` when scope is `project`." },
+                "targetInstanceId": { "type": ["string", "null"], "description": "`local` (default) or a paired remote runtime instance ID." },
+                "targetWorkspaceId": { "type": ["string", "null"] },
+                "targetWorkspaceRoot": { "type": ["string", "null"] },
+                "targetWorkspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                "includeNativeArtifacts": { "type": "boolean", "default": true },
+                "cloneProviderConfigs": { "type": "boolean", "default": false },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+}
+
+#[inline(never)]
+fn push_operator_tools_part_8(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    _rt_sel: &serde_json::Value,
+    _safety: &serde_json::Value,
+) {
+    use serde_json::json;
+    use tool_names::*;
+    tools.push(OperatorToolDescriptor {
+        name: EXPORT_SESSION_CLONE_BUNDLE,
+        description: "Export up to 32 sessions from a single project as a portable v0.1.10 SessionCloneBundle (timeline + optional native Agent transcripts, with optional staged artifact refs).",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["sessionIds"],
+            "properties": {
+                "sessionIds": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "type": "string" } },
+                "includeNativeArtifacts": { "type": "boolean", "default": true },
+                "maxInlineArtifactBytes": { "type": ["integer", "null"], "minimum": 1024 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: IMPORT_SESSION_CLONE_BUNDLE,
+        description: "Import a SessionCloneBundle (or raw SessionCloneImportRequest) into a target workspace on this runtime without spawning ACP subprocesses.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "import": { "type": ["object", "null"], "description": "Direct `SessionCloneImportRequest` payload." },
+                "bundle": { "type": ["object", "null"], "description": "`SessionCloneBundle` returned by `vibex_export_session_clone_bundle`." },
+                "targetWorkspaceId": { "type": ["string", "null"] },
+                "targetWorkspaceRoot": { "type": ["string", "null"] },
+                "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: TRANSFER_SESSION_CLONE_ARTIFACT,
+        description: "Download or upload a staged native session-clone artifact chunk for cross-instance transfers exceeding inline size limits.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action", "transferId", "chunkIndex"],
+            "properties": {
+                "action": { "type": "string", "enum": ["download_chunk", "upload_chunk"] },
+                "transferId": { "type": "string" },
+                "chunkIndex": { "type": "integer", "minimum": 0 },
+                "totalChunks": { "type": ["integer", "null"], "minimum": 1 },
+                "dataBase64": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_TERMINALS,
+        description: "List workspace PTY terminal sessions (filtered by optional workspaceId and the principal's workspace allowlist).",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID; omit to list across all allowlisted workspaces." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: READ_TERMINAL_OUTPUT,
+        description: "Read buffered terminal session output chunks and current status.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["terminalId"],
+            "properties": {
+                "terminalId": { "type": "string" },
+                "sinceSequence": { "type": ["integer", "null"], "minimum": 1, "description": "Return chunks with sequence >= sinceSequence." },
+                "maxChunks": { "type": ["integer", "null"], "minimum": 1, "maximum": 500, "description": "Maximum number of trailing chunks to return." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_TERMINAL,
+        description: "Create a new PTY terminal session inside an allowlisted workspace.",
+        required_scope: OperatorScope::TerminalsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId"],
+            "properties": {
+                "workspaceId": { "type": "string" },
+                "title": { "type": ["string", "null"] },
+                "shell": { "type": ["string", "null"] },
+                "cwd": { "type": ["string", "null"] },
+                "rows": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 },
+                "cols": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: SEND_TERMINAL_INPUT,
+        description: "Write UTF-8 text or control sequences into a running terminal PTY.",
+        required_scope: OperatorScope::TerminalsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["terminalId", "data"],
+            "properties": {
+                "terminalId": { "type": "string" },
+                "data": { "type": "string" },
+                "appendNewline": { "type": "boolean", "default": false, "description": "Append carriage return (\\r) when data does not end with a newline." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RESIZE_TERMINAL,
+        description: "Resize a running terminal PTY (rows and cols).",
+        required_scope: OperatorScope::TerminalsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["terminalId", "rows", "cols"],
+            "properties": {
+                "terminalId": { "type": "string" },
+                "rows": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "cols": { "type": "integer", "minimum": 1, "maximum": 500 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CLOSE_TERMINAL,
+        description: "Stop and close a running terminal session.",
+        required_scope: OperatorScope::TerminalsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["terminalId"],
+            "properties": {
+                "terminalId": { "type": "string" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: RESTART_TERMINAL,
+        description: "Restart a terminal session (optionally switching to a different shell).",
+        required_scope: OperatorScope::TerminalsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["terminalId"],
+            "properties": {
+                "terminalId": { "type": "string" },
+                "shell": { "type": ["string", "null"], "description": "Optional shell executable/path; omit to restart with the current shell." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    // IM channels
+    tools.push(OperatorToolDescriptor {
+        name: LIST_IM_CHANNELS,
+        description: "List configured IM chat channels (Telegram, Lark/Feishu) with live connection status, and optionally paired principals and session bindings.",
+        required_scope: OperatorScope::ImManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "includeDetails": { "type": "boolean", "default": false, "description": "When true, include paired principals and session bindings for each channel." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_IM_CHANNEL,
+        description: "Create a new IM channel (Telegram or Lark/Feishu), optionally storing its bot token or app secret and enabling it immediately.",
+        required_scope: OperatorScope::ImManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["draft"],
+            "properties": {
+                "draft": {
+                    "type": "object",
+                    "required": ["displayName", "config"],
+                    "properties": {
+                        "displayName": { "type": "string" },
+                        "config": {
+                            "type": "object",
+                            "description": "Telegram: {\"kind\":\"telegram\",\"chatId\":\"...\",\"topicMode\"?:bool,\"requireMentionInGroups\"?:bool}. Lark: {\"kind\":\"lark\",\"appId\":\"...\",\"chatId\"?:string,\"transport\"?:\"long_connection\"|\"webhook\",\"region\"?:\"feishu\"|\"lark\"}.",
+                            "required": ["kind"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["telegram", "lark"] },
+                                "chatId": { "type": ["string", "null"] },
+                                "topicMode": { "type": "boolean" },
+                                "requireMentionInGroups": { "type": "boolean" },
+                                "appId": { "type": "string" },
+                                "transport": { "type": "string", "enum": ["long_connection", "webhook"] },
+                                "region": { "type": "string", "enum": ["feishu", "lark"] }
+                            }
+                        },
+                        "defaultSession": { "type": ["object", "null"], "description": "Optional ImSessionDefaults used for /new sessions from this channel." },
+                        "eventFilter": { "type": "array", "items": { "type": "string" } },
+                        "locale": { "type": ["string", "null"] }
+                    }
+                },
+                "botToken": { "type": ["string", "null"], "description": "Optional Telegram bot token to store in the secret store." },
+                "appSecret": { "type": ["string", "null"], "description": "Optional Lark app secret to store in the secret store." },
+                "enabled": { "type": ["boolean", "null"], "description": "Optional enabled state applied after channel creation and secret storage." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: UPDATE_IM_CHANNEL,
+        description: "Update an existing IM channel: toggle enabled state, update bot token / app secret, default session settings, event filter, or reply locale.",
+        required_scope: OperatorScope::ImManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["channelId"],
+            "properties": {
+                "channelId": { "type": "string" },
+                "enabled": { "type": ["boolean", "null"] },
+                "botToken": { "type": ["string", "null"] },
+                "appSecret": { "type": ["string", "null"] },
+                "defaultSession": { "type": ["object", "null"] },
+                "clearDefaultSession": { "type": "boolean", "default": false },
+                "eventFilter": { "type": ["array", "null"], "items": { "type": "string" } },
+                "locale": { "type": ["string", "null"] },
+                "clearLocale": { "type": "boolean", "default": false },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_IM_CHANNEL,
+        description: "Disconnect and delete an IM channel along with its stored secrets.",
+        required_scope: OperatorScope::ImManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["channelId"],
+            "properties": {
+                "channelId": { "type": "string" },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: TEST_IM_CHANNEL,
+        description: "Probe an IM channel's credentials and connectivity against Telegram or Lark/Feishu.",
+        required_scope: OperatorScope::ImManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["channelId"],
+            "properties": {
+                "channelId": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_IM_PAIRING,
+        description: "Manage IM channel pairing codes, paired user principals, and chat-to-session bindings.",
+        required_scope: OperatorScope::ImManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create_pairing_code", "list_principals", "revoke_principal", "list_bindings", "revoke_binding"]
+                },
+                "channelId": { "type": ["string", "null"], "description": "Required for create_pairing_code, list_principals, and list_bindings." },
+                "ttlMs": { "type": ["integer", "null"], "minimum": 1000, "maximum": 86400000 },
+                "scope": { "type": ["string", "null"], "enum": ["direct", "group", null], "description": "For create_pairing_code: direct (default) or group." },
+                "targetChatId": { "type": ["string", "null"], "description": "Required when scope is 'group'." },
+                "principalId": { "type": ["string", "null"], "description": "Required for revoke_principal." },
+                "bindingId": { "type": ["string", "null"], "description": "Required for revoke_binding." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    // Mobile pairing & paired devices
+    tools.push(OperatorToolDescriptor {
+        name: REMOTE_PAIRING_STATUS,
+        description: "Inspect mobile/remote connectivity snapshot, active pairing publications, LAN pairing window, runtime display name, connected device IDs, and optional pairing offer status or audit log.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "offerId": { "type": ["string", "null"], "description": "Optional pairing offer ID to query status for." },
+                "includeAudit": { "type": "boolean", "default": false },
+                "auditLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_REMOTE_PAIRING,
+        description: "Control mobile pairing (pairing codes, offers, LAN pairing windows) and remote connectivity methods (Direct, Self-Hosted Relay, Tailscale Serve, local clients, runtime display name).",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "create_pairing_code",
+                        "create_pairing_offer",
+                        "cancel_pairing_offer",
+                        "start_lan_pairing",
+                        "decide_lan_pairing",
+                        "cancel_lan_pairing",
+                        "enable_direct",
+                        "enable_relay",
+                        "enable_tailscale",
+                        "disable_method",
+                        "repair_method",
+                        "disable_all",
+                        "set_local_clients_enabled",
+                        "rename_runtime"
+                    ]
+                },
+                "permissionLevel": { "type": ["string", "null"], "enum": ["read_only", "approve_only", "full_control", null] },
+                "ttlMs": { "type": ["integer", "null"], "minimum": 1000, "maximum": 86400000 },
+                "offerId": { "type": ["string", "null"], "description": "Required for cancel_pairing_offer." },
+                "zeroConfig": { "type": ["boolean", "null"], "description": "For start_lan_pairing: true (default) starts zero-config LAN pairing; false starts Direct-origin LAN pairing." },
+                "requestId": { "type": ["string", "null"], "description": "Required for decide_lan_pairing." },
+                "approve": { "type": ["boolean", "null"], "description": "Required for decide_lan_pairing." },
+                "origin": { "type": ["string", "null"], "description": "HTTPS origin URL required for enable_direct and enable_relay." },
+                "confirmedPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "description": "Optional confirmed HTTPS port for enable_tailscale." },
+                "method": { "type": ["string", "null"], "enum": ["tailscale_serve", "direct", "self_hosted_relay", null], "description": "Required for disable_method and repair_method." },
+                "enabled": { "type": ["boolean", "null"], "description": "Required for set_local_clients_enabled." },
+                "displayName": { "type": ["string", "null"], "description": "Required for rename_runtime." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_PAIRED_DEVICES,
+        description: "List paired mobile/remote devices with live connection presence and optional remote trust audit entries.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": ["string", "null"], "enum": ["pending", "active", "revoked", null] },
+                "includeAudit": { "type": "boolean", "default": false },
+                "auditLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
+            }
+        }),
+    });
+}
+
+#[inline(never)]
+fn push_operator_tools_part_9(
+    tools: &mut Vec<OperatorToolDescriptor>,
+    _rt_sel: &serde_json::Value,
+    _safety: &serde_json::Value,
+) {
+    use serde_json::json;
+    use tool_names::*;
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_PAIRED_DEVICE,
+        description: "Rename, revoke, restore, or delete a paired mobile/remote device.",
+        required_scope: OperatorScope::RemoteManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action", "deviceId"],
+            "properties": {
+                "action": { "type": "string", "enum": ["rename", "revoke", "restore", "delete"] },
+                "deviceId": { "type": "string" },
+                "displayName": { "type": ["string", "null"], "description": "Required for action='rename'." },
+                "reason": { "type": ["string", "null"], "description": "Optional audit reason for revoke, restore, or delete." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    // Worktrees & projects
+    tools.push(OperatorToolDescriptor {
+        name: LIST_WORKTREES,
+        description: "List Git worktrees and project Git eligibility for a workspace.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId"],
+            "properties": {
+                "workspaceId": { "type": "string" }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: WORKTREE_SNAPSHOT,
+        description: "Inspect the lifecycle snapshot (and optional readiness state) of a managed Git worktree.",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["workspaceId"],
+            "properties": {
+                "workspaceId": { "type": "string" },
+                "includeReadiness": { "type": "boolean", "default": false }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: CREATE_WORKTREE,
+        description: "Create a managed Git worktree and register its workspace in Vibex.",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["create"],
+            "properties": {
+                "create": {
+                    "type": "object",
+                    "required": ["workspaceId", "branchName"],
+                    "properties": {
+                        "workspaceId": { "type": "string" },
+                        "branchName": { "type": "string" },
+                        "baseRef": { "type": ["string", "null"] },
+                        "name": { "type": ["string", "null"] },
+                        "worktreePath": { "type": ["string", "null"] },
+                        "targetWorkspaceId": { "type": ["string", "null"] },
+                        "targetBranch": { "type": ["string", "null"] }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_WORKTREE,
+        description: "Run post-creation managed worktree operations: rename branch, set readiness, merge preflight/plan/merge, resolve/stage/continue/abort merge conflicts, archive/restore/discard preflight and execution.",
+        required_scope: OperatorScope::GitWrite,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action", "workspaceId"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "rename_branch",
+                        "set_readiness",
+                        "merge_preflight",
+                        "merge_plan",
+                        "merge",
+                        "resolve_conflict",
+                        "stage_conflicts",
+                        "continue_merge",
+                        "abort_merge",
+                        "archive_preflight",
+                        "archive",
+                        "restore_preflight",
+                        "restore",
+                        "discard_preflight",
+                        "discard"
+                    ]
+                },
+                "workspaceId": { "type": "string", "description": "Target worktree workspace ID." },
+                "newBranch": { "type": ["string", "null"], "description": "New branch name (required for `rename_branch`)." },
+                "readiness": {
+                    "type": ["object", "null"],
+                    "description": "GitWorktreeReadinessRequest (required for `set_readiness`).",
+                    "required": ["workspaceId", "state"],
+                    "properties": {
+                        "workspaceId": { "type": "string" },
+                        "state": {
+                            "type": "string",
+                            "enum": ["working", "reviewing", "ready_to_merge", "merge_queued", "merge_running"]
+                        },
+                        "expectedSourceHead": { "type": ["string", "null"] },
+                        "expectedDirtyFingerprint": { "type": ["string", "null"] },
+                        "checks": {
+                            "type": "array",
+                            "items": {
                                 "type": "object",
-                                "required": ["id"],
+                                "required": ["command", "outcome", "recordedAtMs"],
                                 "properties": {
-                                    "id": { "type": "string" },
-                                    "displayName": { "type": ["string", "null"] },
-                                    "vendorHint": { "type": ["string", "null"] },
-                                    "endpoints": { "type": ["array", "null"], "items": model_provider_endpoint_schema() },
-                                    "proxyPolicy": model_provider_proxy_policy_schema(true),
-                                    "credentials": { "type": ["array", "null"], "items": { "type": "object" } },
-                                    "configuredModels": { "type": ["array", "null"], "items": model_provider_catalog_entry_schema() },
-                                    "defaultModelId": { "type": ["string", "null"] },
-                                    "headers": { "type": ["array", "null"], "items": model_provider_header_schema() },
-                                    "metadata": model_provider_metadata_schema(true),
-                                    "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] }
-                                }
-                            },
-                            "expectedRevision": { "type": "integer" }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_MODEL_PROVIDER,
-            description: "Delete a shared ModelProviderProfile and its bindings, refreshing the model gateway catalog.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["modelProviderProfileId"],
-                "properties": {
-                    "modelProviderProfileId": { "type": "string" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MUTATE_PROVIDER_SECRET,
-            description: "Set, rotate, or clear a credential secret value on a shared ModelProviderProfile (secret values are write-only and never returned).",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["modelProviderProfileId", "credentialId", "touched", "clear"],
-                "properties": {
-                    "modelProviderProfileId": { "type": "string" },
-                    "credentialId": { "type": "string" },
-                    "touched": { "type": "boolean" },
-                    "clear": { "type": "boolean" },
-                    "value": { "type": ["string", "null"] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: TEST_MODEL_PROVIDER,
-            description: "Test connectivity and authentication for a shared ModelProviderProfile.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["modelProviderProfileId"],
-                "properties": {
-                    "modelProviderProfileId": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: FETCH_MODEL_PROVIDER_MODELS,
-            description: "Fetch live model catalog entries from a shared ModelProviderProfile endpoint.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["modelProviderProfileId"],
-                "properties": {
-                    "modelProviderProfileId": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: BIND_MODEL_PROVIDER,
-            description: "Create or update an AgentModelProviderBinding attaching a shared ModelProviderProfile to an Agent.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["create", "update"] },
-                    "create": { "type": ["object", "null"], "description": "AgentModelProviderBindingCreateRequest when action is `create`." },
-                    "update": { "type": ["object", "null"], "description": "AgentModelProviderBindingUpdateRequest when action is `update`." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_PROVIDER_PROFILE,
-            description: "Create an agent ProviderProfile record (kind, displayName, baseUrl, defaultModel, configuredModels, etc.).",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["create"],
-                "properties": {
-                    "create": {
-                        "type": "object",
-                        "required": ["kind", "displayName", "secretReferences"],
-                        "properties": {
-                            "agentId": { "type": ["string", "null"] },
-                            "kind": { "type": "string" },
-                            "displayName": { "type": "string" },
-                            "accountAlias": { "type": ["string", "null"] },
-                            "baseUrl": { "type": ["string", "null"] },
-                            "defaultModel": { "type": ["string", "null"] },
-                            "smallModel": { "type": ["string", "null"] },
-                            "largeModel": { "type": ["string", "null"] },
-                            "configuredModels": { "type": "array", "items": { "type": "object" } },
-                            "reasoningEffort": { "type": ["string", "null"] },
-                            "secretReferences": { "type": "array", "items": { "type": "object" } }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: UPDATE_PROVIDER_PROFILE,
-            description: "Update an existing agent ProviderProfile record.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["update"],
-                "properties": {
-                    "update": {
-                        "type": "object",
-                        "required": ["providerProfileId"],
-                        "properties": {
-                            "providerProfileId": { "type": "string" },
-                            "displayName": { "type": ["string", "null"] },
-                            "status": { "type": ["string", "null"] },
-                            "accountAlias": { "type": ["string", "null"] },
-                            "baseUrl": { "type": ["string", "null"] },
-                            "defaultModel": { "type": ["string", "null"] },
-                            "smallModel": { "type": ["string", "null"] },
-                            "largeModel": { "type": ["string", "null"] },
-                            "configuredModels": { "type": ["array", "null"], "items": { "type": "object" } },
-                            "reasoningEffort": { "type": ["string", "null"] }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_PROVIDER_PROFILE,
-            description: "Delete an agent ProviderProfile by ID.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["providerProfileId"],
-                "properties": {
-                    "providerProfileId": { "type": "string" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_MODEL_ROUTE,
-            description: "Create a ModelRoute (either a `provider_group` route group or a `model_group` model route) and refresh the model gateway catalog.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["route"],
-                "properties": {
-                    "route": {
-                        "type": "object",
-                        "description": "ModelRoute object (`id`, `displayName`, `kind`: `provider_group`|`model_group`, `members`, `strategy`, optional `agentModelId`, `rules`, `classifier`, `enabled`)."
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: UPDATE_MODEL_ROUTE,
-            description: "Update a ModelRoute or route group with optimistic concurrency (`expectedRevision`) and refresh the model gateway catalog.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["update"],
-                "properties": {
-                    "update": {
-                        "type": "object",
-                        "required": ["route", "expectedRevision"],
-                        "properties": {
-                            "route": { "type": "object", "description": "Updated ModelRoute object." },
-                            "expectedRevision": { "type": "integer" }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_MODEL_ROUTE,
-            description: "Delete a ModelRoute or route group and all its Agent bindings, refreshing the model gateway catalog.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["modelRouteId"],
-                "properties": {
-                    "modelRouteId": { "type": "string" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: BIND_MODEL_ROUTE,
-            description: "Bind, unbind, or set as default a ModelRoute / route group for an Agent, refreshing the model gateway catalog.",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action", "agentId", "modelRouteId"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["bind", "unbind", "set_default"] },
-                    "agentId": { "type": "string" },
-                    "modelRouteId": { "type": "string" },
-                    "makeDefault": { "type": "boolean", "description": "When action is `bind`, also make this route the Agent default." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: SET_AGENT_MODEL_SOURCE_DEFAULT,
-            description: "Set or clear an Agent's unified default model source (shared provider or route group) for a scope (defaults to global).",
-            required_scope: OperatorScope::ProvidersManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["agentId"],
-                "properties": {
-                    "agentId": { "type": "string" },
-                    "scope": { "type": ["object", "null"], "description": "Optional ProviderProfileDefaultScope (defaults to global)." },
-                    "source": { "type": ["object", "null"], "description": "AgentModelSourceRef to set, or null/omitted to clear." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_AGENTS,
-            description: "List installed/configured Agents, built-in catalog entries, managed install state, and Agent account auth contexts.",
-            required_scope: OperatorScope::AgentsManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "includeDisabled": { "type": "boolean" },
-                    "refreshDiscovery": { "type": "boolean", "description": "When true, re-probes installed CLIs instead of returning cached discovery." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_CUSTOM_AGENT,
-            description: "Register a custom ACP Agent definition. Wrap parameters under `create` (`CustomAgentCreateRequest`).",
-            required_scope: OperatorScope::AgentsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["create"],
-                "properties": {
-                    "create": {
-                        "type": "object",
-                        "description": "CustomAgentCreateRequest payload.",
-                        "required": ["agentId", "label", "command"],
-                        "properties": {
-                            "agentId": {
-                                "type": "string",
-                                "description": "Unique custom Agent ID (e.g. `my-acp-agent`; must not collide with built-in or existing custom Agent IDs)."
-                            },
-                            "label": {
-                                "type": "string",
-                                "description": "Non-empty display label for the custom Agent."
-                            },
-                            "description": {
-                                "type": ["string", "null"],
-                                "description": "Optional human-readable description."
-                            },
-                            "command": agent_command_config_schema(
-                                false,
-                                "AgentCommandConfig launch command (`{ command, args }`).",
-                            ),
-                            "env": {
-                                "type": "object",
-                                "default": {},
-                                "additionalProperties": { "type": "string" },
-                                "description": "Environment variables map (`{ KEY: VALUE }`; keys must be non-empty and must not contain `=`)."
-                            }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_CUSTOM_AGENT,
-            description: "Delete a previously registered custom ACP Agent.",
-            required_scope: OperatorScope::AgentsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["agentId"],
-                "properties": {
-                    "agentId": { "type": "string" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: UPDATE_AGENT_CONFIG,
-            description: "Update an Agent's enablement, display label/description override, ordering, launch command, env vars, or params. Wrap parameters under `update`.",
-            required_scope: OperatorScope::AgentsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["update"],
-                "properties": {
-                    "update": {
-                        "type": "object",
-                        "description": "AgentUpdateConfigRequest payload. Only supplied fields are updated.",
-                        "required": ["agentId"],
-                        "properties": {
-                            "agentId": { "type": "string", "description": "Target Agent ID." },
-                            "added": { "type": ["boolean", "null"] },
-                            "enabled": { "type": ["boolean", "null"] },
-                            "labelOverride": { "type": ["string", "null"] },
-                            "descriptionOverride": { "type": ["string", "null"] },
-                            "orderIndex": { "type": ["integer", "null"] },
-                            "command": agent_command_config_schema(
-                                true,
-                                "Optional AgentCommandConfig launch command override (`{ command, args }`).",
-                            ),
-                            "env": {
-                                "type": ["object", "null"],
-                                "additionalProperties": { "type": "string" },
-                                "description": "Optional replacement environment variables map (`{ KEY: VALUE }`)."
-                            },
-                            "params": { "description": "Optional arbitrary JSON parameters object." }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_AGENT_INSTALL,
-            description: "Install/upgrade, check updates for, roll back, or uninstall a Vibex-managed Agent runtime.",
-            required_scope: OperatorScope::AgentsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["agentId", "action"],
-                "properties": {
-                    "agentId": { "type": "string" },
-                    "action": { "type": "string", "enum": ["install", "check_update", "rollback", "uninstall"] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: AGENT_AUTH_STATUS,
-            description: "Query an Agent's account authentication context, available auth methods, and optional in-flight authentication operation status.",
-            required_scope: OperatorScope::AgentsManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["agentId"],
-                "properties": {
-                    "agentId": { "type": "string" },
-                    "providerProfileId": { "type": ["string", "null"] },
-                    "refreshMethods": { "type": "boolean" },
-                    "ensureDefaultContext": { "type": "boolean" },
-                    "operationId": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: AGENT_AUTH_LOGIN,
-            description: "Start an Agent account authentication flow using one of the method IDs reported by `vibex_agent_auth_status`.",
-            required_scope: OperatorScope::AgentsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["agentId", "methodId"],
-                "properties": {
-                    "agentId": { "type": "string" },
-                    "methodId": { "type": "string", "minLength": 1 },
-                    "authContextId": { "type": ["string", "null"] },
-                    "expectedContextRevision": { "type": ["integer", "null"] },
-                    "operationId": { "type": ["string", "null"] },
-                    "clientHandlesBrowser": { "type": "boolean" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: AGENT_AUTH_ACTION,
-            description: "Verify, cancel, refresh models, preview/execute logout, or forward OAuth callback for an Agent account authentication context.",
-            required_scope: OperatorScope::AgentsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["verify", "cancel", "refresh_models", "logout_preview", "logout", "forward_callback"] },
-                    "agentId": { "type": ["string", "null"], "description": "Optional Agent ID used to resolve its default authContextId when `authContextId` is omitted." },
-                    "authContextId": { "type": ["string", "null"] },
-                    "expectedContextRevision": { "type": ["integer", "null"] },
-                    "operationId": { "type": ["string", "null"] },
-                    "confirmedAffectedSessionCount": { "type": ["integer", "null"], "minimum": 0 },
-                    "forceLogout": { "type": "boolean", "description": "When action is `logout` and `confirmedAffectedSessionCount` is omitted, confirm using current preview count." },
-                    "callback": { "type": ["object", "null"], "description": "Required `AgentAuthCallbackForwardRequest` when action is `forward_callback`." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_STATUS,
-            description: "Read Operator Access listener status, bound endpoint, configuration, and active principal count.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: false,
-            exempt_from_rate_limit: true,
-            input_schema: json!({
-                "type": "object",
-                "properties": {}
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_UPDATE_CONFIG,
-            description: "Update Operator Access configuration and start/stop/rebind the HTTP/MCP listener. Pass full `config` or partial patch fields such as `enabled`, `listenHost`, `listenPort`, `publicMode`, `allowedHosts`, `allowedOrigins`, `rateLimitPerMinute`, `eventRetentionDays`, `auditRetentionDays`.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "config": { "type": ["object", "null"] },
-                    "enabled": { "type": ["boolean", "null"] },
-                    "listenHost": { "type": ["string", "null"] },
-                    "listenPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
-                    "publicMode": { "type": ["boolean", "null"] },
-                    "allowedHosts": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "allowedOrigins": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
-                    "eventRetentionDays": { "type": ["integer", "null"], "minimum": 1 },
-                    "auditRetentionDays": { "type": ["integer", "null"], "minimum": 1 },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_LIST_PRINCIPALS,
-            description: "List all Operator Access service principals (masked token preview, scopes, allowlists, approval policy, webhook status).",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {}
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_GET_PRINCIPAL,
-            description: "Fetch a single Operator Access principal by `principalId`.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["principalId"],
-                "properties": {
-                    "principalId": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_ISSUE_TOKEN,
-            description: "Issue a new Operator Access service principal and bearer token. Supports `preset` + `extraScopes`, or explicit `customScopes`, plus allowlists, `approvalPolicy`, `rateLimitPerMinute`, and webhook configuration.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["displayName"],
-                "properties": {
-                    "displayName": { "type": "string" },
-                    "preset": { "type": "string", "enum": ["observer", "operator", "approver", "admin"], "default": "observer" },
-                    "extraScopes": { "type": "array", "items": { "type": "string" } },
-                    "customScopes": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "ttlDays": { "type": "integer", "minimum": 1, "maximum": 3650, "default": 30 },
-                    "workspaceAllowlist": { "type": "array", "items": { "type": "string" } },
-                    "agentAllowlist": { "type": "array", "items": { "type": "string" } },
-                    "approvalPolicy": {
-                        "type": ["object", "null"],
-                        "properties": {
-                            "rules": { "type": "array", "items": { "type": "object" } },
-                            "defaultDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] },
-                            "elicitationDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] }
-                        }
-                    },
-                    "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
-                    "webhookUrl": { "type": ["string", "null"] },
-                    "webhookSecret": { "type": ["string", "null"] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_UPDATE_PRINCIPAL,
-            description: "Update an existing Operator Access principal's displayName, scopes, workspace/agent allowlists, approvalPolicy, rate limit, or webhook settings.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["principalId"],
-                "properties": {
-                    "principalId": { "type": "string" },
-                    "displayName": { "type": ["string", "null"] },
-                    "scopes": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "workspaceAllowlist": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "agentAllowlist": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "approvalPolicy": {
-                        "type": ["object", "null"],
-                        "properties": {
-                            "rules": { "type": "array", "items": { "type": "object" } },
-                            "defaultDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] },
-                            "elicitationDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] }
-                        }
-                    },
-                    "clearApprovalPolicy": { "type": "boolean" },
-                    "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
-                    "clearRateLimit": { "type": "boolean" },
-                    "webhookUrl": { "type": ["string", "null"] },
-                    "clearWebhook": { "type": "boolean" },
-                    "webhookSecret": { "type": ["string", "null"] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_REVEAL_TOKEN,
-            description: "Reveal the active bearer token secret for an Operator Access principal (when stored and active).",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["principalId"],
-                "properties": {
-                    "principalId": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_ROTATE_TOKEN,
-            description: "Rotate an Operator Access principal's bearer token with an optional grace overlap window and TTL extension.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["principalId"],
-                "properties": {
-                    "principalId": { "type": "string" },
-                    "overlapSeconds": { "type": "integer", "minimum": 0, "default": 300 },
-                    "extendTtlDays": { "type": ["integer", "null"], "minimum": 1, "maximum": 3650 },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_REVOKE_PRINCIPAL,
-            description: "Revoke an Operator Access principal and terminate its active bearer tokens and event streams.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: true,
-            exempt_from_rate_limit: true,
-            input_schema: json!({
-                "type": "object",
-                "required": ["principalId"],
-                "properties": {
-                    "principalId": { "type": "string" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_DELETE_PRINCIPAL,
-            description: "Permanently delete an Operator Access principal and its tokens.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["principalId"],
-                "properties": {
-                    "principalId": { "type": "string" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPERATOR_LIST_AUDIT,
-            description: "Query recent Operator Access audit log records, optionally filtered by `principalId`.",
-            required_scope: OperatorScope::OperatorAdmin,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "principalId": { "type": ["string", "null"] },
-                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_REMOTE_INSTANCES,
-            description: "List paired remote runtime instances (redacted, without credentials/keys), the active runtime ID, and saved SSH and WSL connection profiles.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {}
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_REMOTE_INSTANCE,
-            description: "Add (via pairing code/link), rename, switch active runtime, or remove a saved remote runtime instance.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["add_pairing_code", "rename", "switch", "remove"] },
-                    "instanceId": { "type": ["string", "null"], "description": "Target instance ID (`local` or a paired remote runtime ID). Required for rename/switch/remove." },
-                    "displayName": { "type": ["string", "null"], "description": "Display name for rename or optional override on add_pairing_code." },
-                    "pairingInput": { "type": ["string", "null"], "description": "Pairing code or vibex:// pairing link. Required for add_pairing_code." },
-                    "allowInsecureLocalDev": { "type": "boolean" },
-                    "activate": { "type": "boolean" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_SSH_CONNECTION,
-            description: "List, discover (~/.ssh/config), upsert, delete, inspect status, connect, disconnect, or provision SSH remote Vibex connections.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["list_profiles", "discover_config", "upsert_profile", "delete_profile", "status", "connect", "disconnect", "provision"] },
-                    "profileId": { "type": ["string", "null"] },
-                    "sshConfigPath": { "type": ["string", "null"], "description": "Optional path to an OpenSSH config file for discover_config (defaults to ~/.ssh/config)." },
-                    "profile": { "type": ["object", "null"], "description": "SSH connection profile payload for upsert_profile." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_WSL_CONNECTION,
-            description: "List, discover distros, upsert, delete, inspect status, connect, disconnect, or provision WSL remote Vibex connections.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["list_profiles", "discover_distros", "upsert_profile", "delete_profile", "status", "connect", "disconnect", "provision"] },
-                    "profileId": { "type": ["string", "null"] },
-                    "profile": { "type": ["object", "null"], "description": "WSL connection profile payload for upsert_profile." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CLONE_SESSIONS,
-            description: "Clone a single session, batch of sessions, session group, sidebar folder subtree, or entire project into a target workspace on this runtime or a paired remote instance (reusing v0.1.10 session clone bundles in batches of up to 32).",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["scope"],
-                "properties": {
-                    "scope": { "type": "string", "enum": ["single", "batch", "group", "folder", "project"] },
-                    "sessionIds": { "type": "array", "items": { "type": "string" }, "description": "Required for scope `single` (1 ID) or `batch` (1+ IDs)." },
-                    "groupId": { "type": ["string", "null"], "description": "Required when scope is `group`." },
-                    "folderId": { "type": ["string", "null"], "description": "Required when scope is `folder`." },
-                    "projectId": { "type": ["string", "null"], "description": "Project ID when scope is `project` (or pass `sourceWorkspaceId`)." },
-                    "sourceWorkspaceId": { "type": ["string", "null"], "description": "Alternative to `projectId` when scope is `project`." },
-                    "targetInstanceId": { "type": ["string", "null"], "description": "`local` (default) or a paired remote runtime instance ID." },
-                    "targetWorkspaceId": { "type": ["string", "null"] },
-                    "targetWorkspaceRoot": { "type": ["string", "null"] },
-                    "targetWorkspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
-                    "includeNativeArtifacts": { "type": "boolean", "default": true },
-                    "cloneProviderConfigs": { "type": "boolean", "default": false },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: EXPORT_SESSION_CLONE_BUNDLE,
-            description: "Export up to 32 sessions from a single project as a portable v0.1.10 SessionCloneBundle (timeline + optional native Agent transcripts, with optional staged artifact refs).",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["sessionIds"],
-                "properties": {
-                    "sessionIds": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "type": "string" } },
-                    "includeNativeArtifacts": { "type": "boolean", "default": true },
-                    "maxInlineArtifactBytes": { "type": ["integer", "null"], "minimum": 1024 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: IMPORT_SESSION_CLONE_BUNDLE,
-            description: "Import a SessionCloneBundle (or raw SessionCloneImportRequest) into a target workspace on this runtime without spawning ACP subprocesses.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "import": { "type": ["object", "null"], "description": "Direct `SessionCloneImportRequest` payload." },
-                    "bundle": { "type": ["object", "null"], "description": "`SessionCloneBundle` returned by `vibex_export_session_clone_bundle`." },
-                    "targetWorkspaceId": { "type": ["string", "null"] },
-                    "targetWorkspaceRoot": { "type": ["string", "null"] },
-                    "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: TRANSFER_SESSION_CLONE_ARTIFACT,
-            description: "Download or upload a staged native session-clone artifact chunk for cross-instance transfers exceeding inline size limits.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action", "transferId", "chunkIndex"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["download_chunk", "upload_chunk"] },
-                    "transferId": { "type": "string" },
-                    "chunkIndex": { "type": "integer", "minimum": 0 },
-                    "totalChunks": { "type": ["integer", "null"], "minimum": 1 },
-                    "dataBase64": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_TERMINALS,
-            description: "List workspace PTY terminal sessions (filtered by optional workspaceId and the principal's workspace allowlist).",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID; omit to list across all allowlisted workspaces." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: READ_TERMINAL_OUTPUT,
-            description: "Read buffered terminal session output chunks and current status.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["terminalId"],
-                "properties": {
-                    "terminalId": { "type": "string" },
-                    "sinceSequence": { "type": ["integer", "null"], "minimum": 1, "description": "Return chunks with sequence >= sinceSequence." },
-                    "maxChunks": { "type": ["integer", "null"], "minimum": 1, "maximum": 500, "description": "Maximum number of trailing chunks to return." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_TERMINAL,
-            description: "Create a new PTY terminal session inside an allowlisted workspace.",
-            required_scope: OperatorScope::TerminalsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId"],
-                "properties": {
-                    "workspaceId": { "type": "string" },
-                    "title": { "type": ["string", "null"] },
-                    "shell": { "type": ["string", "null"] },
-                    "cwd": { "type": ["string", "null"] },
-                    "rows": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 },
-                    "cols": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: SEND_TERMINAL_INPUT,
-            description: "Write UTF-8 text or control sequences into a running terminal PTY.",
-            required_scope: OperatorScope::TerminalsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["terminalId", "data"],
-                "properties": {
-                    "terminalId": { "type": "string" },
-                    "data": { "type": "string" },
-                    "appendNewline": { "type": "boolean", "default": false, "description": "Append carriage return (\\r) when data does not end with a newline." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RESIZE_TERMINAL,
-            description: "Resize a running terminal PTY (rows and cols).",
-            required_scope: OperatorScope::TerminalsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["terminalId", "rows", "cols"],
-                "properties": {
-                    "terminalId": { "type": "string" },
-                    "rows": { "type": "integer", "minimum": 1, "maximum": 500 },
-                    "cols": { "type": "integer", "minimum": 1, "maximum": 500 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CLOSE_TERMINAL,
-            description: "Stop and close a running terminal session.",
-            required_scope: OperatorScope::TerminalsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["terminalId"],
-                "properties": {
-                    "terminalId": { "type": "string" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: RESTART_TERMINAL,
-            description: "Restart a terminal session (optionally switching to a different shell).",
-            required_scope: OperatorScope::TerminalsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["terminalId"],
-                "properties": {
-                    "terminalId": { "type": "string" },
-                    "shell": { "type": ["string", "null"], "description": "Optional shell executable/path; omit to restart with the current shell." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        // IM channels
-        OperatorToolDescriptor {
-            name: LIST_IM_CHANNELS,
-            description: "List configured IM chat channels (Telegram, Lark/Feishu) with live connection status, and optionally paired principals and session bindings.",
-            required_scope: OperatorScope::ImManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "includeDetails": { "type": "boolean", "default": false, "description": "When true, include paired principals and session bindings for each channel." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_IM_CHANNEL,
-            description: "Create a new IM channel (Telegram or Lark/Feishu), optionally storing its bot token or app secret and enabling it immediately.",
-            required_scope: OperatorScope::ImManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["draft"],
-                "properties": {
-                    "draft": {
-                        "type": "object",
-                        "required": ["displayName", "config"],
-                        "properties": {
-                            "displayName": { "type": "string" },
-                            "config": {
-                                "type": "object",
-                                "description": "Telegram: {\"kind\":\"telegram\",\"chatId\":\"...\",\"topicMode\"?:bool,\"requireMentionInGroups\"?:bool}. Lark: {\"kind\":\"lark\",\"appId\":\"...\",\"chatId\"?:string,\"transport\"?:\"long_connection\"|\"webhook\",\"region\"?:\"feishu\"|\"lark\"}.",
-                                "required": ["kind"],
-                                "properties": {
-                                    "kind": { "type": "string", "enum": ["telegram", "lark"] },
-                                    "chatId": { "type": ["string", "null"] },
-                                    "topicMode": { "type": "boolean" },
-                                    "requireMentionInGroups": { "type": "boolean" },
-                                    "appId": { "type": "string" },
-                                    "transport": { "type": "string", "enum": ["long_connection", "webhook"] },
-                                    "region": { "type": "string", "enum": ["feishu", "lark"] }
-                                }
-                            },
-                            "defaultSession": { "type": ["object", "null"], "description": "Optional ImSessionDefaults used for /new sessions from this channel." },
-                            "eventFilter": { "type": "array", "items": { "type": "string" } },
-                            "locale": { "type": ["string", "null"] }
-                        }
-                    },
-                    "botToken": { "type": ["string", "null"], "description": "Optional Telegram bot token to store in the secret store." },
-                    "appSecret": { "type": ["string", "null"], "description": "Optional Lark app secret to store in the secret store." },
-                    "enabled": { "type": ["boolean", "null"], "description": "Optional enabled state applied after channel creation and secret storage." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: UPDATE_IM_CHANNEL,
-            description: "Update an existing IM channel: toggle enabled state, update bot token / app secret, default session settings, event filter, or reply locale.",
-            required_scope: OperatorScope::ImManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["channelId"],
-                "properties": {
-                    "channelId": { "type": "string" },
-                    "enabled": { "type": ["boolean", "null"] },
-                    "botToken": { "type": ["string", "null"] },
-                    "appSecret": { "type": ["string", "null"] },
-                    "defaultSession": { "type": ["object", "null"] },
-                    "clearDefaultSession": { "type": "boolean", "default": false },
-                    "eventFilter": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "locale": { "type": ["string", "null"] },
-                    "clearLocale": { "type": "boolean", "default": false },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_IM_CHANNEL,
-            description: "Disconnect and delete an IM channel along with its stored secrets.",
-            required_scope: OperatorScope::ImManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["channelId"],
-                "properties": {
-                    "channelId": { "type": "string" },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: TEST_IM_CHANNEL,
-            description: "Probe an IM channel's credentials and connectivity against Telegram or Lark/Feishu.",
-            required_scope: OperatorScope::ImManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["channelId"],
-                "properties": {
-                    "channelId": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_IM_PAIRING,
-            description: "Manage IM channel pairing codes, paired user principals, and chat-to-session bindings.",
-            required_scope: OperatorScope::ImManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["create_pairing_code", "list_principals", "revoke_principal", "list_bindings", "revoke_binding"]
-                    },
-                    "channelId": { "type": ["string", "null"], "description": "Required for create_pairing_code, list_principals, and list_bindings." },
-                    "ttlMs": { "type": ["integer", "null"], "minimum": 1000, "maximum": 86400000 },
-                    "scope": { "type": ["string", "null"], "enum": ["direct", "group", null], "description": "For create_pairing_code: direct (default) or group." },
-                    "targetChatId": { "type": ["string", "null"], "description": "Required when scope is 'group'." },
-                    "principalId": { "type": ["string", "null"], "description": "Required for revoke_principal." },
-                    "bindingId": { "type": ["string", "null"], "description": "Required for revoke_binding." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        // Mobile pairing & paired devices
-        OperatorToolDescriptor {
-            name: REMOTE_PAIRING_STATUS,
-            description: "Inspect mobile/remote connectivity snapshot, active pairing publications, LAN pairing window, runtime display name, connected device IDs, and optional pairing offer status or audit log.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "offerId": { "type": ["string", "null"], "description": "Optional pairing offer ID to query status for." },
-                    "includeAudit": { "type": "boolean", "default": false },
-                    "auditLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_REMOTE_PAIRING,
-            description: "Control mobile pairing (pairing codes, offers, LAN pairing windows) and remote connectivity methods (Direct, Self-Hosted Relay, Tailscale Serve, local clients, runtime display name).",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "create_pairing_code",
-                            "create_pairing_offer",
-                            "cancel_pairing_offer",
-                            "start_lan_pairing",
-                            "decide_lan_pairing",
-                            "cancel_lan_pairing",
-                            "enable_direct",
-                            "enable_relay",
-                            "enable_tailscale",
-                            "disable_method",
-                            "repair_method",
-                            "disable_all",
-                            "set_local_clients_enabled",
-                            "rename_runtime"
-                        ]
-                    },
-                    "permissionLevel": { "type": ["string", "null"], "enum": ["read_only", "approve_only", "full_control", null] },
-                    "ttlMs": { "type": ["integer", "null"], "minimum": 1000, "maximum": 86400000 },
-                    "offerId": { "type": ["string", "null"], "description": "Required for cancel_pairing_offer." },
-                    "zeroConfig": { "type": ["boolean", "null"], "description": "For start_lan_pairing: true (default) starts zero-config LAN pairing; false starts Direct-origin LAN pairing." },
-                    "requestId": { "type": ["string", "null"], "description": "Required for decide_lan_pairing." },
-                    "approve": { "type": ["boolean", "null"], "description": "Required for decide_lan_pairing." },
-                    "origin": { "type": ["string", "null"], "description": "HTTPS origin URL required for enable_direct and enable_relay." },
-                    "confirmedPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "description": "Optional confirmed HTTPS port for enable_tailscale." },
-                    "method": { "type": ["string", "null"], "enum": ["tailscale_serve", "direct", "self_hosted_relay", null], "description": "Required for disable_method and repair_method." },
-                    "enabled": { "type": ["boolean", "null"], "description": "Required for set_local_clients_enabled." },
-                    "displayName": { "type": ["string", "null"], "description": "Required for rename_runtime." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_PAIRED_DEVICES,
-            description: "List paired mobile/remote devices with live connection presence and optional remote trust audit entries.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "status": { "type": ["string", "null"], "enum": ["pending", "active", "revoked", null] },
-                    "includeAudit": { "type": "boolean", "default": false },
-                    "auditLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_PAIRED_DEVICE,
-            description: "Rename, revoke, restore, or delete a paired mobile/remote device.",
-            required_scope: OperatorScope::RemoteManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action", "deviceId"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["rename", "revoke", "restore", "delete"] },
-                    "deviceId": { "type": "string" },
-                    "displayName": { "type": ["string", "null"], "description": "Required for action='rename'." },
-                    "reason": { "type": ["string", "null"], "description": "Optional audit reason for revoke, restore, or delete." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        // Worktrees & projects
-        OperatorToolDescriptor {
-            name: LIST_WORKTREES,
-            description: "List Git worktrees and project Git eligibility for a workspace.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId"],
-                "properties": {
-                    "workspaceId": { "type": "string" }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: WORKTREE_SNAPSHOT,
-            description: "Inspect the lifecycle snapshot (and optional readiness state) of a managed Git worktree.",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["workspaceId"],
-                "properties": {
-                    "workspaceId": { "type": "string" },
-                    "includeReadiness": { "type": "boolean", "default": false }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: CREATE_WORKTREE,
-            description: "Create a managed Git worktree and register its workspace in Vibex.",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["create"],
-                "properties": {
-                    "create": {
-                        "type": "object",
-                        "required": ["workspaceId", "branchName"],
-                        "properties": {
-                            "workspaceId": { "type": "string" },
-                            "branchName": { "type": "string" },
-                            "baseRef": { "type": ["string", "null"] },
-                            "name": { "type": ["string", "null"] },
-                            "worktreePath": { "type": ["string", "null"] },
-                            "targetWorkspaceId": { "type": ["string", "null"] },
-                            "targetBranch": { "type": ["string", "null"] }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_WORKTREE,
-            description: "Run post-creation managed worktree operations: rename branch, set readiness, merge preflight/plan/merge, resolve/stage/continue/abort merge conflicts, archive/restore/discard preflight and execution.",
-            required_scope: OperatorScope::GitWrite,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action", "workspaceId"],
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "rename_branch",
-                            "set_readiness",
-                            "merge_preflight",
-                            "merge_plan",
-                            "merge",
-                            "resolve_conflict",
-                            "stage_conflicts",
-                            "continue_merge",
-                            "abort_merge",
-                            "archive_preflight",
-                            "archive",
-                            "restore_preflight",
-                            "restore",
-                            "discard_preflight",
-                            "discard"
-                        ]
-                    },
-                    "workspaceId": { "type": "string", "description": "Target worktree workspace ID." },
-                    "newBranch": { "type": ["string", "null"], "description": "New branch name (required for `rename_branch`)." },
-                    "readiness": {
-                        "type": ["object", "null"],
-                        "description": "GitWorktreeReadinessRequest (required for `set_readiness`).",
-                        "required": ["workspaceId", "state"],
-                        "properties": {
-                            "workspaceId": { "type": "string" },
-                            "state": {
-                                "type": "string",
-                                "enum": ["working", "reviewing", "ready_to_merge", "merge_queued", "merge_running"]
-                            },
-                            "expectedSourceHead": { "type": ["string", "null"] },
-                            "expectedDirtyFingerprint": { "type": ["string", "null"] },
-                            "checks": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["command", "outcome", "recordedAtMs"],
-                                    "properties": {
-                                        "command": { "type": "string" },
-                                        "outcome": { "type": "string", "enum": ["passed", "failed"] },
-                                        "recordedAtMs": { "type": "integer" }
-                                    }
+                                    "command": { "type": "string" },
+                                    "outcome": { "type": "string", "enum": ["passed", "failed"] },
+                                    "recordedAtMs": { "type": "integer" }
                                 }
                             }
                         }
-                    },
-                    "merge": {
-                        "type": ["object", "null"],
-                        "description": "GitWorktreeMergeRequest (required for `merge_preflight`, `merge_plan`, and `merge`). For `merge`, pass `preflightRevision`, `expectedSourceHead`, and `expectedTargetHead` copied from `merge_preflight`.",
-                        "required": ["workspaceId", "sourcePath"],
-                        "properties": {
-                            "workspaceId": { "type": "string", "description": "Source worktree workspace ID." },
-                            "sourcePath": { "type": "string", "description": "Absolute path of the source worktree." },
-                            "targetWorkspaceId": { "type": ["string", "null"], "description": "Optional target workspace ID; defaults to the worktree's configured target workspace." },
-                            "strategy": {
-                                "type": ["string", "null"],
-                                "enum": ["no_ff_merge", "rebase_and_merge", null],
-                                "default": "no_ff_merge"
-                            },
-                            "expectedSourceHead": { "type": ["string", "null"], "description": "Required for `merge`; copy `sourceHead` from `merge_preflight`." },
-                            "expectedTargetHead": { "type": ["string", "null"], "description": "Required for `merge`; copy `targetHead` from `merge_preflight`." },
-                            "preflightRevision": { "type": ["string", "null"], "description": "Required for `merge`; copy `revision` from `merge_preflight`." }
-                        }
-                    },
-                    "operation": {
-                        "type": ["object", "null"],
-                        "description": "GitWorktreeOperationRequest (required for `continue_merge` and `abort_merge`).",
-                        "required": ["operationId", "workspaceId"],
-                        "properties": {
-                            "operationId": { "type": "string" },
-                            "workspaceId": { "type": "string" }
-                        }
-                    },
-                    "resolveConflict": {
-                        "type": ["object", "null"],
-                        "description": "GitWorktreeConflictResolveRequest (required for `resolve_conflict`).",
-                        "required": ["operationId", "workspaceId", "path", "version"],
-                        "properties": {
-                            "operationId": { "type": "string" },
-                            "workspaceId": { "type": "string" },
-                            "path": { "type": "string", "description": "Repository-relative conflicted file path." },
-                            "version": { "type": "string", "enum": ["target", "source"] }
-                        }
-                    },
-                    "stageConflicts": {
-                        "type": ["object", "null"],
-                        "description": "GitWorktreeConflictStageRequest (required for `stage_conflicts`).",
-                        "required": ["operationId", "workspaceId", "paths"],
-                        "properties": {
-                            "operationId": { "type": "string" },
-                            "workspaceId": { "type": "string" },
-                            "paths": { "type": "array", "items": { "type": "string" } }
-                        }
-                    },
-                    "archive": {
-                        "type": ["object", "null"],
-                        "description": "GitWorktreeArchiveRequest (required for `archive_preflight` and `archive`). For `archive`, copy `revision` -> `preflightRevision` and `sourceHead` -> `expectedHead` from `archive_preflight`.",
-                        "required": ["workspaceId", "worktreePath"],
-                        "properties": {
-                            "workspaceId": { "type": "string" },
-                            "worktreePath": { "type": "string" },
-                            "expectedHead": { "type": ["string", "null"], "description": "Required for `archive`; copy `sourceHead` from `archive_preflight`." },
-                            "preflightRevision": { "type": ["string", "null"], "description": "Required for `archive`; copy `revision` from `archive_preflight`." }
-                        }
-                    },
-                    "restore": {
-                        "type": ["object", "null"],
-                        "description": "GitWorktreeRestoreRequest (required for `restore_preflight` and `restore`). For `restore`, copy `revision` -> `preflightRevision` from `restore_preflight`.",
-                        "required": ["workspaceId", "worktreeId"],
-                        "properties": {
-                            "workspaceId": { "type": "string" },
-                            "worktreeId": { "type": "string", "description": "Managed worktree ID (`worktreeId` from `vibex_worktree_snapshot`)." },
-                            "preflightRevision": { "type": ["string", "null"], "description": "Required for `restore`; copy `revision` from `restore_preflight`." }
-                        }
-                    },
-                    "discard": {
-                        "type": ["object", "null"],
-                        "description": "GitWorktreeDiscardRequest (required for `discard_preflight` and `discard`). For `discard`, copy `revision` -> `preflightRevision` and `sourceHead` -> `expectedHead` from `discard_preflight`.",
-                        "required": ["workspaceId", "worktreePath", "force"],
-                        "properties": {
-                            "workspaceId": { "type": "string", "description": "Worktree workspace ID." },
-                            "worktreePath": { "type": "string", "description": "Absolute path of the worktree directory to discard." },
-                            "force": { "type": "boolean", "description": "Force removal even with uncommitted changes." },
-                            "deleteBranch": { "type": "boolean", "default": false, "description": "Also delete the local branch after removing the worktree." },
-                            "expectedHead": { "type": ["string", "null"], "description": "Required for `discard`; copy `sourceHead` from `discard_preflight`." },
-                            "preflightRevision": { "type": ["string", "null"], "description": "Required for `discard`; copy `revision` from `discard_preflight`." }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: OPEN_PROJECT,
-            description: "Add or open a local project directory as a Vibex project and workspace.",
-            required_scope: OperatorScope::ProjectsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["rootPath"],
-                "properties": {
-                    "rootPath": { "type": "string", "description": "Absolute path to the project directory on the host." },
-                    "mode": { "type": ["string", "null"], "enum": ["current_checkout", "vibex_worktree", null] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: DELETE_PROJECT,
-            description: "Remove a project (and all its workspaces) or a single workspace record from Vibex.",
-            required_scope: OperatorScope::ProjectsManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "description": "Provide exactly one of `projectId` or `workspaceId`.",
-                "properties": {
-                    "projectId": { "type": ["string", "null"] },
-                    "workspaceId": { "type": ["string", "null"] },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: LIST_RESOURCES,
-            description: "List configured MCP servers, Skills, and/or Prompts (filtered by workspaceAllowlist and agentAllowlist).",
-            required_scope: OperatorScope::WorkbenchRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "kind": { "type": "string", "enum": ["all", "mcp", "skills", "prompts"], "default": "all" },
-                    "workspaceId": { "type": ["string", "null"], "description": "Optional workspace filter (global resources are always included unless filtered)." },
-                    "agentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for MCP/Skill enablement." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_MCP_SERVER,
-            description: "Manage MCP server configurations: create, update, delete, validate, set_agent_matrix, discover local Agent sources, or import discoveries.",
-            required_scope: OperatorScope::ResourcesManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["create", "update", "delete", "validate", "set_agent_matrix", "discover", "import"] },
-                    "create": mcp_server_create_schema(true, "McpServerCreateRequest payload (required for `create`)."),
-                    "update": {
-                        "type": ["object", "null"],
-                        "description": "McpServerUpdateRequest payload (required for `update`). Only supplied fields are updated.",
-                        "required": ["mcpServerId"],
-                        "properties": {
-                            "mcpServerId": { "type": "string", "description": "Target MCP server ID." },
-                            "displayName": { "type": ["string", "null"] },
-                            "transportKind": { "type": ["string", "null"], "enum": ["stdio", "http", "sse", null] },
-                            "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] },
-                            "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
-                            "projectId": { "type": ["string", "null"] },
-                            "workspaceId": { "type": ["string", "null"] },
-                            "command": { "type": ["string", "null"] },
-                            "args": { "type": ["array", "null"], "items": { "type": "string" } },
-                            "env": {
-                                "type": ["array", "null"],
-                                "items": {
-                                    "type": "object",
-                                    "required": ["name", "value"],
-                                    "properties": {
-                                        "name": { "type": "string" },
-                                        "value": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "url": { "type": ["string", "null"] },
-                            "headers": {
-                                "type": ["array", "null"],
-                                "items": {
-                                    "type": "object",
-                                    "required": ["name", "value"],
-                                    "properties": {
-                                        "name": { "type": "string" },
-                                        "value": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "description": { "type": ["string", "null"] },
-                            "tags": { "type": ["array", "null"], "items": { "type": "string" } }
-                        }
-                    },
-                    "mcpServerId": { "type": ["string", "null"], "description": "Target MCP server ID (required for `delete`, `set_agent_matrix`; optional for `validate`)." },
-                    "agentMatrix": {
-                        "type": ["array", "null"],
-                        "items": resource_agent_matrix_item_schema(),
-                        "description": "List of `McpServerAgentMatrix` rows (required for `set_agent_matrix`)."
-                    },
-                    "validate": {
-                        "type": ["object", "null"],
-                        "description": "McpServerValidateRequest payload (optional for `validate`; provide either `mcpServerId` or `candidate`).",
-                        "properties": {
-                            "mcpServerId": { "type": ["string", "null"] },
-                            "candidate": mcp_server_create_schema(true, "Optional unsaved McpServerCreateRequest candidate to validate.")
-                        }
-                    },
-                    "sourceAgentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for `discover`." },
-                    "import": {
-                        "type": ["object", "null"],
-                        "description": "McpServerImportRequest payload (required for `import`).",
-                        "required": ["selections"],
-                        "properties": {
-                            "selections": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["discoveryId", "sourceAgentId", "candidate", "enableAgentIds"],
-                                    "properties": {
-                                        "discoveryId": { "type": "string" },
-                                        "sourceAgentId": { "type": "string" },
-                                        "candidate": mcp_server_create_schema(false, "Discovered McpServerCreateRequest candidate to import."),
-                                        "enableAgentIds": { "type": "array", "items": { "type": "string" } }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_SKILL,
-            description: "Manage Skill resources: create, update, delete, validate, set_agent_matrix, discover local Agent skills, or import discoveries.",
-            required_scope: OperatorScope::ResourcesManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["create", "update", "delete", "validate", "set_agent_matrix", "discover", "import"] },
-                    "create": skill_create_schema(true, "SkillCreateRequest payload (required for `create`)."),
-                    "update": {
-                        "type": ["object", "null"],
-                        "description": "SkillUpdateRequest payload (required for `update`). Only supplied fields are updated.",
-                        "required": ["skillId"],
-                        "properties": {
-                            "skillId": { "type": "string", "description": "Target Skill ID." },
-                            "displayName": { "type": ["string", "null"] },
-                            "sourceKind": { "type": ["string", "null"], "enum": ["manual", "git_repo", "local_folder", "marketplace", null] },
-                            "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] },
-                            "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
-                            "projectId": { "type": ["string", "null"] },
-                            "workspaceId": { "type": ["string", "null"] },
-                            "sourceUri": { "type": ["string", "null"] },
-                            "description": { "type": ["string", "null"] },
-                            "tags": { "type": ["array", "null"], "items": { "type": "string" } },
-                            "contentPreview": { "type": ["string", "null"] },
-                            "body": { "type": ["string", "null"] }
-                        }
-                    },
-                    "skillId": { "type": ["string", "null"], "description": "Target Skill ID (required for `delete`, `set_agent_matrix`; optional for `validate`)." },
-                    "agentMatrix": {
-                        "type": ["array", "null"],
-                        "items": resource_agent_matrix_item_schema(),
-                        "description": "List of `SkillAgentMatrix` rows (required for `set_agent_matrix`)."
-                    },
-                    "validate": {
-                        "type": ["object", "null"],
-                        "description": "SkillValidateRequest payload (optional for `validate`; provide either `skillId` or `candidate`).",
-                        "properties": {
-                            "skillId": { "type": ["string", "null"] },
-                            "candidate": skill_create_schema(true, "Optional unsaved SkillCreateRequest candidate to validate.")
-                        }
-                    },
-                    "sourceAgentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for `discover`." },
-                    "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID to scan during `discover`." },
-                    "import": {
-                        "type": ["object", "null"],
-                        "description": "SkillImportRequest payload (required for `import`).",
-                        "required": ["selections"],
-                        "properties": {
-                            "selections": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["discoveryId", "sourceAgentId", "sourcePath", "displayName", "commandName", "enableAgentIds"],
-                                    "properties": {
-                                        "discoveryId": { "type": "string" },
-                                        "sourceAgentId": { "type": "string" },
-                                        "sourcePath": { "type": "string" },
-                                        "displayName": { "type": "string" },
-                                        "commandName": { "type": "string" },
-                                        "description": { "type": ["string", "null"] },
-                                        "contentPreview": { "type": ["string", "null"] },
-                                        "body": { "type": ["string", "null"] },
-                                        "enableAgentIds": { "type": "array", "items": { "type": "string" } }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_PROMPT,
-            description: "Manage reusable Prompt resources: create, update, delete, or validate.",
-            required_scope: OperatorScope::ResourcesManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["create", "update", "delete", "validate"] },
-                    "create": prompt_create_schema(true, "PromptCreateRequest payload (required for `create`)."),
-                    "update": {
-                        "type": ["object", "null"],
-                        "description": "PromptUpdateRequest payload (required for `update`). Only supplied fields are updated.",
-                        "required": ["promptId"],
-                        "properties": {
-                            "promptId": { "type": "string", "description": "Target Prompt ID." },
-                            "displayName": { "type": ["string", "null"] },
-                            "kind": { "type": ["string", "null"], "enum": ["reusable_prompt", "slash_command", "system_snippet", null] },
-                            "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", "archived", null] },
-                            "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
-                            "projectId": { "type": ["string", "null"] },
-                            "workspaceId": { "type": ["string", "null"] },
-                            "body": { "type": ["string", "null"] },
-                            "description": { "type": ["string", "null"] },
-                            "tags": { "type": ["array", "null"], "items": { "type": "string" } }
-                        }
-                    },
-                    "promptId": { "type": ["string", "null"], "description": "Target Prompt ID (required for `delete`; optional for `validate`)." },
-                    "validate": {
-                        "type": ["object", "null"],
-                        "description": "PromptValidateRequest payload (optional for `validate`; provide either `promptId` or `candidate`).",
-                        "properties": {
-                            "promptId": { "type": ["string", "null"] },
-                            "candidate": prompt_create_schema(true, "Optional unsaved PromptCreateRequest candidate to validate.")
-                        }
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GET_AGENT_QUOTAS,
-            description: "Query live subscription usage/quota snapshots for one Agent (`agentId`) or all visible Agents.",
-            required_scope: OperatorScope::UsageRead,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "agentId": { "type": ["string", "null"], "description": "Optional Agent ID; omit to query all allowed Agents." },
-                    "forceRefresh": { "type": "boolean", "default": false, "description": "Bypass the short-lived quota cache and query upstream now." }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: MANAGE_APP_UPDATE,
-            description: "Inspect or drive Vibex application updates (`snapshot`, `check`, `download`, `install`, `restart`) or trigger a graceful runtime restart (`restart_runtime`).",
-            required_scope: OperatorScope::SystemManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["snapshot", "check", "download", "install", "restart", "restart_runtime"]
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: GET_PREFERENCES,
-            description: "Read Vibex behavior, timeline display, session, composer, reactions, terminal, developer, and network proxy preferences (proxy credentials redacted).",
-            required_scope: OperatorScope::SystemManage,
-            mutating: false,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "section": {
-                        "type": "string",
-                        "enum": ["all", "behavior", "timeline", "session", "composer", "reactions", "terminal", "developer", "network_proxy"],
-                        "default": "all"
                     }
+                },
+                "merge": {
+                    "type": ["object", "null"],
+                    "description": "GitWorktreeMergeRequest (required for `merge_preflight`, `merge_plan`, and `merge`). For `merge`, pass `preflightRevision`, `expectedSourceHead`, and `expectedTargetHead` copied from `merge_preflight`.",
+                    "required": ["workspaceId", "sourcePath"],
+                    "properties": {
+                        "workspaceId": { "type": "string", "description": "Source worktree workspace ID." },
+                        "sourcePath": { "type": "string", "description": "Absolute path of the source worktree." },
+                        "targetWorkspaceId": { "type": ["string", "null"], "description": "Optional target workspace ID; defaults to the worktree's configured target workspace." },
+                        "strategy": {
+                            "type": ["string", "null"],
+                            "enum": ["no_ff_merge", "rebase_and_merge", null],
+                            "default": "no_ff_merge"
+                        },
+                        "expectedSourceHead": { "type": ["string", "null"], "description": "Required for `merge`; copy `sourceHead` from `merge_preflight`." },
+                        "expectedTargetHead": { "type": ["string", "null"], "description": "Required for `merge`; copy `targetHead` from `merge_preflight`." },
+                        "preflightRevision": { "type": ["string", "null"], "description": "Required for `merge`; copy `revision` from `merge_preflight`." }
+                    }
+                },
+                "operation": {
+                    "type": ["object", "null"],
+                    "description": "GitWorktreeOperationRequest (required for `continue_merge` and `abort_merge`).",
+                    "required": ["operationId", "workspaceId"],
+                    "properties": {
+                        "operationId": { "type": "string" },
+                        "workspaceId": { "type": "string" }
+                    }
+                },
+                "resolveConflict": {
+                    "type": ["object", "null"],
+                    "description": "GitWorktreeConflictResolveRequest (required for `resolve_conflict`).",
+                    "required": ["operationId", "workspaceId", "path", "version"],
+                    "properties": {
+                        "operationId": { "type": "string" },
+                        "workspaceId": { "type": "string" },
+                        "path": { "type": "string", "description": "Repository-relative conflicted file path." },
+                        "version": { "type": "string", "enum": ["target", "source"] }
+                    }
+                },
+                "stageConflicts": {
+                    "type": ["object", "null"],
+                    "description": "GitWorktreeConflictStageRequest (required for `stage_conflicts`).",
+                    "required": ["operationId", "workspaceId", "paths"],
+                    "properties": {
+                        "operationId": { "type": "string" },
+                        "workspaceId": { "type": "string" },
+                        "paths": { "type": "array", "items": { "type": "string" } }
+                    }
+                },
+                "archive": {
+                    "type": ["object", "null"],
+                    "description": "GitWorktreeArchiveRequest (required for `archive_preflight` and `archive`). For `archive`, copy `revision` -> `preflightRevision` and `sourceHead` -> `expectedHead` from `archive_preflight`.",
+                    "required": ["workspaceId", "worktreePath"],
+                    "properties": {
+                        "workspaceId": { "type": "string" },
+                        "worktreePath": { "type": "string" },
+                        "expectedHead": { "type": ["string", "null"], "description": "Required for `archive`; copy `sourceHead` from `archive_preflight`." },
+                        "preflightRevision": { "type": ["string", "null"], "description": "Required for `archive`; copy `revision` from `archive_preflight`." }
+                    }
+                },
+                "restore": {
+                    "type": ["object", "null"],
+                    "description": "GitWorktreeRestoreRequest (required for `restore_preflight` and `restore`). For `restore`, copy `revision` -> `preflightRevision` from `restore_preflight`.",
+                    "required": ["workspaceId", "worktreeId"],
+                    "properties": {
+                        "workspaceId": { "type": "string" },
+                        "worktreeId": { "type": "string", "description": "Managed worktree ID (`worktreeId` from `vibex_worktree_snapshot`)." },
+                        "preflightRevision": { "type": ["string", "null"], "description": "Required for `restore`; copy `revision` from `restore_preflight`." }
+                    }
+                },
+                "discard": {
+                    "type": ["object", "null"],
+                    "description": "GitWorktreeDiscardRequest (required for `discard_preflight` and `discard`). For `discard`, copy `revision` -> `preflightRevision` and `sourceHead` -> `expectedHead` from `discard_preflight`.",
+                    "required": ["workspaceId", "worktreePath", "force"],
+                    "properties": {
+                        "workspaceId": { "type": "string", "description": "Worktree workspace ID." },
+                        "worktreePath": { "type": "string", "description": "Absolute path of the worktree directory to discard." },
+                        "force": { "type": "boolean", "description": "Force removal even with uncommitted changes." },
+                        "deleteBranch": { "type": "boolean", "default": false, "description": "Also delete the local branch after removing the worktree." },
+                        "expectedHead": { "type": ["string", "null"], "description": "Required for `discard`; copy `sourceHead` from `discard_preflight`." },
+                        "preflightRevision": { "type": ["string", "null"], "description": "Required for `discard`; copy `revision` from `discard_preflight`." }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: OPEN_PROJECT,
+        description: "Add or open a local project directory as a Vibex project and workspace.",
+        required_scope: OperatorScope::ProjectsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["rootPath"],
+            "properties": {
+                "rootPath": { "type": "string", "description": "Absolute path to the project directory on the host." },
+                "mode": { "type": ["string", "null"], "enum": ["current_checkout", "vibex_worktree", null] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: DELETE_PROJECT,
+        description: "Remove a project (and all its workspaces) or a single workspace record from Vibex.",
+        required_scope: OperatorScope::ProjectsManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "description": "Provide exactly one of `projectId` or `workspaceId`.",
+            "properties": {
+                "projectId": { "type": ["string", "null"] },
+                "workspaceId": { "type": ["string", "null"] },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: LIST_RESOURCES,
+        description: "List configured MCP servers, Skills, and/or Prompts (filtered by workspaceAllowlist and agentAllowlist).",
+        required_scope: OperatorScope::WorkbenchRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string", "enum": ["all", "mcp", "skills", "prompts"], "default": "all" },
+                "workspaceId": { "type": ["string", "null"], "description": "Optional workspace filter (global resources are always included unless filtered)." },
+                "agentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for MCP/Skill enablement." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_MCP_SERVER,
+        description: "Manage MCP server configurations: create, update, delete, validate, set_agent_matrix, discover local Agent sources, or import discoveries.",
+        required_scope: OperatorScope::ResourcesManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["create", "update", "delete", "validate", "set_agent_matrix", "discover", "import"] },
+                "create": mcp_server_create_schema(true, "McpServerCreateRequest payload (required for `create`)."),
+                "update": {
+                    "type": ["object", "null"],
+                    "description": "McpServerUpdateRequest payload (required for `update`). Only supplied fields are updated.",
+                    "required": ["mcpServerId"],
+                    "properties": {
+                        "mcpServerId": { "type": "string", "description": "Target MCP server ID." },
+                        "displayName": { "type": ["string", "null"] },
+                        "transportKind": { "type": ["string", "null"], "enum": ["stdio", "http", "sse", null] },
+                        "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] },
+                        "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
+                        "projectId": { "type": ["string", "null"] },
+                        "workspaceId": { "type": ["string", "null"] },
+                        "command": { "type": ["string", "null"] },
+                        "args": { "type": ["array", "null"], "items": { "type": "string" } },
+                        "env": {
+                            "type": ["array", "null"],
+                            "items": {
+                                "type": "object",
+                                "required": ["name", "value"],
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "value": { "type": "string" }
+                                }
+                            }
+                        },
+                        "url": { "type": ["string", "null"] },
+                        "headers": {
+                            "type": ["array", "null"],
+                            "items": {
+                                "type": "object",
+                                "required": ["name", "value"],
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "value": { "type": "string" }
+                                }
+                            }
+                        },
+                        "description": { "type": ["string", "null"] },
+                        "tags": { "type": ["array", "null"], "items": { "type": "string" } }
+                    }
+                },
+                "mcpServerId": { "type": ["string", "null"], "description": "Target MCP server ID (required for `delete`, `set_agent_matrix`; optional for `validate`)." },
+                "agentMatrix": {
+                    "type": ["array", "null"],
+                    "items": resource_agent_matrix_item_schema(),
+                    "description": "List of `McpServerAgentMatrix` rows (required for `set_agent_matrix`)."
+                },
+                "validate": {
+                    "type": ["object", "null"],
+                    "description": "McpServerValidateRequest payload (optional for `validate`; provide either `mcpServerId` or `candidate`).",
+                    "properties": {
+                        "mcpServerId": { "type": ["string", "null"] },
+                        "candidate": mcp_server_create_schema(true, "Optional unsaved McpServerCreateRequest candidate to validate.")
+                    }
+                },
+                "sourceAgentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for `discover`." },
+                "import": {
+                    "type": ["object", "null"],
+                    "description": "McpServerImportRequest payload (required for `import`).",
+                    "required": ["selections"],
+                    "properties": {
+                        "selections": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["discoveryId", "sourceAgentId", "candidate", "enableAgentIds"],
+                                "properties": {
+                                    "discoveryId": { "type": "string" },
+                                    "sourceAgentId": { "type": "string" },
+                                    "candidate": mcp_server_create_schema(false, "Discovered McpServerCreateRequest candidate to import."),
+                                    "enableAgentIds": { "type": "array", "items": { "type": "string" } }
+                                }
+                            }
+                        }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_SKILL,
+        description: "Manage Skill resources: create, update, delete, validate, set_agent_matrix, discover local Agent skills, or import discoveries.",
+        required_scope: OperatorScope::ResourcesManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["create", "update", "delete", "validate", "set_agent_matrix", "discover", "import"] },
+                "create": skill_create_schema(true, "SkillCreateRequest payload (required for `create`)."),
+                "update": {
+                    "type": ["object", "null"],
+                    "description": "SkillUpdateRequest payload (required for `update`). Only supplied fields are updated.",
+                    "required": ["skillId"],
+                    "properties": {
+                        "skillId": { "type": "string", "description": "Target Skill ID." },
+                        "displayName": { "type": ["string", "null"] },
+                        "sourceKind": { "type": ["string", "null"], "enum": ["manual", "git_repo", "local_folder", "marketplace", null] },
+                        "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] },
+                        "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
+                        "projectId": { "type": ["string", "null"] },
+                        "workspaceId": { "type": ["string", "null"] },
+                        "sourceUri": { "type": ["string", "null"] },
+                        "description": { "type": ["string", "null"] },
+                        "tags": { "type": ["array", "null"], "items": { "type": "string" } },
+                        "contentPreview": { "type": ["string", "null"] },
+                        "body": { "type": ["string", "null"] }
+                    }
+                },
+                "skillId": { "type": ["string", "null"], "description": "Target Skill ID (required for `delete`, `set_agent_matrix`; optional for `validate`)." },
+                "agentMatrix": {
+                    "type": ["array", "null"],
+                    "items": resource_agent_matrix_item_schema(),
+                    "description": "List of `SkillAgentMatrix` rows (required for `set_agent_matrix`)."
+                },
+                "validate": {
+                    "type": ["object", "null"],
+                    "description": "SkillValidateRequest payload (optional for `validate`; provide either `skillId` or `candidate`).",
+                    "properties": {
+                        "skillId": { "type": ["string", "null"] },
+                        "candidate": skill_create_schema(true, "Optional unsaved SkillCreateRequest candidate to validate.")
+                    }
+                },
+                "sourceAgentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for `discover`." },
+                "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID to scan during `discover`." },
+                "import": {
+                    "type": ["object", "null"],
+                    "description": "SkillImportRequest payload (required for `import`).",
+                    "required": ["selections"],
+                    "properties": {
+                        "selections": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["discoveryId", "sourceAgentId", "sourcePath", "displayName", "commandName", "enableAgentIds"],
+                                "properties": {
+                                    "discoveryId": { "type": "string" },
+                                    "sourceAgentId": { "type": "string" },
+                                    "sourcePath": { "type": "string" },
+                                    "displayName": { "type": "string" },
+                                    "commandName": { "type": "string" },
+                                    "description": { "type": ["string", "null"] },
+                                    "contentPreview": { "type": ["string", "null"] },
+                                    "body": { "type": ["string", "null"] },
+                                    "enableAgentIds": { "type": "array", "items": { "type": "string" } }
+                                }
+                            }
+                        }
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_PROMPT,
+        description: "Manage reusable Prompt resources: create, update, delete, or validate.",
+        required_scope: OperatorScope::ResourcesManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["create", "update", "delete", "validate"] },
+                "create": prompt_create_schema(true, "PromptCreateRequest payload (required for `create`)."),
+                "update": {
+                    "type": ["object", "null"],
+                    "description": "PromptUpdateRequest payload (required for `update`). Only supplied fields are updated.",
+                    "required": ["promptId"],
+                    "properties": {
+                        "promptId": { "type": "string", "description": "Target Prompt ID." },
+                        "displayName": { "type": ["string", "null"] },
+                        "kind": { "type": ["string", "null"], "enum": ["reusable_prompt", "slash_command", "system_snippet", null] },
+                        "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", "archived", null] },
+                        "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
+                        "projectId": { "type": ["string", "null"] },
+                        "workspaceId": { "type": ["string", "null"] },
+                        "body": { "type": ["string", "null"] },
+                        "description": { "type": ["string", "null"] },
+                        "tags": { "type": ["array", "null"], "items": { "type": "string" } }
+                    }
+                },
+                "promptId": { "type": ["string", "null"], "description": "Target Prompt ID (required for `delete`; optional for `validate`)." },
+                "validate": {
+                    "type": ["object", "null"],
+                    "description": "PromptValidateRequest payload (optional for `validate`; provide either `promptId` or `candidate`).",
+                    "properties": {
+                        "promptId": { "type": ["string", "null"] },
+                        "candidate": prompt_create_schema(true, "Optional unsaved PromptCreateRequest candidate to validate.")
+                    }
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GET_AGENT_QUOTAS,
+        description: "Query live subscription usage/quota snapshots for one Agent (`agentId`) or all visible Agents.",
+        required_scope: OperatorScope::UsageRead,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "agentId": { "type": ["string", "null"], "description": "Optional Agent ID; omit to query all allowed Agents." },
+                "forceRefresh": { "type": "boolean", "default": false, "description": "Bypass the short-lived quota cache and query upstream now." }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: MANAGE_APP_UPDATE,
+        description: "Inspect or drive Vibex application updates (`snapshot`, `check`, `download`, `install`, `restart`) or trigger a graceful runtime restart (`restart_runtime`).",
+        required_scope: OperatorScope::SystemManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["snapshot", "check", "download", "install", "restart", "restart_runtime"]
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: GET_PREFERENCES,
+        description: "Read Vibex behavior, timeline display, session, composer, reactions, terminal, developer, and network proxy preferences (proxy credentials redacted).",
+        required_scope: OperatorScope::SystemManage,
+        mutating: false,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "section": {
+                    "type": "string",
+                    "enum": ["all", "behavior", "timeline", "session", "composer", "reactions", "terminal", "developer", "network_proxy"],
+                    "default": "all"
                 }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: UPDATE_PREFERENCES,
-            description: "Update Vibex behavior preferences (timelineDisplay, desktopBehavior, session, composer, messageReactionsEnabled, terminalPreferences, developer, networkProxy) and optionally test the configured network proxy.",
-            required_scope: OperatorScope::SystemManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "timelineDisplay": {
-                        "type": ["object", "null"],
-                        "description": "Live AgentTimelineDisplaySettings (`showAgentGenerationStatus`, `reasoningDisplayMode`, `reasoningExpandedByDefault`, `enhancedCommandExecutionDisplay`, `enhancedFileOperationDisplay`, `autoCollapseToolCalls`)."
-                    },
-                    "desktopBehavior": {
-                        "type": ["object", "null"],
-                        "description": "Partial patch for DesktopBehaviorUiState (`closeBehavior`, `startupDestination`, `launchAtLogin`, `notificationsEnabled`, `notifyAgentCompleted`, `notifyAgentNeedsInput`, `notifyAgentFailed`, `showUpdatePrompts`, `autoUpdate`)."
-                    },
-                    "session": {
-                        "type": ["object", "null"],
-                        "description": "Partial patch for SessionUiState (`turnPreviewRail`, `newSessionTransport`, `reasoningDisplayMode`, `reasoningExpandedByDefault`, `showAgentGenerationStatus`, `enhancedCommandExecutionDisplay`, `enhancedFileOperationDisplay`, `autoCollapseToolCalls`, `autoContinueEnabledByDefault`, `autoArchiveAfterDays`)."
-                    },
-                    "composer": {
-                        "type": ["object", "null"],
-                        "description": "Partial patch for ComposerUiState (`queueSendMode`, `messageSendKey`)."
-                    },
-                    "messageReactionsEnabled": {
-                        "type": ["boolean", "null"],
-                        "description": "Toggle message reactions."
-                    },
-                    "terminalPreferences": {
-                        "type": ["object", "null"],
-                        "description": "Partial patch for TerminalPreferencesUiState (`shell`, `workingDirectory`, `openMode`)."
-                    },
-                    "developer": {
-                        "type": ["object", "null"],
-                        "description": "Partial patch for DeveloperUiState (`showFpsMonitor`, `imChannelsBeta`, `vibexBotBeta`)."
-                    },
-                    "networkProxy": {
-                        "type": ["object", "null"],
-                        "description": "Partial patch for NetworkProxyUiState (`mode`: `system`|`direct`|`custom`, `proxyUrl`, `bypass`)."
-                    },
-                    "testNetworkProxy": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "When true, test connectivity through `networkProxy` before returning."
-                    },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-        OperatorToolDescriptor {
-            name: EXPORT_DIAGNOSTICS,
-            description: "Export a redaction-verified diagnostic bundle to disk (defaulting to Vibex home `diagnostics.json`) and/or return its metadata and optional bundle JSON.",
-            required_scope: OperatorScope::SystemManage,
-            mutating: true,
-            exempt_from_rate_limit: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "recordLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 5000, "description": "Optional upper bound on records included per section (1..=5000)." },
-                    "includeSmokeReferences": { "type": ["boolean", "null"], "description": "Include smoke-test references if available." },
-                    "destinationPath": { "type": ["string", "null"], "description": "Optional absolute output file path (constrained by workspaceAllowlist when configured)." },
-                    "writeToDisk": { "type": "boolean", "default": true, "description": "Write the redaction-verified bundle to disk via atomic rename." },
-                    "includeBundle": { "type": "boolean", "default": false, "description": "Include the full redacted DiagnosticBundle JSON in the tool response." },
-                    "idempotencyKey": { "type": ["string", "null"] }
-                }
-            }),
-        },
-    ]
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: UPDATE_PREFERENCES,
+        description: "Update Vibex behavior preferences (timelineDisplay, desktopBehavior, session, composer, messageReactionsEnabled, terminalPreferences, developer, networkProxy) and optionally test the configured network proxy.",
+        required_scope: OperatorScope::SystemManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "timelineDisplay": {
+                    "type": ["object", "null"],
+                    "description": "Live AgentTimelineDisplaySettings (`showAgentGenerationStatus`, `reasoningDisplayMode`, `reasoningExpandedByDefault`, `enhancedCommandExecutionDisplay`, `enhancedFileOperationDisplay`, `autoCollapseToolCalls`)."
+                },
+                "desktopBehavior": {
+                    "type": ["object", "null"],
+                    "description": "Partial patch for DesktopBehaviorUiState (`closeBehavior`, `startupDestination`, `launchAtLogin`, `notificationsEnabled`, `notifyAgentCompleted`, `notifyAgentNeedsInput`, `notifyAgentFailed`, `showUpdatePrompts`, `autoUpdate`)."
+                },
+                "session": {
+                    "type": ["object", "null"],
+                    "description": "Partial patch for SessionUiState (`turnPreviewRail`, `newSessionTransport`, `reasoningDisplayMode`, `reasoningExpandedByDefault`, `showAgentGenerationStatus`, `enhancedCommandExecutionDisplay`, `enhancedFileOperationDisplay`, `autoCollapseToolCalls`, `autoContinueEnabledByDefault`, `autoArchiveAfterDays`)."
+                },
+                "composer": {
+                    "type": ["object", "null"],
+                    "description": "Partial patch for ComposerUiState (`queueSendMode`, `messageSendKey`)."
+                },
+                "messageReactionsEnabled": {
+                    "type": ["boolean", "null"],
+                    "description": "Toggle message reactions."
+                },
+                "terminalPreferences": {
+                    "type": ["object", "null"],
+                    "description": "Partial patch for TerminalPreferencesUiState (`shell`, `workingDirectory`, `openMode`)."
+                },
+                "developer": {
+                    "type": ["object", "null"],
+                    "description": "Partial patch for DeveloperUiState (`showFpsMonitor`, `imChannelsBeta`, `vibexBotBeta`)."
+                },
+                "networkProxy": {
+                    "type": ["object", "null"],
+                    "description": "Partial patch for NetworkProxyUiState (`mode`: `system`|`direct`|`custom`, `proxyUrl`, `bypass`)."
+                },
+                "testNetworkProxy": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, test connectivity through `networkProxy` before returning."
+                },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
+    tools.push(OperatorToolDescriptor {
+        name: EXPORT_DIAGNOSTICS,
+        description: "Export a redaction-verified diagnostic bundle to disk (defaulting to Vibex home `diagnostics.json`) and/or return its metadata and optional bundle JSON.",
+        required_scope: OperatorScope::SystemManage,
+        mutating: true,
+        exempt_from_rate_limit: false,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "recordLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 5000, "description": "Optional upper bound on records included per section (1..=5000)." },
+                "includeSmokeReferences": { "type": ["boolean", "null"], "description": "Include smoke-test references if available." },
+                "destinationPath": { "type": ["string", "null"], "description": "Optional absolute output file path (constrained by workspaceAllowlist when configured)." },
+                "writeToDisk": { "type": "boolean", "default": true, "description": "Write the redaction-verified bundle to disk via atomic rename." },
+                "includeBundle": { "type": "boolean", "default": false, "description": "Include the full redacted DiagnosticBundle JSON in the tool response." },
+                "idempotencyKey": { "type": ["string", "null"] }
+            }
+        }),
+    });
 }
 
 #[cfg(test)]

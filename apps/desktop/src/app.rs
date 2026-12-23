@@ -17182,6 +17182,7 @@ pub struct VibexWorkbench {
     auto_continue_countdown_tasks: BTreeMap<String, Task<()>>,
     last_visibility: WorkbenchVisibility,
     boot_task: Option<Task<()>>,
+    boot_generation: u64,
     event_task: Option<Task<()>>,
     agent_overview_task: Option<Task<()>>,
     /// Pacing and single-flight state for the background reads this shell
@@ -19363,6 +19364,7 @@ impl VibexWorkbench {
             auto_continue_countdown_tasks: BTreeMap::new(),
             last_visibility: WorkbenchVisibility::resolve(DEFAULT_WIDTH, DEFAULT_HEIGHT),
             boot_task: None,
+            boot_generation: 0,
             event_task: None,
             agent_overview_task: None,
             remote_reads: RemoteReadState::default(),
@@ -20790,9 +20792,11 @@ impl VibexWorkbench {
             };
             return;
         };
+        let boot_generation = self.bump_boot_generation();
         self.runtime_status = RuntimeStatus::Starting;
         self.runtime_note = None;
         self.runtime_note_error = None;
+        self.disconnect_remote_client(cx);
         self.detach_local_runtime(cx);
         let pending_shutdown = self.runtime_shutdown_done.take();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -20844,6 +20848,23 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        // A newer runtime switch superseded this local boot while it was
+                        // starting in the background. Shut the orphaned runtime down
+                        // instead of overwriting the active authority's UI state/workspace.
+                        if let Ok(Ok((runtime, _, _))) = outcome {
+                            let shutdown =
+                                gpui_tokio::Tokio::spawn(
+                                    cx,
+                                    async move { runtime.shutdown().await },
+                                );
+                            this.retired_runtime_shutdowns
+                                .push(cx.spawn(async move |_, _| {
+                                    let _ = shutdown.await;
+                                }));
+                        }
+                        return;
+                    }
                     match outcome {
                         Ok(Ok((runtime, loaded_state, persistence_note))) => {
                             eprintln!("vibex-foundation: runtime-ready");
@@ -28712,10 +28733,16 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn bump_boot_generation(&mut self) -> u64 {
+        self.boot_generation = self.boot_generation.wrapping_add(1);
+        self.boot_generation
+    }
+
     fn clear_pending_runtime_switch_for(&mut self, runtime_id: &str) -> bool {
         if self.runtime_switch_pending.as_deref() != Some(runtime_id) {
             return false;
         }
+        self.bump_boot_generation();
         self.boot_task = None;
         self.runtime_switch_pending = None;
         self.ssh_restore_fallback = None;
@@ -29704,6 +29731,11 @@ impl VibexWorkbench {
     /// terminals and Agent turns survive the round trip and switching back
     /// needs no boot.
     fn install_remote_client(&mut self, client: DesktopRemoteClient, cx: &mut Context<Self>) {
+        // Supersede any in-flight local boot or attach task so it cannot finish
+        // later and overwrite this remote authority's UI state or panic on an
+        // already-selected `CodeWorkbench` workspace.
+        self.bump_boot_generation();
+        self.boot_task = None;
         let outgoing_id = self.runtime_registry.active_runtime_id().to_string();
         if outgoing_id != client.runtime_id {
             self.capture_outgoing_focal_bot_mirror();
@@ -30025,10 +30057,14 @@ impl VibexWorkbench {
             }
             Err(last_error)
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        return;
+                    }
                     match outcome {
                         Ok(Ok(keepalive)) => {
                             this.wsl_keepalive = Some(keepalive);
@@ -30670,10 +30706,15 @@ impl VibexWorkbench {
             }
             Ok::<(TunnelProcess, TunnelSpec), SshRestoreError>((tunnel, spawn_spec))
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        this.runtime_pool.release_loopback_port(&runtime.id);
+                        return;
+                    }
                     match outcome {
                         Ok(Ok((tunnel, monitor_spec))) => {
                             this.runtime_switch_pending = None;
@@ -31194,9 +31235,20 @@ impl VibexWorkbench {
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             DesktopRemoteClient::start(runtime_id, credential).await
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
+                if this.boot_generation != boot_generation {
+                    if let Ok(Ok(client)) = outcome
+                        && !this.runtime_pool.has_online_client(&client.runtime_id)
+                    {
+                        gpui_tokio::Tokio::handle(cx).spawn(async move {
+                            let _ = client.backend.disconnect().await;
+                        });
+                    }
+                    return;
+                }
                 match outcome {
                     Ok(Ok(client)) => {
                         this.ssh_restore_fallback = None;
@@ -31284,6 +31336,8 @@ impl VibexWorkbench {
     /// Shared by the first boot and by switching back from a remote runtime,
     /// which is why it neither starts nor stops the runtime itself.
     fn install_local_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
+        self.bump_boot_generation();
+        self.boot_task = None;
         self.disconnect_local_attached(cx);
         self.timeline_inline_attachment_detail_failed.clear();
         self.runtime_status = RuntimeStatus::Ready;
@@ -31896,11 +31950,14 @@ impl VibexWorkbench {
                 .flatten()
         });
         if !was_parked {
+            let boot_generation = self.bump_boot_generation();
             self.boot_task = Some(cx.spawn(
                 async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                     let successor = waiter.await.ok().flatten();
                     let _ = entity.update(cx, |this, cx| {
-                        if !matches!(this.runtime_status, RuntimeStatus::Yielded { .. }) {
+                        if this.boot_generation != boot_generation
+                            || !matches!(this.runtime_status, RuntimeStatus::Yielded { .. })
+                        {
                             return;
                         }
                         if let Some(record) = successor {
@@ -31991,12 +32048,26 @@ impl VibexWorkbench {
                 .map(|load| load.state);
             Ok::<_, vibex_core::VibexError>((attached, loaded_state, ui_path))
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        if let Ok(Ok((attached, _, _))) = outcome {
+                            gpui_tokio::Tokio::handle(cx).spawn(async move {
+                                let _ = attached.backend.disconnect().await;
+                            });
+                        }
+                        return;
+                    }
                     match outcome {
                         Ok(Ok((attached, loaded_state, ui_path))) => {
+                            // Detach any active authority/workspace before restoring
+                            // persisted UI state so `CodeWorkbench::restore_persisted_state`
+                            // always runs with no runtime workspace attached.
+                            this.disconnect_remote_client(cx);
+                            this.park_local_runtime(cx);
                             if let Some(state) = loaded_state {
                                 this.ui_writer = Some(ThrottledUiStateWriter::new(
                                     UiStateStore::new(ui_path),
@@ -32074,6 +32145,8 @@ impl VibexWorkbench {
         attached: LocalAttachedRuntime,
         cx: &mut Context<Self>,
     ) {
+        self.bump_boot_generation();
+        self.boot_task = None;
         self.disconnect_remote_client(cx);
         self.disconnect_local_attached(cx);
         self.timeline_inline_attachment_detail_failed.clear();
@@ -32233,10 +32306,14 @@ impl VibexWorkbench {
                 )
             })?
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        return;
+                    }
                     match outcome {
                         Ok(Ok(())) => {
                             this.disconnect_local_attached(cx);
@@ -170894,6 +170971,60 @@ mod tests {
         assert!(
             install.contains("upsert(client.credential.clone()"),
             "a pairing that never reached the store still needs a row"
+        );
+    }
+
+    #[test]
+    fn persisted_state_restore_guards_against_stale_boot_and_attached_workspace() {
+        let source = include_str!("app.rs");
+
+        let install_remote = source
+            .split_once("    fn install_remote_client(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn refresh_runtime_compatibility("))
+            .map(|(body, _)| body)
+            .expect("install_remote_client should remain inspectable");
+        assert!(
+            install_remote.contains("self.bump_boot_generation();"),
+            "switching to a remote runtime must invalidate any in-flight local boot task"
+        );
+        assert!(
+            install_remote.contains("self.boot_task = None;"),
+            "switching to a remote runtime must cancel any in-flight local boot task"
+        );
+
+        let boot_local = source
+            .split_once("    fn boot_local_runtime(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn log_desktop_startup_stage_end("))
+            .map(|(body, _)| body)
+            .expect("boot_local_runtime should remain inspectable");
+        let guard = boot_local
+            .find("if this.boot_generation != boot_generation")
+            .expect("boot_local_runtime must reject superseded completions");
+        let apply = boot_local
+            .find("this.apply_loaded_ui_state(state, cx);")
+            .expect("boot_local_runtime must apply loaded UI state");
+        assert!(
+            guard < apply,
+            "boot_local_runtime must check boot_generation before restoring persisted UI state"
+        );
+
+        let attach_local = source
+            .split_once("    fn attach_to_local_home_owner(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn install_local_attached_runtime("))
+            .map(|(body, _)| body)
+            .expect("attach_to_local_home_owner should remain inspectable");
+        let attach_guard = attach_local
+            .find("if this.boot_generation != boot_generation")
+            .expect("attach_to_local_home_owner must reject superseded completions");
+        let detach = attach_local.find("this.park_local_runtime(cx);").expect(
+            "attach_to_local_home_owner must detach any active workspace before restoring state",
+        );
+        let attach_apply = attach_local
+            .find("this.apply_loaded_ui_state(state, cx);")
+            .expect("attach_to_local_home_owner must apply loaded UI state");
+        assert!(
+            attach_guard < detach && detach < attach_apply,
+            "attach_to_local_home_owner must check boot_generation and detach the active workspace before restoring persisted UI state"
         );
     }
 

@@ -1957,13 +1957,13 @@ impl RemoteGateway {
                         .map(|subscriptions| subscriptions.chunked_responses)
                         .unwrap_or(false);
                     rpcs.spawn(async move {
-                        let response = run_rpc_isolated(
+                        let response = Box::pin(run_rpc_isolated(
                             state,
                             proof,
                             device_role,
                             request,
                             Some(connection_auth),
-                        )
+                        ))
                         .await;
                         // The slot covers execution only: a session whose
                         // outbound queue is full must not keep refusing new
@@ -1985,13 +1985,13 @@ impl RemoteGateway {
                     Ok(Vec::new())
                 } else {
                     Ok(vec![RemoteJsonMessageV2::RpcResponse(
-                        run_rpc_isolated(
+                        Box::pin(run_rpc_isolated(
                             state.clone(),
                             proof.clone(),
                             ticket.auth.device_role,
                             request,
                             None,
-                        )
+                        ))
                         .await,
                     )])
                 }
@@ -5456,8 +5456,14 @@ async fn handle_active_text(
                 .map(|subscriptions| subscriptions.chunked_responses)
                 .unwrap_or(false);
             rpcs.spawn(async move {
-                let response =
-                    run_rpc_isolated(state, proof, device_role, request, connection_auth).await;
+                let response = Box::pin(run_rpc_isolated(
+                    state,
+                    proof,
+                    device_role,
+                    request,
+                    connection_auth,
+                ))
+                .await;
                 // The slot covers execution only. Waiting for room in a full
                 // outbound queue while holding it would let one slow reader
                 // turn every new RPC into `remote_rpc_concurrency_limit`. The
@@ -7094,12 +7100,14 @@ async fn run_rpc_isolated(
                 read_only,
                 async move {
                     if !cancellable {
-                        return Some(process_rpc(&state, &proof, device_role, request).await);
+                        return Some(
+                            Box::pin(process_rpc(&state, &proof, device_role, request)).await,
+                        );
                     }
                     tokio::select! {
                         biased;
                         _ = cancelled => None,
-                        response = process_rpc(&state, &proof, device_role, request) => Some(response),
+                        response = Box::pin(process_rpc(&state, &proof, device_role, request)) => Some(response),
                     }
                 },
             ))
@@ -7124,7 +7132,7 @@ async fn run_rpc_isolated(
             connection_auth::run_scoped(
                 connection_auth,
                 read_only,
-                process_rpc(&state, &proof, device_role, request),
+                Box::pin(process_rpc(&state, &proof, device_role, request)),
             ),
         )
         .await
@@ -7288,7 +7296,7 @@ async fn process_rpc_inner(
         payload: request.payload,
     };
     // `run_rpc_isolated` bounds the whole RPC by its timeout class.
-    let legacy_response = state.dispatcher.dispatch(legacy).await;
+    let legacy_response = Box::pin(state.dispatcher.dispatch(legacy)).await;
     let response = response_from_legacy(legacy_response);
     if let Some(cache_key) = cache_key {
         store_cached_rpc_response(state, cache_key, response.clone())?;

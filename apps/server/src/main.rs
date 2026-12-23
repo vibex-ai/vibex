@@ -215,11 +215,14 @@ impl fmt::Debug for PairingJson {
     }
 }
 
+const WORKER_THREAD_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
 fn run_async<F>(future: F) -> Result<(), Box<dyn Error>>
 where
     F: std::future::Future<Output = Result<(), Box<dyn Error>>>,
 {
     tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(WORKER_THREAD_STACK_SIZE_BYTES)
         .enable_all()
         .build()?
         .block_on(future)

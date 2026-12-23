@@ -765,6 +765,199 @@ impl OperatorService {
         args: serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
         use tool_names::*;
+
+        match tool_name {
+            LIST_SESSIONS
+            | GET_SESSION
+            | FETCH_TIMELINE
+            | READ_TIMELINE_ATTACHMENT
+            | CREATE_SESSION
+            | SEND_MESSAGE
+            | LIST_MESSAGE_QUEUE
+            | MANAGE_MESSAGE_QUEUE
+            | LIST_SCHEDULED_MESSAGES
+            | CREATE_SCHEDULED_MESSAGE
+            | MANAGE_SCHEDULED_MESSAGE
+            | CONTINUE_TURN
+            | INTERRUPT
+            | FORK_SESSION
+            | RENAME_SESSION
+            | ARCHIVE_SESSION
+            | UNARCHIVE_SESSION
+            | DELETE_SESSION
+            | GET_SIDEBAR_ORGANIZATION
+            | PIN_SESSION
+            | CREATE_FOLDER
+            | RENAME_FOLDER
+            | DELETE_FOLDER
+            | MOVE_SIDEBAR_ITEMS
+            | LIST_RUNTIME_OPTIONS
+            | SET_RUNTIME
+            | POLL_EVENTS
+            | GET_USAGE => Box::pin(self.dispatch_tool_group_1(ctx, tool_name, args)).await,
+            DELEGATE_SESSION
+            | GET_TEAM_SNAPSHOT
+            | GET_SESSION_TREE
+            | CONTROL_TEAM_TASK
+            | CONTROL_GOAL
+            | ACKNOWLEDGE_TEAM_EVENTS
+            | LIST_PENDING_APPROVALS
+            | RESOLVE_PERMISSION
+            | RESOLVE_ELICITATION
+            | LIST_WORKSPACES
+            | LIST_FILES
+            | READ_FILE
+            | SEARCH_FILES
+            | WRITE_FILE
+            | CREATE_DIRECTORY
+            | RENAME_PATH
+            | DELETE_PATH
+            | GIT_STATUS
+            | GIT_DIFF
+            | GIT_LOG
+            | GIT_COMMIT_DETAIL
+            | GIT_BLAME
+            | GIT_LIST_BRANCHES
+            | GIT_STAGE
+            | GIT_UNSTAGE
+            | GIT_DISCARD
+            | GIT_COMMIT
+            | GIT_BRANCH_CREATE => Box::pin(self.dispatch_tool_group_2(ctx, tool_name, args)).await,
+            GIT_BRANCH_CHECKOUT
+            | GIT_REMOTE_ACTION
+            | GIT_MERGE
+            | GIT_REBASE
+            | GIT_STASH
+            | FORGE_LIST_PRS
+            | FORGE_GET_PR
+            | FORGE_LIST_ISSUES
+            | FORGE_GET_ISSUE
+            | FORGE_LIST_CI_RUNS
+            | FORGE_GET_FAILED_LOG
+            | FORGE_POST_COMMENT
+            | FORGE_CREATE_PR
+            | FORGE_GET_STATUS
+            | FORGE_GET_PR_DIFF
+            | FORGE_STAGE_REVIEW_DRAFT
+            | FORGE_LINK_SESSION
+            | FORGE_SUBMIT_REVIEW
+            | FORGE_CREATE_ISSUE
+            | FORGE_RERUN_CI
+            | FORGE_MERGE_PR
+            | FORGE_CLOSE_PR
+            | LIST_AUTOMATIONS
+            | CREATE_AUTOMATION
+            | UPDATE_AUTOMATION
+            | PAUSE_AUTOMATION
+            | RESUME_AUTOMATION
+            | ARCHIVE_AUTOMATION => {
+                Box::pin(self.dispatch_tool_group_3(ctx, tool_name, args)).await
+            }
+            RUN_AUTOMATION
+            | LIST_AUTOMATION_RUNS
+            | CANCEL_AUTOMATION_RUN
+            | LIST_SCHEDULED_TASKS
+            | CREATE_SCHEDULED_TASK
+            | UPDATE_SCHEDULED_TASK
+            | SET_SCHEDULED_TASK_STATUS
+            | DELETE_SCHEDULED_TASK
+            | LIST_SCHEDULED_TASK_RUNS
+            | LIST_PROVIDERS
+            | CREATE_MODEL_PROVIDER
+            | UPDATE_MODEL_PROVIDER
+            | DELETE_MODEL_PROVIDER
+            | MUTATE_PROVIDER_SECRET
+            | TEST_MODEL_PROVIDER
+            | FETCH_MODEL_PROVIDER_MODELS
+            | BIND_MODEL_PROVIDER
+            | CREATE_PROVIDER_PROFILE
+            | UPDATE_PROVIDER_PROFILE
+            | DELETE_PROVIDER_PROFILE
+            | CREATE_MODEL_ROUTE
+            | UPDATE_MODEL_ROUTE
+            | DELETE_MODEL_ROUTE
+            | BIND_MODEL_ROUTE
+            | SET_AGENT_MODEL_SOURCE_DEFAULT
+            | LIST_AGENTS
+            | CREATE_CUSTOM_AGENT
+            | DELETE_CUSTOM_AGENT => {
+                Box::pin(self.dispatch_tool_group_4(ctx, tool_name, args)).await
+            }
+            UPDATE_AGENT_CONFIG
+            | MANAGE_AGENT_INSTALL
+            | AGENT_AUTH_STATUS
+            | AGENT_AUTH_LOGIN
+            | AGENT_AUTH_ACTION
+            | OPERATOR_STATUS
+            | OPERATOR_UPDATE_CONFIG
+            | OPERATOR_LIST_PRINCIPALS
+            | OPERATOR_GET_PRINCIPAL
+            | OPERATOR_ISSUE_TOKEN
+            | OPERATOR_UPDATE_PRINCIPAL
+            | OPERATOR_REVEAL_TOKEN
+            | OPERATOR_ROTATE_TOKEN
+            | OPERATOR_REVOKE_PRINCIPAL
+            | OPERATOR_DELETE_PRINCIPAL
+            | OPERATOR_LIST_AUDIT
+            | LIST_REMOTE_INSTANCES
+            | MANAGE_REMOTE_INSTANCE
+            | MANAGE_SSH_CONNECTION
+            | MANAGE_WSL_CONNECTION
+            | CLONE_SESSIONS
+            | EXPORT_SESSION_CLONE_BUNDLE
+            | IMPORT_SESSION_CLONE_BUNDLE
+            | TRANSFER_SESSION_CLONE_ARTIFACT
+            | LIST_TERMINALS
+            | READ_TERMINAL_OUTPUT
+            | CREATE_TERMINAL
+            | SEND_TERMINAL_INPUT => {
+                Box::pin(self.dispatch_tool_group_5(ctx, tool_name, args)).await
+            }
+            RESIZE_TERMINAL
+            | CLOSE_TERMINAL
+            | RESTART_TERMINAL
+            | LIST_IM_CHANNELS
+            | CREATE_IM_CHANNEL
+            | UPDATE_IM_CHANNEL
+            | DELETE_IM_CHANNEL
+            | TEST_IM_CHANNEL
+            | MANAGE_IM_PAIRING
+            | REMOTE_PAIRING_STATUS
+            | MANAGE_REMOTE_PAIRING
+            | LIST_PAIRED_DEVICES
+            | MANAGE_PAIRED_DEVICE
+            | LIST_WORKTREES
+            | WORKTREE_SNAPSHOT
+            | CREATE_WORKTREE
+            | MANAGE_WORKTREE
+            | OPEN_PROJECT
+            | DELETE_PROJECT
+            | LIST_RESOURCES
+            | MANAGE_MCP_SERVER
+            | MANAGE_SKILL
+            | MANAGE_PROMPT
+            | GET_AGENT_QUOTAS
+            | MANAGE_APP_UPDATE
+            | GET_PREFERENCES
+            | UPDATE_PREFERENCES
+            | EXPORT_DIAGNOSTICS => {
+                Box::pin(self.dispatch_tool_group_6(ctx, tool_name, args)).await
+            }
+            other => Err(VibexError::validation(
+                "operator_tool_unknown",
+                format!("unknown operator tool `{other}`"),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    async fn dispatch_tool_group_1(
+        &self,
+        ctx: &OperatorCallContext,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        use tool_names::*;
         let p = &ctx.principal;
 
         match tool_name {
@@ -1826,6 +2019,24 @@ impl OperatorService {
                     session_token_usage,
                 })
             }
+            other => Err(VibexError::validation(
+                "operator_tool_unknown",
+                format!("unknown operator tool `{other}`"),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    async fn dispatch_tool_group_2(
+        &self,
+        ctx: &OperatorCallContext,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        use tool_names::*;
+        let p = &ctx.principal;
+
+        match tool_name {
             DELEGATE_SESSION => {
                 let req: OperatorDelegateToolRequest = parse_args(args)?;
                 self.ensure_session_allowed(p, &req.delegate.parent_session_id)
@@ -2179,6 +2390,24 @@ impl OperatorService {
                     .await?;
                 to_json(self.port.git_branch_create(ctx, req.branch).await?)
             }
+            other => Err(VibexError::validation(
+                "operator_tool_unknown",
+                format!("unknown operator tool `{other}`"),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    async fn dispatch_tool_group_3(
+        &self,
+        ctx: &OperatorCallContext,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        use tool_names::*;
+        let p = &ctx.principal;
+
+        match tool_name {
             GIT_BRANCH_CHECKOUT => {
                 let req: OperatorGitBranchCheckoutToolRequest = parse_args(args)?;
                 self.ensure_workspace_id_allowed(p, &req.branch.workspace_id)
@@ -2716,6 +2945,24 @@ impl OperatorService {
                 self.ensure_graph_allowed(p, &req.graph_id).await?;
                 to_json(self.port.archive_automation(ctx, req.graph_id).await?)
             }
+            other => Err(VibexError::validation(
+                "operator_tool_unknown",
+                format!("unknown operator tool `{other}`"),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    async fn dispatch_tool_group_4(
+        &self,
+        ctx: &OperatorCallContext,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        use tool_names::*;
+        let p = &ctx.principal;
+
+        match tool_name {
             RUN_AUTOMATION => {
                 let req: OperatorRunAutomationToolRequest = parse_args(args)?;
                 self.ensure_graph_allowed(p, &req.start.graph_id).await?;
@@ -3118,6 +3365,24 @@ impl OperatorService {
                     "agentId": req.agent_id
                 }))
             }
+            other => Err(VibexError::validation(
+                "operator_tool_unknown",
+                format!("unknown operator tool `{other}`"),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    async fn dispatch_tool_group_5(
+        &self,
+        ctx: &OperatorCallContext,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        use tool_names::*;
+        let p = &ctx.principal;
+
+        match tool_name {
             UPDATE_AGENT_CONFIG => {
                 let req: OperatorUpdateAgentConfigToolRequest = parse_args(args)?;
                 check_agent_allowed(p, req.update.agent_id.as_str())?;
@@ -3650,6 +3915,24 @@ impl OperatorService {
                     "bytesWritten": bytes_written,
                 }))
             }
+            other => Err(VibexError::validation(
+                "operator_tool_unknown",
+                format!("unknown operator tool `{other}`"),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    async fn dispatch_tool_group_6(
+        &self,
+        ctx: &OperatorCallContext,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        use tool_names::*;
+        let p = &ctx.principal;
+
+        match tool_name {
             RESIZE_TERMINAL => {
                 let req: vibex_core::OperatorResizeTerminalToolRequest = parse_args(args)?;
                 if req.rows == 0 || req.rows > 500 || req.cols == 0 || req.cols > 500 {

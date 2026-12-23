@@ -1521,7 +1521,7 @@ impl RemoteDispatcher {
     }
 
     pub async fn dispatch(&self, request: RemoteRequestEnvelope) -> RemoteResponseEnvelope {
-        handle_request(&self.state, request).await
+        Box::pin(handle_request(&self.state, request)).await
     }
 }
 
@@ -2623,13 +2623,19 @@ async fn handle_request(
 
             RemoteResponseEnvelope::ok(request.request_id, request.correlation_id, payload)
         }
-        RemoteOperationKind::AgentSession => handle_agent_request(state, request).await,
+        RemoteOperationKind::AgentSession => Box::pin(handle_agent_request(state, request)).await,
         RemoteOperationKind::WorkspaceFile
         | RemoteOperationKind::Git
-        | RemoteOperationKind::Terminal => handle_workbench_request(state, request).await,
-        RemoteOperationKind::ProviderSettings => handle_provider_request(state, request).await,
-        RemoteOperationKind::ScheduledTasks => handle_scheduled_request(state, request).await,
-        RemoteOperationKind::Automation => handle_automation_request(state, request).await,
+        | RemoteOperationKind::Terminal => Box::pin(handle_workbench_request(state, request)).await,
+        RemoteOperationKind::ProviderSettings => {
+            Box::pin(handle_provider_request(state, request)).await
+        }
+        RemoteOperationKind::ScheduledTasks => {
+            Box::pin(handle_scheduled_request(state, request)).await
+        }
+        RemoteOperationKind::Automation => {
+            Box::pin(handle_automation_request(state, request)).await
+        }
         _ => unsupported_operation_response(request),
     }
 }

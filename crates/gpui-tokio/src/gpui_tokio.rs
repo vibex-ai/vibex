@@ -27,6 +27,16 @@ fn worker_thread_count() -> usize {
         .clamp(2, 8)
 }
 
+/// Worker thread stack size for the shared Tokio runtime.
+///
+/// Tokio defaults worker and blocking threads to 2 MiB, which is four times
+/// smaller than Linux's 8 MiB main-thread stack and leaves too little margin
+/// in unoptimized debug builds hosting `DesktopRuntime`, Relay/Remote RPC
+/// dispatch, Bot execution, Operator tools, and TLS handshakes. Virtual stack
+/// pages are demand-paged by the OS, so 8 MiB avoids stack overflows without
+/// committing extra resident memory unless touched.
+const WORKER_THREAD_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Initializes the Tokio wrapper using a new Tokio runtime sized to the host.
 ///
 /// If you need more threads (or access to the runtime outside of GPUI), you can create the runtime
@@ -34,6 +44,7 @@ fn worker_thread_count() -> usize {
 pub fn init(cx: &mut App) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_thread_count())
+        .thread_stack_size(WORKER_THREAD_STACK_SIZE_BYTES)
         .enable_all()
         .build()
         .expect("Failed to initialize Tokio");
@@ -127,5 +138,29 @@ impl Tokio {
     /// of taking the window down.
     pub fn initialized(cx: &App) -> bool {
         cx.has_global::<GlobalTokio>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WORKER_THREAD_STACK_SIZE_BYTES;
+
+    #[test]
+    fn worker_thread_stack_size_exceeds_default_two_mib_ceiling() {
+        const {
+            assert!(WORKER_THREAD_STACK_SIZE_BYTES >= 8 * 1024 * 1024);
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(WORKER_THREAD_STACK_SIZE_BYTES)
+            .enable_all()
+            .build()
+            .expect("Tokio runtime with 8 MiB worker stack should build");
+        let answer = runtime.block_on(async {
+            tokio::spawn(async { 42usize })
+                .await
+                .expect("worker task should complete")
+        });
+        assert_eq!(answer, 42);
     }
 }
