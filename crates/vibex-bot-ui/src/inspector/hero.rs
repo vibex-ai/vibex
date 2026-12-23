@@ -24,7 +24,7 @@ use crate::{
     theme::{SpaceTheme, with_alpha},
 };
 
-use super::{BotInspectorSignals, primitives::contact_action_tile};
+use super::{BotInspectorRoute, BotInspectorSignals, primitives::contact_action_tile};
 
 /// Scroll offset (logical px) above which the full Contact-Sheet Hero yields to
 /// the pinned 46px compact header bar.
@@ -129,7 +129,7 @@ pub(crate) fn resolve_hero_avatar(
     }
 }
 
-/// Renders the classic 3-tab segmented switcher (`Details | Library | Computer`).
+/// Renders the upgraded 3-tab work-mode segmented switcher (`Activity | Library | Access`).
 pub(crate) fn render_work_segmented_tabs(
     active_tab: usize,
     locale: BotSpaceLocale,
@@ -138,9 +138,9 @@ pub(crate) fn render_work_segmented_tabs(
     scroll_ref: ElementRef,
 ) -> AnyElement {
     let tabs = [
-        (locale.tr("Details", "详情", "詳情"), 0),
+        (locale.tr("Activity", "动态", "動態"), 0),
         (locale.tr("Library", "知识库", "知識庫"), 1),
-        (locale.tr("Computer", "电脑", "電腦"), 2),
+        (locale.tr("Access", "设备与权限", "裝置與權限"), 2),
     ];
     segmented_tabs(&tabs, active_tab, theme, move |idx| {
         if sig.tab.get_untracked() != idx {
@@ -506,7 +506,7 @@ pub(crate) fn render_sticky_compact_header(
                         .w_full()
                         .h(px(46.0))
                         .pl(px(12.0))
-                        .pr(px(72.0))
+                        .pr(px(98.0))
                         .flex_row()
                         .items_center()
                         .child(
@@ -572,13 +572,14 @@ pub(crate) fn render_sticky_compact_header(
     )
 }
 
-/// Minimal top-right utility chrome (`⭐` Pin) positioned cleanly beside the
-/// persistent drawer `×` close button mounted by `lib.rs` at `top: 10px, right: 10px`.
+/// Clean top-right utility chrome (`⭐` Pin + `⚙` Settings) positioned cleanly
+/// beside the persistent drawer `×` close button mounted by `lib.rs` at `top: 10px, right: 10px`.
 pub(crate) fn render_work_top_actions(
     snap: &BotSpaceSnapshot,
     status: &BotStatusSnapshot,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
 ) -> impl IntoElement {
     let pin_key = format!("bot:{}", status.bot.id.as_str());
     let is_pinned = snap.pinned_keys.iter().any(|k| k == &pin_key);
@@ -590,6 +591,7 @@ pub(crate) fn render_work_top_actions(
         .z_index(16)
         .flex_row()
         .items_center()
+        .gap(px(2.0))
         .child(icon_btn(
             icons::star(is_pinned),
             26.0,
@@ -602,5 +604,19 @@ pub(crate) fn render_work_top_actions(
             theme.surface_hover,
             None,
             move || bridge.send(BotSpaceCommand::TogglePin(pin_key.clone())),
+        ))
+        .child(icon_btn(
+            icons::settings(),
+            26.0,
+            13.5,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || {
+                sig.runtime_edit_open.set(false);
+                sig.settings_root_scroll_y.set(0.0);
+                sig.restore_settings_scroll.set(false);
+                sig.route.set(BotInspectorRoute::SettingsRoot);
+            },
         ))
 }

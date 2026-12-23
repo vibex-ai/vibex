@@ -11374,7 +11374,7 @@ pub fn render_direct_chat_stage(
                             ))
                             .child(render_quick_action_row(
                                 icons::laptop(),
-                                locale.tr("Computer", "电脑", "電腦"),
+                                locale.tr("Access & devices", "设备与权限", "裝置與權限"),
                                 locale.tr(
                                     "Manage project access, SayGo & device stages",
                                     "管理项目授权、SayGo 与设备舞台",

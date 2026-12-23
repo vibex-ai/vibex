@@ -1,15 +1,14 @@
-//! Classic Contact-Sheet Right Inspector panel for Direct Bots (`Details` |
-//! `Library` | `Computer` tabs + in-place `ItemDetail` drill-down) and
-//! Multi-Bot Group Rooms (`Details` | `Library` | `Members`) in NSH.
+//! Right Inspector panel for Direct Bots (`Activity` | `Library` | `Access`
+//! work tabs + drill-down `Settings` views) and Multi-Bot Group Rooms in NSH.
 
 mod hero;
 mod home;
-mod host_cards;
 mod item_detail;
 mod items;
 mod library;
 mod primitives;
 mod room;
+mod settings;
 mod workspace_tab;
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -39,7 +38,21 @@ pub use room::render_room_inspector;
 pub enum BotInspectorRoute {
     #[default]
     WorkTabs,
+    SettingsRoot,
+    SettingsSubpage(BotSettingsPage),
     ItemDetail(BotItemId),
+}
+
+/// Drill-down subpages reachable from the Bot Settings root view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotSettingsPage {
+    AgentModel,
+    IdentityBehavior,
+    TagGroup,
+    Automation,
+    MemoryMaintenance,
+    SayGoHost,
+    RemoteAccess,
 }
 
 /// Local reactive state for the Bot & Room Right Inspector.
@@ -52,10 +65,15 @@ pub struct BotInspectorSignals {
     pub tab: Signal<usize>,
     pub compact_header: Signal<bool>,
     pub work_scroll_y: Signal<f32>,
+    pub settings_root_scroll_y: Signal<f32>,
+    pub restore_settings_scroll: Signal<bool>,
+    pub section_collapsed: Signal<HashSet<&'static str>>,
     pub history_expanded: Signal<bool>,
     pub runtime_edit_open: Signal<bool>,
     pub runtime_picker: BotRuntimePickerSignals,
     pub routine_form_open: Signal<bool>,
+    pub routine_add_menu_open: Signal<bool>,
+    pub routine_menu_open: Signal<Option<ScheduledTaskId>>,
     pub routine_delete_armed: Signal<Option<ScheduledTaskId>>,
     pub routine_title: Signal<String>,
     pub routine_prompt: Signal<String>,
@@ -88,6 +106,7 @@ pub struct BotInspectorSignals {
     pub room_synced_id: Signal<Option<String>>,
     pub room_title: Signal<String>,
     pub confirm_delete_room: Signal<Option<String>>,
+    pub room_settings_open: Signal<bool>,
     pub room_member_dropdown_open: Signal<bool>,
     pub room_filter_member: Signal<Option<BotId>>,
     pub room_needs_you_only: Signal<bool>,
@@ -115,6 +134,7 @@ pub struct BotInspectorSignals {
     pub item_detail_snooze_menu_open: Signal<bool>,
     pub waits_expanded: Signal<bool>,
     pub today_expanded: Signal<bool>,
+    pub org_edit_open: Signal<bool>,
     pub collab_open: Signal<bool>,
     pub forget_open: Signal<bool>,
     pub journal_expanded: Signal<bool>,
@@ -128,6 +148,10 @@ pub struct BotInspectorSignals {
 
 impl BotInspectorSignals {
     pub fn new() -> Self {
+        let mut initial_collapsed = HashSet::new();
+        // Topics list in the right inspector starts collapsed when the left
+        // sidebar already lists topics, keeping Activity focused on live work.
+        initial_collapsed.insert("activity_topics");
         let mut initial_item_groups = HashSet::new();
         initial_item_groups.insert("needs_you");
         initial_item_groups.insert("working");
@@ -139,10 +163,15 @@ impl BotInspectorSignals {
             tab: signal(0usize),
             compact_header: signal(false),
             work_scroll_y: signal(0.0f32),
+            settings_root_scroll_y: signal(0.0f32),
+            restore_settings_scroll: signal(false),
+            section_collapsed: signal(initial_collapsed),
             history_expanded: signal(false),
             runtime_edit_open: signal(false),
             runtime_picker: BotRuntimePickerSignals::new(),
             routine_form_open: signal(false),
+            routine_add_menu_open: signal(false),
+            routine_menu_open: signal(None),
             routine_delete_armed: signal(None),
             routine_title: signal(String::new()),
             routine_prompt: signal(String::new()),
@@ -175,6 +204,7 @@ impl BotInspectorSignals {
             room_synced_id: signal(None),
             room_title: signal(String::new()),
             confirm_delete_room: signal(None),
+            room_settings_open: signal(false),
             room_member_dropdown_open: signal(false),
             room_filter_member: signal(None),
             room_needs_you_only: signal(false),
@@ -202,6 +232,7 @@ impl BotInspectorSignals {
             item_detail_snooze_menu_open: signal(false),
             waits_expanded: signal(false),
             today_expanded: signal(false),
+            org_edit_open: signal(false),
             collab_open: signal(false),
             forget_open: signal(false),
             journal_expanded: signal(false),
@@ -212,6 +243,20 @@ impl BotInspectorSignals {
             files_expanded: signal(false),
             managed_expanded: signal(false),
         }
+    }
+
+    pub(crate) fn toggle_section_collapsed(&self, key: &'static str) {
+        self.section_collapsed.update(|set| {
+            if !set.remove(key) {
+                set.insert(key);
+            }
+        });
+    }
+
+    pub(crate) fn set_section_expanded(&self, key: &'static str) {
+        self.section_collapsed.update(|set| {
+            set.remove(key);
+        });
     }
 
     pub(crate) fn toggle_items_group(&self, key: &'static str) {
@@ -255,14 +300,18 @@ impl BotInspectorSignals {
         self.items_cancel_stale_armed.set(false);
         self.item_detail_status_menu_open.set(false);
         self.item_detail_snooze_menu_open.set(false);
+        self.routine_add_menu_open.set(false);
+        self.routine_menu_open.set(None);
         self.routine_delete_armed.set(None);
         self.hero_name_editing.set(false);
         self.room_name_editing.set(false);
+        self.room_settings_open.set(false);
         self.room_member_dropdown_open.set(false);
         self.reveal_highlight_active.set(false);
     }
 
-    /// Navigates back to the classic tab view (`Details` | `Library` | `Computer`).
+    /// Navigates back to the Work-mode tab view (e.g. when a chat shortcut
+    /// deep-links to a specific Work tab while Settings was open).
     pub fn open_work_tab(&self, tab: usize) {
         self.runtime_edit_open.set(false);
         self.items_snooze_picker.set(None);
@@ -302,6 +351,8 @@ impl BotInspectorSignals {
             }
             self.compact_header.set(false);
             self.work_scroll_y.set(0.0);
+            self.settings_root_scroll_y.set(0.0);
+            self.restore_settings_scroll.set(false);
             self.history_expanded.set(false);
             self.runtime_edit_open.set(false);
             self.runtime_picker.reset();
@@ -321,6 +372,8 @@ impl BotInspectorSignals {
             self.carousel.reset();
             self.confirm_delete_bot.set(None);
             self.routine_form_open.set(false);
+            self.routine_add_menu_open.set(false);
+            self.routine_menu_open.set(None);
             self.routine_delete_armed.set(None);
             self.hero_name_editing.set(false);
             self.hero_name_draft.set(status.bot.name.clone());
@@ -346,6 +399,7 @@ impl BotInspectorSignals {
             self.item_detail_snooze_menu_open.set(false);
             self.waits_expanded.set(false);
             self.today_expanded.set(false);
+            self.org_edit_open.set(false);
             self.collab_open.set(false);
             self.forget_open.set(false);
             self.journal_expanded.set(false);
@@ -372,6 +426,7 @@ impl BotInspectorSignals {
             self.room_title.set(room.title.clone());
             self.confirm_delete_room.set(None);
             self.room_name_editing.set(false);
+            self.room_settings_open.set(false);
             self.room_member_dropdown_open.set(false);
             self.room_filter_member.set(None);
             self.room_needs_you_only.set(false);
@@ -385,12 +440,12 @@ impl Default for BotInspectorSignals {
     }
 }
 
-/// Renders the classic Contact-Sheet Direct Bot Right Inspector:
-/// - In `WorkTabs`: preserves Vibex's floating draggable 3D Bot avatar, centered
-///   name + status pill, 4 rounded quick action tiles (`Pause` | `New topic` |
-///   `SOUL` | `Export`), and 3 warm `card_box` tabs (`Details` | `Library` |
-///   `Computer`), smoothly transitioning to a pinned 46px compact header on scroll.
-/// - In `ItemDetail`: renders an in-place drill-down view for any Follow-up item.
+/// Renders the Direct Bot Right Inspector:
+/// - In `WorkTabs`: preserves Vibex's draggable 74px 3D Bot avatar at the top
+///   of the scroll viewport, smoothly switching to a pinned 46px compact header
+///   on scroll, above 3 flat work tabs (`Activity` | `Library` | `Access`).
+/// - In `SettingsRoot` / `SettingsSubpage`: renders native single-layer inset
+///   grouped settings with sticky breadcrumb navigation.
 pub fn render_bot_inspector(
     snap: &BotSpaceSnapshot,
     status: &BotStatusSnapshot,
@@ -407,6 +462,20 @@ pub fn render_bot_inspector(
     sig.sync_for_bot(status, current_tag);
 
     match sig.route.get() {
+        BotInspectorRoute::SettingsRoot => {
+            settings::render_bot_settings_view(snap, status, None, theme, bridge, sig, avatar_clock)
+                .into_element()
+        }
+        BotInspectorRoute::SettingsSubpage(page) => settings::render_bot_settings_view(
+            snap,
+            status,
+            Some(page),
+            theme,
+            bridge,
+            sig,
+            avatar_clock,
+        )
+        .into_element(),
         BotInspectorRoute::ItemDetail(item_id) => {
             let now_ms = unix_timestamp_ms();
             let tz_offset = home::local_tz_offset_minutes_at(now_ms);
@@ -422,21 +491,12 @@ pub fn render_bot_inspector(
             let work_scroll_ref = element_ref();
 
             let body = match active_tab {
-                0 => home::render_bot_details_tab(
-                    snap,
-                    status,
-                    theme,
-                    bridge.clone(),
-                    sig,
-                    avatar_clock,
-                )
-                .into_element(),
+                0 => home::render_bot_activity_tab(snap, status, theme, bridge.clone(), sig)
+                    .into_element(),
                 1 => library::render_bot_library_tab(snap, status, theme, bridge.clone(), sig)
                     .into_element(),
-                _ => {
-                    workspace_tab::render_bot_computer_tab(snap, status, theme, bridge.clone(), sig)
-                        .into_element()
-                }
+                _ => workspace_tab::render_bot_access_tab(snap, status, theme, bridge.clone(), sig)
+                    .into_element(),
             };
 
             let scroll_content = view()
@@ -490,7 +550,9 @@ pub fn render_bot_inspector(
                     sig,
                     work_scroll_ref,
                 ))
-                .child(hero::render_work_top_actions(snap, status, theme, bridge))
+                .child(hero::render_work_top_actions(
+                    snap, status, theme, bridge, sig,
+                ))
                 .into_element()
         }
     }
@@ -505,7 +567,7 @@ mod live_copilot_inspector_tests {
 
     use crate::bridge::BotSpaceLocale;
 
-    use super::host_cards::{
+    use super::settings::{
         capability_status_label, display_server_label, is_loopback_endpoint,
         live_backend_privacy_hint,
     };
@@ -632,6 +694,7 @@ mod tests {
         item_detail::render_bot_item_detail_view,
         items::{group_bot_items_for_display, render_bot_items_section},
         primitives::{clean_journal_summary, humanize_memory_journal_action, shorten_display_path},
+        settings::settings_page_title,
         *,
     };
 
@@ -1015,7 +1078,31 @@ mod tests {
     }
 
     #[test]
-    fn classic_contact_sheet_tabs_render_details_library_and_computer_cards() {
+    fn settings_page_titles_have_no_trailing_ellipses() {
+        let pages = [
+            BotSettingsPage::AgentModel,
+            BotSettingsPage::IdentityBehavior,
+            BotSettingsPage::TagGroup,
+            BotSettingsPage::Automation,
+            BotSettingsPage::MemoryMaintenance,
+            BotSettingsPage::SayGoHost,
+            BotSettingsPage::RemoteAccess,
+        ];
+        for locale in [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ] {
+            for page in pages {
+                let title = settings_page_title(page, locale);
+                assert!(!title.is_empty());
+                assert!(!title.ends_with('…') && !title.ends_with("..."));
+            }
+        }
+    }
+
+    #[test]
+    fn work_tabs_route_active_work_to_activity_files_to_library_and_projects_to_access() {
         let home_sid = VibexSessionId::parse("session_home").unwrap();
         let worker_sid = VibexSessionId::parse("session_worker_1").unwrap();
         let managed_sid = VibexSessionId::parse("session_managed_1").unwrap();
@@ -1075,78 +1162,123 @@ mod tests {
         snap.statuses.push(status.clone());
         let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
 
-        // Full Contact-Sheet Inspector renders classic Hero tiles + 3 classic tabs + Details cards.
+        // Tab 0 (Activity): displays Active Work (worker + managed session) directly.
         let snap_t0 = snap.clone();
         let status_t0 = status.clone();
         let bridge_t0 = bridge.clone();
-        let details_mounted = mount_optional_card(move || {
+        let act_mounted = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
-            let clock = crate::avatar::use_avatar_clock();
-            Some(view().w(px(340.0)).h(px(720.0)).child(render_bot_inspector(
-                &snap_t0, &status_t0, theme, bridge_t0, sig, clock,
+            Some(view().child(home::render_bot_activity_tab(
+                &snap_t0, &status_t0, theme, bridge_t0, sig,
             )))
         })
         .unwrap();
-        let details_texts = details_mounted.all_texts();
-        for expected in [
-            "暂停",
-            "新对话",
-            "SOUL",
-            "导出",
-            "详情",
-            "知识库",
-            "电脑",
-            "AGENT 与模型",
-            "历史会话",
-            "标签与分组",
-            "例行任务",
-            "主动巡检",
-            "形象与行为",
-            "删除 Bot",
-        ] {
-            assert!(
-                details_texts.iter().any(|t| t == expected),
-                "expected classic Details UI text `{expected}`, got: {details_texts:?}"
-            );
-        }
+        let act_texts = act_mounted.all_texts();
+        assert!(act_texts.iter().any(|t| t == "进行中的工作"));
+        assert!(act_texts.iter().any(|t| t == "Fix Safari tap bug"));
+        assert!(act_texts.iter().any(|t| t == "Refactor right inspector"));
 
-        // Tab 1 (Library): renders Long-term Memory, SOUL.md, and Topic Notes cards.
+        // Tab 1 (Library): displays Home Workspace files when expanded.
         let snap_t1 = snap.clone();
         let status_t1 = status.clone();
         let bridge_t1 = bridge.clone();
         let lib_mounted = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
+            sig.files_expanded.set(true);
             Some(view().child(library::render_bot_library_tab(
                 &snap_t1, &status_t1, theme, bridge_t1, sig,
             )))
         })
         .unwrap();
         let lib_texts = lib_mounted.all_texts();
-        assert!(lib_texts.iter().any(|t| t == "长期记忆"));
-        assert!(lib_texts.iter().any(|t| t == "MEMORY.md"));
+        assert!(lib_texts.iter().any(|t| t == "工作区文件"));
+        assert!(lib_texts.iter().any(|t| t == "playbook.md"));
 
-        // Tab 2 (Computer): renders Active Work, Project Access, SayGo, and Workspace Files cards.
-        let snap_t2 = snap;
-        let status_t2 = status;
-        let bridge_t2 = bridge;
-        let comp_mounted = mount_optional_card(move || {
+        // Tab 2 (Access): displays SayGo quick launch & Project Access without giant forms.
+        let snap_t2 = snap.clone();
+        let status_t2 = status.clone();
+        let bridge_t2 = bridge.clone();
+        let acc_mounted = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
-            sig.files_expanded.set(true);
-            Some(view().child(workspace_tab::render_bot_computer_tab(
-                &snap_t2, &status_t2, theme, bridge_t2, sig,
+            Some(view().child(workspace_tab::render_bot_access_tab(
+                &snap, &status, theme, bridge, sig,
             )))
         })
         .unwrap();
-        let comp_texts = comp_mounted.all_texts();
-        assert!(comp_texts.iter().any(|t| t == "Fix Safari tap bug"));
-        assert!(comp_texts.iter().any(|t| t == "Refactor right inspector"));
-        assert!(comp_texts.iter().any(|t| t == "可访问的项目"));
-        assert!(comp_texts.iter().any(|t| t == "vibex-core"));
-        assert!(comp_texts.iter().any(|t| t == "工作区文件"));
-        assert!(comp_texts.iter().any(|t| t == "playbook.md"));
+        let acc_texts = acc_mounted.all_texts();
+        assert!(acc_texts.iter().any(|t| t == "启动 SayGo"));
+        assert!(acc_texts.iter().any(|t| t == "可访问的项目"));
+        assert!(acc_texts.iter().any(|t| t == "vibex-core"));
+
+        // Full Contact-Sheet Inspector preserves classic 4 Hero tiles alongside the 3 work tabs.
+        let full_mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
+            Some(view().w(px(340.0)).h(px(720.0)).child(render_bot_inspector(
+                &snap_t2, &status_t2, theme, bridge_t2, sig, clock,
+            )))
+        })
+        .unwrap();
+        let full_texts = full_mounted.all_texts();
+        for expected in [
+            "暂停",
+            "新对话",
+            "SOUL",
+            "导出",
+            "动态",
+            "知识库",
+            "设备与权限",
+        ] {
+            assert!(
+                full_texts.iter().any(|t| t == expected),
+                "expected Contact-Sheet Hero text `{expected}`, got: {full_texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_root_drills_into_subpage_and_returns_via_breadcrumb() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let status = make_bot_status(home_sid);
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..BotSpaceSnapshot::default()
+        };
+        snap.statuses.push(status.clone());
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+
+        let route_mirror = Arc::new(std::sync::Mutex::new(BotInspectorRoute::SettingsRoot));
+        let route_mirror_w = route_mirror.clone();
+        let mut mounted = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            sig.route.set(BotInspectorRoute::SettingsRoot);
+            effect(move || {
+                *route_mirror_w.lock().unwrap() = sig.route.get();
+            });
+            let clock = crate::avatar::use_avatar_clock();
+            Some(view().child(settings::render_bot_settings_view(
+                &snap, &status, None, theme, bridge, sig, clock,
+            )))
+        })
+        .unwrap();
+
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "Nova"));
+        assert!(texts.iter().any(|t| t == "设置"));
+        assert!(texts.iter().any(|t| t == "形象与行为"));
+        assert!(texts.iter().any(|t| t == "SayGo 与本机环境"));
+
+        // Clicking an Inset row drills into its SettingsSubpage.
+        mounted.press_text("SayGo 与本机环境");
+        assert_eq!(
+            *route_mirror.lock().unwrap(),
+            BotInspectorRoute::SettingsSubpage(BotSettingsPage::SayGoHost)
+        );
     }
 
     #[test]
@@ -2241,9 +2373,7 @@ mod tests {
 
         let texts = mounted.all_texts();
         assert!(texts.iter().any(|t| t == "协作动态"));
-        assert!(texts.iter().any(|t| t == "详情"));
-        assert!(texts.iter().any(|t| t == "知识库"));
-        assert!(texts.iter().any(|t| t == "成员"));
+        assert!(texts.iter().any(|t| t == "成员知识库"));
         assert!(texts.iter().any(|t| t == "Approve schema migration"));
         assert!(texts.iter().any(|t| t == "Build release binaries"));
 
@@ -2327,17 +2457,18 @@ mod tests {
         assert!(dd_texts.iter().any(|t| t == "LeadBot"));
         assert!(dd_texts.iter().any(|t| t == "Sentinel"));
         assert!(dd_texts.iter().any(|t| t == "@prod-box"));
+        assert!(dd_texts.iter().any(|t| t == "管理成员与路由"));
 
-        // 2. Classic Details tab shows Group Settings, Routing & Delete; Members tab shows local + remote members
-        let snap_cfg = snap.clone();
-        let room_cfg = room.clone();
-        let bridge_cfg = bridge.clone();
+        // 2. Room Settings drill-down preserves routing, lead Bot, remote members & delete
+        let snap_cfg = snap;
+        let room_cfg = room;
+        let bridge_cfg = bridge;
         let mounted_cfg = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
             sig.room_synced_id.set(Some(room_cfg.id.clone()));
             sig.room_title.set(room_cfg.title.clone());
-            sig.tab.set(0);
+            sig.room_settings_open.set(true);
             Some(
                 view()
                     .w(px(340.0))
@@ -2350,30 +2481,15 @@ mod tests {
         .unwrap();
         let cfg_texts = mounted_cfg.all_texts();
         assert!(cfg_texts.iter().any(|t| t == "Ops Room"));
-        assert!(cfg_texts.iter().any(|t| t == "群聊设置"));
+        assert!(cfg_texts.iter().any(|t| t == "设置"));
         assert!(cfg_texts.iter().any(|t| t == "消息路由"));
+        assert!(cfg_texts.iter().any(|t| t == "群聊成员"));
+        assert!(cfg_texts.iter().any(|t| t == "@prod-box"));
         assert!(cfg_texts.iter().any(|t| t == "删除群聊"));
-
-        let mounted_members = mount_optional_card(move || {
-            let theme = SpaceTheme::for_mode(false);
-            let sig = BotInspectorSignals::new();
-            sig.room_synced_id.set(Some(room.id.clone()));
-            sig.tab.set(2);
-            Some(
-                view()
-                    .w(px(340.0))
-                    .h(px(720.0))
-                    .child(render_room_inspector(&snap, &room, theme, bridge, sig)),
-            )
-        })
-        .unwrap();
-        let mem_texts = mounted_members.all_texts();
-        assert!(mem_texts.iter().any(|t| t == "群聊成员"));
-        assert!(mem_texts.iter().any(|t| t == "@prod-box"));
     }
 
     #[test]
-    fn reveal_inspector_channel_supports_activity_item_and_tab() {
+    fn reveal_inspector_channel_supports_activity_item_and_settings() {
         let snap = BotSpaceSnapshot::default();
         let (bridge, _rx) = BotSpaceBridge::new(snap);
         let mut reveal_rx = bridge.subscribe_reveal_inspector();
@@ -2390,7 +2506,7 @@ mod tests {
         });
         bridge.reveal_inspector(crate::bridge::RevealInspectorRequest {
             bot_id: bid.clone(),
-            target: crate::bridge::RevealInspectorTarget::Tab(2),
+            target: crate::bridge::RevealInspectorTarget::Settings(BotSettingsPage::Automation),
         });
 
         assert_eq!(
@@ -2403,12 +2519,13 @@ mod tests {
         );
         assert_eq!(
             reveal_rx.try_recv().unwrap().target,
-            crate::bridge::RevealInspectorTarget::Tab(2)
+            crate::bridge::RevealInspectorTarget::Settings(BotSettingsPage::Automation)
         );
     }
 
     #[test]
-    fn routines_card_prioritizes_failed_surfaces_errors_and_supports_two_step_delete() {
+    fn automation_and_watches_prioritizes_failed_keeps_visible_when_collapsed_and_supports_run_now_and_two_step_delete()
+     {
         use vibex_core::{
             ProviderKind, ScheduledTask, ScheduledTaskBotRoutineMode,
             ScheduledTaskIntervalSchedule, ScheduledTaskPrecheckKind, ScheduledTaskRun,
@@ -2503,6 +2620,7 @@ mod tests {
             vec!["Broken nightly", "Hourly scan", "Paused digest"]
         );
 
+        // Collapsed section MUST still surface the failing routine so errors never hide
         let mut snap = BotSpaceSnapshot {
             locale: BotSpaceLocale::ZhCn,
             direct_routines: all,
@@ -2512,36 +2630,75 @@ mod tests {
         snap.statuses.push(status.clone());
         let (bridge, mut cmd_rx) = BotSpaceBridge::new(snap.clone());
 
-        let target_tid = failed_task.id.clone();
-        let mut mounted = mount_optional_card(move || {
+        let snap_collapsed = snap.clone();
+        let status_collapsed = status.clone();
+        let bridge_collapsed = bridge.clone();
+        let mounted_collapsed = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
-            sig.routine_delete_armed.set(Some(target_tid));
-            let clock = crate::avatar::use_avatar_clock();
+            sig.section_collapsed.update(|s| {
+                s.insert("activity_routines");
+            });
             Some(
                 view()
                     .w(px(340.0))
                     .h(px(720.0))
-                    .child(super::home::render_bot_details_tab(
-                        &snap, &status, theme, bridge, sig, clock,
+                    .child(super::home::render_bot_activity_tab(
+                        &snap_collapsed,
+                        &status_collapsed,
+                        theme,
+                        bridge_collapsed,
+                        sig,
+                    )),
+            )
+        })
+        .unwrap();
+        let collapsed_texts = mounted_collapsed.all_texts();
+        assert!(collapsed_texts.iter().any(|t| t == "自动化与监听"));
+        assert!(collapsed_texts.iter().any(|t| t == "Broken nightly"));
+        assert!(
+            collapsed_texts
+                .iter()
+                .any(|t| t == "Provider request timed out")
+        );
+        assert!(!collapsed_texts.iter().any(|t| t == "Hourly scan"));
+
+        // Opening routine `⋯` menu exposes Run now + 2-step Delete routine confirmation
+        let snap_menu = snap;
+        let status_menu = status.clone();
+        let bridge_menu = bridge.clone();
+        let target_tid = failed_task.id.clone();
+        let mut mounted_menu = mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let sig = BotInspectorSignals::new();
+            sig.routine_menu_open.set(Some(target_tid.clone()));
+            sig.routine_delete_armed.set(Some(target_tid));
+            Some(
+                view()
+                    .w(px(340.0))
+                    .h(px(720.0))
+                    .child(super::home::render_bot_activity_tab(
+                        &snap_menu,
+                        &status_menu,
+                        theme,
+                        bridge_menu,
+                        sig,
                     )),
             )
         })
         .unwrap();
 
-        let texts = mounted.all_texts();
-        assert!(texts.iter().any(|t| t == "例行任务"));
-        assert!(texts.iter().any(|t| t == "Broken nightly"));
-        assert!(texts.iter().any(|t| t == "上次失败"));
-        assert!(texts.iter().any(|t| t == "Provider request timed out"));
-        assert!(texts.iter().any(|t| t == "确认删除此例行任务？"));
+        let menu_texts = mounted_menu.all_texts();
+        assert!(menu_texts.iter().any(|t| t == "立即运行"));
+        assert!(menu_texts.iter().any(|t| t == "确认删除例行任务"));
 
-        mounted.press_text("删除");
+        mounted_menu.press_text("立即运行");
         match cmd_rx.try_recv().ok() {
-            Some(BotSpaceCommand::DeleteRoutine { task_id, .. }) => {
+            Some(BotSpaceCommand::RunRoutineNow { bot_id, task_id }) => {
+                assert_eq!(bot_id, status.bot.id);
                 assert_eq!(task_id, failed_task.id);
             }
-            other => panic!("expected DeleteRoutine after 2-step confirm, got {other:?}"),
+            other => panic!("expected RunRoutineNow, got {other:?}"),
         }
     }
 
@@ -2563,7 +2720,9 @@ mod tests {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
             sig.sync_for_bot(&status_c, "");
-            sig.profile_edit_open.set(true);
+            sig.route.set(BotInspectorRoute::SettingsSubpage(
+                BotSettingsPage::IdentityBehavior,
+            ));
             let clock = crate::avatar::use_avatar_clock();
             Some(view().w(px(340.0)).h(px(720.0)).child(render_bot_inspector(
                 &snap_c, &status_c, theme, bridge_c, sig, clock,

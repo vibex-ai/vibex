@@ -144,7 +144,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
         ))
 }
 
-/// Input snapshot evaluated by the global `Esc` unwind chain inside
+/// Input snapshot evaluated by the 4-tier global `Esc` unwind chain inside
 /// [`BotMainRoot`]. Strictly respects higher-priority modals and composer
 /// popovers, and never cancels an active streaming Bot generation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -156,22 +156,26 @@ pub struct BotSpaceEscapeState {
     pub has_file_preview: bool,
     pub inspector_open: bool,
     pub inspector_route: BotInspectorRoute,
+    pub room_settings_open: bool,
 }
 
 /// Deterministic action chosen by [`resolve_bot_space_escape_action`]:
 /// 1. `CloseFloatingOverlay`
-/// 2. `CloseDocEditor` / `CloseFilePreview` / `ExitItemDetail`
-/// 3. `CloseInspector`
+/// 2. `CloseDocEditor` / `CloseFilePreview` / `ExitSettingsSubpage` / `ExitItemDetail`
+/// 3. `ExitSettingsRoot` (or `ExitRoomSettings`)
+/// 4. `CloseInspector`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotSpaceEscapeAction {
     CloseFloatingOverlay,
     CloseDocEditor,
     CloseFilePreview,
+    ExitSettingsSubpage,
     ExitItemDetail,
+    ExitSettingsRoot,
     CloseInspector,
 }
 
-/// Evaluates the deterministic global `Esc` priority chain for `BotMainRoot`.
+/// Evaluates the 4-tier global `Esc` priority chain for `BotMainRoot`.
 pub fn resolve_bot_space_escape_action(
     state: &BotSpaceEscapeState,
 ) -> Option<BotSpaceEscapeAction> {
@@ -193,12 +197,22 @@ pub fn resolve_bot_space_escape_action(
         return Some(BotSpaceEscapeAction::CloseFilePreview);
     }
     match state.inspector_route {
+        BotInspectorRoute::SettingsSubpage(_) => {
+            return Some(BotSpaceEscapeAction::ExitSettingsSubpage);
+        }
         BotInspectorRoute::ItemDetail(_) => {
             return Some(BotSpaceEscapeAction::ExitItemDetail);
         }
+        BotInspectorRoute::SettingsRoot => {
+            // Tier 3: settings root -> WorkTabs
+            return Some(BotSpaceEscapeAction::ExitSettingsRoot);
+        }
         BotInspectorRoute::WorkTabs => {}
     }
-    // Tier 3: collapse Right Inspector drawer
+    if state.room_settings_open {
+        return Some(BotSpaceEscapeAction::ExitSettingsRoot);
+    }
+    // Tier 4: collapse Right Inspector drawer
     Some(BotSpaceEscapeAction::CloseInspector)
 }
 
@@ -539,8 +553,13 @@ pub fn BotMainRoot() -> impl IntoElement {
                         .route
                         .set(BotInspectorRoute::ItemDetail(item_id));
                 }
-                RevealInspectorTarget::Tab(tab_idx) => {
-                    inspector_signals.open_work_tab(tab_idx);
+                RevealInspectorTarget::Settings(page) => {
+                    inspector_signals
+                        .route_preserved_for_bot
+                        .set(Some(req.bot_id.clone()));
+                    inspector_signals
+                        .route
+                        .set(BotInspectorRoute::SettingsSubpage(page));
                 }
             }
             inspector_signals.trigger_reveal_highlight();
@@ -593,6 +612,9 @@ pub fn BotMainRoot() -> impl IntoElement {
         if inspector_signals.route.get_untracked() != BotInspectorRoute::WorkTabs {
             inspector_signals.runtime_edit_open.set(false);
             inspector_signals.route.set(BotInspectorRoute::WorkTabs);
+        }
+        if inspector_signals.room_settings_open.get_untracked() {
+            inspector_signals.room_settings_open.set(false);
         }
     });
 
@@ -907,6 +929,8 @@ pub fn BotMainRoot() -> impl IntoElement {
             || inspector_signals.items_snooze_picker.with(|p| p.is_some())
             || inspector_signals.item_detail_status_menu_open.get()
             || inspector_signals.item_detail_snooze_menu_open.get()
+            || inspector_signals.routine_add_menu_open.get()
+            || inspector_signals.routine_menu_open.with(|m| m.is_some())
             || inspector_signals.routine_delete_armed.with(|m| m.is_some())
             || inspector_signals.items_cancel_stale_armed.get()
             || inspector_signals.hero_name_editing.get()
@@ -921,6 +945,7 @@ pub fn BotMainRoot() -> impl IntoElement {
             has_file_preview,
             inspector_open: inspector_open.get(),
             inspector_route: inspector_signals.route.get(),
+            room_settings_open: inspector_signals.room_settings_open.get(),
         })
     });
 
@@ -949,6 +974,8 @@ pub fn BotMainRoot() -> impl IntoElement {
                             inspector_signals.items_snooze_picker.set(None);
                             inspector_signals.item_detail_status_menu_open.set(false);
                             inspector_signals.item_detail_snooze_menu_open.set(false);
+                            inspector_signals.routine_add_menu_open.set(false);
+                            inspector_signals.routine_menu_open.set(None);
                             inspector_signals.routine_delete_armed.set(None);
                             inspector_signals.items_cancel_stale_armed.set(false);
                             inspector_signals.hero_name_editing.set(false);
@@ -963,8 +990,16 @@ pub fn BotMainRoot() -> impl IntoElement {
                         BotSpaceEscapeAction::CloseFilePreview => {
                             b_esc.send(BotSpaceCommand::CloseFilePreview);
                         }
+                        BotSpaceEscapeAction::ExitSettingsSubpage => {
+                            inspector_signals.restore_settings_scroll.set(true);
+                            inspector_signals.route.set(BotInspectorRoute::SettingsRoot);
+                        }
                         BotSpaceEscapeAction::ExitItemDetail => {
                             inspector_signals.route.set(BotInspectorRoute::WorkTabs);
+                        }
+                        BotSpaceEscapeAction::ExitSettingsRoot => {
+                            inspector_signals.route.set(BotInspectorRoute::WorkTabs);
+                            inspector_signals.room_settings_open.set(false);
                         }
                         BotSpaceEscapeAction::CloseInspector => {
                             inspector_open.set(false);
@@ -1534,13 +1569,13 @@ mod tests {
     }
 
     #[test]
-    fn escape_unwind_follows_priority_and_respects_modals() {
+    fn escape_unwind_follows_four_tier_priority_and_respects_modals() {
         let mut state = BotSpaceEscapeState {
             has_idle_modal: true,
             has_floating_overlay: true,
             inspector_open: true,
-            inspector_route: BotInspectorRoute::ItemDetail(
-                vibex_core::BotItemId::parse("bot_item_1").unwrap(),
+            inspector_route: BotInspectorRoute::SettingsSubpage(
+                inspector::BotSettingsPage::Automation,
             ),
             ..Default::default()
         };
@@ -1558,7 +1593,7 @@ mod tests {
             Some(BotSpaceEscapeAction::CloseFloatingOverlay)
         );
 
-        // Tier 2: doc/file previews and ItemDetail drill-down
+        // Tier 2: subpages & doc/file previews
         state.has_floating_overlay = false;
         state.has_doc_editor = true;
         assert_eq!(
@@ -1568,11 +1603,30 @@ mod tests {
         state.has_doc_editor = false;
         assert_eq!(
             resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::ExitSettingsSubpage)
+        );
+        state.inspector_route =
+            BotInspectorRoute::ItemDetail(vibex_core::BotItemId::parse("bot_item_1").unwrap());
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
             Some(BotSpaceEscapeAction::ExitItemDetail)
         );
 
-        // Tier 3: collapse Right Inspector drawer
+        // Tier 3: settings root -> WorkTabs
+        state.inspector_route = BotInspectorRoute::SettingsRoot;
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::ExitSettingsRoot)
+        );
         state.inspector_route = BotInspectorRoute::WorkTabs;
+        state.room_settings_open = true;
+        assert_eq!(
+            resolve_bot_space_escape_action(&state),
+            Some(BotSpaceEscapeAction::ExitSettingsRoot)
+        );
+
+        // Tier 4: collapse Right Inspector drawer
+        state.room_settings_open = false;
         assert_eq!(
             resolve_bot_space_escape_action(&state),
             Some(BotSpaceEscapeAction::CloseInspector)

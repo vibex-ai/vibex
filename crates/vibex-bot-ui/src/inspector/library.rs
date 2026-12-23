@@ -1,6 +1,5 @@
-//! Classic `Library` (`知识库`) tab rendered with warm `card_box` containers
-//! (`MEMORY.md`, `SOUL.md`, Topic Notes, Automatic Memory Consolidation / Dream,
-//! and Recent Memory Changes).
+//! Work-mode `Library` tab (`MEMORY.md`, `SOUL.md`, Topic Notes, Home
+//! Workspace files, and Recent Memory Changes) using flat borderless sections.
 
 use std::sync::Arc;
 
@@ -10,16 +9,16 @@ use vibex_core::{BotMemoryScope, BotStatusSnapshot};
 
 use crate::{
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
-    controls::{badge_pill, format_bytes, pill_button, section_header},
+    controls::{badge_pill, format_bytes, icon_btn, pill_button},
     icons,
     theme::{SpaceTheme, bot_palette, with_alpha},
 };
 
 use super::{
-    BotInspectorSignals,
+    BotInspectorRoute, BotInspectorSignals, BotSettingsPage,
     primitives::{
-        card_box, clean_journal_summary, expand_list_toggle_btn, humanize_memory_journal_action,
-        inspector_group_eyebrow,
+        card_box, card_section_header, card_section_static_header, clean_journal_summary,
+        expand_list_toggle_btn, humanize_memory_journal_action,
     },
 };
 
@@ -43,6 +42,8 @@ pub(crate) fn render_bot_library_tab(
 
     let b_mem = bridge.clone();
     let bid_mem = bot.id.clone();
+    let b_mem_row = bridge.clone();
+    let bid_mem_row = bot.id.clone();
     let b_tidy = bridge.clone();
     let bid_tidy = bot.id.clone();
     let b_soul = bridge.clone();
@@ -65,7 +66,13 @@ pub(crate) fn render_bot_library_tab(
         ],
     );
 
-    let mut memory_card = card_box(theme)
+    // 1. Core Memory & Persona documents (flat, clean rows)
+    let mut memory_row_block = view()
+        .w_full()
+        .px(px(6.0))
+        .py(px(6.0))
+        .rounded(px(9.0))
+        .gap(px(6.0))
         .child(
             view()
                 .w_full()
@@ -74,12 +81,17 @@ pub(crate) fn render_bot_library_tab(
                 .justify_between()
                 .gap(px(6.0))
                 .child(
-                    view()
+                    button()
+                        .on_press(move || {
+                            b_mem_row.send(BotSpaceCommand::OpenGlobalMemory(bid_mem_row.clone()))
+                        })
                         .flex_1()
                         .min_w(px(0.0))
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(7.0))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.84))
                         .child(
                             svg(icons::book_open())
                                 .size(px(14.0))
@@ -88,39 +100,40 @@ pub(crate) fn render_bot_library_tab(
                         )
                         .child(
                             text(locale.tr("Long-term Memory", "长期记忆", "長期記憶"))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg)
                                 .truncate(),
                         )
-                        .child(badge_pill(
-                            "MEMORY.md",
-                            theme.surface_subtle,
-                            theme.fg_muted,
-                        )),
+                        .child(
+                            text("MEMORY.md")
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_muted),
+                        ),
                 )
                 .child(
                     view()
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.0))
-                        .child(pill_button(
-                            locale.tr("Tidy", "整理", "整理"),
-                            Some(icons::sparkles()),
-                            theme.surface_subtle,
-                            theme.surface_hover,
+                        .gap(px(4.0))
+                        .child(icon_btn(
+                            icons::sparkles(),
+                            24.0,
+                            12.5,
                             theme.fg_secondary,
-                            Some(theme.border_subtle),
+                            theme.surface_hover,
+                            None,
                             move || b_tidy.send(BotSpaceCommand::RunTidyUp(bid_tidy.clone())),
                         ))
-                        .child(pill_button(
-                            locale.tr("Edit", "编辑", "編輯"),
-                            Some(icons::edit_pencil()),
-                            theme.surface_subtle,
+                        .child(icon_btn(
+                            icons::edit_pencil(),
+                            24.0,
+                            12.5,
+                            theme.fg_secondary,
                             theme.surface_hover,
-                            theme.fg,
-                            Some(theme.border),
+                            None,
                             move || b_mem.send(BotSpaceCommand::OpenGlobalMemory(bid_mem.clone())),
                         )),
                 ),
@@ -128,7 +141,7 @@ pub(crate) fn render_bot_library_tab(
         .child(
             view()
                 .w_full()
-                .h(px(5.0))
+                .h(px(4.0))
                 .rounded_full()
                 .bg(theme.pill_track)
                 .overflow_hidden()
@@ -155,12 +168,9 @@ pub(crate) fn render_bot_library_tab(
                 .child(
                     button()
                         .on_press(move || sig.forget_open.set(!sig.forget_open.get()))
-                        .px(px(6.0))
+                        .px(px(5.0))
                         .py(px(2.0))
-                        .rounded(px(6.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(3.5))
+                        .rounded(px(5.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover))
                         .child(
@@ -177,7 +187,7 @@ pub(crate) fn render_bot_library_tab(
         );
 
     if forget_open {
-        memory_card = memory_card.child(
+        memory_row_block = memory_row_block.child(
             view()
                 .w_full()
                 .flex_row()
@@ -188,7 +198,7 @@ pub(crate) fn render_bot_library_tab(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(29.0))
+                        .h(px(28.0))
                         .px(px(8.0))
                         .rounded(px(8.0))
                         .bg(theme.input_bg)
@@ -236,115 +246,129 @@ pub(crate) fn render_bot_library_tab(
     }
 
     let has_drift = mem.is_some_and(|m| m.soul_drift.is_some());
-    let soul_card = card_box(theme)
+    let soul_row = button()
+        .on_press(move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())))
+        .w_full()
+        .px(px(6.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .transition_colors()
+        .duration(120.0)
+        .hover(move |s| s.bg(theme.surface_hover))
         .child(
             view()
-                .w_full()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            svg(icons::sparkles())
-                                .size(px(14.0))
-                                .flex_shrink_0()
-                                .text_color(pal.accent),
-                        )
-                        .child(
-                            text(locale.tr("Personality & Principles", "性格与原则", "性格與原則"))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .child(badge_pill("SOUL.md", theme.surface_subtle, theme.fg_muted))
-                        .child(when(
-                            move || has_drift,
-                            move || {
-                                badge_pill(
-                                    locale.tr("Drifted", "有差异", "有差異"),
-                                    with_alpha(theme.warning, 0.14),
-                                    theme.warning,
-                                )
-                            },
-                        )),
+                    svg(icons::sparkles())
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(pal.accent),
                 )
-                .child(pill_button(
-                    locale.tr("Edit", "编辑", "編輯"),
-                    Some(icons::edit_pencil()),
-                    theme.surface_subtle,
-                    theme.surface_hover,
-                    theme.fg_secondary,
-                    Some(theme.border),
-                    move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())),
+                .child(
+                    text(locale.tr("Personality & Principles", "性格与原则", "性格與原則"))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                )
+                .child(
+                    text("SOUL.md")
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted),
+                )
+                .child(when(
+                    move || has_drift,
+                    move || {
+                        badge_pill(
+                            locale.tr("Drifted", "有差异", "有差異"),
+                            with_alpha(theme.warning, 0.14),
+                            theme.warning,
+                        )
+                    },
                 )),
         )
         .child(
-            text(locale.tr(
-                "Defines how this Bot speaks, collaborates, and makes decisions.",
-                "定义这个 Bot 的说话风格、工作习惯与协作边界。",
-                "定義這個 Bot 的說話風格、工作習慣與協作邊界。",
-            ))
-            .text_size(px(11.0))
-            .text_color(theme.fg_muted),
+            svg(icons::chevron_right())
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
         );
 
-    // Topic notes
-    let topic_count = mem.map(|m| m.topic_files.len()).unwrap_or(0);
-    let mut topics_card = card_box(theme).child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(section_header(
-                        locale.tr("Topic Notes", "主题笔记", "主題筆記"),
-                        theme,
-                    ))
-                    .child(when(
-                        move || topic_count > 0,
-                        move || {
-                            badge_pill(
-                                topic_count.to_string(),
-                                theme.surface_subtle,
-                                theme.fg_muted,
-                            )
-                        },
-                    )),
-            )
-            .child(pill_button(
-                locale.tr("New", "新建", "新建"),
-                Some(icons::plus()),
-                theme.surface_subtle,
-                theme.surface_hover,
-                theme.fg_secondary,
-                Some(theme.border_subtle),
-                move || b_new_topic.send(BotSpaceCommand::NewTopicNote(bid_new_topic.clone())),
-            )),
-    );
+    let core_docs_section = card_box(theme)
+        .child(card_section_static_header(
+            locale.tr("Core Memory", "核心记忆", "核心記憶"),
+            None,
+            Some(
+                button()
+                    .on_press(move || {
+                        sig.route.set(BotInspectorRoute::SettingsSubpage(
+                            BotSettingsPage::MemoryMaintenance,
+                        ));
+                    })
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        text(locale.tr("Consolidate", "历史整理", "歷史整理"))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                    )
+                    .into_element(),
+            ),
+            theme,
+        ))
+        .child(memory_row_block)
+        .child(soul_row);
 
-    if let Some(m) = mem {
+    // 2. Topic Notes (flat collapsible section)
+    let topic_count = mem.map(|m| m.topic_files.len()).unwrap_or(0);
+    let topics_collapsed = sig.section_collapsed.get().contains("library_topics");
+    let topics_open = !topics_collapsed;
+    let mut topics_section = card_box(theme).child(card_section_header(
+        locale.tr("Topic Notes", "主题笔记", "主題筆記"),
+        (topic_count > 0).then(|| topic_count.to_string()),
+        topics_open,
+        move || sig.toggle_section_collapsed("library_topics"),
+        Some(
+            icon_btn(
+                icons::plus(),
+                22.0,
+                12.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || b_new_topic.send(BotSpaceCommand::NewTopicNote(bid_new_topic.clone())),
+            )
+            .into_element(),
+        ),
+        theme,
+    ));
+
+    if topics_open && let Some(m) = mem {
         if m.topic_files.is_empty() {
-            topics_card = topics_card.child(
-                text(locale.tr(
-                    "Save project notes or playbooks here — the Bot reads them automatically.",
-                    "按项目或领域沉淀长期参考资料，对话时 Bot 会自动查阅。",
-                    "按專案或領域沉澱長期參考資料，對話時 Bot 會自動查閱。",
-                ))
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted),
+            topics_section = topics_section.child(
+                view().px(px(6.0)).py(px(4.0)).child(
+                    text(locale.tr(
+                        "Save project notes or playbooks here — the Bot reads them automatically.",
+                        "按项目或领域沉淀长期参考资料，对话时 Bot 会自动查阅。",
+                        "按專案或領域沉澱長期參考資料，對話時 Bot 會自動查閱。",
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted),
+                ),
             );
         } else {
             for topic in &m.topic_files {
@@ -358,7 +382,7 @@ pub(crate) fn render_bot_library_tab(
                     "{n} 行",
                     &[("n", topic.lines.to_string())],
                 );
-                topics_card = topics_card.child(
+                topics_section = topics_section.child(
                     button()
                         .on_press(move || {
                             b_t.send(BotSpaceCommand::OpenTopicMemory {
@@ -368,19 +392,17 @@ pub(crate) fn render_bot_library_tab(
                             })
                         })
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
-                        .bg(theme.surface_subtle)
+                        .px(px(6.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .cursor_pointer()
-                        .transition_all()
-                        .duration(130.0)
-                        .ease_out()
+                        .transition_colors()
+                        .duration(120.0)
                         .hover(move |s| s.bg(theme.surface_hover))
-                        .active(|s| s.scale(0.985))
                         .child(
                             view()
                                 .flex_1()
@@ -391,6 +413,7 @@ pub(crate) fn render_bot_library_tab(
                                 .child(
                                     svg(icons::file_text())
                                         .size(px(13.0))
+                                        .flex_shrink_0()
                                         .text_color(theme.fg_muted),
                                 )
                                 .child(
@@ -403,6 +426,7 @@ pub(crate) fn render_bot_library_tab(
                         )
                         .child(
                             text(lines_label)
+                                .flex_shrink_0()
                                 .text_size(px(11.0))
                                 .text_color(theme.fg_muted),
                         ),
@@ -411,112 +435,163 @@ pub(crate) fn render_bot_library_tab(
         }
     }
 
-    // Memory consolidation (previously geeky "Cross-Session DREAM")
-    let b_dry = bridge.clone();
-    let bid_dry = bot.id.clone();
-    let b_apply = bridge.clone();
-    let bid_apply = bot.id.clone();
+    // 3. Home Workspace Files (migrated from old Computer tab into Library!)
+    let cur_dir = snap.workspace_dir.clone();
+    let parent_dir = std::path::Path::new(&cur_dir)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string());
+    let home_root = mem.map(|m| m.home_dir.clone()).unwrap_or_default();
+    let can_go_up = !cur_dir.is_empty()
+        && cur_dir != home_root
+        && parent_dir
+            .as_deref()
+            .is_some_and(|p| p.starts_with(&home_root));
 
-    let mut dream_card = card_box(theme)
-        .child(
-            view()
-                .w_full()
+    let b_up = bridge.clone();
+    let bid_up = bot.id.clone();
+    let files_expanded = sig.files_expanded.get();
+    let file_count = snap.workspace_files.len();
+
+    let files_trailing = if files_expanded && can_go_up {
+        let up = parent_dir.unwrap_or_default();
+        Some(
+            button()
+                .on_press(move || {
+                    b_up.send(BotSpaceCommand::BrowseWorkspaceDir {
+                        bot_id: bid_up.clone(),
+                        path: up.clone(),
+                    })
+                })
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .child(section_header(
-                    locale.tr("Memory Consolidation", "历史记忆整理", "歷史記憶整理"),
-                    theme,
-                )),
-        )
-        .child(
-            text(locale.tr(
-                "Review past conversations and extract reusable preferences into long-term memory.",
-                "回顾过往人工对话，自动提炼值得长期记住的偏好与经验。",
-                "回顧過往人工對話，自動提煉值得長期記住的偏好與經驗。",
-            ))
-            .text_size(px(11.0))
-            .text_color(theme.fg_muted),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(pill_button(
-                    locale.tr("Preview", "预览候选", "預覽候選"),
-                    Some(icons::sparkles()),
-                    theme.surface_subtle,
-                    theme.surface_hover,
-                    theme.fg_secondary,
-                    Some(theme.border),
-                    move || {
-                        b_dry.send(BotSpaceCommand::RunDream {
-                            bot_id: bid_dry.clone(),
-                            dry_run: true,
-                        })
-                    },
-                ))
-                .child(pill_button(
-                    locale.tr("Consolidate", "提炼并写入", "提煉並寫入"),
-                    None,
-                    pal.soft_tint,
-                    with_alpha(pal.accent, 0.22),
-                    pal.accent,
-                    Some(with_alpha(pal.accent, 0.30)),
-                    move || {
-                        b_apply.send(BotSpaceCommand::RunDream {
-                            bot_id: bid_apply.clone(),
-                            dry_run: false,
-                        })
-                    },
-                )),
-        );
-
-    if let Some(report) = &snap.direct_dream_report {
-        let report_line = locale.tr_fmt(
-            "Scanned {s} sessions · {c} candidates · {a} applied",
-            "已扫描 {s} 个会话 · {c} 条候选 · 已写入 {a} 条",
-            "已掃描 {s} 個會話 · {c} 條候選 · 已寫入 {a} 條",
-            &[
-                ("s", report.scanned_session_count.to_string()),
-                ("c", report.candidates.len().to_string()),
-                ("a", report.applied_count.to_string()),
-            ],
-        );
-        dream_card = dream_card.child(
-            view()
-                .w_full()
-                .p(px(9.0))
-                .rounded(px(10.0))
-                .bg(theme.surface_subtle)
+                .gap(px(2.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
                 .child(
-                    text(report_line)
+                    svg(icons::chevron_left())
+                        .size(px(11.0))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(locale.tr("Up", "上级", "上層"))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.fg_secondary),
+                )
+                .into_element(),
+        )
+    } else {
+        None
+    };
+
+    let mut files_section = card_box(theme).child(card_section_header(
+        locale.tr("Home Workspace", "工作区文件", "工作區檔案"),
+        Some(file_count.to_string()),
+        files_expanded,
+        move || sig.files_expanded.set(!sig.files_expanded.get()),
+        files_trailing,
+        theme,
+    ));
+
+    if files_expanded {
+        if snap.workspace_files.is_empty() {
+            files_section = files_section.child(
+                view().px(px(6.0)).py(px(4.0)).child(
+                    text(locale.tr("Empty folder", "空目录", "空目錄"))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted),
                 ),
-        );
+            );
+        } else {
+            for item in &snap.workspace_files {
+                let b_f = bridge.clone();
+                let bid = bot.id.clone();
+                let path = item.path.clone();
+                let is_dir = item.is_dir;
+
+                files_section = files_section.child(
+                    button()
+                        .on_press(move || {
+                            if is_dir {
+                                b_f.send(BotSpaceCommand::BrowseWorkspaceDir {
+                                    bot_id: bid.clone(),
+                                    path: path.clone(),
+                                });
+                            } else {
+                                b_f.send(BotSpaceCommand::PreviewWorkspaceFile {
+                                    bot_id: bid.clone(),
+                                    path: path.clone(),
+                                });
+                            }
+                        })
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(5.5))
+                        .rounded(px(8.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .transition_colors()
+                        .duration(120.0)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    svg(if is_dir {
+                                        icons::folder()
+                                    } else {
+                                        icons::file_text()
+                                    })
+                                    .size(px(13.5))
+                                    .flex_shrink_0()
+                                    .text_color(if is_dir {
+                                        theme.fg_secondary
+                                    } else {
+                                        theme.fg_muted
+                                    }),
+                                )
+                                .child(
+                                    text(item.name.clone())
+                                        .text_size(px(12.0))
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            text(if is_dir {
+                                String::new()
+                            } else {
+                                format_bytes(item.size_bytes)
+                            })
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                );
+            }
+        }
     }
 
     let mut library_col = view()
         .w_full()
         .p(px(14.0))
-        .gap(px(10.0))
-        .child(inspector_group_eyebrow(
-            locale.tr("Core Memory", "核心记忆", "核心記憶"),
-            theme,
-        ))
-        .child(memory_card)
-        .child(soul_card)
-        .child(topics_card)
-        .child(inspector_group_eyebrow(
-            locale.tr("Maintenance & History", "整理与记录", "整理與記錄"),
-            theme,
-        ))
-        .child(dream_card);
+        .gap(px(12.0))
+        .child(core_docs_section)
+        .child(topics_section)
+        .child(files_section);
 
-    if let Some(mem) = &snap.direct_memory {
+    // 4. Recent Memory Changes (conditional)
+    if let Some(mem) = mem {
         let undoable: Vec<_> = mem
             .recent_journal
             .iter()
@@ -527,97 +602,97 @@ pub(crate) fn render_bot_library_tab(
             .collect();
         if !undoable.is_empty() {
             let journal_expanded = sig.journal_expanded.get();
+            let journal_collapsed = sig.section_collapsed.get().contains("library_journal");
+            let journal_open = !journal_collapsed;
             let visible_limit = if journal_expanded { undoable.len() } else { 3 };
             let total_count = undoable.len();
-            let mut journal_card = card_box(theme).child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(section_header(
-                        locale.tr("Recent Memory Changes", "最近记忆变更", "最近記憶變更"),
-                        theme,
-                    ))
-                    .child(badge_pill(
-                        &total_count.to_string(),
-                        theme.surface_subtle,
-                        theme.fg_secondary,
-                    )),
-            );
-            for entry in undoable.into_iter().take(visible_limit) {
-                let b_undo = bridge.clone();
-                let bid_undo = bot.id.clone();
-                let jid_undo = entry.id.clone();
-                let raw_summary = if entry.summary.trim().is_empty() {
-                    entry.target_file.clone()
-                } else {
-                    entry.summary.clone()
-                };
-                let title_text = clean_journal_summary(&raw_summary);
-                let (action_label, action_bg, action_fg) =
-                    humanize_memory_journal_action(&entry.action, locale, theme);
-                journal_card = journal_card.child(
-                    view()
-                        .w_full()
-                        .px(px(9.0))
-                        .py(px(7.0))
-                        .rounded(px(10.0))
-                        .bg(theme.surface_subtle)
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(4.0))
-                                .child(view().flex_row().items_center().child(badge_pill(
-                                    action_label,
-                                    action_bg,
-                                    action_fg,
-                                )))
-                                .child(
-                                    text(title_text)
-                                        .text_size(px(11.5))
-                                        .text_color(theme.fg_secondary)
-                                        .truncate(),
-                                ),
+
+            let mut journal_section = card_box(theme).child(card_section_header(
+                locale.tr("Recent Memory Changes", "最近记忆变更", "最近記憶變更"),
+                Some(total_count.to_string()),
+                journal_open,
+                move || sig.toggle_section_collapsed("library_journal"),
+                None,
+                theme,
+            ));
+
+            if journal_open {
+                for entry in undoable.into_iter().take(visible_limit) {
+                    let b_undo = bridge.clone();
+                    let bid_undo = bot.id.clone();
+                    let jid_undo = entry.id.clone();
+                    let raw_summary = if entry.summary.trim().is_empty() {
+                        entry.target_file.clone()
+                    } else {
+                        entry.summary.clone()
+                    };
+                    let title_text = clean_journal_summary(&raw_summary);
+                    let (action_label, action_bg, action_fg) =
+                        humanize_memory_journal_action(&entry.action, locale, theme);
+                    journal_section = journal_section.child(
+                        view()
+                            .w_full()
+                            .px(px(6.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(3.0))
+                                    .child(view().flex_row().items_center().child(badge_pill(
+                                        action_label,
+                                        action_bg,
+                                        action_fg,
+                                    )))
+                                    .child(
+                                        text(title_text)
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg_secondary)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(icon_btn(
+                                icons::undo_ccw(),
+                                24.0,
+                                12.5,
+                                theme.fg_muted,
+                                theme.surface_hover,
+                                None,
+                                move || {
+                                    b_undo.send(BotSpaceCommand::UndoMemory {
+                                        bot_id: bid_undo.clone(),
+                                        journal_id: jid_undo.clone(),
+                                    })
+                                },
+                            )),
+                    );
+                }
+                if total_count > 3 {
+                    let toggle_label = if journal_expanded {
+                        locale.tr("Show less", "收起", "收合").to_string()
+                    } else {
+                        locale.tr_fmt(
+                            "Show all ({count})",
+                            "展开全部（{count}）",
+                            "展開全部（{count}）",
+                            &[("count", total_count.to_string())],
                         )
-                        .child(pill_button(
-                            locale.tr("Undo", "撤销", "復原"),
-                            Some(icons::undo_ccw()),
-                            theme.surface_card,
-                            theme.surface_hover,
-                            theme.fg_secondary,
-                            Some(theme.border_subtle),
-                            move || {
-                                b_undo.send(BotSpaceCommand::UndoMemory {
-                                    bot_id: bid_undo.clone(),
-                                    journal_id: jid_undo.clone(),
-                                })
-                            },
-                        )),
-                );
+                    };
+                    journal_section = journal_section.child(expand_list_toggle_btn(
+                        toggle_label,
+                        theme,
+                        move || sig.journal_expanded.set(!sig.journal_expanded.get()),
+                    ));
+                }
             }
-            if total_count > 3 {
-                let toggle_label = if journal_expanded {
-                    locale.tr("Show less", "收起", "收合").to_string()
-                } else {
-                    locale.tr_fmt(
-                        "Show all ({count})",
-                        "展开全部（{count}）",
-                        "展開全部（{count}）",
-                        &[("count", total_count.to_string())],
-                    )
-                };
-                journal_card =
-                    journal_card.child(expand_list_toggle_btn(toggle_label, theme, move || {
-                        sig.journal_expanded.set(!sig.journal_expanded.get())
-                    }));
-            }
-            library_col = library_col.child(journal_card);
+
+            library_col = library_col.child(journal_section);
         }
     }
 

@@ -129,7 +129,7 @@ pub(crate) fn render_bot_item_detail_view(
                                 .text_color(theme.fg_muted),
                         )
                         .child(
-                            text(locale.tr("Details", "详情", "詳情"))
+                            text(locale.tr("Activity", "动态", "動態"))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg_secondary),
@@ -241,7 +241,7 @@ pub(crate) fn render_bot_item_detail_view(
                         .text_color(theme.fg_muted),
                     )
                     .child(pill_button(
-                        locale.tr("Back to Details", "返回详情", "返回詳情"),
+                        locale.tr("Back to Activity", "返回动态", "返回動態"),
                         Some(icons::chevron_left()),
                         theme.surface_subtle,
                         theme.surface_hover,
