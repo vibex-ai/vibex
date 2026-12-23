@@ -7,9 +7,10 @@ mod outline;
 mod trash;
 
 use diff_view::{
-    LoadedConflictFile, UpstreamDiffStateEntry, build_text_comparison_diff_file,
-    conflict_resolution_progress, is_combined_git_diff, parse_conflict_diff_file,
-    parse_git_patch_files, resolve_all_conflicts,
+    DiffAnnotationScope, DiffReviewAnnotation, DiffReviewCardSnapshot, LoadedConflictFile,
+    UpstreamDiffStateEntry, build_text_comparison_diff_file, conflict_resolution_progress,
+    extract_diff_range_excerpt, format_diff_line_range_label, format_diff_review_prompt,
+    is_combined_git_diff, parse_conflict_diff_file, parse_git_patch_files, resolve_all_conflicts,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +54,7 @@ use gpui_component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
     diff::{
         Diff as UpstreamDiff, DiffChangeIndicator, DiffConflictResolution, DiffEvent, DiffFile,
-        DiffHoverHighlight, DiffHunkSeparator, DiffMode, DiffState,
+        DiffHoverHighlight, DiffHunkSeparator, DiffLineRange, DiffMode, DiffState,
     },
     empty::{
         Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
@@ -653,6 +654,13 @@ pub(crate) enum CodeWorkbenchEvent {
     InsertComposerReference {
         text: String,
         focus: bool,
+    },
+    /// Dispatch inline Diff review comments to the active Agent session (or open
+    /// a prefilled new session if no chat session is currently active).
+    SendDiffReviewToAgent {
+        workspace_id: Option<WorkspaceId>,
+        prompt: String,
+        auto_send: bool,
     },
     /// Ask the right rail to reveal the Files tab and focus the workspace search bar.
     FocusWorkspaceSearchRequested,
@@ -2452,6 +2460,8 @@ pub struct CodeWorkbench {
     preview_stash_lists: BTreeMap<String, PatchListState>,
     preview_stash_diff_states: BTreeMap<String, UpstreamDiffStateEntry>,
     preview_stash_focus_requests: BTreeMap<String, u64>,
+    diff_review_annotations: BTreeMap<String, Vec<DiffReviewAnnotation>>,
+    next_diff_annotation_id: u64,
     /// Commit hashes whose message body the reader expanded past the collapsed
     /// preview. A long body would otherwise push the patch off screen, so the
     /// three-line summary is the default and this is the opt-out.
@@ -2736,6 +2746,8 @@ impl CodeWorkbench {
             preview_stash_lists: BTreeMap::new(),
             preview_stash_diff_states: BTreeMap::new(),
             preview_stash_focus_requests: BTreeMap::new(),
+            diff_review_annotations: BTreeMap::new(),
+            next_diff_annotation_id: 1,
             commit_body_expanded: BTreeSet::new(),
             git_preview_errors: BTreeMap::new(),
             preview_tab_scrolls: BTreeMap::new(),
@@ -4302,6 +4314,7 @@ impl CodeWorkbench {
         self.preview_stash_lists.clear();
         self.preview_stash_diff_states.clear();
         self.preview_stash_focus_requests.clear();
+        self.diff_review_annotations.clear();
         self.git_preview_errors.clear();
     }
 
@@ -11587,6 +11600,7 @@ impl CodeWorkbench {
         self.preview_commit_lists.remove(tab_id);
         self.preview_commit_diff_states.remove(tab_id);
         self.preview_commit_focus_requests.remove(tab_id);
+        self.diff_review_annotations.remove(tab_id);
         self.git_preview_errors.remove(tab_id);
         if let Some(terminal_id) = tab_id.strip_prefix("terminal:")
             && let Ok(terminal_id) = TerminalId::parse(terminal_id)
@@ -15378,6 +15392,7 @@ impl CodeWorkbench {
         self.preview_stash_lists.remove(tab_id);
         self.preview_stash_diff_states.remove(tab_id);
         self.preview_stash_focus_requests.remove(tab_id);
+        self.diff_review_annotations.remove(tab_id);
     }
 
     /// Keep open `PreviewTarget::GitStash` tabs in sync with the authoritative
@@ -22144,6 +22159,364 @@ impl CodeWorkbench {
         Some(state)
     }
 
+    fn open_diff_review_annotation(
+        &mut self,
+        tab_id: String,
+        range: DiffLineRange,
+        diff_state: Entity<DiffState>,
+        scope: DiffAnnotationScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.diff_review_annotations.get(&tab_id).and_then(|notes| {
+            notes
+                .iter()
+                .find(|note| note.draft_input.is_some() && note.range == range)
+                .and_then(|note| note.draft_input.clone())
+        }) {
+            existing.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        let excerpt = diff_state.update(cx, |state, cx| {
+            extract_diff_range_excerpt(state, &range, cx)
+        });
+        let language = language_for_path(range.path().as_ref());
+        let textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder(locale::text(
+                    "Write review feedback for the Agent...",
+                    "输入对此处代码的批注或修改建议...",
+                    "輸入對此處程式碼的批註或修改建議...",
+                ))
+        });
+        textarea.update(cx, |input, cx| input.focus(window, cx));
+        let input_subscription = cx.subscribe(&textarea, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let id = self.next_diff_annotation_id;
+        self.next_diff_annotation_id = self.next_diff_annotation_id.saturating_add(1).max(1);
+        self.diff_review_annotations
+            .entry(tab_id)
+            .or_default()
+            .push(DiffReviewAnnotation {
+                id,
+                range,
+                excerpt,
+                language,
+                scope,
+                draft_input: Some(textarea),
+                body: String::new(),
+                _input_subscription: Some(input_subscription),
+            });
+        cx.notify();
+    }
+
+    fn edit_diff_review_annotation(
+        &mut self,
+        tab_id: &str,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_body = self
+            .diff_review_annotations
+            .get(tab_id)
+            .and_then(|notes| notes.iter().find(|note| note.id == id))
+            .map(|note| note.body.clone());
+        let Some(existing_body) = existing_body else {
+            return;
+        };
+        let textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder(locale::text(
+                    "Write review feedback for the Agent...",
+                    "输入对此处代码的批注或修改建议...",
+                    "輸入對此處程式碼的批註或修改建議...",
+                ))
+        });
+        textarea.update(cx, |input, cx| {
+            input.set_value(existing_body, window, cx);
+            input.focus(window, cx);
+        });
+        let input_subscription = cx.subscribe(&textarea, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        if let Some(note) = self
+            .diff_review_annotations
+            .get_mut(tab_id)
+            .and_then(|notes| notes.iter_mut().find(|note| note.id == id))
+        {
+            note.draft_input = Some(textarea);
+            note._input_subscription = Some(input_subscription);
+            cx.notify();
+        }
+    }
+
+    fn save_diff_review_annotation(&mut self, tab_id: &str, id: u64, cx: &mut Context<Self>) {
+        let Some(notes) = self.diff_review_annotations.get_mut(tab_id) else {
+            return;
+        };
+        let Some(note) = notes.iter_mut().find(|note| note.id == id) else {
+            return;
+        };
+        let Some(draft) = note.draft_input.as_ref() else {
+            return;
+        };
+        let text = draft.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        note.body = text;
+        note.draft_input = None;
+        note._input_subscription = None;
+        cx.notify();
+    }
+
+    fn cancel_diff_review_annotation(&mut self, tab_id: &str, id: u64, cx: &mut Context<Self>) {
+        let Some(notes) = self.diff_review_annotations.get_mut(tab_id) else {
+            return;
+        };
+        if let Some(pos) = notes.iter().position(|note| note.id == id) {
+            if notes[pos].body.trim().is_empty() {
+                notes.remove(pos);
+            } else {
+                notes[pos].draft_input = None;
+                notes[pos]._input_subscription = None;
+            }
+            if notes.is_empty() {
+                self.diff_review_annotations.remove(tab_id);
+            }
+            cx.notify();
+        }
+    }
+
+    fn delete_diff_review_annotation(&mut self, tab_id: &str, id: u64, cx: &mut Context<Self>) {
+        let Some(notes) = self.diff_review_annotations.get_mut(tab_id) else {
+            return;
+        };
+        notes.retain(|note| note.id != id);
+        if notes.is_empty() {
+            self.diff_review_annotations.remove(tab_id);
+        }
+        cx.notify();
+    }
+
+    fn clear_diff_review_annotations(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(notes) = self.diff_review_annotations.get_mut(tab_id) {
+            notes.retain(|note| note.draft_input.is_some());
+            if notes.is_empty() {
+                self.diff_review_annotations.remove(tab_id);
+            }
+            cx.notify();
+        }
+    }
+
+    fn send_single_diff_review_annotation(
+        &mut self,
+        tab_id: &str,
+        id: u64,
+        auto_send: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = self
+            .diff_review_annotations
+            .get(tab_id)
+            .and_then(|notes| notes.iter().find(|note| note.id == id))
+            .and_then(|note| {
+                let text = note
+                    .draft_input
+                    .as_ref()
+                    .map(|draft| draft.read(cx).value().trim().to_string())
+                    .unwrap_or_else(|| note.body.trim().to_string());
+                if text.is_empty() {
+                    return None;
+                }
+                let prompt = format_diff_review_prompt(&[(
+                    &note.range,
+                    note.excerpt.as_str(),
+                    note.language,
+                    &note.scope,
+                    text.as_str(),
+                )]);
+                Some(prompt)
+            });
+        let Some(prompt) = payload else {
+            return;
+        };
+        let workspace_id = self.workspace.as_ref().map(|ws| ws.id.clone());
+        self.delete_diff_review_annotation(tab_id, id, cx);
+        cx.emit(CodeWorkbenchEvent::SendDiffReviewToAgent {
+            workspace_id,
+            prompt,
+            auto_send,
+        });
+    }
+
+    fn send_all_diff_review_annotations(
+        &mut self,
+        tab_id: &str,
+        auto_send: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(notes) = self.diff_review_annotations.get(tab_id) else {
+            return;
+        };
+        let mut collected = Vec::new();
+        let mut sent_ids = BTreeSet::new();
+        for note in notes {
+            let text = note
+                .draft_input
+                .as_ref()
+                .map(|draft| draft.read(cx).value().trim().to_string())
+                .unwrap_or_else(|| note.body.trim().to_string());
+            if text.is_empty() {
+                continue;
+            }
+            sent_ids.insert(note.id);
+            collected.push((
+                note.range.clone(),
+                note.excerpt.clone(),
+                note.language,
+                note.scope.clone(),
+                text,
+            ));
+        }
+        if collected.is_empty() {
+            return;
+        }
+        let refs: Vec<_> = collected
+            .iter()
+            .map(|(range, excerpt, lang, scope, text)| {
+                (range, excerpt.as_str(), *lang, scope, text.as_str())
+            })
+            .collect();
+        let prompt = format_diff_review_prompt(&refs);
+        let workspace_id = self.workspace.as_ref().map(|ws| ws.id.clone());
+        if let Some(notes) = self.diff_review_annotations.get_mut(tab_id) {
+            notes.retain(|note| !sent_ids.contains(&note.id));
+            if notes.is_empty() {
+                self.diff_review_annotations.remove(tab_id);
+            }
+        }
+        cx.emit(CodeWorkbenchEvent::SendDiffReviewToAgent {
+            workspace_id,
+            prompt,
+            auto_send,
+        });
+        cx.notify();
+    }
+
+    fn render_diff_review_toolbar_controls(
+        &self,
+        tab_id: &str,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let saved_count = self
+            .diff_review_annotations
+            .get(tab_id)
+            .map(|notes| notes.iter().filter(|note| note.is_saved()).count())
+            .unwrap_or(0);
+        if saved_count == 0 {
+            return None;
+        }
+        let send_tab_id = tab_id.to_string();
+        let clear_tab_id = tab_id.to_string();
+        let label = format!(
+            "{} ({saved_count})",
+            locale::text("Send to Agent", "发给 Agent", "傳給 Agent")
+        );
+        Some(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new(format!("diff-review-send-all:{tab_id}"))
+                        .xsmall()
+                        .primary()
+                        .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send_all_diff_review_annotations(&send_tab_id, true, cx);
+                        })),
+                )
+                .child(
+                    Button::new(format!("diff-review-clear-all:{tab_id}"))
+                        .small()
+                        .ghost()
+                        .compact()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .p_0()
+                        .icon(IconName::Close)
+                        .tooltip(locale::text(
+                            "Clear pending comments",
+                            "清空暂存批注",
+                            "清空暫存批註",
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.clear_diff_review_annotations(&clear_tab_id, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn attach_diff_review_annotations(
+        &self,
+        diff: UpstreamDiff,
+        tab_id: &str,
+        diff_state: &Entity<DiffState>,
+        scope: DiffAnnotationScope,
+        cx: &Context<Self>,
+    ) -> UpstreamDiff {
+        let draft_bg = cx.theme().primary.opacity(0.10);
+        let saved_bg = cx.theme().primary.opacity(0.06);
+        let mut annotations = Vec::new();
+        let mut decorations = Vec::new();
+        let mut card_map = std::collections::HashMap::new();
+        if let Some(notes) = self.diff_review_annotations.get(tab_id) {
+            for note in notes {
+                annotations.push(note.to_diff_annotation());
+                decorations.push(note.to_diff_decoration(draft_bg, saved_bg));
+                card_map.insert(note.element_id(), note.snapshot());
+            }
+        }
+        let card_map = Rc::new(card_map);
+        let add_entity = cx.weak_entity();
+        let add_tab_id = tab_id.to_string();
+        let add_diff_state = diff_state.clone();
+        let render_entity = cx.weak_entity();
+        let render_tab_id = tab_id.to_string();
+
+        diff.annotations(annotations)
+            .decorations(decorations)
+            .on_add_annotation(move |range, window, cx| {
+                let _ = add_entity.update(cx, |this, cx| {
+                    this.open_diff_review_annotation(
+                        add_tab_id.clone(),
+                        range.clone(),
+                        add_diff_state.clone(),
+                        scope.clone(),
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .render_annotation(move |annotation, _window, cx| {
+                let Some(card) = card_map.get(annotation.id()) else {
+                    return div().into_any_element();
+                };
+                render_diff_review_annotation_card(card, &render_tab_id, render_entity.clone(), cx)
+            })
+    }
+
     fn render_conflict_diff_content(
         &mut self,
         tab_id: &str,
@@ -22378,15 +22751,21 @@ impl CodeWorkbench {
                 cx,
             )
         } else if let Some(state) = diff_state {
-            UpstreamDiff::new(&state)
-                .size_full()
-                .header_visible(false)
-                .sticky_header(false)
-                .soft_wrap(wrap_lines)
-                .change_indicator(DiffChangeIndicator::Bars)
-                .hover_highlight(DiffHoverHighlight::Line)
-                .hunk_separator(DiffHunkSeparator::Metadata)
-                .into_any_element()
+            self.attach_diff_review_annotations(
+                UpstreamDiff::new(&state)
+                    .size_full()
+                    .header_visible(false)
+                    .sticky_header(false)
+                    .soft_wrap(wrap_lines)
+                    .change_indicator(DiffChangeIndicator::Bars)
+                    .hover_highlight(DiffHoverHighlight::Line)
+                    .hunk_separator(DiffHunkSeparator::Metadata),
+                tab_id,
+                &state,
+                DiffAnnotationScope::Conflict,
+                cx,
+            )
+            .into_any_element()
         } else {
             self.render_empty(locale::text("No conflict", "无冲突内容", "無衝突內容"), cx)
         };
@@ -22432,6 +22811,7 @@ impl CodeWorkbench {
                             .flex_none()
                             .items_center()
                             .gap_1()
+                            .children(self.render_diff_review_toolbar_controls(tab_id, cx))
                             .when(total_conflicts > 0, |this| {
                                 this.child(
                                     Button::new(format!("git-conflict-prev:{tab_id}"))
@@ -22711,15 +23091,21 @@ impl CodeWorkbench {
         let mut fallback_list_state = None;
         let mut fallback_hunk_indices = Vec::new();
         let list = if let Some(ref diff_state) = upstream_diff_state {
-            UpstreamDiff::new(diff_state)
-                .size_full()
-                .header_visible(false)
-                .sticky_header(false)
-                .soft_wrap(wrap_lines)
-                .change_indicator(DiffChangeIndicator::Bars)
-                .hover_highlight(DiffHoverHighlight::Line)
-                .hunk_separator(DiffHunkSeparator::Metadata)
-                .into_any_element()
+            self.attach_diff_review_annotations(
+                UpstreamDiff::new(diff_state)
+                    .size_full()
+                    .header_visible(false)
+                    .sticky_header(false)
+                    .soft_wrap(wrap_lines)
+                    .change_indicator(DiffChangeIndicator::Bars)
+                    .hover_highlight(DiffHoverHighlight::Line)
+                    .hunk_separator(DiffHunkSeparator::Metadata),
+                tab_id,
+                diff_state,
+                DiffAnnotationScope::WorkingTree { staged: key.staged },
+                cx,
+            )
+            .into_any_element()
         } else if !has_files && raw_diff.trim().is_empty() {
             self.render_empty(locale::text("No diff", "没有差异", "沒有差異"), cx)
         } else if row_count_hint == 0 {
@@ -22891,6 +23277,7 @@ impl CodeWorkbench {
                             .flex_none()
                             .items_center()
                             .gap_1()
+                            .children(self.render_diff_review_toolbar_controls(tab_id, cx))
                             .when(has_hunks, |this| {
                                 this.child(
                                     Button::new(format!("git-diff-prev-hunk:{tab_id}"))
@@ -23180,7 +23567,7 @@ impl CodeWorkbench {
         let list = if let Some(ref diff_state) = upstream_diff_state {
             let header_entity = cx.weak_entity();
             let header_hash = hash.clone();
-            UpstreamDiff::new(diff_state)
+            let diff = UpstreamDiff::new(diff_state)
                 .size_full()
                 .header_visible(true)
                 .sticky_header(true)
@@ -23241,8 +23628,17 @@ impl CodeWorkbench {
                                     cx.stop_propagation();
                                 }),
                         )
-                })
-                .into_any_element()
+                });
+            self.attach_diff_review_annotations(
+                diff,
+                tab_id,
+                diff_state,
+                DiffAnnotationScope::Commit {
+                    short_hash: detail.summary.short_hash.clone(),
+                },
+                cx,
+            )
+            .into_any_element()
         } else {
             let row_count = self.git.commit_preview_row_count(&hash);
             let commit_revision = format!("commit:{hash}");
@@ -23456,6 +23852,7 @@ impl CodeWorkbench {
                                 cx,
                             ))
                             .child(div().flex_1())
+                            .children(self.render_diff_review_toolbar_controls(tab_id, cx))
                             .child(commit_view_toggle(
                                 format!("commit-split:{hash}"),
                                 Icon::default()
@@ -23676,7 +24073,7 @@ impl CodeWorkbench {
         let list = if let Some(ref diff_state) = upstream_diff_state {
             let header_entity = cx.weak_entity();
             let header_oid = oid.clone();
-            UpstreamDiff::new(diff_state)
+            let diff = UpstreamDiff::new(diff_state)
                 .size_full()
                 .header_visible(true)
                 .sticky_header(true)
@@ -23737,8 +24134,17 @@ impl CodeWorkbench {
                                     cx.stop_propagation();
                                 }),
                         )
-                })
-                .into_any_element()
+                });
+            self.attach_diff_review_annotations(
+                diff,
+                tab_id,
+                diff_state,
+                DiffAnnotationScope::Stash {
+                    reference: detail.entry.reference.clone(),
+                },
+                cx,
+            )
+            .into_any_element()
         } else {
             let row_count = self.git.stash_preview_row_count(&oid);
             let stash_revision = format!("stash:{oid}");
@@ -23875,6 +24281,7 @@ impl CodeWorkbench {
                                 cx,
                             ))
                             .child(div().flex_1())
+                            .children(self.render_diff_review_toolbar_controls(tab_id, cx))
                             .child(commit_view_toggle(
                                 format!("stash-split:{oid}"),
                                 Icon::default()
@@ -24221,6 +24628,8 @@ impl Render for CodeWorkbench {
         self.preview_stash_diff_states
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.preview_stash_focus_requests
+            .retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.diff_review_annotations
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.git_preview_errors
             .retain(|tab_id, _| tab_ids.contains(tab_id));
@@ -35811,6 +36220,283 @@ fn reveal_in_files_button(id: String, path: String, cx: &Context<CodeWorkbench>)
             // must not also flip that row.
             cx.stop_propagation();
         }))
+        .into_any_element()
+}
+
+fn render_diff_review_annotation_card(
+    card: &DiffReviewCardSnapshot,
+    tab_id: &str,
+    workbench: WeakEntity<CodeWorkbench>,
+    cx: &App,
+) -> AnyElement {
+    let id = card.id;
+    let location = format_diff_line_range_label(&card.range);
+    let tab_id_owned = tab_id.to_string();
+
+    if let Some(draft_input) = card.draft_input.clone() {
+        let has_text = !draft_input.read(cx).value().trim().is_empty();
+        let is_editing_existing = !card.body.trim().is_empty();
+        let shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘+Enter"
+        } else {
+            "Ctrl+Enter"
+        };
+
+        let key_entity = workbench.clone();
+        let key_tab = tab_id_owned.clone();
+        let close_entity = workbench.clone();
+        let close_tab = tab_id_owned.clone();
+        let cancel_entity = workbench.clone();
+        let cancel_tab = tab_id_owned.clone();
+        let save_entity = workbench.clone();
+        let save_tab = tab_id_owned.clone();
+        let send_entity = workbench;
+        let send_tab = tab_id_owned;
+
+        return v_flex()
+            .id(SharedString::from(format!("diff-review-draft:{id}")))
+            .w_full()
+            .max_w(px(680.0))
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .p_2()
+            .gap_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                let primary_mod =
+                    event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+                if event.keystroke.key == "escape" {
+                    let _ = key_entity.update(cx, |this, cx| {
+                        this.cancel_diff_review_annotation(&key_tab, id, cx);
+                    });
+                    cx.stop_propagation();
+                } else if primary_mod && event.keystroke.key == "enter" {
+                    let _ = key_entity.update(cx, |this, cx| {
+                        this.send_single_diff_review_annotation(&key_tab, id, true, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(location),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(shortcut_hint),
+                            )
+                            .child(
+                                Button::new(format!("diff-review-close:{id}"))
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .p_0()
+                                    .icon(IconName::Close)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = close_entity.update(cx, |this, cx| {
+                                            this.cancel_diff_review_annotation(&close_tab, id, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    }),
+                            ),
+                    ),
+            )
+            .child(Textarea::new(&draft_input).w_full())
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_end()
+                    .gap_1p5()
+                    .child(
+                        Button::new(format!("diff-review-cancel:{id}"))
+                            .xsmall()
+                            .ghost()
+                            .label(locale::text("Cancel", "取消", "取消"))
+                            .on_click(move |_, _, cx| {
+                                let _ = cancel_entity.update(cx, |this, cx| {
+                                    this.cancel_diff_review_annotation(&cancel_tab, id, cx);
+                                });
+                                cx.stop_propagation();
+                            }),
+                    )
+                    .child(
+                        Button::new(format!("diff-review-save:{id}"))
+                            .xsmall()
+                            .outline()
+                            .disabled(!has_text)
+                            .label(if is_editing_existing {
+                                locale::text("Save", "保存", "儲存")
+                            } else {
+                                locale::text("Add Comment", "暂存批注", "暫存批註")
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = save_entity.update(cx, |this, cx| {
+                                    this.save_diff_review_annotation(&save_tab, id, cx);
+                                });
+                                cx.stop_propagation();
+                            }),
+                    )
+                    .child(
+                        Button::new(format!("diff-review-send:{id}"))
+                            .xsmall()
+                            .primary()
+                            .disabled(!has_text)
+                            .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                            .label(locale::text(
+                                "Send to Agent",
+                                "发送给 Agent",
+                                "傳送給 Agent",
+                            ))
+                            .on_click(move |_, _, cx| {
+                                let _ = send_entity.update(cx, |this, cx| {
+                                    this.send_single_diff_review_annotation(
+                                        &send_tab, id, true, cx,
+                                    );
+                                });
+                                cx.stop_propagation();
+                            }),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let edit_entity = workbench.clone();
+    let edit_tab = tab_id_owned.clone();
+    let send_entity = workbench.clone();
+    let send_tab = tab_id_owned.clone();
+    let delete_entity = workbench;
+    let delete_tab = tab_id_owned;
+
+    v_flex()
+        .id(SharedString::from(format!("diff-review-saved:{id}")))
+        .w_full()
+        .max_w(px(680.0))
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .border_l_2()
+        .bg(cx.theme().background)
+        .p_2()
+        .gap_1p5()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(location),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .rounded(px(4.0))
+                                .bg(cx.theme().primary.opacity(0.12))
+                                .px_1p5()
+                                .py_0p5()
+                                .text_xs()
+                                .text_color(cx.theme().primary)
+                                .child(locale::text("Pending", "待发送", "待傳送")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new(format!("diff-review-edit:{id}"))
+                                .xsmall()
+                                .ghost()
+                                .label(locale::text("Edit", "编辑", "編輯"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = edit_entity.update(cx, |this, cx| {
+                                        this.edit_diff_review_annotation(&edit_tab, id, window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                        )
+                        .child(
+                            Button::new(format!("diff-review-send-saved:{id}"))
+                                .xsmall()
+                                .outline()
+                                .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                                .label(locale::text("Send", "发送", "傳送"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = send_entity.update(cx, |this, cx| {
+                                        this.send_single_diff_review_annotation(
+                                            &send_tab, id, true, cx,
+                                        );
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                        )
+                        .child(
+                            Button::new(format!("diff-review-delete:{id}"))
+                                .small()
+                                .ghost()
+                                .compact()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .p_0()
+                                .icon(IconName::Close)
+                                .tooltip(locale::text("Delete comment", "删除批注", "刪除批註"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = delete_entity.update(cx, |this, cx| {
+                                        this.delete_diff_review_annotation(&delete_tab, id, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .whitespace_normal()
+                .text_xs()
+                .line_height(gpui::relative(1.45))
+                .text_color(cx.theme().foreground)
+                .child(card.body.clone()),
+        )
         .into_any_element()
 }
 

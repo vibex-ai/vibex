@@ -18507,6 +18507,19 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::InsertComposerReference { text, focus } => {
                     this.insert_composer_text_reference(text.clone(), *focus, window, cx);
                 }
+                CodeWorkbenchEvent::SendDiffReviewToAgent {
+                    workspace_id,
+                    prompt,
+                    auto_send,
+                } => {
+                    this.send_diff_review_to_agent(
+                        workspace_id.clone(),
+                        prompt.clone(),
+                        *auto_send,
+                        window,
+                        cx,
+                    );
+                }
                 CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
                     this.open_right_rail_mode(RightRailMode::Files, cx);
                 }
@@ -78137,6 +78150,67 @@ impl VibexWorkbench {
             }
         });
         cx.notify();
+    }
+
+    /// Dispatch inline Diff review comments to the active Agent session (or
+    /// open a prefilled new session when no chat session is active). When
+    /// `auto_send` is true and the active composer has no unsent draft or
+    /// attachments, submit immediately; otherwise append and focus the
+    /// composer so existing user input is never clobbered.
+    fn send_diff_review_to_agent(
+        &mut self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        prompt: String,
+        auto_send: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        let has_active_chat_session = self.view_session_id.is_some()
+            && !self.composer_terminal_mode
+            && !self
+                .selected_session()
+                .is_some_and(AgentSession::is_terminal);
+        if !has_active_chat_session {
+            self.open_new_session_with_prompt(workspace_id, prompt, window, cx);
+            return;
+        }
+        let composer_input = self.ensure_composer_input(window, cx);
+        let composer_empty = composer_input.read(cx).value().trim().is_empty()
+            && self.composer_attachments.is_empty()
+            && self.composer_queue_edit_in_composer.is_none();
+        if auto_send && composer_empty {
+            composer_input.update(cx, |input, cx| {
+                input.set_value(prompt, window, cx);
+            });
+            self.submit_composer(window, cx);
+            window.push_notification(
+                (
+                    NotificationType::Success,
+                    locale::text(
+                        "Diff review sent to Agent",
+                        "已将 Diff 批注发送给 Agent",
+                        "已將 Diff 批註傳送給 Agent",
+                    ),
+                ),
+                cx,
+            );
+        } else {
+            self.insert_composer_text_reference(prompt, true, window, cx);
+            window.push_notification(
+                (
+                    NotificationType::Info,
+                    locale::text(
+                        "Diff review inserted into composer",
+                        "已将 Diff 批注填入输入框",
+                        "已將 Diff 批註填入輸入框",
+                    ),
+                ),
+                cx,
+            );
+        }
     }
 
     fn set_theme(&mut self, mode: ModelThemeMode, window: &mut Window, cx: &mut Context<Self>) {

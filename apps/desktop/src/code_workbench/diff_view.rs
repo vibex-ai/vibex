@@ -3,11 +3,262 @@
 
 use std::sync::Arc;
 
-use gpui::{Context, Entity, Subscription};
-use gpui_component::diff::{
-    DiffConflictResolution, DiffFile, DiffParseError, DiffParseOptions, DiffState,
+use gpui::{Context, ElementId, Entity, Hsla, Subscription};
+use gpui_component::{
+    diff::{
+        DiffAnnotation, DiffConflictResolution, DiffDecoration, DiffFile, DiffLinePosition,
+        DiffLineRange, DiffParseError, DiffParseOptions, DiffSide, DiffState,
+    },
+    input::TextareaState,
 };
 use vibex_core::{FileEncoding, FileLineEnding};
+
+/// Maximum excerpt length embedded per diff annotation in the Agent prompt so
+/// large multi-line selections stay concise and readable.
+const DIFF_REVIEW_EXCERPT_MAX_LINES: usize = 40;
+const DIFF_REVIEW_EXCERPT_MAX_BYTES: usize = 2_400;
+
+/// Origin of a diff review comment, shown in the generated Agent prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DiffAnnotationScope {
+    WorkingTree { staged: bool },
+    Conflict,
+    Commit { short_hash: String },
+    Stash { reference: String },
+}
+
+/// One inline line-range review annotation attached to a Diff tab.
+pub(super) struct DiffReviewAnnotation {
+    pub(super) id: u64,
+    pub(super) range: DiffLineRange,
+    pub(super) excerpt: String,
+    pub(super) language: &'static str,
+    pub(super) scope: DiffAnnotationScope,
+    /// Present while the user is composing a new draft or editing a saved note.
+    pub(super) draft_input: Option<Entity<TextareaState>>,
+    /// Last saved body text (empty for an unsaved new draft).
+    pub(super) body: String,
+    pub(super) _input_subscription: Option<Subscription>,
+}
+
+/// Lightweight cloneable view snapshot captured before handing closures to
+/// `Diff::render_annotation`, avoiding re-entrant reads on `CodeWorkbench`.
+#[derive(Clone)]
+pub(super) struct DiffReviewCardSnapshot {
+    pub(super) id: u64,
+    pub(super) range: DiffLineRange,
+    pub(super) body: String,
+    pub(super) draft_input: Option<Entity<TextareaState>>,
+}
+
+impl DiffReviewAnnotation {
+    pub(super) fn element_id(&self) -> ElementId {
+        ElementId::Name(format!("diff-review-note:{}", self.id).into())
+    }
+
+    pub(super) fn anchor_position(&self) -> DiffLinePosition {
+        DiffLinePosition::new(
+            self.range.path().clone(),
+            self.range.end_side(),
+            self.range.end(),
+        )
+    }
+
+    pub(super) fn to_diff_annotation(&self) -> DiffAnnotation {
+        DiffAnnotation::line(self.element_id(), self.anchor_position())
+    }
+
+    pub(super) fn to_diff_decoration(&self, draft_bg: Hsla, saved_bg: Hsla) -> DiffDecoration {
+        let bg = if self.draft_input.is_some() {
+            draft_bg
+        } else {
+            saved_bg
+        };
+        DiffDecoration::new(self.range.clone()).with_background(bg)
+    }
+
+    pub(super) fn is_saved(&self) -> bool {
+        self.draft_input.is_none() && !self.body.trim().is_empty()
+    }
+
+    pub(super) fn snapshot(&self) -> DiffReviewCardSnapshot {
+        DiffReviewCardSnapshot {
+            id: self.id,
+            range: self.range.clone(),
+            body: self.body.clone(),
+            draft_input: self.draft_input.clone(),
+        }
+    }
+}
+
+/// Read the exact source lines covered by `range` from `diff_state` using its
+/// public selection projection, restoring any prior selection afterward.
+pub(super) fn extract_diff_range_excerpt(
+    state: &mut DiffState,
+    range: &DiffLineRange,
+    cx: &mut Context<DiffState>,
+) -> String {
+    let previous = state.selected_lines();
+    state.set_selected_lines(Some(range.clone()), cx);
+    let raw = state.selected_text(cx);
+    // Clear selection once the user commits to annotating so the line-range
+    // decoration owns the highlight cleanly without lingering blue selection.
+    if previous.as_ref() == Some(range) {
+        state.set_selected_lines(None, cx);
+    } else {
+        state.set_selected_lines(previous, cx);
+    }
+    truncate_review_excerpt(&raw)
+}
+
+fn truncate_review_excerpt(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut lines = trimmed.lines();
+    let mut out = String::new();
+    let mut truncated = false;
+    for (kept, line) in lines.by_ref().enumerate() {
+        if kept >= DIFF_REVIEW_EXCERPT_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        let next_len = out.len() + usize::from(!out.is_empty()) + line.len();
+        if next_len > DIFF_REVIEW_EXCERPT_MAX_BYTES && !out.is_empty() {
+            truncated = true;
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if lines.next().is_some() {
+        truncated = true;
+    }
+    if truncated {
+        out.push_str("\n...");
+    }
+    out
+}
+
+/// Compact clickable-style location label shown on inline review cards and
+/// embedded as `@path#L...` references in Agent prompts.
+pub(super) fn format_diff_line_range_label(range: &DiffLineRange) -> String {
+    let path = range.path();
+    let start = range.start();
+    let end = range.end();
+    if range.side() != range.end_side() {
+        format!(
+            "{path}#L{start} ({})..L{end} ({})",
+            diff_side_tag(range.side()),
+            diff_side_tag(range.end_side())
+        )
+    } else if start == end {
+        if range.side() == DiffSide::Original {
+            format!("{path}#L{start} (original)")
+        } else {
+            format!("{path}#L{start}")
+        }
+    } else if range.side() == DiffSide::Original {
+        format!("{path}#L{start}-L{end} (original)")
+    } else {
+        format!("{path}#L{start}-L{end}")
+    }
+}
+
+fn format_diff_mention_anchor(range: &DiffLineRange) -> String {
+    let path = range.path();
+    let start = range.start();
+    let end = range.end();
+    if start == end {
+        format!("@{path}#L{start}")
+    } else {
+        format!("@{path}#L{start}-L{end}")
+    }
+}
+
+fn diff_side_tag(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Original => "original",
+        DiffSide::Modified => "modified",
+    }
+}
+
+fn format_scope_tag(scope: &DiffAnnotationScope) -> String {
+    match scope {
+        DiffAnnotationScope::WorkingTree { staged: true } => "staged diff".to_string(),
+        DiffAnnotationScope::WorkingTree { staged: false } => "unstaged diff".to_string(),
+        DiffAnnotationScope::Conflict => "merge conflict".to_string(),
+        DiffAnnotationScope::Commit { short_hash } => format!("commit {short_hash}"),
+        DiffAnnotationScope::Stash { reference } => format!("stash {reference}"),
+    }
+}
+
+/// Format one or more diff review comments into a structured Agent prompt with
+/// `@path#L...` anchors and fenced code excerpts.
+pub(super) fn format_diff_review_prompt(
+    items: &[(&DiffLineRange, &str, &str, &DiffAnnotationScope, &str)],
+) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if items.len() == 1 {
+        let (range, excerpt, language, scope, comment) = items[0];
+        let anchor = format_diff_mention_anchor(range);
+        let side_note = if range.side() != range.end_side() {
+            format!(
+                " ({} → {})",
+                diff_side_tag(range.side()),
+                diff_side_tag(range.end_side())
+            )
+        } else if range.side() == DiffSide::Original {
+            " (original)".to_string()
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "{anchor}{side_note} [{}]\n",
+            format_scope_tag(scope)
+        ));
+        if !excerpt.trim().is_empty() {
+            let lang = if language == "text" { "" } else { language };
+            out.push_str(&format!("```{lang}\n{excerpt}\n```\n"));
+        }
+        out.push_str(comment.trim());
+        return out;
+    }
+
+    out.push_str("Diff review comments:\n");
+    for (idx, (range, excerpt, language, scope, comment)) in items.iter().enumerate() {
+        let anchor = format_diff_mention_anchor(range);
+        let side_note = if range.side() != range.end_side() {
+            format!(
+                " ({} → {})",
+                diff_side_tag(range.side()),
+                diff_side_tag(range.end_side())
+            )
+        } else if range.side() == DiffSide::Original {
+            " (original)".to_string()
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "\n{}. {anchor}{side_note} [{}]\n",
+            idx + 1,
+            format_scope_tag(scope)
+        ));
+        if !excerpt.trim().is_empty() {
+            let lang = if *language == "text" { "" } else { language };
+            out.push_str(&format!("```{lang}\n{excerpt}\n```\n"));
+        }
+        out.push_str(comment.trim());
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
 
 /// Retained upstream `DiffState` for one preview tab (Git diff, commit, stash,
 /// or conflict resolution surface).
@@ -364,5 +615,56 @@ mod tests {
                 "fn retry() -> u32 {\n    3\n}\nfn timeout() -> u32 {\n    20\n}\n"
             );
         });
+    }
+
+    #[gpui::test]
+    fn extracts_excerpt_and_formats_single_and_batch_review_prompts(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,4 @@\n",
+            " pub fn run() {\n",
+            "-    old();\n",
+            "+    step_one();\n",
+            "+    step_two();\n",
+            " }\n",
+        );
+        let files = parse_git_patch_files(patch, false, test_language).expect("parse");
+        let state = cx.new(|cx| DiffState::new(files, cx));
+        let range = DiffLineRange::new("src/lib.rs", DiffSide::Modified, 2, 3);
+        let excerpt = state.update(cx, |s, cx| extract_diff_range_excerpt(s, &range, cx));
+        assert_eq!(excerpt, "    step_one();\n    step_two();");
+
+        let scope = DiffAnnotationScope::WorkingTree { staged: false };
+        let single = format_diff_review_prompt(&[(
+            &range,
+            &excerpt,
+            "rust",
+            &scope,
+            "Handle errors here instead of panicking.",
+        )]);
+        assert!(single.starts_with("@src/lib.rs#L2-L3 [unstaged diff]\n```rust\n"));
+        assert!(single.contains("step_one();"));
+        assert!(single.ends_with("Handle errors here instead of panicking."));
+
+        let old_range = DiffLineRange::new("src/lib.rs", DiffSide::Original, 2, 2);
+        let commit_scope = DiffAnnotationScope::Commit {
+            short_hash: "d6fc152f".into(),
+        };
+        let batch = format_diff_review_prompt(&[
+            (&range, &excerpt, "rust", &scope, "Check error handling"),
+            (
+                &old_range,
+                "    old();",
+                "rust",
+                &commit_scope,
+                "Keep fallback path",
+            ),
+        ]);
+        assert!(batch.starts_with("Diff review comments:\n"));
+        assert!(batch.contains("1. @src/lib.rs#L2-L3 [unstaged diff]"));
+        assert!(batch.contains("2. @src/lib.rs#L2 (original) [commit d6fc152f]"));
     }
 }
