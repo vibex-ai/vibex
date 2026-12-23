@@ -1219,6 +1219,17 @@ fn is_command_tool_call(tool: &ToolCallPayload) -> bool {
             .is_some_and(|name| is_command_tool_name(name))
 }
 
+fn is_command_activity_row(row: &TimelineRow, items: &[TimelineItem]) -> bool {
+    if row.kind == TimelineRowKind::Command {
+        return true;
+    }
+    timeline_row_newest_item(row, items).is_some_and(|item| match &item.payload {
+        TimelinePayload::Command(_) => true,
+        TimelinePayload::ToolCall(tool) => is_command_tool_call(tool),
+        _ => false,
+    })
+}
+
 fn fallback_activity_label(primary: &str, row_title: &str) -> Option<String> {
     let primary = primary.trim();
     if !primary.is_empty() {
@@ -1392,7 +1403,9 @@ pub enum TurnWaitReason {
 /// `background_tasks` reads the session's running background-task rows (see
 /// [`active_collaborations`]); it is only called when nothing in the turn
 /// itself is running, which is how a turn held open by background subagents
-/// reads. The turn's own background-task rows never count as a running tool.
+/// reads. The turn's own background-task rows never count as a running tool,
+/// and running shell commands are omitted so neither command descriptions nor
+/// raw command lines appear in the status bar above the composer.
 pub fn turn_wait_reason(
     turn: &TimelineConversationTurn,
     items: &[TimelineItem],
@@ -1409,6 +1422,9 @@ pub fn turn_wait_reason(
     if turn.pending_permission
         && let Some(row) = rows.iter().rev().find(|row| row.pending_permission)
     {
+        if is_command_activity_row(row, items) {
+            return None;
+        }
         let title = timeline_row_activity_label(row, items);
         return (!title.is_empty()).then_some(TurnWaitReason::Approval { title });
     }
@@ -1437,6 +1453,9 @@ pub fn turn_wait_reason(
     if let Some(row) = turn.process_rows.iter().rev().find(|row| {
         is_subagent_tool_row(row.kind) && row.streaming && !is_background_task_row(row, items)
     }) {
+        if is_command_activity_row(row, items) {
+            return None;
+        }
         let title = timeline_row_activity_label(row, items);
         return (!title.is_empty()).then_some(TurnWaitReason::Tool { title });
     }
@@ -4237,7 +4256,7 @@ mod tests {
     }
 
     #[test]
-    fn running_command_wait_reason_prefers_description_and_omits_raw_command() {
+    fn running_command_wait_reason_omits_command_description_and_raw_command() {
         let user = item(
             1,
             None,
@@ -4274,11 +4293,16 @@ mod tests {
         ];
         let turns =
             timeline_conversation_turns(&described_by_meta, Some(AgentSessionState::Running), true);
+        let turn = turns.last().unwrap();
         assert_eq!(
-            turn_wait_reason(turns.last().unwrap(), &described_by_meta, Vec::new),
-            Some(TurnWaitReason::Tool {
-                title: "Run targeted clippy".into(),
-            })
+            timeline_row_activity_label(&turn.process_rows[0], &described_by_meta),
+            "Run targeted clippy"
+        );
+        assert_eq!(
+            turn_wait_reason(turn, &described_by_meta, || {
+                panic!("a running command does not fall through to background tasks")
+            }),
+            None
         );
 
         let described_by_input = vec![
@@ -4311,12 +4335,12 @@ mod tests {
             Some(AgentSessionState::Running),
             true,
         );
+        let turn = turns.last().unwrap();
         assert_eq!(
-            turn_wait_reason(turns.last().unwrap(), &described_by_input, Vec::new),
-            Some(TurnWaitReason::Tool {
-                title: "Prepare temp dir and lint".into(),
-            })
+            timeline_row_activity_label(&turn.process_rows[0], &described_by_input),
+            "Prepare temp dir and lint"
         );
+        assert_eq!(turn_wait_reason(turn, &described_by_input, Vec::new), None);
 
         let mut truncated_ext = AgentEventRawExtension::new(
             Vec::new(),
@@ -4356,11 +4380,14 @@ mod tests {
             Some(AgentSessionState::Running),
             true,
         );
+        let turn = turns.last().unwrap();
         assert_eq!(
-            turn_wait_reason(turns.last().unwrap(), &described_by_full_detail, Vec::new),
-            Some(TurnWaitReason::Tool {
-                title: "Running clippy checks".into(),
-            })
+            timeline_row_activity_label(&turn.process_rows[0], &described_by_full_detail),
+            "Running clippy checks"
+        );
+        assert_eq!(
+            turn_wait_reason(turn, &described_by_full_detail, Vec::new),
+            None
         );
 
         let undescribed = vec![
@@ -4381,8 +4408,13 @@ mod tests {
         ];
         let turns =
             timeline_conversation_turns(&undescribed, Some(AgentSessionState::Running), true);
+        let turn = turns.last().unwrap();
         assert_eq!(
-            turn_wait_reason(turns.last().unwrap(), &undescribed, || {
+            timeline_row_activity_label(&turn.process_rows[0], &undescribed),
+            ""
+        );
+        assert_eq!(
+            turn_wait_reason(turn, &undescribed, || {
                 panic!("a running command does not fall through to background tasks")
             }),
             None
@@ -4390,7 +4422,7 @@ mod tests {
     }
 
     #[test]
-    fn running_command_tool_call_wait_reason_prefers_description_and_omits_raw_command() {
+    fn running_command_tool_call_wait_reason_omits_command_description_and_raw_command() {
         let user = item(
             1,
             None,
@@ -4433,15 +4465,15 @@ mod tests {
             ),
         ];
         let turns = timeline_conversation_turns(&described, Some(AgentSessionState::Running), true);
+        let turn = turns.last().unwrap();
         assert_eq!(
-            turn_wait_reason(turns.last().unwrap(), &described, Vec::new),
-            Some(TurnWaitReason::Tool {
-                title: "Run desktop-model tests".into(),
-            })
+            timeline_row_activity_label(&turn.process_rows[0], &described),
+            "Run desktop-model tests"
         );
+        assert_eq!(turn_wait_reason(turn, &described, Vec::new), None);
 
         let undescribed = vec![
-            user,
+            user.clone(),
             item(
                 2,
                 None,
@@ -4468,6 +4500,31 @@ mod tests {
         assert_eq!(
             turn_wait_reason(turns.last().unwrap(), &undescribed, Vec::new),
             None
+        );
+
+        let non_command = vec![
+            user,
+            item(
+                2,
+                None,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "call-3".into(),
+                    tool_name: "read_file".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "Read protocol.rs".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+        ];
+        let turns =
+            timeline_conversation_turns(&non_command, Some(AgentSessionState::Running), true);
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &non_command, Vec::new),
+            Some(TurnWaitReason::Tool {
+                title: "Read protocol.rs".into(),
+            })
         );
     }
 
