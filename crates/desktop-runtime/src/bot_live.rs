@@ -120,6 +120,7 @@ struct LiveSessionState {
     bot_name: String,
     autonomy_preset: BotAutonomyPreset,
     home_session_id: Option<VibexSessionId>,
+    ephemeral_agent_session_id: Option<VibexSessionId>,
     computer_session_id: ComputerSessionId,
     capture_scope: BotLiveCaptureScope,
     floor: FloorController,
@@ -176,6 +177,8 @@ impl LiveSessionState {
             overlay_shapes: self.overlay_shapes.clone(),
             demo_recording: self.demo_recorder.as_ref().map(DemoRecorder::snapshot),
             linked_worker_sessions: self.linked_worker_sessions.clone(),
+            computer_session_id: Some(self.computer_session_id.clone()),
+            ephemeral_agent_session_id: self.ephemeral_agent_session_id.clone(),
             capabilities: self.capabilities.clone(),
             started_at_ms: self.started_at_ms,
             last_activity_at_ms: self.last_activity_at_ms,
@@ -641,6 +644,7 @@ impl BotLiveCoPilotRuntime {
             language_hint: None,
         };
         let mut event_stream = backend.start(init).await.map_err(VibexError::from)?;
+        let ephemeral_agent_session_id = self.bots.ephemeral_live_session_for(&bot.id);
 
         // Subscribe to speech events *before* re-checking installation status so
         // no completion event can be missed between the check and the watcher loop.
@@ -684,6 +688,7 @@ impl BotLiveCoPilotRuntime {
             bot_name: bot.name.clone(),
             autonomy_preset: bot.autonomy_preset,
             home_session_id: bot.home_session_id.clone(),
+            ephemeral_agent_session_id,
             computer_session_id,
             capture_scope,
             floor: FloorController::new(mode),

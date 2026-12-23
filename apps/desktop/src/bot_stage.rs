@@ -1331,6 +1331,8 @@ impl VibexWorkbench {
                 {
                     return;
                 }
+                let suppress_for_saygo = self
+                    .should_suppress_computer_panel_for_saygo(Some(&session_id), &agent_session_id);
                 self.bot_shell
                     .stage_manager
                     .computer_session_by_agent
@@ -1345,6 +1347,7 @@ impl VibexWorkbench {
                     .remove(&agent_session_id);
 
                 if self.bot_shell.stage_manager.auto_open_on_control
+                    && !suppress_for_saygo
                     && self.bot_shell.bot_mode
                     && self.active_bot_direct_session_id().as_ref() == Some(&agent_session_id)
                     && let Some(bot_id) = self

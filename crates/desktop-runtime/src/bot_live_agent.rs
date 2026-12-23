@@ -247,14 +247,16 @@ impl Drop for BotAgentLiveBackend {
             let sid = st.session_id.take();
             let paths = std::mem::take(&mut st.temp_frame_paths);
             cleanup_temp_frames_sync(&paths);
-            if let Some(session_id) = sid
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                let manager = self.bots.agent_manager();
-                handle.spawn(async move {
-                    let _ = manager.interrupt(&session_id).await;
-                    let _ = manager.delete_session(&session_id).await;
-                });
+            if let Some(session_id) = sid {
+                self.bots
+                    .clear_ephemeral_live_session(&self.bot_id, &session_id);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let manager = self.bots.agent_manager();
+                    handle.spawn(async move {
+                        let _ = manager.interrupt(&session_id).await;
+                        let _ = manager.delete_session(&session_id).await;
+                    });
+                }
             }
         }
     }

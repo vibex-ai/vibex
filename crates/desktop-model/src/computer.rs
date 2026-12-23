@@ -79,6 +79,13 @@ pub struct ComputerUiState {
     /// Agent session so the window never fights the reader.
     #[serde(default = "default_auto_open_panel")]
     pub auto_open_panel: bool,
+    /// Whether the floating computer-use monitor panel also opens automatically
+    /// while Bot SayGo controls the host's real screen. Default `false` because
+    /// SayGo already surfaces its floating Bot companion pill, click-through
+    /// overlay, and global Esc×2 hard stop (virtual desktop sessions still open
+    /// their viewport so the isolated screen remains visible).
+    #[serde(default)]
+    pub auto_open_panel_in_saygo: bool,
     /// How long one desktop call may take, in milliseconds.
     #[serde(default = "default_call_timeout_ms")]
     pub call_timeout_ms: u64,
@@ -123,6 +130,7 @@ impl Default for ComputerUiState {
             approval_policy: ComputerApprovalPolicy::Ask,
             allow_self_target: false,
             auto_open_panel: true,
+            auto_open_panel_in_saygo: false,
             call_timeout_ms: COMPUTER_CALL_TIMEOUT_DEFAULT_MS,
             wayland_opt_in: None,
             virtual_desktop: true,
@@ -174,8 +182,10 @@ mod tests {
         // the panel is already on screen. A file written before the switch
         // existed must still get it.
         assert!(ComputerUiState::default().auto_open_panel);
+        assert!(!ComputerUiState::default().auto_open_panel_in_saygo);
         let from_disk: ComputerUiState = serde_json::from_str("{}").unwrap();
         assert!(from_disk.auto_open_panel);
+        assert!(!from_disk.auto_open_panel_in_saygo);
     }
 
     #[test]
@@ -214,6 +224,7 @@ mod tests {
             approval_policy: ComputerApprovalPolicy::Allow,
             allow_self_target: true,
             auto_open_panel: false,
+            auto_open_panel_in_saygo: true,
             call_timeout_ms: 120_000,
             wayland_opt_in: Some(false),
             virtual_desktop: false,
@@ -226,6 +237,7 @@ mod tests {
         assert_eq!(state.panel_mode.as_str(), "floating");
         assert!(state.panel_mode.is_floating());
         assert!(!decoded.auto_open_panel);
+        assert!(decoded.auto_open_panel_in_saygo);
         assert!(!decoded.virtual_desktop);
     }
 

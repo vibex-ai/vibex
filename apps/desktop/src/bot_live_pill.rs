@@ -1492,6 +1492,9 @@ impl BotLivePillSurface {
                 if let Some(live) = self.snapshot.live.as_mut() {
                     live.seq = event.seq;
                     live.capture_scope = capture_scope;
+                    cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                        live.clone(),
+                    ))));
                 }
             }
             BotLiveCoPilotEventKind::DemoRecordingUpdated { recording } => {

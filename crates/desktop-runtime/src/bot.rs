@@ -346,6 +346,11 @@ impl BotHandle {
     }
 
     pub(crate) fn link_ephemeral_live_session(&self, bot_id: &BotId, session_id: &VibexSessionId) {
+        self.service
+            .ephemeral_live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(bot_id.clone(), session_id.clone());
         if let Ok(conn) = self.service.open() {
             let _ = BotSessionRepository::link(
                 &conn,
@@ -358,6 +363,26 @@ impl BotHandle {
                     created_at_ms: unix_timestamp_ms(),
                 },
             );
+        }
+    }
+
+    pub(crate) fn ephemeral_live_session_for(&self, bot_id: &BotId) -> Option<VibexSessionId> {
+        self.service
+            .ephemeral_live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(bot_id)
+            .cloned()
+    }
+
+    pub(crate) fn clear_ephemeral_live_session(&self, bot_id: &BotId, session_id: &VibexSessionId) {
+        let mut guard = self
+            .service
+            .ephemeral_live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.get(bot_id) == Some(session_id) {
+            guard.remove(bot_id);
         }
     }
 
@@ -2568,6 +2593,7 @@ struct BotService {
     standby_shutting_down: std::sync::atomic::AtomicBool,
     forge: Mutex<Option<crate::ForgeHandle>>,
     peer_pool: Mutex<Option<crate::PeerPoolHandle>>,
+    ephemeral_live_sessions: Mutex<HashMap<BotId, VibexSessionId>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2727,6 +2753,7 @@ impl BotService {
             standby_shutting_down: std::sync::atomic::AtomicBool::new(false),
             forge: Mutex::new(None),
             peer_pool: Mutex::new(None),
+            ephemeral_live_sessions: Mutex::new(HashMap::new()),
         }
     }
 

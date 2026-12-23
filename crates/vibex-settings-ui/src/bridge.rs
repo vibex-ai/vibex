@@ -1421,6 +1421,7 @@ pub enum SettingsCommand {
     OpenComputerPanel,
     SetComputerPanelMode(ComputerPanelMode),
     SetComputerAutoOpenPanel(bool),
+    SetComputerAutoOpenPanelInSayGo(bool),
     SetComputerApprovalPolicy(ComputerApprovalPolicy),
     SetComputerAllowSelfTarget(bool),
     SetComputerCallTimeoutMs(u64),

@@ -924,6 +924,8 @@ pub fn render_computer_page(
     let b_open_panel = bridge.clone();
     let auto_open = cu.auto_open_panel;
     let b_auto_open = bridge.clone();
+    let auto_open_in_saygo = cu.auto_open_panel_in_saygo;
+    let b_auto_open_saygo = bridge.clone();
 
     let panel_card = settings_card(
         Some(locale.tr("Panel", "面板", "面板")),
@@ -986,6 +988,40 @@ pub fn render_computer_page(
                 toggle_switch(auto_open, false, theme, move || {
                     b_auto_open.send(SettingsCommand::SetComputerAutoOpenPanel(!auto_open));
                 }),
+                stacked,
+                false,
+                theme,
+            ),
+            setting_row(
+                locale.tr(
+                    "Auto-open during Bot SayGo",
+                    "SayGo 时自动打开面板",
+                    "SayGo 時自動開啟面板",
+                ),
+                Some(
+                    locale
+                        .tr(
+                            "Also open the floating panel while Bot SayGo controls your real screen (virtual desktop always opens its viewport).",
+                            "Bot SayGo 控制真实屏幕时也自动弹出电脑操作浮窗（关闭时仅保留顶部 Bot 胶囊，隔离虚拟桌面不受影响）。",
+                            "Bot SayGo 控制真實螢幕時也自動彈出電腦操作浮窗（關閉時僅保留頂部 Bot 膠囊，隔離虛擬桌面不受影響）。",
+                        )
+                        .to_string(),
+                ),
+                view()
+                    .opacity(if auto_open { 1.0 } else { 0.48 })
+                    .child(toggle_switch(
+                        auto_open_in_saygo,
+                        !auto_open,
+                        theme,
+                        move || {
+                            b_auto_open_saygo.send(
+                                SettingsCommand::SetComputerAutoOpenPanelInSayGo(
+                                    !auto_open_in_saygo,
+                                ),
+                            );
+                        },
+                    ))
+                    .into_element(),
                 stacked,
                 false,
                 theme,

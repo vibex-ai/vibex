@@ -19690,13 +19690,37 @@ impl VibexWorkbench {
     /// and when a panel is already on screen — the reader's own panel is never
     /// replaced under them. The bridge only attached here, so a shell driving a
     /// paired remote runtime never opens a panel for the machine underneath.
+    /// Returns `true` when an automatic computer-use panel open belongs to the
+    /// active Bot SayGo session driving the host's real screen and the user has
+    /// not opted into auto-opening the monitor panel during SayGo.
+    pub(crate) fn should_suppress_computer_panel_for_saygo(
+        &self,
+        computer_session_id: Option<&vibex_core::ComputerSessionId>,
+        agent_session_id: &VibexSessionId,
+    ) -> bool {
+        should_suppress_auto_computer_panel_for_saygo(
+            self.ui_state.computer.auto_open_panel_in_saygo,
+            self.ui_state.computer.virtual_desktop,
+            self.bot_shell.active_live_copilot.as_ref(),
+            computer_session_id,
+            agent_session_id,
+        )
+    }
+
     pub(crate) fn open_computer_panel_for_agent(
         &mut self,
+        computer_session_id: Option<vibex_core::ComputerSessionId>,
         agent_session_id: VibexSessionId,
         cx: &mut Context<Self>,
     ) {
         self.record_computer_session(&agent_session_id);
         if !self.ui_state.computer.auto_open_panel {
+            return;
+        }
+        if self.should_suppress_computer_panel_for_saygo(
+            computer_session_id.as_ref(),
+            &agent_session_id,
+        ) {
             return;
         }
         if self.computer_panel_window.is_some() || self.computer_panel_embedded.is_some() {
@@ -31929,9 +31953,14 @@ impl VibexWorkbench {
                     };
                     let update_result = match event {
                         ComputerServiceEvent::AgentSessionStarted {
-                            agent_session_id, ..
+                            session_id,
+                            agent_session_id,
                         } => entity.update(cx, |this, cx| {
-                            this.open_computer_panel_for_agent(agent_session_id, cx);
+                            this.open_computer_panel_for_agent(
+                                Some(session_id),
+                                agent_session_id,
+                                cx,
+                            );
                         }),
                         ComputerServiceEvent::AgentControlChanged {
                             agent_session_id,
@@ -79632,6 +79661,12 @@ impl VibexWorkbench {
     /// window, and the runtime has no say in that.
     fn set_computer_auto_open_panel(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.ui_state.computer.auto_open_panel = enabled;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    fn set_computer_auto_open_panel_in_saygo(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ui_state.computer.auto_open_panel_in_saygo = enabled;
         self.queue_ui_state();
         cx.notify();
     }
@@ -138798,6 +138833,12 @@ impl FoundationSettings {
                     .update(cx, |wb, cx| wb.set_computer_auto_open_panel(enabled, cx));
                 cx.notify();
             }
+            SettingsCommand::SetComputerAutoOpenPanelInSayGo(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_computer_auto_open_panel_in_saygo(enabled, cx)
+                });
+                cx.notify();
+            }
             SettingsCommand::SetComputerApprovalPolicy(policy) => {
                 let _ = self
                     .workbench
@@ -143399,6 +143440,31 @@ fn push_conversation_row(out: &mut String, speaker: &str, body: &str) {
     out.push_str("\n\n");
     out.push_str(body);
     out.push_str("\n\n");
+}
+
+fn should_suppress_auto_computer_panel_for_saygo(
+    auto_open_panel_in_saygo: bool,
+    global_virtual_desktop: bool,
+    active_live: Option<&vibex_core::BotLiveCoPilotSnapshot>,
+    computer_session_id: Option<&vibex_core::ComputerSessionId>,
+    agent_session_id: &VibexSessionId,
+) -> bool {
+    if auto_open_panel_in_saygo || global_virtual_desktop {
+        return false;
+    }
+    let Some(live) = active_live else {
+        return false;
+    };
+    if live.phase == vibex_core::BotLiveCoPilotPhase::Stopped
+        || live.capture_scope == vibex_core::BotLiveCaptureScope::VirtualDesktop
+    {
+        return false;
+    }
+    let matches_computer_session =
+        computer_session_id.is_some_and(|csid| live.computer_session_id.as_ref() == Some(csid));
+    let matches_ephemeral_session =
+        live.ephemeral_agent_session_id.as_ref() == Some(agent_session_id);
+    matches_computer_session || matches_ephemeral_session
 }
 
 #[cfg(test)]
@@ -172321,7 +172387,8 @@ mod tests {
             .expect("the panel group should be one inspectable card");
         assert!(
             panel_group.contains("SetComputerPanelMode")
-                && panel_group.contains("SetComputerAutoOpenPanel"),
+                && panel_group.contains("SetComputerAutoOpenPanel")
+                && panel_group.contains("SetComputerAutoOpenPanelInSayGo"),
             "the automatic switch belongs beside the panel it opens"
         );
         assert!(
@@ -172358,6 +172425,114 @@ mod tests {
             !toggle.contains("if self.ui_state.computer.panel_mode == mode {\n            return;"),
             "the toggle must not early-return on the preference"
         );
+    }
+
+    #[test]
+    fn saygo_suppresses_auto_computer_panel_only_for_real_screen_saygo_sessions() {
+        let saygo_comp_sid = vibex_core::ComputerSessionId::new();
+        let saygo_ephemeral_sid = VibexSessionId::new();
+        let other_comp_sid = vibex_core::ComputerSessionId::new();
+        let other_agent_sid = VibexSessionId::new();
+
+        let make_live = |scope: vibex_core::BotLiveCaptureScope,
+                         phase: vibex_core::BotLiveCoPilotPhase| {
+            vibex_core::BotLiveCoPilotSnapshot {
+                seq: 1,
+                session_id: vibex_core::BotLiveSessionId::new(),
+                bot_id: vibex_core::BotId::new(),
+                bot_name: "Capsule".to_string(),
+                mode: vibex_core::BotLiveCoPilotMode::CoOp,
+                capture_scope: scope,
+                phase,
+                expression_hint: vibex_core::BotLiveExpressionHint::Listening,
+                speaking: false,
+                muted: false,
+                speak_replies: false,
+                stt_model_downloading: false,
+                stt_download_percent: None,
+                scene_generation: 1,
+                latest_pointer: None,
+                pending_confirm: None,
+                overlay_shapes: Vec::new(),
+                demo_recording: None,
+                linked_worker_sessions: Vec::new(),
+                computer_session_id: Some(saygo_comp_sid.clone()),
+                ephemeral_agent_session_id: Some(saygo_ephemeral_sid.clone()),
+                capabilities: vibex_core::BotLivePlatformCapabilities {
+                    display_server: vibex_core::ComputerPlatform::LinuxWayland,
+                    audio_capture: vibex_core::BotLiveCapabilitySupport::Full,
+                    audio_playback: vibex_core::BotLiveCapabilitySupport::Full,
+                    cua_driver_version: None,
+                    cua_driver_meets_floor: true,
+                    cua_persistent_transport: true,
+                    cua_agent_cursor: false,
+                    cua_diff_observation: true,
+                    physical_input_monitor: vibex_core::BotLiveCapabilitySupport::Degraded,
+                    click_through_overlay: vibex_core::BotLiveCapabilitySupport::Full,
+                    capture_hud_exclusion: vibex_core::BotLiveCapabilitySupport::Degraded,
+                    virtual_desktop_fallback: vibex_core::BotLiveCapabilitySupport::Full,
+                    notes: Vec::new(),
+                },
+                started_at_ms: 1_000,
+                last_activity_at_ms: 1_000,
+            }
+        };
+
+        let real_live = make_live(
+            vibex_core::BotLiveCaptureScope::ActiveWindow,
+            vibex_core::BotLiveCoPilotPhase::Listening,
+        );
+        // Active SayGo controlling the real screen suppresses auto-open by default
+        // for both `live_act` (computer_session_id) and `BotAgentLiveBackend` (ephemeral_agent_session_id).
+        assert!(should_suppress_auto_computer_panel_for_saygo(
+            false,
+            false,
+            Some(&real_live),
+            Some(&saygo_comp_sid),
+            &other_agent_sid,
+        ));
+        assert!(should_suppress_auto_computer_panel_for_saygo(
+            false,
+            false,
+            Some(&real_live),
+            Some(&other_comp_sid),
+            &saygo_ephemeral_sid,
+        ));
+        // Unrelated regular Agents still auto-open the computer panel even while SayGo is active.
+        assert!(!should_suppress_auto_computer_panel_for_saygo(
+            false,
+            false,
+            Some(&real_live),
+            Some(&other_comp_sid),
+            &other_agent_sid,
+        ));
+        // Explicit user opt-in allows the floating panel during SayGo.
+        assert!(!should_suppress_auto_computer_panel_for_saygo(
+            true,
+            false,
+            Some(&real_live),
+            Some(&saygo_comp_sid),
+            &saygo_ephemeral_sid,
+        ));
+        // Virtual desktop always keeps its viewport auto-open.
+        assert!(!should_suppress_auto_computer_panel_for_saygo(
+            false,
+            true,
+            Some(&real_live),
+            Some(&saygo_comp_sid),
+            &saygo_ephemeral_sid,
+        ));
+        let vdesk_live = make_live(
+            vibex_core::BotLiveCaptureScope::VirtualDesktop,
+            vibex_core::BotLiveCoPilotPhase::Listening,
+        );
+        assert!(!should_suppress_auto_computer_panel_for_saygo(
+            false,
+            false,
+            Some(&vdesk_live),
+            Some(&saygo_comp_sid),
+            &saygo_ephemeral_sid,
+        ));
     }
 
     /// A machine with no driver cannot turn computer use on, and the switch

@@ -20818,6 +20818,8 @@ mod tests {
                 overlay_shapes: Vec::new(),
                 demo_recording: None,
                 linked_worker_sessions: Vec::new(),
+                computer_session_id: None,
+                ephemeral_agent_session_id: None,
                 capabilities: BotLivePlatformCapabilities {
                     display_server: ComputerPlatform::LinuxWayland,
                     audio_capture: BotLiveCapabilitySupport::Full,

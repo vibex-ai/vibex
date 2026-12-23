@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bot::BotAutonomyPreset;
 use crate::computer::{ComputerPlatform, ComputerRect, ComputerRiskClass};
-use crate::ids::{BotId, BotItemId, BotLiveSessionId, VibexSessionId};
+use crate::ids::{BotId, BotItemId, BotLiveSessionId, ComputerSessionId, VibexSessionId};
 
 /// Maximum UTF-8 character count preserved in a redacted pointer selection excerpt.
 pub const BOT_LIVE_MAX_SELECTION_EXCERPT_CHARS: usize = 512;
@@ -627,6 +627,12 @@ pub struct BotLiveCoPilotSnapshot {
     pub demo_recording: Option<BotLiveDemoRecording>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_worker_sessions: Vec<VibexSessionId>,
+    /// Desktop computer-use session ID owned by this live co-pilot session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_session_id: Option<ComputerSessionId>,
+    /// Ephemeral ACP agent session ID backing `BotDefault` live turns, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_agent_session_id: Option<VibexSessionId>,
     pub capabilities: BotLivePlatformCapabilities,
     pub started_at_ms: i64,
     pub last_activity_at_ms: i64,
