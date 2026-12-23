@@ -1,9 +1,16 @@
 mod commit_message;
+mod diff_view;
 mod editor_commands;
 mod formatter;
 mod git_stash;
 mod outline;
 mod trash;
+
+use diff_view::{
+    LoadedConflictFile, UpstreamDiffStateEntry, build_text_comparison_diff_file,
+    conflict_resolution_progress, is_combined_git_diff, parse_conflict_diff_file,
+    parse_git_patch_files, resolve_all_conflicts,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -44,6 +51,10 @@ use gpui_component::{
     calendar::Date,
     date_picker::{DatePicker, DatePickerEvent, DatePickerState},
     dialog::{DialogAction, DialogClose, DialogFooter},
+    diff::{
+        Diff as UpstreamDiff, DiffChangeIndicator, DiffConflictResolution, DiffEvent, DiffFile,
+        DiffHoverHighlight, DiffHunkSeparator, DiffMode, DiffState,
+    },
     empty::{
         Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
     },
@@ -1239,7 +1250,8 @@ struct OutlineOverlay {
 
 struct ConflictDiffModal {
     path: String,
-    diff_rows: Vec<(char, Option<usize>, Option<usize>, String)>,
+    diff_state: Entity<DiffState>,
+    split_view: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2413,9 +2425,12 @@ pub struct CodeWorkbench {
     lifecycle_action_task: Option<Task<()>>,
     file_tasks: BTreeMap<String, Task<()>>,
     diff_tasks: BTreeMap<GitSelectionKey, Task<()>>,
+    conflict_diff_tasks: BTreeMap<String, Task<()>>,
     commit_detail_tasks: BTreeMap<String, Task<()>>,
     stash_detail_tasks: BTreeMap<String, Task<()>>,
     mutation_task: Option<Task<()>>,
+    git_conflict_files: BTreeMap<String, LoadedConflictFile>,
+    conflict_save_pending: BTreeSet<String>,
     lifecycle_snapshot: Option<GitWorktreeLifecycleSnapshot>,
     lifecycle_confirmation: Option<WorktreeLifecycleConfirmation>,
     lifecycle_confirmation_revision: u64,
@@ -2430,9 +2445,12 @@ pub struct CodeWorkbench {
     git_scroll: UniformListScrollHandle,
     stash_scroll: UniformListScrollHandle,
     preview_diff_lists: BTreeMap<String, PatchListState>,
+    preview_diff_states: BTreeMap<String, UpstreamDiffStateEntry>,
     preview_commit_lists: BTreeMap<String, PatchListState>,
+    preview_commit_diff_states: BTreeMap<String, UpstreamDiffStateEntry>,
     preview_commit_focus_requests: BTreeMap<String, u64>,
     preview_stash_lists: BTreeMap<String, PatchListState>,
+    preview_stash_diff_states: BTreeMap<String, UpstreamDiffStateEntry>,
     preview_stash_focus_requests: BTreeMap<String, u64>,
     /// Commit hashes whose message body the reader expanded past the collapsed
     /// preview. A long body would otherwise push the patch off screen, so the
@@ -2691,9 +2709,12 @@ impl CodeWorkbench {
             lifecycle_action_task: None,
             file_tasks: BTreeMap::new(),
             diff_tasks: BTreeMap::new(),
+            conflict_diff_tasks: BTreeMap::new(),
             commit_detail_tasks: BTreeMap::new(),
             stash_detail_tasks: BTreeMap::new(),
             mutation_task: None,
+            git_conflict_files: BTreeMap::new(),
+            conflict_save_pending: BTreeSet::new(),
             lifecycle_snapshot: None,
             lifecycle_confirmation: None,
             lifecycle_confirmation_revision: 0,
@@ -2708,9 +2729,12 @@ impl CodeWorkbench {
             git_scroll: UniformListScrollHandle::new(),
             stash_scroll: UniformListScrollHandle::new(),
             preview_diff_lists: BTreeMap::new(),
+            preview_diff_states: BTreeMap::new(),
             preview_commit_lists: BTreeMap::new(),
+            preview_commit_diff_states: BTreeMap::new(),
             preview_commit_focus_requests: BTreeMap::new(),
             preview_stash_lists: BTreeMap::new(),
+            preview_stash_diff_states: BTreeMap::new(),
             preview_stash_focus_requests: BTreeMap::new(),
             commit_body_expanded: BTreeSet::new(),
             git_preview_errors: BTreeMap::new(),
@@ -4271,9 +4295,12 @@ impl CodeWorkbench {
         self.pending_file_search_directory_reveal = None;
         self.pending_file_tree_reveal = None;
         self.preview_diff_lists.clear();
+        self.preview_diff_states.clear();
         self.preview_commit_lists.clear();
+        self.preview_commit_diff_states.clear();
         self.preview_commit_focus_requests.clear();
         self.preview_stash_lists.clear();
+        self.preview_stash_diff_states.clear();
         self.preview_stash_focus_requests.clear();
         self.git_preview_errors.clear();
     }
@@ -4901,6 +4928,9 @@ impl CodeWorkbench {
         self.stash_task = None;
         self.terminal_list_task = None;
         self.diff_tasks.clear();
+        self.conflict_diff_tasks.clear();
+        self.git_conflict_files.clear();
+        self.conflict_save_pending.clear();
         self.commit_detail_tasks.clear();
         self.stash_detail_tasks.clear();
         self.mutation_task = None;
@@ -5072,6 +5102,9 @@ impl CodeWorkbench {
         self.branch_forge_status = None;
         self.branch_forge_revision = self.branch_forge_revision.wrapping_add(1);
         self.diff_tasks.clear();
+        self.conflict_diff_tasks.clear();
+        self.git_conflict_files.clear();
+        self.conflict_save_pending.clear();
         self.commit_detail_tasks.clear();
         self.stash_detail_tasks.clear();
         self.file_tree.reset_workspace(workspace_id.clone());
@@ -6380,7 +6413,12 @@ impl CodeWorkbench {
                 match outcome {
                     Ok(Ok(status)) => {
                         this.git_repository_available = true;
+                        let previous_epoch = this.git.revision_epoch();
                         if this.git.apply_status(&ticket, status.clone()) {
+                            if this.git.revision_epoch() != previous_epoch {
+                                this.git_conflict_files.clear();
+                                this.conflict_diff_tasks.clear();
+                            }
                             this.sync_git_status_snapshot();
                             this.file_tree.set_git_changes(&status.changes);
                             this.reconcile_git_selection();
@@ -11545,7 +11583,9 @@ impl CodeWorkbench {
         self.close_lifecycle(tab_id);
         self.cleanup_closed_tab_stash(tab_id);
         self.preview_diff_lists.remove(tab_id);
+        self.preview_diff_states.remove(tab_id);
         self.preview_commit_lists.remove(tab_id);
+        self.preview_commit_diff_states.remove(tab_id);
         self.preview_commit_focus_requests.remove(tab_id);
         self.git_preview_errors.remove(tab_id);
         if let Some(terminal_id) = tab_id.strip_prefix("terminal:")
@@ -11936,6 +11976,8 @@ impl CodeWorkbench {
                 }
                 if stored {
                     this.sync_editor_git_gutter(&task_path, cx);
+                    this.git_conflict_files.remove(&task_path);
+                    this.conflict_diff_tasks.remove(&task_path);
                 }
                 // An autosave only closes the gap it was scheduled for: edits
                 // made while the write was in flight stay unsaved and either
@@ -13840,28 +13882,17 @@ impl CodeWorkbench {
                 match outcome {
                     Ok(Ok(file)) => {
                         let disk_content = file.content.unwrap_or_default();
-                        let diff = similar::TextDiff::from_lines(&disk_content, &local_content);
-                        let mut diff_rows = Vec::new();
-                        for change in diff.iter_all_changes() {
-                            let tag = match change.tag() {
-                                similar::ChangeTag::Delete => '-',
-                                similar::ChangeTag::Insert => '+',
-                                similar::ChangeTag::Equal => ' ',
-                            };
-                            let text = change
-                                .to_string_lossy()
-                                .trim_end_matches(&['\r', '\n'][..])
-                                .to_string();
-                            diff_rows.push((
-                                tag,
-                                change.old_index().map(|i| i + 1),
-                                change.new_index().map(|i| i + 1),
-                                text,
-                            ));
-                        }
+                        let diff_file = build_text_comparison_diff_file(
+                            &task_path,
+                            &disk_content,
+                            &local_content,
+                            language_for_path(&task_path),
+                        );
+                        let diff_state = cx.new(|cx| DiffState::new([diff_file], cx));
                         this.conflict_diff = Some(ConflictDiffModal {
                             path: task_path,
-                            diff_rows,
+                            diff_state,
+                            split_view: false,
                         });
                         cx.notify();
                     }
@@ -14521,7 +14552,8 @@ impl CodeWorkbench {
         let modal = self.conflict_diff.as_ref()?;
         let entity = cx.weak_entity();
         let path = modal.path.clone();
-        let rows = modal.diff_rows.clone();
+        let diff_state = modal.diff_state.clone();
+        let split_view = modal.split_view;
 
         Some(
             div()
@@ -14542,7 +14574,8 @@ impl CodeWorkbench {
                 .child(
                     v_flex()
                         .id("conflict-diff-modal")
-                        .w(px(760.0))
+                        .w(px(900.0))
+                        .h(px(620.0))
                         .max_w(relative(0.95))
                         .max_h(relative(0.85))
                         .rounded(cx.theme().radius_lg)
@@ -14554,6 +14587,7 @@ impl CodeWorkbench {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             h_flex()
+                                .flex_none()
                                 .px_3()
                                 .py_2()
                                 .gap_2()
@@ -14576,6 +14610,34 @@ impl CodeWorkbench {
                                             )
                                         )),
                                 )
+                                .child(commit_view_toggle(
+                                    "conflict-modal-split".to_string(),
+                                    Icon::default()
+                                        .path("icons/vibex/columns-2.svg")
+                                        .size(px(14.0))
+                                        .into_any_element(),
+                                    locale::text("Side-by-side diff", "双栏显示", "雙欄顯示"),
+                                    split_view,
+                                    {
+                                        let entity = entity.clone();
+                                        move |_, _, cx| {
+                                            let _ = entity.update(cx, |this, cx| {
+                                                if let Some(modal) = this.conflict_diff.as_mut() {
+                                                    modal.split_view = !modal.split_view;
+                                                    let mode = if modal.split_view {
+                                                        DiffMode::Split
+                                                    } else {
+                                                        DiffMode::Unified
+                                                    };
+                                                    modal.diff_state.update(cx, |state, cx| {
+                                                        state.set_mode(mode, cx)
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                    },
+                                ))
                                 .child(
                                     Button::new("conflict-reload-disk")
                                         .xsmall()
@@ -14636,68 +14698,22 @@ impl CodeWorkbench {
                                 ),
                         )
                         .child(
-                            v_flex()
+                            div()
                                 .id("conflict-diff-body")
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
-                                .overflow_y_scroll()
-                                .p_2()
-                                .font_family(self.code_font_family.clone())
-                                .text_size(px(f32::from(self.code_font_size)))
-                                .children(rows.into_iter().take(2000).map(
-                                    |(tag, old_l, new_l, line)| {
-                                        let bg = match tag {
-                                            '-' => Some(cx.theme().danger.opacity(0.14)),
-                                            '+' => Some(cx.theme().success.opacity(0.14)),
-                                            _ => None,
-                                        };
-                                        let marker_color = match tag {
-                                            '-' => cx.theme().danger,
-                                            '+' => cx.theme().success,
-                                            _ => cx.theme().muted_foreground,
-                                        };
-                                        h_flex()
-                                            .w_full()
-                                            .px_2()
-                                            .gap_2()
-                                            .when_some(bg, |this, bg| this.bg(bg))
-                                            .child(
-                                                div()
-                                                    .w(px(36.0))
-                                                    .text_right()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(
-                                                        old_l
-                                                            .map(|n| n.to_string())
-                                                            .unwrap_or_default(),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(36.0))
-                                                    .text_right()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(
-                                                        new_l
-                                                            .map(|n| n.to_string())
-                                                            .unwrap_or_default(),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(14.0))
-                                                    .text_color(marker_color)
-                                                    .child(tag.to_string()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(line),
-                                            )
-                                    },
-                                )),
+                                .size_full()
+                                .child(
+                                    UpstreamDiff::new(&diff_state)
+                                        .size_full()
+                                        .header_visible(false)
+                                        .sticky_header(false)
+                                        .soft_wrap(true)
+                                        .change_indicator(DiffChangeIndicator::Bars)
+                                        .hover_highlight(DiffHoverHighlight::Line)
+                                        .hunk_separator(DiffHunkSeparator::Metadata),
+                                ),
                         ),
                 )
                 .into_any_element(),
@@ -14933,8 +14949,199 @@ impl CodeWorkbench {
         if let Some(tab_id) = tab_id {
             self.activate_tab(&tab_id, cx);
         }
+        if !key.staged && self.git.is_conflict_path(&key.path) {
+            self.load_conflict_file(&key.path, cx);
+        }
         self.load_diff(key, cx);
         self.persist(cx);
+        cx.notify();
+    }
+
+    fn load_conflict_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.workspace_root_available {
+            return;
+        }
+        let Some(normalized) = normalized_relative_path(path) else {
+            return;
+        };
+        if self.git_conflict_files.contains_key(&normalized)
+            || self.conflict_diff_tasks.contains_key(&normalized)
+        {
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
+        let request = FileReadRequest {
+            workspace_id: workspace.id,
+            path: normalized.clone(),
+            max_bytes: Some(FILE_PREVIEW_MAX_BYTES),
+        };
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { backend.file().read_file(request).await });
+        let task_path = normalized.clone();
+        let tab_id = git_diff_tab_id(&GitSelectionKey {
+            path: normalized.clone(),
+            staged: false,
+        });
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
+                this.conflict_diff_tasks.remove(&task_path);
+                match outcome {
+                    Ok(Ok(file)) => {
+                        let is_binary = file.preview_kind == FilePreviewKind::Binary
+                            || file.encoding == FileEncoding::Binary;
+                        let revision =
+                            (!file.content_revision.is_empty()).then_some(file.content_revision);
+                        this.git_conflict_files.insert(
+                            task_path,
+                            LoadedConflictFile {
+                                revision,
+                                content: Arc::from(file.content.unwrap_or_default()),
+                                encoding: file.encoding,
+                                line_ending: file.line_ending,
+                                is_binary,
+                                truncated: file.truncated,
+                            },
+                        );
+                        this.git_preview_errors.remove(&tab_id);
+                    }
+                    Ok(Err(error)) => {
+                        this.git_preview_errors
+                            .insert(tab_id, format!("{}: {}", error.code, error.message));
+                    }
+                    Err(error) => {
+                        this.git_preview_errors
+                            .insert(tab_id, format!("Failed to read conflict file: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.conflict_diff_tasks.insert(normalized, task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_and_stage_resolved_conflict(
+        &mut self,
+        path: String,
+        resolved_content: String,
+        expected_revision: Option<String>,
+        encoding: FileEncoding,
+        line_ending: FileLineEnding,
+        stage_after_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conflict_save_pending.contains(&path) {
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
+        let request = FileWriteRequest {
+            workspace_id: workspace.id,
+            path: path.clone(),
+            content: resolved_content.clone(),
+            create_if_missing: false,
+            expected_revision,
+            encoding: Some(encoding),
+            line_ending: Some(line_ending),
+        };
+        self.conflict_save_pending.insert(path.clone());
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .file()
+                .write_file(MutationRequest::new(request))
+                .await
+        });
+        let task_path = path.clone();
+        let tab_id = git_diff_tab_id(&GitSelectionKey {
+            path: path.clone(),
+            staged: false,
+        });
+        let task = cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.file_tasks
+                    .remove(&format!("conflict-save:{task_path}"));
+                this.conflict_save_pending.remove(&task_path);
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(written)) => {
+                        // Synchronize any open editor buffer so it never shows stale conflict markers.
+                        if let Some(buffer) = this.editors.buffers.get_mut(&task_path) {
+                            let _ = buffer.accept_external(written);
+                        }
+                        if this.editor_bindings.contains_key(&task_path) {
+                            this.show_buffer_content(
+                                &task_path,
+                                resolved_content.clone(),
+                                window,
+                                cx,
+                            );
+                            this.sync_editor_git_gutter(&task_path, cx);
+                        }
+                        this.git_conflict_files.remove(&task_path);
+                        this.conflict_diff_tasks.remove(&task_path);
+                        this.preview_diff_states.remove(&tab_id);
+                        this.git.diffs.remove(&GitSelectionKey {
+                            path: task_path.clone(),
+                            staged: false,
+                        });
+                        if stage_after_save {
+                            if this.git.is_lifecycle_conflict_path(&task_path) {
+                                this.stage_worktree_conflict(task_path.clone(), cx);
+                            } else {
+                                this.stage_git_conflict_path(task_path.clone(), window, cx);
+                            }
+                            this.pending_note = Some(
+                                locale::text(
+                                    "Conflict resolved and staged",
+                                    "冲突已解决并暂存",
+                                    "衝突已解決並暫存",
+                                )
+                                .to_string(),
+                            );
+                        } else {
+                            this.refresh_git(cx);
+                            this.pending_note = Some(
+                                locale::text(
+                                    "Conflict resolution saved",
+                                    "已保存冲突解决结果",
+                                    "已儲存衝突解決結果",
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        if error.code == "file_external_revision_changed" {
+                            this.git_conflict_files.remove(&task_path);
+                            this.load_conflict_file(&task_path, cx);
+                        }
+                        this.pending_error = Some(format!("{}: {}", error.code, error.message));
+                    }
+                    Err(error) => {
+                        this.pending_error =
+                            Some(format!("Failed to save conflict resolution: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.file_tasks
+            .insert(format!("conflict-save:{path}"), task);
         cx.notify();
     }
 
@@ -15169,6 +15376,7 @@ impl CodeWorkbench {
 
     fn cleanup_closed_tab_stash(&mut self, tab_id: &str) {
         self.preview_stash_lists.remove(tab_id);
+        self.preview_stash_diff_states.remove(tab_id);
         self.preview_stash_focus_requests.remove(tab_id);
     }
 
@@ -21892,6 +22100,541 @@ impl CodeWorkbench {
         self.file_tasks.insert(format!("img-save:{path}"), task);
     }
 
+    fn reconcile_upstream_diff_state(
+        map: &mut BTreeMap<String, UpstreamDiffStateEntry>,
+        tab_id: &str,
+        revision: &str,
+        initial_mode: DiffMode,
+        build_files: impl FnOnce() -> Option<Vec<DiffFile>>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<DiffState>> {
+        if let Some(entry) = map.get(tab_id)
+            && entry.revision == revision
+        {
+            return Some(entry.state.clone());
+        }
+        let files = build_files()?;
+        if let Some(entry) = map.get_mut(tab_id) {
+            entry.revision = revision.to_string();
+            entry.state.update(cx, |state, cx| {
+                state.set_files(files, cx);
+                state.set_mode(initial_mode, cx);
+            });
+            return Some(entry.state.clone());
+        }
+        let state = cx.new(|cx| DiffState::new(files, cx).with_mode(initial_mode));
+        let subscription = cx.subscribe(&state, |_, _, event: &DiffEvent, cx| {
+            if matches!(
+                event,
+                DiffEvent::ConflictResolved(..)
+                    | DiffEvent::FileCollapsed(..)
+                    | DiffEvent::FileExpanded(..)
+            ) {
+                cx.notify();
+            }
+        });
+        map.insert(
+            tab_id.to_string(),
+            UpstreamDiffStateEntry {
+                revision: revision.to_string(),
+                state: state.clone(),
+                _subscription: subscription,
+            },
+        );
+        Some(state)
+    }
+
+    fn render_conflict_diff_content(
+        &mut self,
+        tab_id: &str,
+        key: GitSelectionKey,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = key.path.clone();
+        self.load_conflict_file(&path, cx);
+        let Some(loaded) = self.git_conflict_files.get(&path).cloned() else {
+            return self.render_git_preview_loading(&path, cx);
+        };
+        let view_options = self
+            .diff_view_options
+            .get(tab_id)
+            .copied()
+            .unwrap_or_default();
+        let wrap_lines = view_options.wrap_lines;
+        let saving = self.conflict_save_pending.contains(&path);
+        let content_digest = Sha256::digest(loaded.content.as_bytes());
+        let conflict_revision = format!(
+            "conflict:{}:{}:{:02x}{:02x}{:02x}{:02x}",
+            path,
+            loaded.revision.as_deref().unwrap_or(""),
+            content_digest[0],
+            content_digest[1],
+            content_digest[2],
+            content_digest[3],
+        );
+        let lang = language_for_path(&path);
+
+        let (diff_state, parse_error) = if loaded.is_binary {
+            (None, None)
+        } else {
+            match parse_conflict_diff_file(&path, &loaded.content, lang) {
+                Ok(file) if !file.conflicts().is_empty() => {
+                    let state = Self::reconcile_upstream_diff_state(
+                        &mut self.preview_diff_states,
+                        tab_id,
+                        &conflict_revision,
+                        DiffMode::Unified,
+                        move || Some(vec![file]),
+                        cx,
+                    );
+                    (state, None)
+                }
+                Ok(_) => {
+                    let unchanged_rev = format!("{conflict_revision}:clean");
+                    let content = loaded.content.clone();
+                    let file_path = path.clone();
+                    let state = Self::reconcile_upstream_diff_state(
+                        &mut self.preview_diff_states,
+                        tab_id,
+                        &unchanged_rev,
+                        DiffMode::Unified,
+                        move || {
+                            Some(vec![
+                                DiffFile::unchanged(file_path, &content).with_language(lang),
+                            ])
+                        },
+                        cx,
+                    );
+                    (state, None)
+                }
+                Err(err) => {
+                    let fallback_rev = format!("{conflict_revision}:err");
+                    let content = loaded.content.clone();
+                    let file_path = path.clone();
+                    let state = Self::reconcile_upstream_diff_state(
+                        &mut self.preview_diff_states,
+                        tab_id,
+                        &fallback_rev,
+                        DiffMode::Unified,
+                        move || {
+                            Some(vec![
+                                DiffFile::unchanged(file_path, &content).with_language(lang),
+                            ])
+                        },
+                        cx,
+                    );
+                    (state, Some(err.to_string()))
+                }
+            }
+        };
+
+        let (resolved_count, total_conflicts, resolved_text) = diff_state
+            .as_ref()
+            .map(|state| {
+                let guard = state.read(cx);
+                let (resolved, total) = conflict_resolution_progress(guard, &path);
+                let text = if total > 0 {
+                    guard.resolved_text(&path)
+                } else {
+                    None
+                };
+                (resolved, total, text)
+            })
+            .unwrap_or((0, 0, None));
+
+        let (_, diff_breadcrumb_segments) = Self::breadcrumb_segments(&path, false);
+        let wrap_tab_id = tab_id.to_string();
+        let edit_path = path.clone();
+        let edit_tab_id = tab_id.to_string();
+        let locate_path = path.clone();
+        let locate_tab_id = tab_id.to_string();
+        let prev_state = diff_state.clone();
+        let next_state = diff_state.clone();
+        let all_current_state = diff_state.clone();
+        let all_current_path = path.clone();
+        let all_incoming_state = diff_state.clone();
+        let all_incoming_path = path.clone();
+        let save_path = path.clone();
+        let save_revision = loaded.revision.clone();
+        let save_encoding = loaded.encoding;
+        let save_line_ending = loaded.line_ending;
+        let mark_stage_path = path.clone();
+
+        let progress_badge = if total_conflicts > 0 {
+            let all_done = resolved_count == total_conflicts;
+            let text = if all_done {
+                locale::text("All resolved", "全部已解决", "全部已解決").to_string()
+            } else {
+                format!(
+                    "{resolved_count}/{total_conflicts} {}",
+                    locale::text("resolved", "已解决", "已解決")
+                )
+            };
+            Some(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if all_done {
+                        cx.theme().success.opacity(0.45)
+                    } else {
+                        cx.theme().warning.opacity(0.45)
+                    })
+                    .bg(if all_done {
+                        cx.theme().success.opacity(0.12)
+                    } else {
+                        cx.theme().warning.opacity(0.12)
+                    })
+                    .px_1p5()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(if all_done {
+                        cx.theme().success
+                    } else {
+                        cx.theme().warning
+                    })
+                    .child(text),
+            )
+        } else {
+            None
+        };
+
+        let notice_banner: Option<AnyElement> = if loaded.is_binary {
+            Some(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Alert::warning(
+                            format!("conflict-binary-notice:{tab_id}"),
+                            locale::text(
+                                "Binary file conflict cannot be merged line by line. Choose a version in the Git panel or replace the file externally, then mark resolved.",
+                                "二进制文件冲突无法逐行合并。请在 Git 面板中选择版本或在外部替换文件后标记已解决。",
+                                "二進位檔案衝突無法逐行合併。請在 Git 面板選擇版本或於外部替換檔案後標記已解決。",
+                            ),
+                        )
+                        .xsmall(),
+                    )
+                    .into_any_element(),
+            )
+        } else if let Some(err) = parse_error {
+            Some(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Alert::warning(
+                            format!("conflict-parse-notice:{tab_id}"),
+                            format!(
+                                "{} ({err})",
+                                locale::text(
+                                    "Could not parse conflict markers cleanly; open the file in the editor to resolve manually.",
+                                    "冲突标记格式不完整，请在编辑器中打开手动解决。",
+                                    "衝突標記格式不完整，請在編輯器中開啟手動解決。",
+                                )
+                            ),
+                        )
+                        .xsmall(),
+                    )
+                    .into_any_element(),
+            )
+        } else if total_conflicts == 0 {
+            Some(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Alert::info(
+                            format!("conflict-clean-notice:{tab_id}"),
+                            locale::text(
+                                "No conflict markers remain in the working file. Review and click Mark Resolved to stage.",
+                                "工作区文件中已无冲突标记。确认无误后点击“标记已解决”暂存。",
+                                "工作區檔案中已無衝突標記。確認無誤後點擊「標記已解決」暫存。",
+                            ),
+                        )
+                        .xsmall(),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let body: AnyElement = if loaded.is_binary {
+            self.render_native_boundary(
+                IconName::File,
+                locale::text("Binary conflict", "二进制文件冲突", "二進位檔案衝突"),
+                path.clone(),
+                cx,
+            )
+        } else if let Some(state) = diff_state {
+            UpstreamDiff::new(&state)
+                .size_full()
+                .header_visible(false)
+                .sticky_header(false)
+                .soft_wrap(wrap_lines)
+                .change_indicator(DiffChangeIndicator::Bars)
+                .hover_highlight(DiffHoverHighlight::Line)
+                .hunk_separator(DiffHunkSeparator::Metadata)
+                .into_any_element()
+        } else {
+            self.render_empty(locale::text("No conflict", "无冲突内容", "無衝突內容"), cx)
+        };
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .h(px(30.0))
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.18))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .when(!diff_breadcrumb_segments.is_empty(), |this| {
+                                this.child(self.render_editor_breadcrumbs(
+                                    tab_id,
+                                    diff_breadcrumb_segments,
+                                    cx,
+                                ))
+                            })
+                            .child(preview_destructive_badge(
+                                locale::text("Conflict", "冲突", "衝突"),
+                                cx,
+                            ))
+                            .children(progress_badge)
+                            .when(loaded.truncated, |this| {
+                                this.child(preview_destructive_badge("truncated", cx))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .when(total_conflicts > 0, |this| {
+                                this.child(
+                                    Button::new(format!("git-conflict-prev:{tab_id}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .p_0()
+                                        .icon(IconName::ArrowUp)
+                                        .tooltip(locale::text(
+                                            "Previous conflict",
+                                            "上一处冲突",
+                                            "上一處衝突",
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(state) = prev_state.as_ref() {
+                                                state.update(cx, |s, cx| s.previous_change(cx));
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(format!("git-conflict-next:{tab_id}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .p_0()
+                                        .icon(IconName::ArrowDown)
+                                        .tooltip(locale::text(
+                                            "Next conflict",
+                                            "下一处冲突",
+                                            "下一處衝突",
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(state) = next_state.as_ref() {
+                                                state.update(cx, |s, cx| s.next_change(cx));
+                                            }
+                                        }),
+                                )
+                            })
+                            .when(
+                                total_conflicts > 0 && resolved_count < total_conflicts,
+                                |this| {
+                                    this.child(
+                                        Button::new(format!("git-conflict-all-current:{tab_id}"))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(locale::text(
+                                                "All Current",
+                                                "全部当前",
+                                                "全部目前",
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(state) = all_current_state.as_ref() {
+                                                    state.update(cx, |s, cx| {
+                                                        resolve_all_conflicts(
+                                                            s,
+                                                            &all_current_path,
+                                                            DiffConflictResolution::Current,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(format!("git-conflict-all-incoming:{tab_id}"))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(locale::text(
+                                                "All Incoming",
+                                                "全部传入",
+                                                "全部傳入",
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(state) = all_incoming_state.as_ref() {
+                                                    state.update(cx, |s, cx| {
+                                                        resolve_all_conflicts(
+                                                            s,
+                                                            &all_incoming_path,
+                                                            DiffConflictResolution::Incoming,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                },
+                            )
+                            .child(commit_view_toggle(
+                                format!("git-conflict-wrap:{tab_id}"),
+                                Icon::default()
+                                    .path("icons/vibex/text-wrap.svg")
+                                    .size(px(14.0))
+                                    .into_any_element(),
+                                locale::text("Wrap lines", "自动换行", "自動換行"),
+                                wrap_lines,
+                                cx.listener(move |this, _, _, cx| {
+                                    let entry = this
+                                        .diff_view_options
+                                        .entry(wrap_tab_id.clone())
+                                        .or_default();
+                                    entry.wrap_lines = !entry.wrap_lines;
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(total_conflicts > 0, |this| {
+                                let can_save =
+                                    resolved_text.is_some() && !saving && !loaded.truncated;
+                                this.child(
+                                    Button::new(format!("git-conflict-save-stage:{tab_id}"))
+                                        .xsmall()
+                                        .primary()
+                                        .disabled(!can_save)
+                                        .label(locale::text(
+                                            "Save & Stage",
+                                            "保存并暂存",
+                                            "儲存並暫存",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(resolved) = resolved_text.clone() {
+                                                this.save_and_stage_resolved_conflict(
+                                                    save_path.clone(),
+                                                    resolved,
+                                                    save_revision.clone(),
+                                                    save_encoding,
+                                                    save_line_ending,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(total_conflicts == 0, |this| {
+                                this.child(
+                                    Button::new(format!("git-conflict-mark-stage:{tab_id}"))
+                                        .xsmall()
+                                        .primary()
+                                        .disabled(saving)
+                                        .label(locale::text(
+                                            "Mark Resolved",
+                                            "标记已解决",
+                                            "標記已解決",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.git.is_lifecycle_conflict_path(&mark_stage_path)
+                                            {
+                                                this.stage_worktree_conflict(
+                                                    mark_stage_path.clone(),
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.stage_git_conflict_path(
+                                                    mark_stage_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("git-conflict-edit:{edit_tab_id}"))
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .p_0()
+                                    .tooltip(locale::text("Open file", "打开文件", "開啟檔案"))
+                                    .child(
+                                        Icon::default()
+                                            .path("icons/vibex/pencil.svg")
+                                            .size(px(14.0)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_editor_tab(edit_path.clone(), false, window, cx)
+                                    })),
+                            )
+                            .child(reveal_in_files_button(
+                                format!("git-conflict-reveal:{locate_tab_id}"),
+                                locate_path,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(render_truncated_alert(loaded.truncated, cx))
+                    .children(notice_banner)
+                    .child(div().relative().flex_1().min_h_0().size_full().child(body)),
+            )
+            .into_any_element()
+    }
+
     fn render_diff_content(
         &mut self,
         tab_id: &str,
@@ -21905,58 +22648,81 @@ impl CodeWorkbench {
         if let Some(error) = preview_error {
             return self.render_git_preview_error(&key.path, error, cx);
         }
+        let is_conflict_target = !key.staged
+            && (self.git.is_conflict_path(&key.path)
+                || self
+                    .git
+                    .diffs
+                    .get(&key)
+                    .is_some_and(|document| is_combined_git_diff(&document.raw_diff)));
+        if is_conflict_target {
+            return self.render_conflict_diff_content(tab_id, key, cx);
+        }
         let view_options = self
             .diff_view_options
             .get(tab_id)
             .copied()
             .unwrap_or_default();
-        let Some((count, truncated, has_files, revision, split_pairs, hunk_indices, patch_text)) =
+        let Some((truncated, has_files, row_count_hint, doc_revision, raw_diff)) =
             self.git.diff_mut(&key).map(|document| {
-                let split_pairs = if view_options.split_view {
-                    diff_split_pairs(&document.rows)
-                } else {
-                    Vec::new()
-                };
-                let hunk_indices = if view_options.split_view {
-                    diff_split_hunk_starts(&document.rows, &split_pairs)
-                } else {
-                    diff_unified_hunk_starts(&document.rows)
-                };
-                let row_count = if view_options.split_view {
-                    split_pairs.len()
-                } else {
-                    document.rows.len()
-                };
-                let revision = format!(
-                    "{}:{}:{}",
-                    document.revision,
-                    if view_options.split_view { "s" } else { "u" },
-                    if view_options.wrap_lines { "w" } else { "n" }
-                );
                 (
-                    row_count,
                     document.truncated,
                     !document.files.is_empty(),
-                    revision,
-                    split_pairs,
-                    hunk_indices,
-                    diff_rows_to_patch(&document.rows),
+                    document.rows.len(),
+                    document.revision.clone(),
+                    document.raw_diff.clone(),
                 )
             })
         else {
             return self.render_git_preview_loading(&key.path, cx);
         };
         let path = key.path.clone();
-        let key_for_list = key.clone();
-        let code_font_family = self.code_font_family.clone();
-        let code_font_size = self.code_font_size;
-        let diff_row_height = diff_row_height(code_font_size);
         let wrap_lines = view_options.wrap_lines;
         let split_view = view_options.split_view;
-        let mut active_list_state = None;
-        let list = if !has_files {
+        let target_mode = if split_view {
+            DiffMode::Split
+        } else {
+            DiffMode::Unified
+        };
+
+        let upstream_diff_state = if raw_diff.trim().is_empty() {
+            None
+        } else {
+            let state = Self::reconcile_upstream_diff_state(
+                &mut self.preview_diff_states,
+                tab_id,
+                &doc_revision,
+                target_mode,
+                || {
+                    parse_git_patch_files(&raw_diff, truncated, language_for_path)
+                        .ok()
+                        .filter(|files| !files.is_empty())
+                },
+                cx,
+            );
+            if let Some(ref state) = state
+                && state.read(cx).mode() != target_mode
+            {
+                state.update(cx, |s, cx| s.set_mode(target_mode, cx));
+            }
+            state
+        };
+
+        let mut fallback_list_state = None;
+        let mut fallback_hunk_indices = Vec::new();
+        let list = if let Some(ref diff_state) = upstream_diff_state {
+            UpstreamDiff::new(diff_state)
+                .size_full()
+                .header_visible(false)
+                .sticky_header(false)
+                .soft_wrap(wrap_lines)
+                .change_indicator(DiffChangeIndicator::Bars)
+                .hover_highlight(DiffHoverHighlight::Line)
+                .hunk_separator(DiffHunkSeparator::Metadata)
+                .into_any_element()
+        } else if !has_files && raw_diff.trim().is_empty() {
             self.render_empty(locale::text("No diff", "没有差异", "沒有差異"), cx)
-        } else if count == 0 {
+        } else if row_count_hint == 0 {
             EmptyState::new()
                 .size_full()
                 .p_4()
@@ -21969,13 +22735,50 @@ impl CodeWorkbench {
                 )
                 .into_any_element()
         } else {
+            // Fallback for rare combined/non-standard patches rejected by upstream DiffFile::parse.
+            let (split_pairs, hunk_indices, count) = self
+                .git
+                .diffs
+                .get(&key)
+                .map(|document| {
+                    let split_pairs = if split_view {
+                        diff_split_pairs(&document.rows)
+                    } else {
+                        Vec::new()
+                    };
+                    let hunks = if split_view {
+                        diff_split_hunk_starts(&document.rows, &split_pairs)
+                    } else {
+                        diff_unified_hunk_starts(&document.rows)
+                    };
+                    let count = if split_view {
+                        split_pairs.len()
+                    } else {
+                        document.rows.len()
+                    };
+                    (split_pairs, hunks, count)
+                })
+                .unwrap_or_default();
+            fallback_hunk_indices = hunk_indices;
+            let key_for_list = key.clone();
+            let code_font_family = self.code_font_family.clone();
+            let code_font_size = self.code_font_size;
+            let diff_row_height = diff_row_height(code_font_size);
+            let list_revision = format!(
+                "{}:{}:{}",
+                doc_revision,
+                if split_view { "s" } else { "u" },
+                if wrap_lines { "w" } else { "n" }
+            );
             let list_state = self
                 .preview_diff_lists
                 .entry(tab_id.to_string())
-                .or_insert_with(|| PatchListState::new(revision.clone(), count, diff_row_height));
-            list_state.reconcile(&revision, count, diff_row_height);
+                .or_insert_with(|| {
+                    PatchListState::new(list_revision.clone(), count, diff_row_height)
+                });
+            list_state.reconcile(&list_revision, count, diff_row_height);
             let list_state = list_state.list.clone();
-            active_list_state = Some(list_state.clone());
+            fallback_list_state = Some(list_state.clone());
             let split_pairs = Arc::new(split_pairs);
             self.render_patch_list(
                 format!("diff-rows:{}:{}", key.staged, key.path),
@@ -22030,12 +22833,17 @@ impl CodeWorkbench {
         let wrap_tab_id = tab_id.to_string();
         let stage_path = path.clone();
         let currently_staged = key.staged;
-        let has_hunks = !hunk_indices.is_empty() && active_list_state.is_some();
-        let prev_hunks = hunk_indices.clone();
-        let prev_list = active_list_state.clone();
-        let next_hunks = hunk_indices;
-        let next_list = active_list_state;
-        let copy_patch_text = patch_text;
+        let has_hunks = upstream_diff_state
+            .as_ref()
+            .is_some_and(|state| state.read(cx).files().iter().any(DiffFile::has_changes))
+            || (!fallback_hunk_indices.is_empty() && fallback_list_state.is_some());
+        let prev_diff_state = upstream_diff_state.clone();
+        let next_diff_state = upstream_diff_state;
+        let prev_hunks = fallback_hunk_indices.clone();
+        let prev_list = fallback_list_state.clone();
+        let next_hunks = fallback_hunk_indices;
+        let next_list = fallback_list_state;
+        let copy_patch_text = raw_diff;
         v_flex()
             .size_full()
             .min_h_0()
@@ -22098,8 +22906,10 @@ impl CodeWorkbench {
                                             "上一处更改",
                                             "上一處變更",
                                         ))
-                                        .on_click(cx.listener(move |_, _, _, _| {
-                                            if let Some(list) = prev_list.as_ref() {
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if let Some(state) = prev_diff_state.as_ref() {
+                                                state.update(cx, |s, cx| s.previous_change(cx));
+                                            } else if let Some(list) = prev_list.as_ref() {
                                                 let current = list.logical_scroll_top().item_ix;
                                                 let target = prev_hunks
                                                     .iter()
@@ -22130,8 +22940,10 @@ impl CodeWorkbench {
                                             "下一处更改",
                                             "下一處變更",
                                         ))
-                                        .on_click(cx.listener(move |_, _, _, _| {
-                                            if let Some(list) = next_list.as_ref() {
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if let Some(state) = next_diff_state.as_ref() {
+                                                state.update(cx, |s, cx| s.next_change(cx));
+                                            } else if let Some(list) = next_list.as_ref() {
                                                 let current = list.logical_scroll_top().item_ix;
                                                 let target = next_hunks
                                                     .iter()
@@ -22162,6 +22974,15 @@ impl CodeWorkbench {
                                         .entry(split_tab_id.clone())
                                         .or_default();
                                     entry.split_view = !entry.split_view;
+                                    let mode = if entry.split_view {
+                                        DiffMode::Split
+                                    } else {
+                                        DiffMode::Unified
+                                    };
+                                    if let Some(entry) = this.preview_diff_states.get(&split_tab_id)
+                                    {
+                                        entry.state.update(cx, |s, cx| s.set_mode(mode, cx));
+                                    }
                                     this.preview_diff_lists.remove(&split_tab_id);
                                     cx.notify();
                                 }),
@@ -22197,7 +23018,7 @@ impl CodeWorkbench {
                                         .tooltip(locale::text("Copy patch", "复制补丁", "複製補丁"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_patch_text.clone(),
+                                                copy_patch_text.to_string(),
                                             ));
                                             this.pending_note = Some(
                                                 locale::text(
@@ -22258,7 +23079,7 @@ impl CodeWorkbench {
                     .flex_1()
                     .min_h_0()
                     .child(render_truncated_alert(truncated, cx))
-                    .child(div().relative().flex_1().min_h_0().child(list)),
+                    .child(div().relative().flex_1().min_h_0().size_full().child(list)),
             )
             .into_any_element()
     }
@@ -22286,71 +23107,197 @@ impl CodeWorkbench {
             return self.render_git_preview_loading(&detail.summary.subject, cx);
         }
 
+        let view_options = self.git.commit_view_options(&hash);
+        let target_mode = if view_options.split_view {
+            DiffMode::Split
+        } else {
+            DiffMode::Unified
+        };
+        let commit_diff_revision = detail.patch.as_deref().map(|patch| {
+            let digest = Sha256::digest(patch.as_bytes());
+            format!(
+                "commit:{hash}:{}:{:02x}{:02x}{:02x}{:02x}",
+                patch.len(),
+                digest[0],
+                digest[1],
+                digest[2],
+                digest[3],
+            )
+        });
+        let upstream_diff_state = commit_diff_revision.as_deref().and_then(|rev| {
+            let raw_patch = detail.patch.as_deref().unwrap_or("");
+            let truncated = detail.patch_truncated;
+            let state = Self::reconcile_upstream_diff_state(
+                &mut self.preview_commit_diff_states,
+                tab_id,
+                rev,
+                target_mode,
+                || {
+                    parse_git_patch_files(raw_patch, truncated, language_for_path)
+                        .ok()
+                        .filter(|files| !files.is_empty())
+                },
+                cx,
+            );
+            if let Some(ref state) = state
+                && state.read(cx).mode() != target_mode
+            {
+                state.update(cx, |s, cx| s.set_mode(target_mode, cx));
+            }
+            state
+        });
+
         let mut focused_row_index = None;
         if let Some(path) = focus_path.as_deref() {
             let request_id = focus_request_id.unwrap_or_default();
             if self.preview_commit_focus_requests.get(tab_id).copied() != Some(request_id) {
-                focused_row_index = self.git.focus_commit_file(&hash, path);
+                if let Some(ref diff_state) = upstream_diff_state {
+                    diff_state.update(cx, |state, cx| {
+                        state.set_file_collapsed(path, false, cx);
+                        state.scroll_to_file(path, cx);
+                    });
+                } else {
+                    focused_row_index = self.git.focus_commit_file(&hash, path);
+                }
                 self.preview_commit_focus_requests
                     .insert(tab_id.to_string(), request_id);
             }
         }
-        let view_options = self.git.commit_view_options(&hash);
-        let all_files_collapsed = self.git.commit_all_files_collapsed(&hash);
-        let row_count = self.git.commit_preview_row_count(&hash);
-        let commit_revision = format!("commit:{hash}");
-        let diff_row_height = diff_row_height(self.code_font_size);
-        let file_row_height = commit_file_row_height(diff_row_height);
-        let list_state = self
-            .preview_commit_lists
-            .entry(tab_id.to_string())
-            .or_insert_with(|| {
-                PatchListState::new(commit_revision.clone(), row_count, file_row_height)
-            });
-        list_state.reconcile(&commit_revision, row_count, file_row_height);
-        let list_state = list_state.list.clone();
-        if let Some(row_index) = focused_row_index {
-            list_state.scroll_to(ListOffset {
-                item_ix: row_index,
-                offset_in_item: px(0.0),
-            });
-        }
-        let hash_for_list = hash.clone();
+        let all_files_collapsed = upstream_diff_state
+            .as_ref()
+            .map(|state| {
+                let guard = state.read(cx);
+                !guard.files().is_empty()
+                    && guard
+                        .files()
+                        .iter()
+                        .all(|file| guard.is_file_collapsed(file.path()))
+            })
+            .unwrap_or_else(|| self.git.commit_all_files_collapsed(&hash));
         let code_font_family = self.code_font_family.clone();
         let code_font_size = self.code_font_size;
-        let list_font_family = code_font_family.clone();
         let wrap_lines = view_options.wrap_lines;
-        let list = if row_count == 0 {
-            self.render_empty(
-                locale::text("Commit detail", "提交详情", "提交詳細資料"),
-                cx,
-            )
+        let list = if let Some(ref diff_state) = upstream_diff_state {
+            let header_entity = cx.weak_entity();
+            let header_hash = hash.clone();
+            UpstreamDiff::new(diff_state)
+                .size_full()
+                .header_visible(true)
+                .sticky_header(true)
+                .soft_wrap(wrap_lines)
+                .change_indicator(DiffChangeIndicator::Bars)
+                .hover_highlight(DiffHoverHighlight::Line)
+                .hunk_separator(DiffHunkSeparator::Metadata)
+                .render_header_suffix(move |file, _, _| {
+                    let reveal_path = file.path().to_string();
+                    let open_path = reveal_path.clone();
+                    let reveal_entity = header_entity.clone();
+                    let open_entity = header_entity.clone();
+                    let key_id = format!("{header_hash}:{reveal_path}");
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::new(format!("commit-file-open:{key_id}"))
+                                .small()
+                                .ghost()
+                                .compact()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .p_0()
+                                .tooltip(locale::text("Open file", "打开文件", "開啟檔案"))
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/pencil.svg")
+                                        .size(px(13.0)),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let _ = open_entity.update(cx, |this, cx| {
+                                        this.open_editor_tab(open_path.clone(), false, window, cx)
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                        )
+                        .child(
+                            Button::new(format!("commit-file-reveal:{key_id}"))
+                                .small()
+                                .ghost()
+                                .compact()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .p_0()
+                                .tooltip(locale::text("Reveal in Files", "定位文件", "定位檔案"))
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/crosshair.svg")
+                                        .size(px(13.0)),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = reveal_entity.update(cx, |this, cx| {
+                                        this.reveal_file_in_right_rail(reveal_path.clone(), cx);
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                        )
+                })
+                .into_any_element()
         } else {
-            self.render_patch_list(
-                format!("commit-rows:{hash}"),
-                list_state,
-                move |this, index, _, cx| {
-                    this.git
-                        .commit_preview_window(&hash_for_list, index, 1)
-                        .into_iter()
-                        .next()
-                        .map(|row| {
-                            render_commit_patch_row(
-                                row,
-                                hash_for_list.clone(),
-                                false,
-                                list_font_family.clone(),
-                                code_font_size,
-                                diff_row_height,
-                                file_row_height,
-                                wrap_lines,
-                                cx,
-                            )
-                        })
-                        .unwrap_or_else(|| div().w_full().h(px(file_row_height)).into_any_element())
-                },
-                cx,
-            )
+            let row_count = self.git.commit_preview_row_count(&hash);
+            let commit_revision = format!("commit:{hash}");
+            let diff_row_height = diff_row_height(code_font_size);
+            let file_row_height = commit_file_row_height(diff_row_height);
+            let list_state = self
+                .preview_commit_lists
+                .entry(tab_id.to_string())
+                .or_insert_with(|| {
+                    PatchListState::new(commit_revision.clone(), row_count, file_row_height)
+                });
+            list_state.reconcile(&commit_revision, row_count, file_row_height);
+            let list_state = list_state.list.clone();
+            if let Some(row_index) = focused_row_index {
+                list_state.scroll_to(ListOffset {
+                    item_ix: row_index,
+                    offset_in_item: px(0.0),
+                });
+            }
+            let hash_for_list = hash.clone();
+            let list_font_family = code_font_family.clone();
+            if row_count == 0 {
+                self.render_empty(
+                    locale::text("Commit detail", "提交详情", "提交詳細資料"),
+                    cx,
+                )
+            } else {
+                self.render_patch_list(
+                    format!("commit-rows:{hash}"),
+                    list_state,
+                    move |this, index, _, cx| {
+                        this.git
+                            .commit_preview_window(&hash_for_list, index, 1)
+                            .into_iter()
+                            .next()
+                            .map(|row| {
+                                render_commit_patch_row(
+                                    row,
+                                    hash_for_list.clone(),
+                                    false,
+                                    list_font_family.clone(),
+                                    code_font_size,
+                                    diff_row_height,
+                                    file_row_height,
+                                    wrap_lines,
+                                    cx,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                div().w_full().h(px(file_row_height)).into_any_element()
+                            })
+                    },
+                    cx,
+                )
+            }
         };
         // `git show --pretty=%B` returns the whole message, so its first line
         // repeats the subject the header already draws. Drop it, or the body
@@ -22566,7 +23513,7 @@ impl CodeWorkbench {
                     .flex_1()
                     .min_h_0()
                     .child(render_truncated_alert(detail.patch_truncated, cx))
-                    .child(div().relative().flex_1().min_h_0().child(list)),
+                    .child(div().relative().flex_1().min_h_0().size_full().child(list)),
             )
             .into_any_element()
     }
@@ -22584,8 +23531,15 @@ impl CodeWorkbench {
         let mut options = self.git.commit_view_options(hash);
         options.split_view = !options.split_view;
         if self.git.set_commit_view_options(hash, options) {
-            // The row count changes with the projection, so the list state
-            // resizes on its own through the reconcile pass.
+            let tab_id = format!("git-commit:{hash}");
+            if let Some(entry) = self.preview_commit_diff_states.get(&tab_id) {
+                let mode = if options.split_view {
+                    DiffMode::Split
+                } else {
+                    DiffMode::Unified
+                };
+                entry.state.update(cx, |s, cx| s.set_mode(mode, cx));
+            }
             cx.notify();
         }
     }
@@ -22596,8 +23550,6 @@ impl CodeWorkbench {
         if !self.git.set_commit_view_options(hash, options) {
             return;
         }
-        // Wrapping keeps the row count but changes every row's height, so the
-        // measured list has to be re-measured rather than resized.
         if let Some(list_state) = self.preview_commit_lists.get(tab_id) {
             list_state.list.remeasure();
         }
@@ -22605,10 +23557,27 @@ impl CodeWorkbench {
     }
 
     fn toggle_all_commit_files(&mut self, hash: &str, cx: &mut Context<Self>) {
-        let collapsed = !self.git.commit_all_files_collapsed(hash);
-        if self.git.set_all_commit_files_collapsed(hash, collapsed) {
-            cx.notify();
+        let tab_id = format!("git-commit:{hash}");
+        let currently_collapsed = self
+            .preview_commit_diff_states
+            .get(&tab_id)
+            .map(|entry| {
+                let state = entry.state.read(cx);
+                !state.files().is_empty()
+                    && state
+                        .files()
+                        .iter()
+                        .all(|file| state.is_file_collapsed(file.path()))
+            })
+            .unwrap_or_else(|| self.git.commit_all_files_collapsed(hash));
+        let collapsed = !currently_collapsed;
+        let _ = self.git.set_all_commit_files_collapsed(hash, collapsed);
+        if let Some(entry) = self.preview_commit_diff_states.get(&tab_id) {
+            entry
+                .state
+                .update(cx, |s, cx| s.set_all_files_collapsed(collapsed, cx));
         }
+        cx.notify();
     }
 
     fn render_stash_content(
@@ -22634,68 +23603,194 @@ impl CodeWorkbench {
             return self.render_git_preview_loading(&detail.entry.reference, cx);
         }
 
+        let view_options = self.git.stash_view_options(&oid);
+        let target_mode = if view_options.split_view {
+            DiffMode::Split
+        } else {
+            DiffMode::Unified
+        };
+        let stash_diff_revision = detail.patch.as_deref().map(|patch| {
+            let digest = Sha256::digest(patch.as_bytes());
+            format!(
+                "stash:{oid}:{}:{:02x}{:02x}{:02x}{:02x}",
+                patch.len(),
+                digest[0],
+                digest[1],
+                digest[2],
+                digest[3],
+            )
+        });
+        let upstream_diff_state = stash_diff_revision.as_deref().and_then(|rev| {
+            let raw_patch = detail.patch.as_deref().unwrap_or("");
+            let truncated = detail.patch_truncated;
+            let state = Self::reconcile_upstream_diff_state(
+                &mut self.preview_stash_diff_states,
+                tab_id,
+                rev,
+                target_mode,
+                || {
+                    parse_git_patch_files(raw_patch, truncated, language_for_path)
+                        .ok()
+                        .filter(|files| !files.is_empty())
+                },
+                cx,
+            );
+            if let Some(ref state) = state
+                && state.read(cx).mode() != target_mode
+            {
+                state.update(cx, |s, cx| s.set_mode(target_mode, cx));
+            }
+            state
+        });
+
         let mut focused_row_index = None;
         if let Some(path) = focus_path.as_deref() {
             let request_id = focus_request_id.unwrap_or_default();
             if self.preview_stash_focus_requests.get(tab_id).copied() != Some(request_id) {
-                focused_row_index = self.git.focus_stash_file(&oid, path);
+                if let Some(ref diff_state) = upstream_diff_state {
+                    diff_state.update(cx, |state, cx| {
+                        state.set_file_collapsed(path, false, cx);
+                        state.scroll_to_file(path, cx);
+                    });
+                } else {
+                    focused_row_index = self.git.focus_stash_file(&oid, path);
+                }
                 self.preview_stash_focus_requests
                     .insert(tab_id.to_string(), request_id);
             }
         }
-        let view_options = self.git.stash_view_options(&oid);
-        let all_files_collapsed = self.git.stash_all_files_collapsed(&oid);
-        let row_count = self.git.stash_preview_row_count(&oid);
-        let stash_revision = format!("stash:{oid}");
-        let diff_row_height = diff_row_height(self.code_font_size);
-        let file_row_height = commit_file_row_height(diff_row_height);
-        let list_state = self
-            .preview_stash_lists
-            .entry(tab_id.to_string())
-            .or_insert_with(|| {
-                PatchListState::new(stash_revision.clone(), row_count, file_row_height)
-            });
-        list_state.reconcile(&stash_revision, row_count, file_row_height);
-        let list_state = list_state.list.clone();
-        if let Some(row_index) = focused_row_index {
-            list_state.scroll_to(ListOffset {
-                item_ix: row_index,
-                offset_in_item: px(0.0),
-            });
-        }
-        let oid_for_list = oid.clone();
+        let all_files_collapsed = upstream_diff_state
+            .as_ref()
+            .map(|state| {
+                let guard = state.read(cx);
+                !guard.files().is_empty()
+                    && guard
+                        .files()
+                        .iter()
+                        .all(|file| guard.is_file_collapsed(file.path()))
+            })
+            .unwrap_or_else(|| self.git.stash_all_files_collapsed(&oid));
         let code_font_family = self.code_font_family.clone();
         let code_font_size = self.code_font_size;
-        let list_font_family = code_font_family.clone();
         let wrap_lines = view_options.wrap_lines;
-        let list = if row_count == 0 {
-            self.render_empty(locale::text("Stash detail", "储藏详情", "儲藏詳細資料"), cx)
+        let list = if let Some(ref diff_state) = upstream_diff_state {
+            let header_entity = cx.weak_entity();
+            let header_oid = oid.clone();
+            UpstreamDiff::new(diff_state)
+                .size_full()
+                .header_visible(true)
+                .sticky_header(true)
+                .soft_wrap(wrap_lines)
+                .change_indicator(DiffChangeIndicator::Bars)
+                .hover_highlight(DiffHoverHighlight::Line)
+                .hunk_separator(DiffHunkSeparator::Metadata)
+                .render_header_suffix(move |file, _, _| {
+                    let reveal_path = file.path().to_string();
+                    let open_path = reveal_path.clone();
+                    let reveal_entity = header_entity.clone();
+                    let open_entity = header_entity.clone();
+                    let key_id = format!("{header_oid}:{reveal_path}");
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::new(format!("stash-file-open:{key_id}"))
+                                .small()
+                                .ghost()
+                                .compact()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .p_0()
+                                .tooltip(locale::text("Open file", "打开文件", "開啟檔案"))
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/pencil.svg")
+                                        .size(px(13.0)),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let _ = open_entity.update(cx, |this, cx| {
+                                        this.open_editor_tab(open_path.clone(), false, window, cx)
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                        )
+                        .child(
+                            Button::new(format!("stash-file-reveal:{key_id}"))
+                                .small()
+                                .ghost()
+                                .compact()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .p_0()
+                                .tooltip(locale::text("Reveal in Files", "定位文件", "定位檔案"))
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/crosshair.svg")
+                                        .size(px(13.0)),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = reveal_entity.update(cx, |this, cx| {
+                                        this.reveal_file_in_right_rail(reveal_path.clone(), cx);
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                        )
+                })
+                .into_any_element()
         } else {
-            self.render_patch_list(
-                format!("stash-rows:{oid}"),
-                list_state,
-                move |this, index, _, cx| {
-                    this.git
-                        .stash_preview_window(&oid_for_list, index, 1)
-                        .into_iter()
-                        .next()
-                        .map(|row| {
-                            render_commit_patch_row(
-                                row,
-                                oid_for_list.clone(),
-                                true,
-                                list_font_family.clone(),
-                                code_font_size,
-                                diff_row_height,
-                                file_row_height,
-                                wrap_lines,
-                                cx,
-                            )
-                        })
-                        .unwrap_or_else(|| div().w_full().h(px(file_row_height)).into_any_element())
-                },
-                cx,
-            )
+            let row_count = self.git.stash_preview_row_count(&oid);
+            let stash_revision = format!("stash:{oid}");
+            let diff_row_height = diff_row_height(code_font_size);
+            let file_row_height = commit_file_row_height(diff_row_height);
+            let list_state = self
+                .preview_stash_lists
+                .entry(tab_id.to_string())
+                .or_insert_with(|| {
+                    PatchListState::new(stash_revision.clone(), row_count, file_row_height)
+                });
+            list_state.reconcile(&stash_revision, row_count, file_row_height);
+            let list_state = list_state.list.clone();
+            if let Some(row_index) = focused_row_index {
+                list_state.scroll_to(ListOffset {
+                    item_ix: row_index,
+                    offset_in_item: px(0.0),
+                });
+            }
+            let oid_for_list = oid.clone();
+            let list_font_family = code_font_family.clone();
+            if row_count == 0 {
+                self.render_empty(locale::text("Stash detail", "储藏详情", "儲藏詳細資料"), cx)
+            } else {
+                self.render_patch_list(
+                    format!("stash-rows:{oid}"),
+                    list_state,
+                    move |this, index, _, cx| {
+                        this.git
+                            .stash_preview_window(&oid_for_list, index, 1)
+                            .into_iter()
+                            .next()
+                            .map(|row| {
+                                render_commit_patch_row(
+                                    row,
+                                    oid_for_list.clone(),
+                                    true,
+                                    list_font_family.clone(),
+                                    code_font_size,
+                                    diff_row_height,
+                                    file_row_height,
+                                    wrap_lines,
+                                    cx,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                div().w_full().h(px(file_row_height)).into_any_element()
+                            })
+                    },
+                    cx,
+                )
+            }
         };
 
         let display_summary = git_stash::stash_display_summary(&detail.entry);
@@ -22837,7 +23932,7 @@ impl CodeWorkbench {
                     .flex_1()
                     .min_h_0()
                     .child(render_truncated_alert(detail.patch_truncated, cx))
-                    .child(div().relative().flex_1().min_h_0().child(list)),
+                    .child(div().relative().flex_1().min_h_0().size_full().child(list)),
             )
             .into_any_element()
     }
@@ -22846,6 +23941,15 @@ impl CodeWorkbench {
         let mut options = self.git.stash_view_options(oid);
         options.split_view = !options.split_view;
         if self.git.set_stash_view_options(oid, options) {
+            let tab_id = format!("git-stash:{oid}");
+            if let Some(entry) = self.preview_stash_diff_states.get(&tab_id) {
+                let mode = if options.split_view {
+                    DiffMode::Split
+                } else {
+                    DiffMode::Unified
+                };
+                entry.state.update(cx, |s, cx| s.set_mode(mode, cx));
+            }
             cx.notify();
         }
     }
@@ -22863,10 +23967,27 @@ impl CodeWorkbench {
     }
 
     fn toggle_all_stash_files(&mut self, oid: &str, cx: &mut Context<Self>) {
-        let collapsed = !self.git.stash_all_files_collapsed(oid);
-        if self.git.set_all_stash_files_collapsed(oid, collapsed) {
-            cx.notify();
+        let tab_id = format!("git-stash:{oid}");
+        let currently_collapsed = self
+            .preview_stash_diff_states
+            .get(&tab_id)
+            .map(|entry| {
+                let state = entry.state.read(cx);
+                !state.files().is_empty()
+                    && state
+                        .files()
+                        .iter()
+                        .all(|file| state.is_file_collapsed(file.path()))
+            })
+            .unwrap_or_else(|| self.git.stash_all_files_collapsed(oid));
+        let collapsed = !currently_collapsed;
+        let _ = self.git.set_all_stash_files_collapsed(oid, collapsed);
+        if let Some(entry) = self.preview_stash_diff_states.get(&tab_id) {
+            entry
+                .state
+                .update(cx, |s, cx| s.set_all_files_collapsed(collapsed, cx));
         }
+        cx.notify();
     }
 
     fn render_patch_list<F>(
@@ -23087,11 +24208,17 @@ impl Render for CodeWorkbench {
         let tab_ids = self.preview.tabs.keys().cloned().collect::<BTreeSet<_>>();
         self.preview_diff_lists
             .retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.preview_diff_states
+            .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.preview_commit_lists
+            .retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.preview_commit_diff_states
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.preview_commit_focus_requests
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.preview_stash_lists
+            .retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.preview_stash_diff_states
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.preview_stash_focus_requests
             .retain(|tab_id, _| tab_ids.contains(tab_id));
@@ -35457,25 +36584,6 @@ fn diff_split_hunk_starts(
         in_change = changed;
     }
     starts
-}
-
-fn diff_rows_to_patch(rows: &vibex_desktop_model::VirtualDiffRows) -> String {
-    let mut out = String::new();
-    for i in 0..rows.len() {
-        let Some(row) = rows.row(i) else {
-            continue;
-        };
-        let prefix = match row.kind {
-            UnifiedDiffLineKind::Add => "+",
-            UnifiedDiffLineKind::Delete => "-",
-            UnifiedDiffLineKind::Context => " ",
-            UnifiedDiffLineKind::Hunk | UnifiedDiffLineKind::Meta => "",
-        };
-        out.push_str(prefix);
-        out.push_str(&row.content);
-        out.push('\n');
-    }
-    out
 }
 
 fn file_name_search_tree_rows(

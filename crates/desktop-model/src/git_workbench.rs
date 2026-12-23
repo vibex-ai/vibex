@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use vibex_core::{
-    GitBlameResponse, GitBranchListResponse, GitChange, GitCommitDetail, GitHistoryAuthor,
-    GitHistoryResponse, GitStashDetail, GitStashEntry, GitStatusSummary, GitWorktreeListResponse,
-    WorkspaceId,
+    GitBlameResponse, GitBranchListResponse, GitChange, GitChangeKind, GitCommitDetail,
+    GitHistoryAuthor, GitHistoryResponse, GitStashDetail, GitStashEntry, GitStatusSummary,
+    GitWorktreeListResponse, WorkspaceId,
 };
 
 use crate::{
@@ -172,6 +173,7 @@ pub struct GitDiffDocument {
     pub staged: bool,
     pub revision: String,
     pub truncated: bool,
+    pub raw_diff: Arc<str>,
     pub files: Vec<UnifiedDiffFile>,
     pub rows: VirtualDiffRows,
 }
@@ -186,6 +188,7 @@ impl GitDiffDocument {
     ) -> Self {
         let path = normalize_path(&path.into());
         let revision = revision.into();
+        let raw_diff: Arc<str> = Arc::from(diff);
         let files = parse_unified_diff(diff);
         let rows = VirtualDiffRows::new(revision.clone(), &files);
         Self {
@@ -193,6 +196,7 @@ impl GitDiffDocument {
             staged,
             revision,
             truncated,
+            raw_diff,
             files,
             rows,
         }
@@ -206,6 +210,7 @@ impl GitDiffDocument {
         self.path
             .len()
             .saturating_add(self.revision.len())
+            .saturating_add(self.raw_diff.len())
             .saturating_add(
                 self.files
                     .iter()
@@ -2267,6 +2272,22 @@ impl GitWorkbenchState {
         }
     }
 
+    pub fn is_lifecycle_conflict_path(&self, path: &str) -> bool {
+        self.is_lifecycle_conflict(path)
+    }
+
+    pub fn is_conflict_path(&self, path: &str) -> bool {
+        let normalized = normalize_path(path);
+        if self.lifecycle_conflict_paths.contains(&normalized) {
+            return true;
+        }
+        self.status.as_ref().is_some_and(|status| {
+            status.changes.iter().any(|change| {
+                change.kind == GitChangeKind::Unmerged && normalize_path(&change.path) == normalized
+            })
+        })
+    }
+
     fn is_lifecycle_conflict(&self, path: &str) -> bool {
         self.lifecycle_conflict_paths
             .contains(&normalize_path(path))
@@ -3385,5 +3406,44 @@ mod tests {
         state.replace_stashes(vec![entry_b]);
         assert!(state.selected_stash_id.is_none());
         assert!(state.stash_detail_for("oid-aaa").is_none());
+    }
+
+    #[test]
+    fn diff_document_preserves_raw_patch_and_detects_conflict_paths() {
+        let workspace_id = WorkspaceId::new();
+        let mut state = GitWorkbenchState::default();
+        state.reset_workspace(workspace_id.clone());
+
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let doc = GitDiffDocument::new("src/lib.rs", false, "rev-1", patch, false);
+        assert_eq!(doc.raw_diff.as_ref(), patch);
+        assert!(doc.estimated_bytes() >= patch.len());
+
+        let status_ticket = state.begin_query(GitQueryKind::Status, "status").unwrap();
+        let mut response = status(&workspace_id);
+        response.changes = vec![GitChange {
+            path: "src/merged.rs".into(),
+            original_path: None,
+            kind: GitChangeKind::Unmerged,
+            staged: false,
+            unstaged: true,
+            additions: 0,
+            deletions: 0,
+        }];
+        assert!(state.apply_status(&status_ticket, response));
+        assert!(state.is_conflict_path("src/merged.rs"));
+        assert!(!state.is_lifecycle_conflict_path("src/merged.rs"));
+        assert!(!state.is_conflict_path("src/clean.rs"));
+
+        assert!(state.set_lifecycle_conflict_paths(vec!["src/worktree.rs".into()]));
+        assert!(state.is_conflict_path("src/worktree.rs"));
+        assert!(state.is_lifecycle_conflict_path("src/worktree.rs"));
     }
 }
