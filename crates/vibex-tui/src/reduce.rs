@@ -12542,6 +12542,7 @@ mod tests {
             repo_hub_enabled: false,
             side_chat_session_ids: Vec::new(),
             side_chat_parents: std::collections::BTreeMap::new(),
+            ..Default::default()
         }
     }
 

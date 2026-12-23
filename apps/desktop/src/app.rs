@@ -150452,6 +150452,8 @@ mod tests {
                 RightRailActivity::Editor,
                 RightRailActivity::ChildAgents,
                 RightRailActivity::SideChat,
+                RightRailActivity::Computer,
+                RightRailActivity::Phone,
             ]
         );
         assert_eq!(
@@ -150467,6 +150469,8 @@ mod tests {
                 RightRailActivity::Files,
                 RightRailActivity::Git,
                 RightRailActivity::SideChat,
+                RightRailActivity::Computer,
+                RightRailActivity::Phone,
             ]
         );
         assert_eq!(
@@ -160824,9 +160828,16 @@ mod tests {
             })
             .map(|(body, _)| body)
             .expect("agent overview should remain inspectable");
-        assert!(overview.contains("project_auto_continue_enabled(&session.project_id)"));
-        assert!(overview.contains("auto_continue_session_overrides"));
-        assert!(overview.contains("this.auto_continue_session_ids = this"));
+        assert!(overview.contains("this.rehydrate_auto_continue_session_ids();"));
+
+        let rehydrate = source
+            .split_once("    fn rehydrate_auto_continue_session_ids(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn cache_auto_continue_turn_status("))
+            .map(|(body, _)| body)
+            .expect("auto-continue rehydration should remain inspectable");
+        assert!(rehydrate.contains("project_auto_continue_enabled(&session.project_id)"));
+        assert!(rehydrate.contains("auto_continue_session_overrides"));
+        assert!(rehydrate.contains("self.auto_continue_session_ids = self"));
     }
 
     #[test]
@@ -172935,7 +172946,9 @@ mod tests {
             .map(|(body, _)| body)
             .expect("agent sidebar should remain inspectable");
         assert!(sidebar.contains("let bot_tabs_visible = self.ui_state.bot_sidebar.enabled;"));
-        assert!(sidebar.contains("bot_tabs_visible.then(||"));
+        assert!(sidebar.contains("(has_instance_tabs || bot_tabs_visible).then(||"));
+        assert!(sidebar.contains(".when(bot_tabs_visible, |this|"));
+        assert!(sidebar.contains("self.render_sidebar_mode_tabs(cx)"));
         assert!(sidebar.contains(".children(mode_tabs)"));
 
         let shell = source

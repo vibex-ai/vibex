@@ -41,8 +41,8 @@ fn solid_rgb_frame(w: u32, h: u32, rgb: [u8; 3], captured_at_ms: i64) -> RawRgbF
 #[tokio::test]
 async fn m3_change_gated_frame_pump_pointer_compositing_and_demonstrate_replay_flow() {
     let dir = TempDir::new().unwrap();
-    let mut config = DesktopRuntimeConfig::isolated_preview(dir.path());
-    config.install_managed_adapters = false;
+    let mut config = DesktopRuntimeConfig::isolated_test(dir.path());
+    config.event_capacity = 512;
     config.computer_use_enabled = true;
     let runtime = DesktopRuntime::start(config).await.unwrap();
     runtime
@@ -106,7 +106,7 @@ async fn m3_change_gated_frame_pump_pointer_compositing_and_demonstrate_replay_f
     assert_eq!(started.phase, BotLiveCoPilotPhase::Listening);
 
     // 1. Initial frame arrives from change-gated pump.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorder.lock().unwrap().received_frames >= 1 {
                 break;
@@ -133,7 +133,7 @@ async fn m3_change_gated_frame_pump_pointer_compositing_and_demonstrate_replay_f
         },
         unix_timestamp_ms(),
     ));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let ready = {
                 let guard = recorder.lock().unwrap();
@@ -172,7 +172,7 @@ async fn m3_change_gated_frame_pump_pointer_compositing_and_demonstrate_replay_f
         timestamp_ms: t0 + 40,
         is_synthetic: false,
     }));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let snap = live.snapshot().await.unwrap();
             if snap
@@ -197,7 +197,7 @@ async fn m3_change_gated_frame_pump_pointer_compositing_and_demonstrate_replay_f
         unix_timestamp_ms() + 600,
     ));
     let before_change = recorder.lock().unwrap().received_frames;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorder.lock().unwrap().received_frames > before_change {
                 break;

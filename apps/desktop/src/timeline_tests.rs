@@ -519,7 +519,16 @@ fn new_tool_content_grows_the_timeline_without_reversing_follow(cx: &mut TestApp
         });
         apply_live_timeline_item(&workbench, cx, progress_tool(sequence, 24));
         let mut frames = vec![before];
-        frames.extend(draw_live_timeline_frames(&workbench, cx, 8));
+        for _ in 0..32 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            frames.extend(draw_live_timeline_frames(&workbench, cx, 1));
+            let settled = workbench.read_with(cx, |workbench, _| {
+                !workbench.timeline_smooth_scroll.is_active()
+            });
+            if settled && frames.len() > 8 {
+                break;
+            }
+        }
         assert!(
             frames.last().unwrap().0 > before.0,
             "new content must acquire its full height"

@@ -1149,6 +1149,7 @@ mod tests {
             scheduled_sends: Vec::new(),
             side_chat_session_ids: BTreeSet::new(),
             side_chat_parents: BTreeMap::new(),
+            ..Default::default()
         }
     }
 

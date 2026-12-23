@@ -603,56 +603,56 @@ mod tests {
     fn projects_active_and_revoked_phones_excluding_workers_and_other_clients() {
         let devices = vec![
             device_detail(
-                "dev-revoked-phone",
+                "device_revoked_phone",
                 "Pixel 9",
                 RemoteDeviceStatus::Revoked,
                 RemoteDevicePermissionLevel::FullControl,
                 Some(9_000),
             ),
             device_detail(
-                "dev-revoked-desktop",
+                "device_revoked_desktop",
                 "Vibex Desktop",
                 RemoteDeviceStatus::Revoked,
                 RemoteDevicePermissionLevel::FullControl,
                 Some(8_500),
             ),
             device_detail(
-                "dev-revoked-worker",
+                "device_revoked_worker",
                 "worker-old",
                 RemoteDeviceStatus::Revoked,
                 RemoteDevicePermissionLevel::FullControl,
                 Some(8_200),
             ),
             device_detail(
-                "dev-offline-phone",
+                "device_offline_phone",
                 "PJD110",
                 RemoteDeviceStatus::Active,
                 RemoteDevicePermissionLevel::FullControl,
                 Some(5_000),
             ),
             device_detail(
-                "dev-desktop",
+                "device_desktop",
                 "Vibex Desktop",
                 RemoteDeviceStatus::Active,
                 RemoteDevicePermissionLevel::FullControl,
                 Some(6_000),
             ),
             device_detail(
-                "dev-tui",
+                "device_tui",
                 "Vibex TUI",
                 RemoteDeviceStatus::Active,
                 RemoteDevicePermissionLevel::FullControl,
                 Some(6_500),
             ),
             device_detail(
-                "dev-compute-worker",
+                "device_compute_worker",
                 "build-box",
                 RemoteDeviceStatus::Active,
                 RemoteDevicePermissionLevel::FullControl,
                 Some(7_500),
             ),
             device_detail(
-                "dev-online-phone",
+                "device_online_phone",
                 "Vibex Desktop",
                 RemoteDeviceStatus::Active,
                 RemoteDevicePermissionLevel::ApproveOnly,
@@ -661,17 +661,17 @@ mod tests {
         ];
 
         let mut connected = BTreeSet::new();
-        connected.insert("dev-online-phone".to_string());
+        connected.insert("device_online_phone".to_string());
 
         let mut worker_ids = BTreeSet::new();
-        worker_ids.insert("dev-compute-worker".to_string());
-        worker_ids.insert("dev-revoked-worker".to_string());
+        worker_ids.insert("device_compute_worker".to_string());
+        worker_ids.insert("device_revoked_worker".to_string());
 
         let mut phones = BTreeMap::new();
         phones.insert(
-            "dev-offline-phone".to_string(),
+            "device_offline_phone".to_string(),
             phone_info(
-                "dev-offline-phone",
+                "device_offline_phone",
                 "PJD110",
                 false,
                 false,
@@ -681,9 +681,9 @@ mod tests {
             ),
         );
         phones.insert(
-            "dev-desktop".to_string(),
+            "device_desktop".to_string(),
             phone_info(
-                "dev-desktop",
+                "device_desktop",
                 "Vibex Desktop",
                 true,
                 false,
@@ -693,9 +693,9 @@ mod tests {
             ),
         );
         phones.insert(
-            "dev-tui".to_string(),
+            "device_tui".to_string(),
             phone_info(
-                "dev-tui",
+                "device_tui",
                 "Vibex TUI",
                 false,
                 false,
@@ -706,9 +706,9 @@ mod tests {
         );
         // Renamed Android phone advertising vscreen support remains classified as Phone.
         phones.insert(
-            "dev-online-phone".to_string(),
+            "device_online_phone".to_string(),
             phone_info(
-                "dev-online-phone",
+                "device_online_phone",
                 "Vibex Desktop",
                 true,
                 true,
@@ -722,7 +722,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
 
         // 1. Online active phone first.
-        assert_eq!(rows[0].device_id, "dev-online-phone");
+        assert_eq!(rows[0].device_id, "device_online_phone");
         assert!(rows[0].online);
         assert!(!rows[0].revoked);
         assert!(rows[0].phone_control_present);
@@ -733,7 +733,7 @@ mod tests {
         );
 
         // 2. Offline active phone second.
-        assert_eq!(rows[1].device_id, "dev-offline-phone");
+        assert_eq!(rows[1].device_id, "device_offline_phone");
         assert!(!rows[1].online);
         assert!(!rows[1].revoked);
         assert!(rows[1].phone_control_present);
@@ -741,7 +741,7 @@ mod tests {
         assert!(rows[1].vscreen_pill.is_none());
 
         // 3. Revoked phone last (so user can restore, rename, or delete it), with phone control hidden.
-        assert_eq!(rows[2].device_id, "dev-revoked-phone");
+        assert_eq!(rows[2].device_id, "device_revoked_phone");
         assert!(!rows[2].online);
         assert!(rows[2].revoked);
         assert!(!rows[2].phone_control_present);
@@ -759,17 +759,17 @@ mod tests {
 
         host.available = Some(true);
         host.devices = vec![device_detail(
-            "dev-ai",
+            "device_ai",
             "PJD110",
             RemoteDeviceStatus::Active,
             RemoteDevicePermissionLevel::FullControl,
             Some(9_000),
         )];
-        host.connected_devices.insert("dev-ai".to_string());
+        host.connected_devices.insert("device_ai".to_string());
         host.phone_devices.insert(
-            "dev-ai".to_string(),
+            "device_ai".to_string(),
             phone_info(
-                "dev-ai",
+                "device_ai",
                 "PJD110",
                 true,
                 true,

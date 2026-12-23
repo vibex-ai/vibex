@@ -20,8 +20,8 @@ use vibex_realtime::{
 #[tokio::test]
 async fn input_monitor_grounds_circle_degrades_honestly_and_hard_stops_on_double_esc() {
     let dir = TempDir::new().unwrap();
-    let mut config = DesktopRuntimeConfig::isolated_preview(dir.path());
-    config.install_managed_adapters = false;
+    let mut config = DesktopRuntimeConfig::isolated_test(dir.path());
+    config.event_capacity = 512;
     config.computer_use_enabled = true;
     let runtime = DesktopRuntime::start(config).await.unwrap();
     runtime
