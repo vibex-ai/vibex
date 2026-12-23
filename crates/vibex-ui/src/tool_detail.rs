@@ -24,7 +24,7 @@ pub fn invocation(tool: &ToolCallPayload, kind: ProcessActivityIcon) -> Option<(
 fn invocation_source(tool: &ToolCallPayload, kind: ProcessActivityIcon) -> Option<String> {
     let extension = tool.raw_extension.as_ref();
     extension
-        .and_then(|extension| extension.raw_input.as_deref())
+        .and_then(AgentEventRawExtension::full_raw_input)
         .filter(|input| !input.trim().is_empty())
         .or(tool
             .input_summary
@@ -330,7 +330,7 @@ fn questions_in(object: &serde_json::Map<String, Value>) -> Option<String> {
 fn input_source(tool: &ToolCallPayload) -> Option<&str> {
     tool.raw_extension
         .as_ref()
-        .and_then(|extension| extension.raw_input.as_deref())
+        .and_then(AgentEventRawExtension::full_raw_input)
         .filter(|input| !input.trim().is_empty())
         .or(tool
             .input_summary
@@ -355,6 +355,9 @@ pub fn file_operation(tool: &ToolCallPayload) -> Option<FileOperationPayload> {
         ProcessActivityIcon::FileEdit | ProcessActivityIcon::FileCreate
     ) {
         return None;
+    }
+    if let Some(reported) = reported_file_operation(tool) {
+        return Some(reported);
     }
     let value = serde_json::from_str::<Value>(input_source(tool)?).ok()?;
     let object = value.as_object()?;
@@ -428,6 +431,88 @@ pub fn file_operation(tool: &ToolCallPayload) -> Option<FileOperationPayload> {
     })
 }
 
+/// The change as the Agent reported it, once the activity's full detail is
+/// loaded: Claude Code's final patch, one diff per changed region with its
+/// context, rather than the replaced and replacing strings of the request.
+///
+/// The operation names the first file changed. A tool that changed more than
+/// one gets one section per file, each under a header naming its path, so no
+/// reported change is left out.
+fn reported_file_operation(tool: &ToolCallPayload) -> Option<FileOperationPayload> {
+    let extension = tool.raw_extension.as_ref()?;
+    let diffs = extension.full_diffs();
+    let path = diffs.first()?.path.clone();
+    let mut paths: Vec<&str> = Vec::new();
+    for diff in diffs {
+        if !paths.contains(&diff.path.as_str()) {
+            paths.push(diff.path.as_str());
+        }
+    }
+    let mut patch = String::new();
+    for (index, file) in paths.iter().enumerate() {
+        let mut section = String::new();
+        for diff in diffs.iter().filter(|diff| diff.path == *file) {
+            let region = FileOperationPayload {
+                operation: FileOperationKind::Edit,
+                path: diff.path.clone(),
+                summary: String::new(),
+                old_text: diff.old_text.clone(),
+                new_text: Some(diff.new_text.clone()),
+                patch: None,
+                raw_extension: None,
+            };
+            let Some(region_patch) = region.canonical_patch() else {
+                continue;
+            };
+            let text = if section.is_empty() {
+                region_patch.text.as_str()
+            } else if let Some(hunks) = region_patch.text.find("@@") {
+                // One file header is enough; each region adds its hunks.
+                &region_patch.text[hunks..]
+            } else {
+                continue;
+            };
+            if !section.is_empty() && !section.ends_with('\n') {
+                section.push('\n');
+            }
+            section.push_str(text);
+        }
+        if section.is_empty() {
+            continue;
+        }
+        if index > 0 {
+            // Every file after the first names itself in its header.
+            if let Some(hunks) = section.find("@@") {
+                section = format!("--- {file}\n+++ {file}\n{}", &section[hunks..]);
+            }
+        }
+        if !patch.is_empty() && !patch.ends_with('\n') {
+            patch.push('\n');
+        }
+        patch.push_str(&section);
+    }
+    if patch.is_empty() {
+        return None;
+    }
+    let operation = if diffs.len() == 1 && diffs[0].old_text.is_none() {
+        FileOperationKind::Write
+    } else {
+        FileOperationKind::Edit
+    };
+    Some(FileOperationPayload {
+        operation,
+        path,
+        summary: tool.summary.clone(),
+        old_text: None,
+        new_text: None,
+        patch: Some(vibex_core::FileOperationPatch {
+            format: vibex_core::FileOperationPatchFormat::UnifiedDiffV1,
+            text: patch,
+        }),
+        raw_extension: tool.raw_extension.clone(),
+    })
+}
+
 /// Prefer captured output to summaries, which may only describe a terminal
 /// attachment. An explicitly empty result must not revive an older summary.
 pub fn output(
@@ -437,8 +522,7 @@ pub fn output(
     locale: Locale,
 ) -> Option<String> {
     let source = extension
-        .and_then(|extension| extension.raw_output.as_ref())
-        .map(|output| output.text.as_str())
+        .and_then(AgentEventRawExtension::reader_output)
         .or_else(|| summary.filter(|text| text.trim() != "terminal output"))?;
     let text = output_text(source, known_exit_code, locale);
     (!text.trim().is_empty()).then_some(text)
@@ -690,8 +774,8 @@ pub fn project(
     };
     let output_source = |extension: Option<&AgentEventRawExtension>, summary: Option<&str>| {
         extension
-            .and_then(|extension| extension.raw_output.as_ref())
-            .map(|output| output.text.clone())
+            .and_then(AgentEventRawExtension::reader_output)
+            .map(str::to_string)
             .or_else(|| {
                 summary
                     .filter(|text| text.trim() != "terminal output")
@@ -738,10 +822,26 @@ pub fn project(
                     DetailFormat::Plain,
                 );
             }
+            let exit_code = tool
+                .raw_extension
+                .as_ref()
+                .and_then(|extension| extension.meta.get("exit_code"))
+                .and_then(|code| code.parse::<i32>().ok());
             if let Some(source) =
                 output_source(tool.raw_extension.as_ref(), tool.output_summary.as_deref())
             {
-                push(output_label, source, DetailFormat::Output(None, locale));
+                push(
+                    output_label,
+                    source,
+                    DetailFormat::Output(exit_code, locale),
+                );
+            }
+            if let Some(code) = exit_code.filter(|code| *code != 0) {
+                push(
+                    locale.text("Exit code", "退出码", "結束代碼"),
+                    code.to_string(),
+                    DetailFormat::Metadata,
+                );
             }
         }
         Some(TimelinePayload::Command(command)) => {
@@ -868,6 +968,117 @@ mod tests {
             Default::default(),
             false,
         )
+    }
+
+    #[test]
+    fn output_prefers_the_agents_display_rendering_and_the_full_text() {
+        let extension = captured("raw\n<system-reminder>x</system-reminder>")
+            .with_display_output(Some("clean".to_string()));
+        assert_eq!(
+            output(Some(&extension), None, None).as_deref(),
+            Some("clean")
+        );
+        let long = "l".repeat(AgentEventRawExtension::ROW_TEXT_LIMIT * 2);
+        let extension =
+            captured(&long).with_full_detail(Some(vibex_core::AgentEventFullDetail::new(
+                None,
+                Some(long.clone()),
+                None,
+                Vec::new(),
+                false,
+            )));
+        assert_eq!(output(Some(&extension), None, None), Some(long));
+    }
+
+    #[test]
+    fn a_reported_patch_replaces_the_request_strings_as_the_change() {
+        let regions = vec![
+            vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("a\nb\nc".into()), "a\nB\nc").0,
+            vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("x\ny".into()), "x\nY").0,
+        ];
+        let extension = AgentEventRawExtension::new(
+            Vec::new(),
+            Some(r#"{"file_path":"/w/a.rs","old_string":"b","new_string":"B"}"#.to_string()),
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+        )
+        .with_full_detail(Some(vibex_core::AgentEventFullDetail::new(
+            None, None, None, regions, false,
+        )));
+        let tool = ToolCallPayload {
+            tool_call_id: "edit-1".to_string(),
+            tool_name: "edit".to_string(),
+            status: vibex_core::ToolCallStatus::Completed,
+            summary: "Edit /w/a.rs".to_string(),
+            input_summary: None,
+            output_summary: None,
+            raw_extension: Some(extension),
+        };
+        let file = file_operation(&tool).expect("an edit");
+        let patch = file.canonical_patch().unwrap().text;
+        assert_eq!(
+            patch.matches("--- old").count(),
+            1,
+            "one file header: {patch}"
+        );
+        assert_eq!(patch.matches("@@").count(), 4, "two regions: {patch}");
+        for line in ["-b", "+B", "-y", "+Y"] {
+            assert!(
+                patch.lines().any(|patch_line| patch_line == line),
+                "{line}: {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reported_patch_keeps_the_changes_to_every_file() {
+        let diffs = vec![
+            vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("a".into()), "A").0,
+            vibex_core::AgentEventFileDiff::new("/w/b.rs", Some("b".into()), "B").0,
+            vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("x\ny".into()), "x\nY").0,
+        ];
+        let extension = AgentEventRawExtension::new(
+            Vec::new(),
+            Some(r#"{"file_path":"/w/a.rs"}"#.to_string()),
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+        )
+        .with_full_detail(Some(vibex_core::AgentEventFullDetail::new(
+            None, None, None, diffs, false,
+        )));
+        let tool = ToolCallPayload {
+            tool_call_id: "edit-1".to_string(),
+            tool_name: "edit".to_string(),
+            status: vibex_core::ToolCallStatus::Completed,
+            summary: "Edit /w/a.rs".to_string(),
+            input_summary: None,
+            output_summary: None,
+            raw_extension: Some(extension),
+        };
+        let file = file_operation(&tool).expect("an edit");
+        assert_eq!(file.path, "/w/a.rs");
+        let patch = file.canonical_patch().unwrap().text;
+        for line in [
+            "-a",
+            "+A",
+            "-y",
+            "+Y",
+            "--- /w/b.rs",
+            "+++ /w/b.rs",
+            "-b",
+            "+B",
+        ] {
+            assert!(
+                patch.lines().any(|patch_line| patch_line == line),
+                "{line}: {patch}"
+            );
+        }
+        // The first file's regions come first, the other file after them.
+        assert!(patch.find("+Y").unwrap() < patch.find("--- /w/b.rs").unwrap());
     }
 
     fn row_for(payload: &TimelinePayload) -> TimelineRow {

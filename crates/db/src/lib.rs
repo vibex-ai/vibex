@@ -102,7 +102,9 @@ pub use forge_steward::*;
 mod peer;
 pub use peer::*;
 mod compute_jobs;
+mod timeline_detail;
 pub use compute_jobs::{ComputeJobLedgerRecord, ComputeJobRepository};
+pub use timeline_detail::TimelineDetailRepository;
 
 pub type DbConnection = Connection;
 
@@ -118,7 +120,7 @@ pub use runtime::{
     SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 109;
+pub const CURRENT_SCHEMA_VERSION: i64 = 110;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -2158,6 +2160,12 @@ pub struct TimelineAppend {
     pub provider_correlation_id: Option<String>,
     pub redaction_state: TimelineRedactionState,
     pub execution_attribution: Option<TurnExecutionAttribution>,
+    /// The row whose stored full detail the new row takes a copy of, for a
+    /// payload that says storage keeps one (a fork's copy of its source).
+    ///
+    /// Without a stored detail to copy the new row drops that claim, so no
+    /// reader asks for a detail that is not there.
+    pub full_detail_from: Option<TimelineItemId>,
 }
 
 macro_rules! provider_profile_params {
@@ -9345,17 +9353,31 @@ impl TimelineRepository {
 
         let mut appended = Vec::with_capacity(items.len());
         for item in items {
-            appended.push(append_timeline_in_transaction(
+            let mut payload = item.payload.clone();
+            let copy_from = match item.full_detail_from.as_ref() {
+                Some(source) if payload.withholds_full_detail() => {
+                    TimelineDetailRepository::exists(&tx, source)?.then_some(source)
+                }
+                _ => None,
+            };
+            if copy_from.is_none() {
+                forget_withheld_full_detail(&mut payload);
+            }
+            let appended_item = append_timeline_in_transaction(
                 &tx,
                 &session.id,
                 item.source,
-                item.payload.clone(),
+                payload,
                 item.timestamp_ms,
                 item.correlation_id.as_ref(),
                 item.provider_correlation_id.as_deref(),
                 item.redaction_state,
                 item.execution_attribution.as_ref(),
-            )?);
+            )?;
+            if let Some(source) = copy_from {
+                TimelineDetailRepository::copy(&tx, source, &session.id, &appended_item.id)?;
+            }
+            appended.push(appended_item);
         }
 
         tx.commit().map_err(storage_err(
@@ -9432,6 +9454,8 @@ impl TimelineRepository {
         redaction_state: TimelineRedactionState,
         execution_attribution: Option<&TurnExecutionAttribution>,
     ) -> VibexResult<TimelineItem> {
+        let mut payload = payload;
+        let full_detail = payload.take_full_detail();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_err(
@@ -9483,7 +9507,8 @@ impl TimelineRepository {
                 "failed to lookup timeline item by provider correlation id",
             ))?
             .filter(|(item, _)| {
-                item.sequence == run_tail
+                (item.sequence == run_tail
+                    || restates_settled_tool_call(&item.payload, &payload))
                     // A final thought closes a run rather than extending it, so
                     // it is a row of its own: the row it would otherwise
                     // replace is the run's whole accumulation, and folding a
@@ -9498,6 +9523,7 @@ impl TimelineRepository {
                     )
             });
 
+        let appended = existing.is_none();
         let item = if let Some((mut item, stored_attribution)) = existing {
             if stored_attribution.as_ref() != execution_attribution {
                 return Err(VibexError::conflict(
@@ -9524,6 +9550,18 @@ impl TimelineRepository {
                 // before: the newest update is the one that describes it.
                 _ => payload,
             };
+            let mut merged_payload = merged_payload;
+            // An update without detail of its own still describes a row whose
+            // earlier update stored some; the marker stays with the row.
+            if full_detail.is_none()
+                && item
+                    .payload
+                    .raw_extension()
+                    .is_some_and(|extension| extension.has_full_detail)
+                && let Some(extension) = merged_payload.raw_extension_mut()
+            {
+                extension.has_full_detail = true;
+            }
             if item.payload != merged_payload || item.redaction_state != redaction_state {
                 item.timestamp_ms = unix_timestamp_ms();
                 item.payload = merged_payload;
@@ -9563,6 +9601,15 @@ impl TimelineRepository {
                 execution_attribution,
             )?
         };
+        if let Some(detail) = full_detail {
+            if appended {
+                TimelineDetailRepository::insert(&tx, session_id, &item.id, detail)?;
+            } else {
+                TimelineDetailRepository::upsert(&tx, session_id, &item.id, detail)?;
+            }
+        }
+        let mut item = item;
+        item.mark_withheld_full_detail();
 
         tx.commit().map_err(storage_err(
             "timeline_transaction_commit_failed",
@@ -13725,6 +13772,9 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_session_side_chats(conn, &mut applied)?;
     bot::apply_unlock_bot_direct_topic_placeholder_titles(conn, &mut applied)?;
     apply_timeline_provider_correlation_index(conn, &mut applied)?;
+    // Recorded last; a new table keyed by the timeline rows it extends,
+    // which nothing earlier in this list reads.
+    timeline_detail::apply_timeline_item_details(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -17575,6 +17625,8 @@ pub(crate) fn append_timeline_in_transaction(
     redaction_state: TimelineRedactionState,
     execution_attribution: Option<&TurnExecutionAttribution>,
 ) -> VibexResult<TimelineItem> {
+    let mut payload = payload;
+    let full_detail = payload.take_full_detail();
     let sequence = tx
         .query_row(
             "
@@ -17590,7 +17642,7 @@ pub(crate) fn append_timeline_in_transaction(
             "failed to allocate timeline sequence",
         ))?;
     let timestamp_ms = timestamp_ms.unwrap_or_else(unix_timestamp_ms);
-    let item = TimelineItem {
+    let mut item = TimelineItem {
         id: TimelineItemId::new(),
         session_id: session_id.clone(),
         sequence,
@@ -17641,8 +17693,41 @@ pub(crate) fn append_timeline_in_transaction(
             .with_diagnostic("kind", format!("{:?}", item.kind))
             .with_diagnostic("source", format!("{:?}", item.source))
     })?;
+    if let Some(detail) = full_detail {
+        TimelineDetailRepository::insert(tx, session_id, &item.id, detail)?;
+    }
+    item.mark_withheld_full_detail();
 
     Ok(item)
+}
+
+/// Drops a payload's claim that storage keeps its full detail, for a row
+/// written without one.
+pub(crate) fn forget_withheld_full_detail(payload: &mut TimelinePayload) {
+    if let Some(extension) = payload.raw_extension_mut()
+        && extension.withholds_full_detail()
+    {
+        extension.has_full_detail = false;
+    }
+}
+
+/// A settled tool call told again with the same outcome.
+///
+/// Claude Code's late PostToolUse update brings an Edit's final patch after
+/// the call settled, and parallel calls have usually added rows since. It
+/// describes the row the call settled in, wherever that row now sits: a row
+/// of its own would draw the call twice, without the output stored with the
+/// first one.
+fn restates_settled_tool_call(stored: &TimelinePayload, incoming: &TimelinePayload) -> bool {
+    match (stored, incoming) {
+        (TimelinePayload::ToolCall(stored), TimelinePayload::ToolCall(incoming)) => {
+            matches!(
+                stored.status,
+                vibex_core::ToolCallStatus::Completed | vibex_core::ToolCallStatus::Failed
+            ) && stored.status == incoming.status
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn migration_applied(conn: &Connection, version: i64) -> VibexResult<bool> {
@@ -20522,7 +20607,7 @@ fn map_timeline_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineItem> 
         .get::<_, Option<String>>(10)?
         .map(json_from_db_sql::<TurnExecutionAttribution>)
         .transpose()?;
-    Ok(TimelineItem {
+    let mut item = TimelineItem {
         session_id: parse_id_sql(row.get(0)?, VibexSessionId::parse)?,
         sequence: row.get(1)?,
         id: parse_id_sql(row.get(2)?, TimelineItemId::parse)?,
@@ -20540,7 +20625,11 @@ fn map_timeline_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineItem> 
         execution_attribution: execution_attribution
             .as_ref()
             .map(TurnExecutionAttribution::view),
-    })
+    };
+    // The row holds its bounded text; a full detail beside it is read on
+    // demand, so the item is a summary until then.
+    item.mark_withheld_full_detail();
+    Ok(item)
 }
 
 fn map_permission_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<PermissionRequest> {
@@ -21327,6 +21416,7 @@ mod tests {
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
+                "110:timeline_item_details",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21520,6 +21610,7 @@ mod tests {
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
+                "110:timeline_item_details",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21698,6 +21789,7 @@ mod tests {
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
+                "110:timeline_item_details",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -21910,6 +22002,7 @@ mod tests {
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
+                "110:timeline_item_details",
             ]
         );
         assert_eq!(
@@ -23450,6 +23543,7 @@ mod tests {
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
+                "110:timeline_item_details",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
@@ -26741,6 +26835,334 @@ mod tests {
         .unwrap()
     }
 
+    fn tool_call_with_detail(
+        status: vibex_core::ToolCallStatus,
+        detail: Option<vibex_core::AgentEventFullDetail>,
+    ) -> TimelinePayload {
+        let extension = vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{\"command\":\"cargo build\"}".to_string()),
+            Some(
+                vibex_core::AgentEventRawOutput::new(
+                    vibex_core::AgentEventRawOutputMode::Snapshot,
+                    "x".repeat(8_000),
+                )
+                .0,
+            ),
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+        )
+        .with_full_detail(detail);
+        TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+            tool_call_id: "bash-1".to_string(),
+            tool_name: "execute".to_string(),
+            status,
+            summary: "cargo build".to_string(),
+            input_summary: None,
+            output_summary: None,
+            raw_extension: Some(extension),
+        })
+    }
+
+    /// A tool's full text is stored beside its row, not in it, and goes with
+    /// the session.
+    #[test]
+    fn a_tool_calls_full_detail_is_kept_beside_its_row_and_deleted_with_the_session() {
+        let (temp, mut conn, session, first_sequence) = seed_session_for_coalescing("tool-detail");
+        let long = "x".repeat(8_000);
+        let started = TimelineRepository::upsert_by_provider_correlation(
+            &mut conn,
+            &session.id,
+            TimelineSource::Provider,
+            tool_call_with_detail(vibex_core::ToolCallStatus::Started, None),
+            "bash-1",
+            first_sequence,
+            TimelineRedactionState::None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            TimelineDetailRepository::fetch(&conn, &started.id)
+                .unwrap()
+                .is_none()
+        );
+
+        let detail = vibex_core::AgentEventFullDetail::new(
+            None,
+            Some(long.clone()),
+            None,
+            Vec::new(),
+            false,
+        );
+        let settled = TimelineRepository::upsert_by_provider_correlation(
+            &mut conn,
+            &session.id,
+            TimelineSource::Provider,
+            tool_call_with_detail(vibex_core::ToolCallStatus::Completed, Some(detail)),
+            "bash-1",
+            first_sequence,
+            TimelineRedactionState::None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(settled.id, started.id, "the update kept its row");
+        let extension = settled.payload.raw_extension().unwrap();
+        assert!(extension.has_full_detail);
+        assert!(
+            extension.full_detail.is_none(),
+            "the row itself stays small"
+        );
+        let stored_json: String = conn
+            .query_row(
+                "SELECT payload_json FROM agent_timeline_items WHERE timeline_item_id = ?1",
+                params![settled.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_json.len() < 6_000, "the row holds the cut text only");
+        assert!(stored_json.contains("\"hasFullDetail\":true"));
+
+        // A later update that brings only diffs keeps the stored output.
+        let diff = vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("a".into()), "b").0;
+        let late = vibex_core::AgentEventFullDetail::new(None, None, None, vec![diff], false);
+        TimelineRepository::upsert_by_provider_correlation(
+            &mut conn,
+            &session.id,
+            TimelineSource::Provider,
+            tool_call_with_detail(vibex_core::ToolCallStatus::Completed, Some(late)),
+            "bash-1",
+            first_sequence,
+            TimelineRedactionState::None,
+            None,
+        )
+        .unwrap();
+        let stored = TimelineDetailRepository::fetch(&conn, &settled.id)
+            .unwrap()
+            .expect("the full detail is stored");
+        assert_eq!(stored.raw_output.as_deref(), Some(long.as_str()));
+        assert_eq!(stored.diffs.len(), 1);
+        assert!(TimelineDetailRepository::session_bytes(&conn, &session.id).unwrap() > 8_000);
+
+        SessionRepository::delete(&conn, &session.id).unwrap();
+        assert!(
+            TimelineDetailRepository::fetch(&conn, &settled.id)
+                .unwrap()
+                .is_none()
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_timeline_item_details",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+        drop(conn);
+        cleanup_db(temp);
+    }
+
+    /// Claude Code's final patch of an Edit arrives after parallel calls
+    /// added rows. It lands on the row the Edit settled in, keeps the output
+    /// stored with it, and draws no second card.
+    #[test]
+    fn a_late_patch_behind_parallel_calls_updates_the_settled_row_in_place() {
+        let (temp, mut conn, session, first_sequence) = seed_session_for_coalescing("late-patch");
+        let edit = |status, location: Option<&str>, detail| {
+            let extension = vibex_core::AgentEventRawExtension::new(
+                Vec::new(),
+                Some("{\"file_path\":\"/w/a.rs\"}".to_string()),
+                None,
+                location
+                    .map(|path| vibex_core::AgentEventLocation::new(path, Some(2), None).0)
+                    .into_iter()
+                    .collect(),
+                BTreeMap::new(),
+                false,
+            )
+            .with_full_detail(detail);
+            TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "edit-1".to_string(),
+                tool_name: "edit".to_string(),
+                status,
+                summary: "Edit /w/a.rs".to_string(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: Some(extension),
+            })
+        };
+        let upsert = |conn: &mut DbConnection, payload, correlation: &str| {
+            TimelineRepository::upsert_by_provider_correlation(
+                conn,
+                &session.id,
+                TimelineSource::Provider,
+                payload,
+                correlation,
+                first_sequence,
+                TimelineRedactionState::None,
+                None,
+            )
+            .unwrap()
+        };
+        let long = "o".repeat(20_000);
+        let settled = upsert(
+            &mut conn,
+            edit(
+                vibex_core::ToolCallStatus::Completed,
+                None,
+                Some(vibex_core::AgentEventFullDetail::new(
+                    None,
+                    Some(long.clone()),
+                    None,
+                    Vec::new(),
+                    false,
+                )),
+            ),
+            "edit-1",
+        );
+        // A parallel call settles after it.
+        let other = upsert(
+            &mut conn,
+            tool_call_with_detail(vibex_core::ToolCallStatus::Completed, None),
+            "bash-1",
+        );
+        assert!(other.sequence > settled.sequence);
+
+        let diff = vibex_core::AgentEventFileDiff::new("/w/a.rs", Some("a".into()), "b").0;
+        let patched = upsert(
+            &mut conn,
+            edit(
+                vibex_core::ToolCallStatus::Completed,
+                Some("/w/a.rs"),
+                Some(vibex_core::AgentEventFullDetail::new(
+                    None,
+                    None,
+                    None,
+                    vec![diff],
+                    false,
+                )),
+            ),
+            "edit-1",
+        );
+        assert_eq!(patched.id, settled.id, "the settled row took the patch");
+        assert_eq!(patched.sequence, settled.sequence);
+        assert_eq!(
+            TimelineRepository::timeline_end_sequence(&conn, &session.id).unwrap(),
+            other.sequence,
+            "no second card"
+        );
+        let stored = TimelineRepository::fetch_item(&conn, &session.id, settled.sequence)
+            .unwrap()
+            .unwrap();
+        let extension = stored.payload.raw_extension().unwrap();
+        assert_eq!(extension.locations.len(), 1);
+        assert!(extension.has_full_detail);
+        let detail = TimelineDetailRepository::fetch(&conn, &settled.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.raw_output.as_deref(), Some(long.as_str()));
+        assert_eq!(detail.diffs.len(), 1);
+
+        // A call that had not settled yet still gets a row of its own when it
+        // settles behind other activity, as before.
+        let started = upsert(
+            &mut conn,
+            edit(vibex_core::ToolCallStatus::Started, None, None),
+            "edit-2",
+        );
+        upsert(
+            &mut conn,
+            tool_call_with_detail(vibex_core::ToolCallStatus::Completed, None),
+            "bash-2",
+        );
+        let finished = upsert(
+            &mut conn,
+            edit(vibex_core::ToolCallStatus::Completed, None, None),
+            "edit-2",
+        );
+        assert!(finished.sequence > started.sequence);
+        drop(conn);
+        cleanup_db(temp);
+    }
+
+    /// A fork's copy of a row reads its full detail like the source does; a
+    /// copy with no stored detail to take drops the claim to one.
+    #[test]
+    fn a_forked_row_copies_its_full_detail_or_drops_the_claim() {
+        let (temp, mut conn, session, first_sequence) = seed_session_for_coalescing("fork-detail");
+        let long = "f".repeat(20_000);
+        let source = TimelineRepository::upsert_by_provider_correlation(
+            &mut conn,
+            &session.id,
+            TimelineSource::Provider,
+            tool_call_with_detail(
+                vibex_core::ToolCallStatus::Completed,
+                Some(vibex_core::AgentEventFullDetail::new(
+                    None,
+                    Some(long.clone()),
+                    None,
+                    Vec::new(),
+                    false,
+                )),
+            ),
+            "bash-1",
+            first_sequence,
+            TimelineRedactionState::None,
+            None,
+        )
+        .unwrap();
+        assert!(source.payload.withholds_full_detail());
+
+        let fork = AgentSession {
+            id: VibexSessionId::new(),
+            ..session.clone()
+        };
+        let append = |full_detail_from| TimelineAppend {
+            source: TimelineSource::Provider,
+            payload: source.payload.clone(),
+            timestamp_ms: Some(source.timestamp_ms),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            full_detail_from,
+        };
+        let copied = TimelineRepository::insert_session_and_append_many(
+            &mut conn,
+            &fork,
+            &[
+                append(Some(source.id.clone())),
+                append(None),
+                append(Some(TimelineItemId::new())),
+            ],
+        )
+        .unwrap();
+        assert!(copied[0].payload.withholds_full_detail());
+        assert!(!copied[0].has_complete_payload());
+        let detail = TimelineDetailRepository::fetch(&conn, &copied[0].id)
+            .unwrap()
+            .expect("the fork's row has its own copy");
+        assert_eq!(detail.raw_output.as_deref(), Some(long.as_str()));
+        for orphan in &copied[1..] {
+            assert!(!orphan.payload.withholds_full_detail());
+            assert!(orphan.has_complete_payload());
+            let stored = TimelineRepository::fetch_item(&conn, &fork.id, orphan.sequence)
+                .unwrap()
+                .unwrap();
+            assert!(!stored.payload.raw_extension().unwrap().has_full_detail);
+        }
+
+        // The copy outlives its source.
+        SessionRepository::delete(&conn, &session.id).unwrap();
+        assert!(
+            TimelineDetailRepository::fetch(&conn, &copied[0].id)
+                .unwrap()
+                .is_some()
+        );
+        drop(conn);
+        cleanup_db(temp);
+    }
+
     /// A thought run stays one row and the row absorbs every chunk.
     ///
     /// A provider streams a thought as chunks, and each one used to be a row of
@@ -27879,6 +28301,7 @@ mod tests {
                 provider_correlation_id: None,
                 redaction_state: TimelineRedactionState::None,
                 execution_attribution: None,
+                full_detail_from: None,
             }],
         )
         .unwrap();
@@ -28025,6 +28448,7 @@ mod tests {
                 provider_correlation_id: None,
                 redaction_state: TimelineRedactionState::None,
                 execution_attribution: None,
+                full_detail_from: None,
             }],
         )
         .unwrap();

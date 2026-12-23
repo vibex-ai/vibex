@@ -890,6 +890,254 @@ impl<'de> Deserialize<'de> for AgentEventLocation {
     }
 }
 
+/// The most text one field of an [`AgentEventFullDetail`] keeps.
+///
+/// Large enough for a long build log, a big file write or a subagent's whole
+/// report; small enough that one opened activity cannot exhaust a reader.
+pub const FULL_DETAIL_TEXT_LIMIT: usize = 1024 * 1024;
+/// The most diffs one [`AgentEventFullDetail`] keeps.
+const FULL_DETAIL_DIFF_LIMIT: usize = 64;
+/// The most text one [`AgentEventFullDetail`] keeps in all.
+///
+/// Each field is bounded on its own, but 64 diffs of two sides each would
+/// still add up to more than one stored row, one detail read or one remote
+/// answer should carry. The texts come first; diffs past the budget go.
+pub const FULL_DETAIL_TOTAL_LIMIT: usize = 8 * 1024 * 1024;
+
+/// One file change an Agent reported for a tool call.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentEventFileDiff {
+    pub path: String,
+    /// `None` for a file the tool created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+impl fmt::Debug for AgentEventFileDiff {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentEventFileDiff")
+            .field("path", &"<redacted>")
+            .field("has_old_text", &self.old_text.is_some())
+            .finish()
+    }
+}
+
+impl AgentEventFileDiff {
+    pub fn new(
+        path: impl Into<String>,
+        old_text: Option<String>,
+        new_text: impl Into<String>,
+    ) -> (Self, bool) {
+        let (path, path_truncated) = bounded_event_value(path, RAW_EVENT_URI_LIMIT);
+        let (old_text, old_truncated) = old_text
+            .map(|text| bounded_event_output_value(text, FULL_DETAIL_TEXT_LIMIT))
+            .map_or((None, false), |(text, truncated)| (Some(text), truncated));
+        let (new_text, new_truncated) =
+            bounded_event_output_value(new_text, FULL_DETAIL_TEXT_LIMIT);
+        (
+            Self {
+                path,
+                old_text,
+                new_text,
+            },
+            path_truncated || old_truncated || new_truncated,
+        )
+    }
+}
+
+impl AgentEventFileDiff {
+    /// Bytes of text held.
+    pub fn text_bytes(&self) -> usize {
+        self.path.len() + self.old_text.as_ref().map_or(0, String::len) + self.new_text.len()
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentEventFileDiff {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            path: String,
+            #[serde(default)]
+            old_text: Option<String>,
+            new_text: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self::new(wire.path, wire.old_text, wire.new_text).0)
+    }
+}
+
+/// A tool call's input, output and file changes, past the row's own cut.
+///
+/// Every field is bounded by [`FULL_DETAIL_TEXT_LIMIT`]; `truncated` says a
+/// field was still longer than that.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentEventFullDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffs: Vec<AgentEventFileDiff>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl fmt::Debug for AgentEventFullDetail {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentEventFullDetail")
+            .field("raw_input_bytes", &self.raw_input.as_ref().map(String::len))
+            .field(
+                "raw_output_bytes",
+                &self.raw_output.as_ref().map(String::len),
+            )
+            .field(
+                "display_output_bytes",
+                &self.display_output.as_ref().map(String::len),
+            )
+            .field("diff_count", &self.diffs.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+impl AgentEventFullDetail {
+    /// Builds a bounded detail. Empty texts are dropped.
+    pub fn new(
+        raw_input: Option<String>,
+        raw_output: Option<String>,
+        display_output: Option<String>,
+        diffs: Vec<AgentEventFileDiff>,
+        already_truncated: bool,
+    ) -> Self {
+        let mut truncated = already_truncated || diffs.len() > FULL_DETAIL_DIFF_LIMIT;
+        let mut bound = |text: Option<String>| {
+            text.filter(|text| !text.trim().is_empty()).map(|text| {
+                let (text, cut) = bounded_event_output_value(text, FULL_DETAIL_TEXT_LIMIT);
+                truncated |= cut;
+                text
+            })
+        };
+        let raw_input = bound(raw_input);
+        let raw_output = bound(raw_output);
+        let display_output = bound(display_output);
+        let diffs = diffs.into_iter().take(FULL_DETAIL_DIFF_LIMIT).collect();
+        let mut detail = Self {
+            raw_input,
+            raw_output,
+            display_output,
+            diffs,
+            truncated,
+        };
+        detail.keep_within_total_limit();
+        detail
+    }
+
+    /// Drops the diffs that would take the detail past
+    /// [`FULL_DETAIL_TOTAL_LIMIT`].
+    fn keep_within_total_limit(&mut self) {
+        let texts = self.raw_input.as_ref().map_or(0, String::len)
+            + self.raw_output.as_ref().map_or(0, String::len)
+            + self.display_output.as_ref().map_or(0, String::len);
+        let mut budget = FULL_DETAIL_TOTAL_LIMIT.saturating_sub(texts);
+        let kept = self
+            .diffs
+            .iter()
+            .take_while(|diff| {
+                let bytes = diff.text_bytes();
+                let fits = bytes <= budget;
+                budget = budget.saturating_sub(bytes);
+                fits
+            })
+            .count();
+        if kept < self.diffs.len() {
+            self.diffs.truncate(kept);
+            self.truncated = true;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw_input.is_none()
+            && self.raw_output.is_none()
+            && self.display_output.is_none()
+            && self.diffs.is_empty()
+    }
+
+    /// Folds a newer detail of the same tool call over this one.
+    ///
+    /// A late update can bring only the diffs, or only the output; what it
+    /// leaves out is what the earlier update said.
+    pub fn merge(&mut self, newer: AgentEventFullDetail) {
+        if newer.raw_input.is_some() {
+            self.raw_input = newer.raw_input;
+        }
+        if newer.raw_output.is_some() {
+            self.raw_output = newer.raw_output;
+        }
+        if newer.display_output.is_some() {
+            self.display_output = newer.display_output;
+        }
+        if !newer.diffs.is_empty() {
+            self.diffs = newer.diffs;
+        }
+        self.truncated |= newer.truncated;
+        // Each side was within the limit; their fields together may not be.
+        self.keep_within_total_limit();
+    }
+
+    /// Bytes of text held, for memory accounting.
+    pub fn text_bytes(&self) -> usize {
+        self.raw_input.as_ref().map_or(0, String::len)
+            + self.raw_output.as_ref().map_or(0, String::len)
+            + self.display_output.as_ref().map_or(0, String::len)
+            + self
+                .diffs
+                .iter()
+                .map(AgentEventFileDiff::text_bytes)
+                .sum::<usize>()
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentEventFullDetail {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            #[serde(default)]
+            raw_input: Option<String>,
+            #[serde(default)]
+            raw_output: Option<String>,
+            #[serde(default)]
+            display_output: Option<String>,
+            #[serde(default)]
+            diffs: Vec<AgentEventFileDiff>,
+            #[serde(default)]
+            truncated: bool,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self::new(
+            wire.raw_input,
+            wire.raw_output,
+            wire.display_output,
+            wire.diffs,
+            wire.truncated,
+        ))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEventRawExtension {
@@ -900,6 +1148,26 @@ pub struct AgentEventRawExtension {
     pub locations: Vec<AgentEventLocation>,
     pub meta: BTreeMap<String, String>,
     pub truncated: bool,
+    /// The tool's result as its Agent renders it for a reader, bounded like
+    /// `raw_output`.
+    ///
+    /// `raw_output` is what the model was given, which can carry text meant
+    /// only for the model; an Agent that also sends a display rendering of
+    /// the result sets this, and readers prefer it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_output: Option<String>,
+    /// The tool's full input, output and diffs, kept beside the timeline row.
+    ///
+    /// The row's own text is cut to a few kilobytes so pages and live events
+    /// stay small. When a tool says more than that, the event carries the full
+    /// text here; storage moves it to its own table and leaves
+    /// [`Self::has_full_detail`] on the row. A reader that opens the activity
+    /// asks for it back ([`crate::FetchTimelineItemRequest::include_full_detail`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_detail: Option<Box<AgentEventFullDetail>>,
+    /// Storage holds a [`AgentEventFullDetail`] for this row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_full_detail: bool,
 }
 
 impl fmt::Debug for AgentEventRawExtension {
@@ -916,11 +1184,18 @@ impl fmt::Debug for AgentEventRawExtension {
             .field("location_count", &self.locations.len())
             .field("meta_keys", &self.meta.keys().collect::<Vec<_>>())
             .field("truncated", &self.truncated)
+            .field("has_display_output", &self.display_output.is_some())
+            .field("full_detail", &self.full_detail)
+            .field("has_full_detail", &self.has_full_detail)
             .finish()
     }
 }
 
 impl AgentEventRawExtension {
+    /// The most text one input or output field of a row keeps. Longer text is
+    /// cut here and kept whole in an [`AgentEventFullDetail`].
+    pub const ROW_TEXT_LIMIT: usize = RAW_EVENT_TEXT_LIMIT;
+
     pub fn bounded_text(value: impl Into<String>) -> String {
         bounded_event_value(value, RAW_EVENT_TEXT_LIMIT).0
     }
@@ -929,6 +1204,9 @@ impl AgentEventRawExtension {
     pub fn carries_tool_detail(&self) -> bool {
         !self.content_blocks.is_empty()
             || self.raw_output.is_some()
+            || self.display_output.is_some()
+            || self.full_detail.is_some()
+            || self.has_full_detail
             || self
                 .meta
                 .keys()
@@ -944,8 +1222,31 @@ impl AgentEventRawExtension {
     pub fn into_summary(mut self) -> Self {
         self.content_blocks.clear();
         self.raw_output = None;
+        self.display_output = None;
+        self.full_detail = None;
         self.meta
             .retain(|key, _| SUMMARY_META_KEYS.contains(&key.as_str()));
+        self
+    }
+
+    /// Whether this extension holds, or storage keeps beside its row, a
+    /// tool's full detail.
+    pub fn carries_full_detail(&self) -> bool {
+        self.full_detail.is_some() || self.has_full_detail
+    }
+
+    /// Storage keeps a full detail for this row that the extension does not
+    /// hold: a reader that wants it has to ask for it.
+    pub fn withholds_full_detail(&self) -> bool {
+        self.has_full_detail && self.full_detail.is_none()
+    }
+
+    /// Drops the full detail and keeps the rest of the row.
+    ///
+    /// For a collaboration or todo update, whose collapsed row reads its
+    /// bounded output and metadata, so only the unbounded text goes.
+    pub fn without_full_detail(mut self) -> Self {
+        self.full_detail = None;
         self
     }
 
@@ -998,11 +1299,67 @@ impl AgentEventRawExtension {
             locations,
             meta: bounded_meta,
             truncated,
+            display_output: None,
+            full_detail: None,
+            has_full_detail: false,
         }
+    }
+
+    /// Sets the reader's rendering of the result, cut like `raw_output`.
+    pub fn with_display_output(mut self, text: Option<String>) -> Self {
+        self.display_output = text.filter(|text| !text.trim().is_empty()).map(|text| {
+            let (text, truncated) = bounded_event_output_value(text, RAW_EVENT_TEXT_LIMIT);
+            self.truncated |= truncated;
+            text
+        });
+        self
+    }
+
+    /// Attaches the full text behind this row, when there is any.
+    pub fn with_full_detail(mut self, detail: Option<AgentEventFullDetail>) -> Self {
+        self.full_detail = detail.filter(|detail| !detail.is_empty()).map(Box::new);
+        self
+    }
+
+    /// Moves the full detail out, leaving the marker that storage holds it.
+    pub fn take_full_detail(&mut self) -> Option<AgentEventFullDetail> {
+        let detail = self.full_detail.take().map(|detail| *detail)?;
+        self.has_full_detail = true;
+        Some(detail)
+    }
+
+    /// The tool's input, in full when the full detail is loaded.
+    pub fn full_raw_input(&self) -> Option<&str> {
+        self.full_detail
+            .as_ref()
+            .and_then(|detail| detail.raw_input.as_deref())
+            .or(self.raw_input.as_deref())
+    }
+
+    /// The text a reader sees as the tool's result.
+    ///
+    /// The Agent's display rendering wins over the model-facing output, and
+    /// the full text over the row's cut one.
+    pub fn reader_output(&self) -> Option<&str> {
+        let full = self.full_detail.as_deref();
+        full.and_then(|detail| detail.display_output.as_deref())
+            .or(self.display_output.as_deref())
+            .or_else(|| full.and_then(|detail| detail.raw_output.as_deref()))
+            .or(self.raw_output.as_ref().map(|output| output.text.as_str()))
+    }
+
+    /// The file changes the Agent reported for this tool, when loaded.
+    pub fn full_diffs(&self) -> &[AgentEventFileDiff] {
+        self.full_detail
+            .as_ref()
+            .map_or(&[], |detail| detail.diffs.as_slice())
     }
 
     pub fn is_empty(&self) -> bool {
         !self.truncated
+            && self.display_output.is_none()
+            && self.full_detail.is_none()
+            && !self.has_full_detail
             && self.content_blocks.is_empty()
             && self.raw_input.is_none()
             && self.raw_output.is_none()
@@ -1030,6 +1387,12 @@ impl<'de> Deserialize<'de> for AgentEventRawExtension {
             meta: BTreeMap<String, String>,
             #[serde(default)]
             truncated: bool,
+            #[serde(default)]
+            display_output: Option<String>,
+            #[serde(default)]
+            full_detail: Option<AgentEventFullDetail>,
+            #[serde(default)]
+            has_full_detail: bool,
         }
         let wire = Wire::deserialize(deserializer)?;
         if wire.schema_version != 1 {
@@ -1037,14 +1400,18 @@ impl<'de> Deserialize<'de> for AgentEventRawExtension {
                 "unsupported agent event raw extension schema version",
             ));
         }
-        Ok(Self::new(
+        let mut extension = Self::new(
             wire.content_blocks,
             wire.raw_input,
             wire.raw_output,
             wire.locations,
             wire.meta,
             wire.truncated,
-        ))
+        )
+        .with_display_output(wire.display_output)
+        .with_full_detail(wire.full_detail);
+        extension.has_full_detail = wire.has_full_detail;
+        Ok(extension)
     }
 }
 
@@ -1457,12 +1824,29 @@ impl TimelineItem {
         self.payload_depth == TimelinePayloadDepth::Detail
     }
 
+    /// Marks an item whose full tool detail storage keeps beside it, and that
+    /// does not hold it, as a summary.
+    ///
+    /// Storage hands out such a row with its bounded text only. Saying it is
+    /// complete would keep every reader from asking for the full output and
+    /// diffs behind it, live or after a reload alike.
+    pub fn mark_withheld_full_detail(&mut self) {
+        if self.payload.withholds_full_detail() {
+            self.payload_depth = TimelinePayloadDepth::Summary;
+        }
+    }
+
     /// Drops the unbounded tool detail, keeping every conversation field.
     ///
     /// Returns `self` unchanged when the payload carries no such detail, so a
     /// page of ordinary messages is not rewritten item by item.
     pub fn into_summary(mut self) -> Self {
         if self.payload_depth == TimelinePayloadDepth::Summary {
+            // A row whose full detail storage keeps aside reads as a summary
+            // straight out of storage, with its row text still on it.
+            if self.payload.carries_tool_detail() {
+                self.payload = self.payload.into_summary();
+            }
             return self;
         }
         if !self.payload.carries_tool_detail() {
@@ -1626,8 +2010,61 @@ impl TimelinePayload {
                 .raw_extension
                 .as_ref()
                 .is_some_and(AgentEventRawExtension::carries_tool_detail),
+            // Their collapsed rows read the bounded output and metadata, so
+            // only a full detail is withheld from them.
+            Self::Collaboration(collaboration) => collaboration
+                .raw_extension
+                .as_ref()
+                .is_some_and(AgentEventRawExtension::carries_full_detail),
+            Self::TodoUpdate(todo) => todo
+                .raw_extension
+                .as_ref()
+                .is_some_and(AgentEventRawExtension::carries_full_detail),
             _ => false,
         }
+    }
+
+    /// The tool extension of an activity payload.
+    pub fn raw_extension(&self) -> Option<&AgentEventRawExtension> {
+        match self {
+            Self::ToolCall(tool) => tool.raw_extension.as_ref(),
+            Self::Command(command) => command.raw_extension.as_ref(),
+            Self::FileOperation(file) => file.raw_extension.as_ref(),
+            Self::WebSearch(search) => search.raw_extension.as_ref(),
+            Self::ImageGeneration(image) => image.raw_extension.as_ref(),
+            Self::Collaboration(collaboration) => collaboration.raw_extension.as_ref(),
+            Self::TodoUpdate(todo) => todo.raw_extension.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The tool extension of an activity payload, to change.
+    pub fn raw_extension_mut(&mut self) -> Option<&mut AgentEventRawExtension> {
+        match self {
+            Self::ToolCall(tool) => tool.raw_extension.as_mut(),
+            Self::Command(command) => command.raw_extension.as_mut(),
+            Self::FileOperation(file) => file.raw_extension.as_mut(),
+            Self::WebSearch(search) => search.raw_extension.as_mut(),
+            Self::ImageGeneration(image) => image.raw_extension.as_mut(),
+            Self::Collaboration(collaboration) => collaboration.raw_extension.as_mut(),
+            Self::TodoUpdate(todo) => todo.raw_extension.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Moves the full tool detail out for storage beside the row.
+    ///
+    /// The payload keeps a marker that the detail exists, so it is stored and
+    /// sent at the row's own small size.
+    pub fn take_full_detail(&mut self) -> Option<AgentEventFullDetail> {
+        self.raw_extension_mut()?.take_full_detail()
+    }
+
+    /// Storage keeps a full detail for this payload's row that the payload
+    /// does not hold.
+    pub fn withholds_full_detail(&self) -> bool {
+        self.raw_extension()
+            .is_some_and(AgentEventRawExtension::withholds_full_detail)
     }
 
     /// Removes the unbounded tool detail from this payload.
@@ -1667,6 +2104,18 @@ impl TimelinePayload {
                 file.raw_extension = file.raw_extension.map(AgentEventRawExtension::into_summary);
                 Self::FileOperation(file)
             }
+            Self::Collaboration(mut collaboration) => {
+                collaboration.raw_extension = collaboration
+                    .raw_extension
+                    .map(AgentEventRawExtension::without_full_detail);
+                Self::Collaboration(collaboration)
+            }
+            Self::TodoUpdate(mut todo) => {
+                todo.raw_extension = todo
+                    .raw_extension
+                    .map(AgentEventRawExtension::without_full_detail);
+                Self::TodoUpdate(todo)
+            }
             other => other,
         }
     }
@@ -1690,7 +2139,12 @@ impl TimelinePayload {
         }
         fn raw(extension: &Option<AgentEventRawExtension>) -> usize {
             extension.as_ref().map_or(0, |extension| {
-                extension.raw_input.as_deref().map_or(0, text)
+                extension.display_output.as_deref().map_or(0, text)
+                    + extension
+                        .full_detail
+                        .as_ref()
+                        .map_or(0, |detail| detail.text_bytes())
+                    + extension.raw_input.as_deref().map_or(0, text)
                     + extension
                         .raw_output
                         .as_ref()
@@ -2312,6 +2766,63 @@ mod tests {
             payload_depth: crate::TimelinePayloadDepth::Detail,
             payload,
         }
+    }
+
+    /// A row whose full detail is stored aside is a summary as it leaves
+    /// storage, and a summary of it still drops its row output.
+    #[test]
+    fn a_row_with_its_full_detail_aside_reads_as_a_summary() {
+        let mut extension = AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{}".into()),
+            Some(AgentEventRawOutput::new(AgentEventRawOutputMode::Snapshot, "out").0),
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+        )
+        .with_full_detail(Some(AgentEventFullDetail::new(
+            None,
+            Some("o".repeat(RAW_EVENT_TEXT_LIMIT * 2)),
+            None,
+            Vec::new(),
+            false,
+        )));
+        let payload = |extension: AgentEventRawExtension| {
+            TimelinePayload::ToolCall(ToolCallPayload {
+                tool_call_id: "t".into(),
+                tool_name: "execute".into(),
+                status: ToolCallStatus::Completed,
+                summary: "build".into(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: Some(extension),
+            })
+        };
+        let session_id = VibexSessionId::new();
+
+        // Holding its detail, the item is complete.
+        let mut loaded = completion_item(
+            &session_id,
+            1,
+            TimelineSource::Provider,
+            payload(extension.clone()),
+        );
+        loaded.mark_withheld_full_detail();
+        assert!(loaded.has_complete_payload());
+
+        extension.take_full_detail();
+        let mut stored =
+            completion_item(&session_id, 1, TimelineSource::Provider, payload(extension));
+        stored.mark_withheld_full_detail();
+        assert!(!stored.has_complete_payload());
+        let summary = stored.into_summary();
+        assert!(!summary.has_complete_payload());
+        let extension = summary.payload.raw_extension().unwrap();
+        assert!(
+            extension.raw_output.is_none(),
+            "a summary drops the row output"
+        );
+        assert!(extension.has_full_detail, "and keeps the marker");
     }
 
     #[test]
@@ -3115,6 +3626,114 @@ mod tests {
             "truncated": false
         });
         assert!(serde_json::from_value::<AgentEventRawExtension>(unsupported_schema).is_err());
+    }
+
+    #[test]
+    fn full_detail_rides_beside_the_row_text_and_readers_prefer_the_display_output() {
+        let long = "o".repeat(RAW_EVENT_TEXT_LIMIT * 3);
+        let extension = AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{}".to_string()),
+            Some(AgentEventRawOutput::new(AgentEventRawOutputMode::Snapshot, long.clone()).0),
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+        )
+        .with_display_output(Some("clean".to_string()))
+        .with_full_detail(Some(AgentEventFullDetail::new(
+            None,
+            Some(long.clone()),
+            Some(format!("clean {long}")),
+            Vec::new(),
+            false,
+        )));
+        assert!(extension.raw_output.as_ref().unwrap().text.len() <= RAW_EVENT_TEXT_LIMIT);
+        assert_eq!(
+            extension.reader_output(),
+            Some(format!("clean {long}").as_str())
+        );
+
+        // The detail survives the wire to a reader that asked for it.
+        let json = serde_json::to_value(&extension).unwrap();
+        let back: AgentEventRawExtension = serde_json::from_value(json).unwrap();
+        assert_eq!(back, extension);
+
+        // Storage takes it out and leaves the marker; a summary keeps neither text.
+        let mut stored = extension.clone();
+        assert!(stored.take_full_detail().is_some());
+        assert!(stored.has_full_detail && stored.full_detail.is_none());
+        assert_eq!(stored.reader_output(), Some("clean"));
+        let summary = stored.clone().into_summary();
+        assert!(summary.display_output.is_none());
+        assert!(stored.carries_tool_detail());
+
+        // A row written before these fields existed still reads.
+        let legacy: AgentEventRawExtension = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "rawOutput": { "mode": "snapshot", "text": "ok" }
+        }))
+        .unwrap();
+        assert_eq!(legacy.reader_output(), Some("ok"));
+        assert!(!legacy.has_full_detail);
+        // And it serializes without them, so an older reader sees no change.
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("displayOutput"));
+        assert!(!legacy_json.contains("fullDetail"));
+        assert!(!legacy_json.contains("hasFullDetail"));
+    }
+
+    #[test]
+    fn full_detail_keeps_within_its_total_limit_and_says_it_cut() {
+        let side = "d".repeat(FULL_DETAIL_TEXT_LIMIT);
+        let diffs = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    AgentEventFileDiff::new(format!("/w/{index}.rs"), None, side.clone()).0
+                })
+                .collect::<Vec<_>>()
+        };
+        let detail = AgentEventFullDetail::new(None, Some(side.clone()), None, diffs(10), false);
+        assert!(detail.truncated);
+        assert!(detail.text_bytes() <= FULL_DETAIL_TOTAL_LIMIT);
+        assert_eq!(detail.raw_output.as_deref(), Some(side.as_str()));
+        assert_eq!(detail.diffs.len(), 6, "the diffs that fit stay, in order");
+        assert_eq!(detail.diffs[0].path, "/w/0.rs");
+
+        let fits = AgentEventFullDetail::new(None, None, None, diffs(7), false);
+        assert!(!fits.truncated);
+        assert_eq!(fits.diffs.len(), 7);
+
+        // Each side fits; folded together they would not.
+        let mut merged = AgentEventFullDetail::new(
+            Some(side.clone()),
+            Some(side.clone()),
+            None,
+            Vec::new(),
+            false,
+        );
+        merged.merge(fits);
+        assert!(merged.truncated);
+        assert!(merged.text_bytes() <= FULL_DETAIL_TOTAL_LIMIT);
+        assert_eq!(merged.diffs.len(), 5);
+    }
+
+    #[test]
+    fn full_detail_bounds_each_text_and_merges_newer_fields_only() {
+        let huge = "h".repeat(FULL_DETAIL_TEXT_LIMIT + 10);
+        let mut detail =
+            AgentEventFullDetail::new(Some(huge), Some("out".into()), None, Vec::new(), false);
+        assert!(detail.truncated);
+        assert!(detail.raw_input.as_ref().unwrap().len() <= FULL_DETAIL_TEXT_LIMIT);
+        let diff = AgentEventFileDiff::new("/a", None, "new").0;
+        detail.merge(AgentEventFullDetail::new(
+            None,
+            None,
+            None,
+            vec![diff],
+            false,
+        ));
+        assert_eq!(detail.raw_output.as_deref(), Some("out"));
+        assert_eq!(detail.diffs.len(), 1);
     }
 
     #[test]

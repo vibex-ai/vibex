@@ -1565,6 +1565,7 @@ impl Dispatch {
                     .fetch_timeline_item(vibex_core::FetchTimelineItemRequest {
                         session_id: ticket.session_id.clone(),
                         sequence: ticket.sequence,
+                        include_full_detail: true,
                     })
                     .await;
                 self.send(AppMessage::TimelineItem { ticket, result });

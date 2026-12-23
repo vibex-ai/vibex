@@ -16372,6 +16372,7 @@ mod tests {
                     request: vibex_core::FetchTimelineItemRequest {
                         session_id: session.id.clone(),
                         sequence: item.sequence,
+                        include_full_detail: false,
                     },
                 },
             ),

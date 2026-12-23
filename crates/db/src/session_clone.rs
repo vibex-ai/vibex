@@ -9,8 +9,8 @@ use vibex_core::{
 
 use crate::{
     RuntimeBindingRepository, SessionRepository, append_timeline_in_transaction, enum_from_db_sql,
-    json_from_db, json_from_db_sql, json_to_db, migration_applied, parse_optional_id_sql,
-    storage_err,
+    forget_withheld_full_detail, json_from_db, json_from_db_sql, json_to_db, migration_applied,
+    parse_optional_id_sql, storage_err,
 };
 
 /// Creates `cloned_session_runtime_hints` so newly imported sessions retain
@@ -159,11 +159,15 @@ impl SessionCloneRepository {
 
         let mut inserted_items = Vec::with_capacity(timeline.len());
         for entry in timeline {
+            // The source's full details stay with the source instance; a row
+            // that names one it does not carry keeps its bounded text only.
+            let mut payload = entry.payload.clone();
+            forget_withheld_full_detail(&mut payload);
             inserted_items.push(append_timeline_in_transaction(
                 &tx,
                 &session.id,
                 entry.source,
-                entry.payload.clone(),
+                payload,
                 Some(entry.created_at_ms),
                 entry.correlation_id.as_ref(),
                 entry.provider_correlation_id.as_deref(),
@@ -446,6 +450,90 @@ mod tests {
                 .expect("get hint after delete")
                 .is_none()
         );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(workspace_dir);
+        cleanup(db_path);
+    }
+
+    /// A clone carries rows, not the full details its source stores beside
+    /// them, so its rows drop the claim to one.
+    #[test]
+    fn a_cloned_row_does_not_claim_a_full_detail_it_lacks() {
+        let db_path = temp_db_path("full-detail");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        let workspace_dir = std::env::temp_dir().join(format!(
+            "vibex-clone-detail-ws-{}",
+            VibexSessionId::new().as_str()
+        ));
+        std::fs::create_dir_all(&workspace_dir).expect("workspace dir");
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_dir, WorkspaceMode::CurrentCheckout)
+                .expect("ensure workspace");
+        let session = AgentSession {
+            id: VibexSessionId::new(),
+            title: "Cloned with tool rows".to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("claude").expect("agent id"),
+            transport: SessionTransport::Acp,
+            terminal: None,
+            tools: SessionToolSettings::default(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety {
+                permission_mode: PermissionMode::WorkspaceWrite,
+                ask_on_risk: true,
+                bypass_all_permissions: false,
+            },
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_message_at_ms: 1,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+        };
+        let mut extension = vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{}".to_string()),
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+        );
+        extension.has_full_detail = true;
+        let entry = ClonedTimelineEntry {
+            source: TimelineSource::Provider,
+            created_at_ms: 1,
+            correlation_id: None,
+            provider_correlation_id: None,
+            payload: TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "bash-1".to_string(),
+                tool_name: "execute".to_string(),
+                status: vibex_core::ToolCallStatus::Completed,
+                summary: "cargo build".to_string(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: Some(extension),
+            }),
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+        };
+        let inserted = SessionCloneRepository::insert_cloned_session(
+            &mut conn,
+            &session,
+            &[entry],
+            None,
+            None,
+        )
+        .expect("insert cloned session");
+        assert!(inserted[0].has_complete_payload());
+        let stored = TimelineRepository::fetch_item(&conn, &session.id, inserted[0].sequence)
+            .expect("fetch")
+            .expect("row");
+        assert!(!stored.payload.raw_extension().unwrap().has_full_detail);
+        assert!(stored.has_complete_payload());
 
         drop(conn);
         let _ = std::fs::remove_dir_all(workspace_dir);

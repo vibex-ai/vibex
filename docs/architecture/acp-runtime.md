@@ -116,6 +116,7 @@ configuration, not hardcoded per Agent
 | Structured & URL elicitation | `elicitation.form`, `elicitation.url`, `elicitation/create`, `elicitation/complete` | on (strict `http`/`https` validation) | Elicitation card & host callback bridge |
 | Account quota telemetry | `quota/status`, `quota/status_update` (`agentCapabilities.quota`) | capability-gated (anti-wake) | `AgentSubscriptionQuotaService` cache & limit notices |
 | Claude SDK stream (Claude only) | `_meta.claudeCode.emitRawSDKMessages` on `session/new`, `session/load`, `session/resume` (filtered to the `system` subtypes in `CLAUDE_RAW_SDK_SYSTEM_SUBTYPES`) + `options.includeHookEvents`; received as `_claude/sdkMessage` | on | Retry status, hook-failure and Claude Code notices, background-work holds (`claude_sdk.rs`) |
+| Streamed command output (Claude only) | `_meta.terminal_output` + `_meta.terminal_output_delta`, without `terminal` | on | Live command output and exit code on the tool card; Claude Code runs the command itself |
 | Session list / import | `session/list`, `session/load` | capability-gated | Local history scan and import picker |
 | MCP forwarding | `session/new.mcpServers` | per profile matrix | Enabled MCP descriptors only |
 | Redacted debug log | n/a (local) | redacted | Bounded ring buffer of incoming/outgoing/stderr |
@@ -147,8 +148,23 @@ Rules:
 - **MCP forwarding is opt-in per profile.** Disabled servers are omitted, and an
   invalid descriptor fails session start with a typed validation error instead of
   starting a half-configured session.
-- **Terminal output is bounded in the timeline.** The tool card carries a
-  truncated summary; full output belongs to the terminal surface.
+- **Tool text is bounded in the timeline, and kept whole beside it.** A row
+  cuts a tool's input and output to `AgentEventRawExtension::ROW_TEXT_LIMIT`
+  (4 KB) so pages, live events and remote snapshots stay small. When a settled
+  tool said more, the event carries an `AgentEventFullDetail` (each text up to
+  `FULL_DETAIL_TEXT_LIMIT`, 1 MB, plus the Agent's diffs, 8 MB in all, with
+  `truncated` set when anything was cut); storage moves it to
+  `agent_timeline_item_details`, marks the row `hasFullDetail`, and deletes it
+  with the row or session. Such a row leaves storage, live or paged, at
+  `Summary` depth; a reader that opens the activity sends
+  `FetchTimelineItemRequest.includeFullDetail` and gets it back at `Detail`
+  depth. Older readers and servers keep the bounded row. A local fork copies
+  the details with its rows; a session cloned from another instance drops the
+  marker.
+- **Readers see the Agent's display rendering.** For Claude Code, whose ACP
+  `content` is a cleaned rendering of the result, the row carries it as
+  `displayOutput` and readers prefer it to the model-facing `rawOutput`
+  (`tool_detail.rs`).
 
 ## Process Strategy
 

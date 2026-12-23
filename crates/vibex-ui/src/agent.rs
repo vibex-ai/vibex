@@ -1505,6 +1505,7 @@ impl AgentWorkflowController {
                 .fetch_timeline_item(vibex_core::FetchTimelineItemRequest {
                     session_id: ticket.session_id,
                     sequence: ticket.sequence,
+                    include_full_detail: true,
                 })
                 .await
         })

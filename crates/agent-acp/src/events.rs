@@ -107,6 +107,20 @@ pub enum CanonicalAgentEvent {
 }
 
 impl CanonicalAgentEvent {
+    /// The tool extension slot of an activity event, to fill or change.
+    pub(crate) fn raw_extension_slot(&mut self) -> Option<&mut Option<AgentEventRawExtension>> {
+        match self {
+            Self::ToolCall(payload) => Some(&mut payload.raw_extension),
+            Self::CommandExecution(payload) => Some(&mut payload.raw_extension),
+            Self::FileOperation(payload) => Some(&mut payload.raw_extension),
+            Self::WebSearch(payload) => Some(&mut payload.raw_extension),
+            Self::ImageGeneration(payload) => Some(&mut payload.raw_extension),
+            Self::Collaboration(payload) => Some(&mut payload.raw_extension),
+            Self::TodoUpdate(payload) => Some(&mut payload.raw_extension),
+            _ => None,
+        }
+    }
+
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::AgentMessage(_) => "agent_message",
@@ -1858,7 +1872,7 @@ fn summary_value(value: &Value) -> String {
     }
 }
 
-fn stable_json_text(value: &Value) -> String {
+pub(crate) fn stable_json_text(value: &Value) -> String {
     serde_json::to_string(&sorted_json_value(value)).unwrap_or_else(|_| "null".to_string())
 }
 
@@ -2004,10 +2018,12 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn canonical_enum_converts_every_variant() {
-        let extension = None;
-        let variants = vec![
+    /// One event of every canonical kind, the activity ones carrying
+    /// `extension`.
+    fn every_canonical_variant(
+        extension: Option<vibex_core::AgentEventRawExtension>,
+    ) -> Vec<CanonicalAgentEvent> {
+        vec![
             CanonicalAgentEvent::AgentMessage(AgentMessagePayload {
                 text: "answer".to_string(),
                 is_final: true,
@@ -2092,12 +2108,67 @@ mod tests {
                 level: vibex_core::SystemNoticeLevel::Info,
                 message: "notice".to_string(),
             }),
-        ];
-        let kinds = variants
+        ]
+    }
+
+    #[test]
+    fn canonical_enum_converts_every_variant() {
+        let kinds = every_canonical_variant(None)
             .into_iter()
             .map(|event| event.into_timeline_payload().kind())
             .collect::<Vec<_>>();
         assert_eq!(kinds.len(), 12);
+    }
+
+    /// Every event that can carry a full detail hands it to storage: the
+    /// payload gives it up, keeps the marker, and a summary of it holds no
+    /// unbounded text.
+    #[test]
+    fn every_slot_that_takes_a_full_detail_gives_it_up_to_storage() {
+        let detail = vibex_core::AgentEventFullDetail::new(
+            None,
+            Some("o".repeat(vibex_core::AgentEventRawExtension::ROW_TEXT_LIMIT * 4)),
+            None,
+            Vec::new(),
+            false,
+        );
+        let extension = vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{}".to_string()),
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+        )
+        .with_full_detail(Some(detail.clone()));
+        let mut slots = 0;
+        for mut event in every_canonical_variant(None) {
+            let kind = event.kind_name();
+            let Some(slot) = event.raw_extension_slot() else {
+                continue;
+            };
+            slots += 1;
+            *slot = Some(extension.clone());
+            let mut payload = event.into_timeline_payload();
+            assert!(payload.raw_extension().is_some(), "{kind}");
+            assert!(payload.carries_tool_detail(), "{kind}");
+            assert!(
+                payload.clone().into_summary().approximate_bytes() < 2_048,
+                "{kind}: a summary drops the full detail"
+            );
+            assert_eq!(payload.take_full_detail(), Some(detail.clone()), "{kind}");
+            let stored = payload.raw_extension().unwrap();
+            assert!(
+                stored.has_full_detail && stored.full_detail.is_none(),
+                "{kind}"
+            );
+            assert!(payload.withholds_full_detail(), "{kind}");
+            assert!(
+                payload.carries_tool_detail(),
+                "{kind}: a row whose detail is stored still has more to open"
+            );
+        }
+        assert_eq!(slots, 7, "every activity kind has a slot");
     }
 
     #[test]

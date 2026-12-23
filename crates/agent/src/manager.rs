@@ -3393,14 +3393,12 @@ impl AgentManager {
         Ok(page)
     }
 
-    /// Reads one item back at full payload depth.
-    ///
-    /// Pages and live events ship summary payloads, so this is how a reader
-    /// that opens a tool activity gets the output and file snapshots behind it.
-    pub async fn fetch_timeline_item(
+    /// Reads one item, and the stored text of its full detail when asked,
+    /// on the shared timeline reader.
+    fn read_timeline_item_and_detail(
         &self,
-        request: FetchTimelineItemRequest,
-    ) -> VibexResult<TimelineItem> {
+        request: &FetchTimelineItemRequest,
+    ) -> VibexResult<(TimelineItem, Option<String>)> {
         let mut reader = self
             .timeline_reader
             .lock()
@@ -3411,16 +3409,25 @@ impl AgentManager {
         let conn = reader
             .as_ref()
             .expect("the timeline reader was opened just above");
-        let item = TimelineRepository::fetch_item(conn, &request.session_id, request.sequence);
-        match item {
-            Ok(Some(item)) => Ok(item),
-            Ok(None) => {
-                drop(reader);
-                Err(VibexError::validation(
-                    "timeline_item_not_found",
-                    "the requested timeline item no longer exists",
-                ))
-            }
+        let read = TimelineRepository::fetch_item(conn, &request.session_id, request.sequence)
+            .and_then(|item| {
+                let Some(item) = item else {
+                    return Ok(None);
+                };
+                let detail_json =
+                    if request.include_full_detail && item.payload.withholds_full_detail() {
+                        vibex_db::TimelineDetailRepository::fetch_json(conn, &item.id)?
+                    } else {
+                        None
+                    };
+                Ok(Some((item, detail_json)))
+            });
+        match read {
+            Ok(Some(read)) => Ok(read),
+            Ok(None) => Err(VibexError::validation(
+                "timeline_item_not_found",
+                "the requested timeline item no longer exists",
+            )),
             Err(error) => {
                 // A connection that cannot serve this read is not worth
                 // keeping; the next call starts from a fresh one.
@@ -3428,6 +3435,38 @@ impl AgentManager {
                 Err(error)
             }
         }
+    }
+
+    /// Reads one item back at full payload depth.
+    ///
+    /// Pages and live events ship summary payloads, so this is how a reader
+    /// that opens a tool activity gets the output and file snapshots behind it.
+    pub async fn fetch_timeline_item(
+        &self,
+        request: FetchTimelineItemRequest,
+    ) -> VibexResult<TimelineItem> {
+        let (item, detail_json) = self.read_timeline_item_and_detail(&request)?;
+        if !request.include_full_detail {
+            return Ok(item);
+        }
+        // The detail runs to megabytes: it is decoded after the shared reader
+        // is given back, and off the async worker.
+        let detail = match detail_json {
+            Some(json) => Some(
+                tokio::task::spawn_blocking(move || {
+                    vibex_db::TimelineDetailRepository::decode(json)
+                })
+                .await
+                .map_err(|error| {
+                    VibexError::storage(
+                        "timeline_detail_decode_failed",
+                        format!("decoding the tool call's full detail did not finish: {error}"),
+                    )
+                })??,
+            ),
+            None => None,
+        };
+        Ok(attach_full_tool_detail(item, detail))
     }
 
     /// Reads one page of a session's user-turn index.
@@ -9795,6 +9834,8 @@ fn fork_timeline_appends(items: &[TimelineItem]) -> Vec<TimelineAppend> {
             }),
             redaction_state: item.redaction_state,
             execution_attribution: None,
+            // The copy reads like its source, full detail included.
+            full_detail_from: Some(item.id.clone()),
         })
         .collect()
 }
@@ -10885,6 +10926,26 @@ mod default_permission_option_tests {
     }
 }
 
+/// Puts the stored full detail of a tool row back on it, for a reader that
+/// opened the activity.
+///
+/// The answer is the item at full depth either way: a row whose detail is
+/// gone (a session cloned without it) says so by dropping the marker, so no
+/// reader keeps asking for it.
+fn attach_full_tool_detail(
+    mut item: TimelineItem,
+    detail: Option<vibex_core::AgentEventFullDetail>,
+) -> TimelineItem {
+    if let Some(extension) = item.payload.raw_extension_mut()
+        && extension.withholds_full_detail()
+    {
+        extension.has_full_detail = detail.is_some();
+        extension.full_detail = detail.map(Box::new);
+    }
+    item.payload_depth = vibex_core::TimelinePayloadDepth::Detail;
+    item
+}
+
 #[cfg(test)]
 mod tests {
     /// A stopped task's card must stop claiming it is running.
@@ -11448,6 +11509,145 @@ mod tests {
             }
             other => panic!("expected Locked, got {other:?}"),
         }
+    }
+
+    fn full_detail_tool_event(
+        status: vibex_core::ToolCallStatus,
+        detail: Option<vibex_core::AgentEventFullDetail>,
+    ) -> ProviderEvent {
+        let extension = vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            Some(r#"{"command":"cargo build"}"#.to_string()),
+            Some(
+                vibex_core::AgentEventRawOutput::new(
+                    vibex_core::AgentEventRawOutputMode::Snapshot,
+                    "x".repeat(8_000),
+                )
+                .0,
+            ),
+            Vec::new(),
+            Default::default(),
+            false,
+        )
+        .with_full_detail(detail);
+        ProviderEvent {
+            source: TimelineSource::Provider,
+            payload: TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "bash-1".to_string(),
+                tool_name: "execute".to_string(),
+                status,
+                summary: "cargo build".to_string(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: Some(extension),
+            }),
+            provider_correlation_id: Some("bash-1".to_string()),
+            redaction_state: TimelineRedactionState::None,
+            session_title: None,
+        }
+    }
+
+    /// A tool call that settles while the session is open is a summary to
+    /// every reader, so opening it reads the full output it settled with.
+    #[tokio::test]
+    async fn a_call_settled_live_reads_back_with_its_full_detail() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = AgentManager::new(directory.path().join("full-detail.db")).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, directory.path(), WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let session_id = VibexSessionId::new();
+        SessionRepository::insert(
+            &conn,
+            &AgentSession {
+                id: session_id.clone(),
+                title: "full detail".to_string(),
+                project_id: project.id.clone(),
+                workspace_id: workspace.id.clone(),
+                workspace_root: workspace.root_path.clone(),
+                workspace_mode: workspace.mode,
+                agent_id: AgentId::parse("claude").unwrap(),
+                state: AgentSessionState::Running,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                last_message_at_ms: 1,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: vibex_core::SessionToolSettings::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            },
+        )
+        .unwrap();
+        let mut live = manager.subscribe();
+
+        let whole = "line\n".repeat(20_000);
+        let started = manager
+            .append_provider_event(
+                &mut conn,
+                &session_id,
+                full_detail_tool_event(vibex_core::ToolCallStatus::Started, None),
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(started.has_complete_payload(), "nothing is kept aside yet");
+        let settled = manager
+            .append_provider_event(
+                &mut conn,
+                &session_id,
+                full_detail_tool_event(
+                    vibex_core::ToolCallStatus::Completed,
+                    Some(vibex_core::AgentEventFullDetail::new(
+                        None,
+                        Some(whole.clone()),
+                        None,
+                        Vec::new(),
+                        false,
+                    )),
+                ),
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(settled.sequence, started.sequence);
+
+        // The live event says there is more behind the row.
+        let mut last = None;
+        while let Ok(event) = live.try_recv() {
+            last = Some(event);
+        }
+        let event = last.expect("the settlement is published");
+        assert_eq!(event.item.sequence, settled.sequence);
+        assert!(!event.item.has_complete_payload());
+        assert!(event.item.payload.withholds_full_detail());
+
+        // So does a plain read of the row.
+        let plain = manager
+            .fetch_timeline_item(FetchTimelineItemRequest {
+                session_id: session_id.clone(),
+                sequence: settled.sequence,
+                include_full_detail: false,
+            })
+            .await
+            .unwrap();
+        assert!(!plain.has_complete_payload());
+
+        // Opening it reads the whole output back, at full depth.
+        let opened = manager
+            .fetch_timeline_item(FetchTimelineItemRequest {
+                session_id: session_id.clone(),
+                sequence: settled.sequence,
+                include_full_detail: true,
+            })
+            .await
+            .unwrap();
+        assert!(opened.has_complete_payload());
+        let extension = opened.payload.raw_extension().unwrap();
+        assert_eq!(extension.reader_output(), Some(whole.as_str()));
+        assert!(!opened.payload.withholds_full_detail());
     }
 
     #[test]
@@ -16158,6 +16358,9 @@ mod tests {
         assert!(projected.iter().all(|item| item.correlation_id.is_none()
             && item.provider_correlation_id.is_none()
             && item.execution_attribution.is_none()));
+        // Each copy names its source, so a stored full detail goes with it.
+        assert_eq!(projected[0].full_detail_from.as_ref(), Some(&items[1].id));
+        assert_eq!(projected[1].full_detail_from.as_ref(), Some(&items[4].id));
     }
 
     /// A mid-timeline fork anchors its copy — and any native cut request — to

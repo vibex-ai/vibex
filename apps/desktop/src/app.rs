@@ -9700,6 +9700,13 @@ fn timeline_item_resident_bytes(item: &TimelineItem) -> usize {
                 .map(|block| block.block_type.len().saturating_add(block.summary.len()))
                 .chain(extension.raw_input.iter().map(String::len))
                 .chain(extension.raw_output.iter().map(|output| output.text.len()))
+                .chain(extension.display_output.iter().map(String::len))
+                .chain(
+                    extension
+                        .full_detail
+                        .iter()
+                        .map(|detail| detail.text_bytes()),
+                )
                 .chain(
                     extension
                         .locations
@@ -17699,6 +17706,7 @@ impl VibexWorkbench {
         let request = vibex_core::FetchTimelineItemRequest {
             session_id: item.session_id.clone(),
             sequence,
+            include_full_detail: true,
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();
@@ -99612,6 +99620,7 @@ impl VibexWorkbench {
         let request = vibex_core::FetchTimelineItemRequest {
             session_id: session_id.clone(),
             sequence,
+            include_full_detail: false,
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();
@@ -123737,14 +123746,29 @@ fn tool_card_projection(
             {
                 details.push(ToolCardDetailBlock::Invocation { value, raw });
             }
+            // A command Claude Code ran itself settles as a tool call with
+            // the exit status in its metadata, as `tool_detail::project`
+            // reads it.
+            let exit_code = tool
+                .raw_extension
+                .as_ref()
+                .and_then(|extension| extension.meta.get("exit_code"))
+                .and_then(|code| code.parse::<i32>().ok());
             if let Some(output) = timeline_tool_detail::output(
                 tool.raw_extension.as_ref(),
                 tool.output_summary.as_deref(),
-                None,
+                exit_code,
             ) {
                 details.push(ToolCardDetailBlock::Mono {
                     label: locale::text("Output", "输出", "輸出").to_string(),
                     value: output,
+                });
+            }
+            if let Some(code) = exit_code.filter(|code| *code != 0) {
+                details.push(ToolCardDetailBlock::Text {
+                    label: locale::text("Exit code", "退出码", "結束代碼").to_string(),
+                    value: code.to_string(),
+                    accent: false,
                 });
             }
             if details.is_empty()
@@ -123778,7 +123802,7 @@ fn tool_card_projection(
                 operation
                     .raw_extension
                     .as_ref()
-                    .is_some_and(|extension| extension.raw_output.is_some())
+                    .is_some_and(|extension| extension.reader_output().is_some())
                     || timeline_activity::activity_target(summary, activity.icon())
                         != operation.path
             }),
@@ -146211,6 +146235,78 @@ mod tests {
                     value: "fn main() {}".to_string(),
                 },
             ]
+        );
+    }
+
+    /// A command an Agent ran itself settles as a tool call: a failure shows
+    /// its exit status, and a file change shows the Agent's own rendering of
+    /// its result.
+    #[test]
+    fn tool_call_projection_shows_a_failed_exit_and_the_display_output() {
+        let row = projection_test_row(TimelineRowKind::ToolCall);
+        let extension = vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{\"command\":\"cargo test\"}".to_string()),
+            Some(
+                vibex_core::AgentEventRawOutput::new(
+                    vibex_core::AgentEventRawOutputMode::Snapshot,
+                    "test failed",
+                )
+                .0,
+            ),
+            Vec::new(),
+            std::collections::BTreeMap::from([("exit_code".to_string(), "101".to_string())]),
+            false,
+        );
+        let payload = vibex_core::TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+            tool_call_id: "call:1".to_string(),
+            tool_name: "execute".to_string(),
+            status: vibex_core::ToolCallStatus::Failed,
+            summary: "cargo test".to_string(),
+            input_summary: None,
+            output_summary: None,
+            raw_extension: Some(extension),
+        });
+        let projection = tool_card_projection(&row, Some(&payload));
+        assert!(
+            projection.details.contains(&ToolCardDetailBlock::Text {
+                label: locale::text("Exit code", "退出码", "結束代碼").to_string(),
+                value: "101".to_string(),
+                accent: false,
+            }),
+            "{:?}",
+            projection.details
+        );
+
+        let row = projection_test_row(TimelineRowKind::FileOperation);
+        let path = "apps/desktop/src/app.rs";
+        let payload =
+            vibex_core::TimelinePayload::FileOperation(vibex_core::FileOperationPayload {
+                operation: vibex_core::FileOperationKind::Edit,
+                path: path.to_string(),
+                summary: path.to_string(),
+                old_text: None,
+                new_text: None,
+                patch: None,
+                raw_extension: Some(
+                    vibex_core::AgentEventRawExtension::new(
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                        Default::default(),
+                        false,
+                    )
+                    .with_display_output(Some("Applied 2 edits".to_string())),
+                ),
+            });
+        let projection = tool_card_projection(&row, Some(&payload));
+        assert_eq!(
+            projection.details,
+            vec![ToolCardDetailBlock::File {
+                path: path.to_string(),
+                summary: Some("Applied 2 edits".to_string()),
+            }]
         );
     }
 

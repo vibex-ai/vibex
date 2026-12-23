@@ -3853,6 +3853,7 @@ impl SessionService {
                     } else {
                         let is_streaming_delta = is_streaming_timeline_delta(&live.item.payload);
                         let was_flagged = model.needs_authoritative_refetch;
+                        let sequence = live.sequence;
                         let changed = model.apply_live(live);
                         let gapless = !model.needs_authoritative_refetch;
                         if !was_flagged && model.needs_authoritative_refetch {
@@ -3860,10 +3861,17 @@ impl SessionService {
                         }
                         drop(model);
                         if changed {
+                            // A settled call or a late patch rewrites a row in
+                            // place: what was read for it describes an older
+                            // state.
+                            self.row_details
+                                .borrow_mut()
+                                .retain(|_, (cached, _)| *cached != sequence);
                             if is_streaming_delta && gapless {
                                 self.schedule_streaming_publish();
                             } else {
                                 self.publish();
+                                self.reload_open_row_details(sequence);
                             }
                             if gapless {
                                 self.schedule_live_timeline_save();
@@ -8517,6 +8525,11 @@ impl SessionService {
         }
         expanded.insert(row_id.to_owned());
         drop(expanded);
+        self.load_row_detail(row_id, sequence);
+    }
+
+    /// Reads one open row's full detail when the row only holds its summary.
+    fn load_row_detail(&self, row_id: &str, sequence: i64) {
         let needs_read = self.timeline.with_untracked(|entries| {
             entries.iter().any(|entry| {
                 entry.id == row_id
@@ -8556,6 +8569,7 @@ impl SessionService {
                         .fetch_timeline_item(FetchTimelineItemRequest {
                             session_id,
                             sequence,
+                            include_full_detail: true,
                         })
                         .await
                 })
@@ -8594,6 +8608,29 @@ impl SessionService {
             }
             service.publish();
         });
+    }
+
+    /// Reads the full detail of the open rows a live update at `sequence`
+    /// rewrote, when they only hold their summary.
+    ///
+    /// Only those rows: a row whose read failed is not asked for again on
+    /// every live event.
+    fn reload_open_row_details(&self, sequence: i64) {
+        let open = self.timeline.with_untracked(|entries| {
+            entries
+                .iter()
+                .filter(|entry| entry.expanded && entry.last_sequence == sequence)
+                .filter(|entry| {
+                    entry.activity.as_ref().is_some_and(|activity| {
+                        activity.details_pending && !activity.details_loading
+                    })
+                })
+                .map(|entry| (entry.id.clone(), entry.last_sequence))
+                .collect::<Vec<_>>()
+        });
+        for (row_id, sequence) in open {
+            self.load_row_detail(&row_id, sequence);
+        }
     }
 
     /// Forks the conversation through `through_sequence`, then opens the new

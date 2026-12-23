@@ -283,6 +283,16 @@ const ACP_PENDING_PERMISSION_LIMIT: usize = 32;
 /// How many finished tool-call ids an attachment remembers, to recognise late
 /// updates for them. See `AcpAttachmentShared::completed_tool_calls`.
 const ACP_COMPLETED_TOOL_CALL_MEMORY: usize = 256;
+/// How many finished Claude calls with a diff an attachment keeps whole, so
+/// the final patch of their late PostToolUse update still reaches the row.
+/// See `AcpAttachmentShared::finished_patch_calls`.
+const ACP_FINISHED_PATCH_CALL_MEMORY: usize = 16;
+/// The longest output a kept finished call holds on to. Edit and Write
+/// report a line; anything longer is already in the stored full detail.
+const ACP_FINISHED_PATCH_OUTPUT_LIMIT: usize = 16 * 1024;
+/// The newest output of a running command a tool call snapshot keeps for its
+/// row. The row shows a few kilobytes of it (`running_output_tail`).
+const ACP_TERMINAL_OUTPUT_TAIL_LIMIT: usize = 8 * 1024;
 const ACP_PENDING_ELICITATION_LIMIT: usize = 32;
 const ACP_ELICITATION_FIELD_LIMIT: usize = 32;
 const ACP_ELICITATION_OPTION_LIMIT: usize = 64;
@@ -1023,6 +1033,10 @@ fn build_agent_initialize_params(
 ) -> Value {
     let advertise_client_fs =
         crate::dialect::agent_advertises_client_fs_capabilities(agent_id.as_str());
+    let mut v1_policy = crate::dialect::agent_v1_capabilities_policy(agent_id.as_str());
+    if process_streams_terminal_output_deltas(agent_id) {
+        v1_policy = v1_policy.with_streamed_terminal_output();
+    }
     protocol::build_initialize_params_with_policy(
         read_text_file && advertise_client_fs,
         write_text_file && advertise_client_fs,
@@ -1030,7 +1044,7 @@ fn build_agent_initialize_params(
         terminal_auth,
         mcp_servers,
         crate::dialect::agent_supports_parameterized_model_picker(agent_id.as_str()),
-        crate::dialect::agent_v1_capabilities_policy(agent_id.as_str()),
+        v1_policy,
     )
 }
 
@@ -3880,18 +3894,120 @@ struct ToolCallSnapshot {
     output_summary: Option<String>,
     raw_input: Option<Value>,
     raw_output_state: Option<ToolCallOutputState>,
-    /// Accumulated `_meta.terminal_output.data` text.
+    /// Accumulated `_meta.terminal_output.data` text, up to
+    /// [`vibex_core::FULL_DETAIL_TEXT_LIMIT`].
     ///
     /// An adapter that streams a command sends each chunk exactly once instead
     /// of resending the whole output, so the host has to hold the running text:
     /// `raw_output_delta` derives an append by comparing against the previous
     /// full text, and handing it one chunk at a time would report every chunk
     /// after the first as a replacement snapshot and drop what came before it.
+    /// Past the limit the head stays and [`Self::terminal_output_truncated`]
+    /// says more came.
     terminal_output: String,
+    /// The command printed more than [`Self::terminal_output`] holds.
+    terminal_output_truncated: bool,
+    /// The newest output, at least [`ACP_TERMINAL_OUTPUT_TAIL_LIMIT`] bytes of
+    /// it once there is that much: what a running command's row shows.
+    terminal_output_tail: String,
+    /// The process asked for `_meta.terminal_output_delta`, so a
+    /// `terminal_output` it sends is the whole output so far, not a chunk.
+    ///
+    /// `claude-agent-acp` streams a running command as delta chunks and, once
+    /// it streamed any, settles with the whole output again under
+    /// `terminal_output` to replace them (`withStreamedTerminal`).
+    terminal_output_replaces: bool,
+    /// The whole latest output, up to [`vibex_core::FULL_DETAIL_TEXT_LIMIT`];
+    /// the events carry it cut to a row. Set by an update that reported the
+    /// output itself, or settled the call: a running command's output is
+    /// read whole once, when it ends.
+    full_raw_output: Option<String>,
+    /// The output was longer than [`Self::full_raw_output`] keeps.
+    full_raw_output_truncated: bool,
+    /// The `content` of the update that reported the result, as opposed to
+    /// the display copy of the input an Agent sends when the call starts.
+    result_content: Option<Value>,
     content: Option<Value>,
     locations: Vec<vibex_core::AgentEventLocation>,
     meta: BTreeMap<String, String>,
     started: bool,
+}
+
+impl ToolCallSnapshot {
+    /// Adds streamed command output: to the head, up to the full detail's
+    /// limit, and to the rolling tail a running row shows.
+    fn append_terminal_output(&mut self, fragment: &str) {
+        let room = vibex_core::FULL_DETAIL_TEXT_LIMIT.saturating_sub(self.terminal_output.len());
+        if fragment.len() <= room {
+            self.terminal_output.push_str(fragment);
+        } else {
+            self.terminal_output
+                .push_str(&fragment[..floor_char_boundary(fragment, room)]);
+            self.terminal_output_truncated = true;
+        }
+        let start = ceil_char_boundary(
+            fragment,
+            fragment
+                .len()
+                .saturating_sub(ACP_TERMINAL_OUTPUT_TAIL_LIMIT),
+        );
+        self.terminal_output_tail.push_str(&fragment[start..]);
+        // Trimmed in steps of the limit, so a chunk costs its own size.
+        if self.terminal_output_tail.len() > 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT {
+            let start = ceil_char_boundary(
+                &self.terminal_output_tail,
+                self.terminal_output_tail.len() - ACP_TERMINAL_OUTPUT_TAIL_LIMIT,
+            );
+            self.terminal_output_tail.drain(..start);
+        }
+    }
+
+    fn clear_terminal_output(&mut self) {
+        self.terminal_output.clear();
+        self.terminal_output_truncated = false;
+        self.terminal_output_tail.clear();
+    }
+
+    /// A copy for the events of an update that did not settle the call.
+    ///
+    /// The output head can hold a megabyte and a running command sends an
+    /// update per chunk; the events of a running call only read its newest
+    /// lines, so the copy carries the tail in place of the head.
+    fn live_copy(&mut self) -> Self {
+        let head = std::mem::take(&mut self.terminal_output);
+        let mut copy = self.clone();
+        self.terminal_output = head;
+        copy.terminal_output = std::mem::take(&mut copy.terminal_output_tail);
+        copy
+    }
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// A finished tool call kept for its late final patch.
+struct FinishedPatchCall {
+    tool_call_id: String,
+    status: ToolCallStatus,
+    snapshot: ToolCallSnapshot,
+    raw_output: Option<AgentEventRawOutput>,
+    /// Long strings of the input were cut to keep the call small. The row's
+    /// own cut of the input reads the same; the stored full input is the
+    /// whole one and must not be replaced by this copy.
+    input_trimmed: bool,
 }
 
 #[derive(Default)]
@@ -3964,6 +4080,14 @@ struct AcpAttachmentShared {
     /// "Started" snapshot under the same correlation id and overwrote the
     /// finished row.
     completed_tool_calls: VecDeque<String>,
+    /// Finished Claude calls that reported a diff, newest last, bounded by
+    /// [`ACP_FINISHED_PATCH_CALL_MEMORY`].
+    ///
+    /// Claude Code's final patch of an Edit or Write arrives in that late
+    /// PostToolUse update. The update itself must not reopen or rename the
+    /// row, so the finished call is re-sent whole with the final diff in
+    /// place of the one built from the input.
+    finished_patch_calls: VecDeque<FinishedPatchCall>,
     compactions: HashMap<String, CompactionRecord>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
@@ -8333,20 +8457,44 @@ impl AcpSessionAttachment {
             return Vec::new();
         };
         let tool_call_id = subagent_scoped_id(subagent, raw_tool_call_id);
+        let terminal_output_replaces =
+            process_streams_terminal_output_deltas(&self.process().agent_id);
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
         if is_late_update_for_finished_tool_call(&state, kind, &tool_call_id, update) {
+            let Some(finished) = apply_late_final_patch(&mut state, &tool_call_id, update) else {
+                return Vec::new();
+            };
+            drop(state);
+            let process = self.process();
+            let mut events = normalize_tool_call_snapshot(
+                process.event_enricher,
+                &process.compatibility_identity,
+                tool_call_id,
+                finished.status,
+                finished.snapshot,
+                finished.raw_output,
+            );
+            if finished.input_trimmed {
+                drop_full_detail_input(&mut events);
+            }
+            return events;
+        }
+        if !state.tool_calls.contains_key(&tool_call_id) && is_terminal_only_update(update) {
             return Vec::new();
         }
         let snapshot = state.tool_calls.entry(tool_call_id.clone()).or_default();
+        snapshot.terminal_output_replaces = terminal_output_replaces;
         let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
         let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
-        let mut snapshot = snapshot.clone();
-        if completed {
-            state.tool_calls.remove(&tool_call_id);
+        let mut snapshot = if completed {
+            let snapshot = state.tool_calls.remove(&tool_call_id).unwrap_or_default();
             remember_completed_tool_call(&mut state, &tool_call_id);
-        }
+            snapshot
+        } else {
+            snapshot.live_copy()
+        };
         // A Claude subagent's call is no step of the main conversation, so it
         // leaves the answer the main conversation is writing alone.
         let claude_subagent_call = snapshot
@@ -8391,6 +8539,18 @@ impl AcpSessionAttachment {
                     cached.meta.insert("description".to_string(), bounded);
                 }
             }
+        }
+        if completed
+            && process.event_enricher == AgentEventEnricherKind::Claude
+            && let Ok(mut state) = self.state.lock()
+        {
+            retain_finished_patch_call(
+                &mut state,
+                &tool_call_id,
+                status,
+                &snapshot,
+                raw_output.as_ref(),
+            );
         }
         let events = normalize_tool_call_snapshot(
             process.event_enricher,
@@ -8453,6 +8613,141 @@ fn is_late_update_for_finished_tool_call(
             .completed_tool_calls
             .iter()
             .any(|completed| completed == tool_call_id)
+}
+
+fn content_has_diff(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::Array(items)) => items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("diff")),
+        Some(item) => item.get("type").and_then(Value::as_str) == Some("diff"),
+        None => false,
+    }
+}
+
+/// Keeps a finished call that reported a diff, so its late final patch can
+/// still be applied. Calls without a diff have no patch to wait for.
+fn retain_finished_patch_call(
+    state: &mut AcpAttachmentShared,
+    tool_call_id: &str,
+    status: ToolCallStatus,
+    snapshot: &ToolCallSnapshot,
+    raw_output: Option<&AgentEventRawOutput>,
+) {
+    if !content_has_diff(snapshot.content.as_ref()) {
+        return;
+    }
+    state
+        .finished_patch_calls
+        .retain(|kept| kept.tool_call_id != tool_call_id);
+    if state.finished_patch_calls.len() >= ACP_FINISHED_PATCH_CALL_MEMORY {
+        state.finished_patch_calls.pop_front();
+    }
+    let mut snapshot = snapshot.clone();
+    snapshot.clear_terminal_output();
+    snapshot.raw_output_state = None;
+    // The late update brings the content the patch is read from.
+    snapshot.content = None;
+    let input_trimmed = snapshot
+        .raw_input
+        .as_mut()
+        .is_some_and(|input| trim_long_strings(input, ACP_FINISHED_PATCH_OUTPUT_LIMIT));
+    if snapshot
+        .full_raw_output
+        .as_ref()
+        .is_some_and(|text| text.len() > ACP_FINISHED_PATCH_OUTPUT_LIMIT)
+    {
+        // The stored full detail already holds it; a later update folds over
+        // that rather than replacing it.
+        snapshot.full_raw_output = None;
+    }
+    state.finished_patch_calls.push_back(FinishedPatchCall {
+        tool_call_id: tool_call_id.to_string(),
+        status,
+        snapshot,
+        raw_output: raw_output.cloned(),
+        input_trimmed,
+    });
+}
+
+/// Cuts every string in `value` longer than `limit` bytes, and says whether
+/// any was cut.
+///
+/// What precedes the cut is unchanged, so a row that keeps the first few
+/// kilobytes of the input as JSON text reads the same.
+fn trim_long_strings(value: &mut Value, limit: usize) -> bool {
+    let mut cut = false;
+    match value {
+        Value::String(text) if text.len() > limit => {
+            text.truncate(floor_char_boundary(text, limit));
+            cut = true;
+        }
+        // Every string is cut, so no short-circuit.
+        Value::Array(items) => {
+            for item in items {
+                cut |= trim_long_strings(item, limit);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                cut |= trim_long_strings(field, limit);
+            }
+        }
+        _ => {}
+    }
+    cut
+}
+
+/// Leaves the input of an event's full detail out, so the stored whole one
+/// stays.
+fn drop_full_detail_input(events: &mut [AcpEvent]) {
+    for event in events {
+        let AcpEvent::Canonical(event) = event else {
+            continue;
+        };
+        if let Some(Some(extension)) = event.event.raw_extension_slot()
+            && let Some(detail) = extension.full_detail.as_mut()
+        {
+            detail.raw_input = None;
+            if detail.is_empty() {
+                extension.full_detail = None;
+            }
+        }
+    }
+}
+
+/// The finished call with the late update's final diff in place of the one
+/// built from the input, or `None` when the update carries no diff or the
+/// call is no longer kept. Status, title and output stay those of the
+/// finished call.
+fn apply_late_final_patch(
+    state: &mut AcpAttachmentShared,
+    tool_call_id: &str,
+    update: &Value,
+) -> Option<FinishedPatchCall> {
+    let content = update
+        .get("content")
+        .filter(|content| content_has_diff(Some(content)))?;
+    let kept = state
+        .finished_patch_calls
+        .iter_mut()
+        .find(|kept| kept.tool_call_id == tool_call_id)?;
+    kept.snapshot.content = Some(content.clone());
+    if let Some(locations) = update.get("locations") {
+        kept.snapshot.locations = crate::parse_event_locations(Some(locations));
+    }
+    if let Some(meta) = update.get("_meta").or_else(|| update.get("meta")) {
+        for (key, value) in crate::parse_event_meta(Some(meta)) {
+            kept.snapshot.meta.insert(key, value);
+        }
+    }
+    Some(FinishedPatchCall {
+        tool_call_id: kept.tool_call_id.clone(),
+        status: kept.status,
+        snapshot: kept.snapshot.clone(),
+        raw_output: kept.raw_output.clone(),
+        input_trimmed: kept.input_trimmed,
+    })
 }
 
 fn remember_completed_tool_call(state: &mut AcpAttachmentShared, tool_call_id: &str) {
@@ -8583,39 +8878,99 @@ fn merge_tool_call_snapshot(
         snapshot.raw_input = Some(raw_input.clone());
         snapshot.input_summary = truncate_optional_summary(raw_input.to_string());
     }
+    let status_raw =
+        update
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(if kind == "tool_call" {
+                "pending"
+            } else {
+                "in_progress"
+            });
+    let settled = matches!(
+        status_raw,
+        "completed" | "failed" | "cancelled" | "canceled"
+    );
     // An adapter that streams a terminal-backed command delivers each chunk
     // once, under the spec's reserved `_meta`, and settles with the
     // un-streamed tail plus `_meta.terminal_exit`. Accumulate the chunks so
-    // the delta below sees a growing text rather than a lone fragment.
+    // the delta below sees a growing text rather than a lone fragment. An
+    // empty chunk adds nothing, and must not wipe what a replacing adapter
+    // streamed before it.
     let streamed_terminal = streamed_terminal_output(update);
-    if let Some(fragment) = streamed_terminal
-        && !fragment.is_empty()
-    {
-        snapshot.terminal_output.push_str(fragment);
+    if let Some(fragment) = streamed_terminal.filter(|fragment| !fragment.is_empty()) {
+        if snapshot.terminal_output_replaces {
+            snapshot.clear_terminal_output();
+        }
+        snapshot.append_terminal_output(fragment);
     }
-    let raw_output_text = update
+    let streamed_terminal_delta = streamed_terminal_output_delta(update);
+    if let Some(fragment) = streamed_terminal_delta {
+        snapshot.append_terminal_output(fragment);
+    }
+    let streamed_terminal = streamed_terminal.or(streamed_terminal_delta);
+    let reported_raw_output = update
         .get("rawOutput")
         .map(|value| match value {
             Value::String(value) => value.clone(),
             _ => value.to_string(),
         })
-        .and_then(safe_tool_raw_output)
-        .or_else(|| {
-            (!snapshot.terminal_output.is_empty())
-                .then(|| snapshot.terminal_output.clone())
-                .and_then(safe_tool_raw_output)
-        });
-    let raw_output = raw_output_text
-        .as_deref()
-        .and_then(|next| raw_output_delta(&mut snapshot.raw_output_state, next));
+        .and_then(safe_tool_raw_output);
+    let from_terminal = reported_raw_output.is_none() && !snapshot.terminal_output.is_empty();
+    let raw_output_text = reported_raw_output.or_else(|| {
+        if !from_terminal {
+            return None;
+        }
+        // A running command's row only shows its newest lines; the head is
+        // read once, when the call settles.
+        let text = if snapshot.terminal_output_replaces && !settled {
+            snapshot.terminal_output_tail.clone()
+        } else {
+            snapshot.terminal_output.clone()
+        };
+        safe_tool_raw_output(text)
+    });
+    let raw_output = if snapshot.terminal_output_replaces {
+        // Every event carries the output as a whole: the newest lines while
+        // the command runs, and the output itself once it settles. An append
+        // would leave a stored row with only its last chunk.
+        raw_output_text.as_deref().map(|text| {
+            snapshot.raw_output_state = None;
+            let text = if settled {
+                text.to_string()
+            } else {
+                crate::tool_detail::running_output_tail(text)
+            };
+            AgentEventRawOutput::new(AgentEventRawOutputMode::Snapshot, text).0
+        })
+    } else {
+        raw_output_text
+            .as_deref()
+            .and_then(|next| raw_output_delta(&mut snapshot.raw_output_state, next))
+    };
+    if let Some(text) = raw_output_text.as_deref()
+        && (settled || !from_terminal)
+    {
+        let (text, cut) = bounded_full_detail_text(text);
+        snapshot.full_raw_output = Some(text);
+        snapshot.full_raw_output_truncated =
+            cut || (from_terminal && snapshot.terminal_output_truncated);
+    }
     let raw_output_provided = update.get("rawOutput").is_some() || streamed_terminal.is_some();
     if raw_output_provided {
-        snapshot.output_summary = raw_output_text
-            .as_deref()
-            .and_then(truncate_optional_summary);
+        // A running command's summary still opens on its first line.
+        let summary = if from_terminal {
+            safe_tool_raw_output(snapshot.terminal_output.clone())
+        } else {
+            raw_output_text.clone()
+        };
+        snapshot.output_summary = summary.as_deref().and_then(truncate_optional_summary);
     }
     if let Some(content) = update.get("content") {
         snapshot.content = Some(content.clone());
+        if settled || update.get("rawOutput").is_some() {
+            snapshot.result_content = Some(content.clone());
+        }
     }
     // Only derive `output_summary` from `content` when this update either
     // supplied fresh content (without explicit `rawOutput`) or when no
@@ -8647,15 +9002,6 @@ fn merge_tool_call_snapshot(
             .meta
             .insert("exit_code".to_string(), exit_code.to_string());
     }
-    let status_raw =
-        update
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or(if kind == "tool_call" {
-                "pending"
-            } else {
-                "in_progress"
-            });
     let status = match status_raw {
         "pending" | "in_progress" if !snapshot.started => ToolCallStatus::Started,
         "pending" | "in_progress" => ToolCallStatus::Progress,
@@ -8871,7 +9217,39 @@ fn normalize_tool_call_snapshot(
     } else {
         snapshot.title
     };
-    normalize_agent_event(
+    let settled = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
+    // Claude Code's `content` is a display rendering of the result, so it is
+    // what a reader sees; other Agents keep their raw output.
+    let display_output = (event_enricher == AgentEventEnricherKind::Claude
+        && (settled || snapshot.result_content.is_some()))
+    .then(|| {
+        crate::tool_detail::display_output(
+            snapshot.result_content.as_ref(),
+            &snapshot.terminal_output,
+            snapshot.full_raw_output.as_deref(),
+        )
+    })
+    .flatten();
+    let full_detail = settled
+        .then(|| {
+            let (diffs, diffs_truncated) = if event_enricher == AgentEventEnricherKind::Claude {
+                crate::tool_detail::content_diffs(snapshot.content.as_ref())
+            } else {
+                (Vec::new(), false)
+            };
+            crate::tool_detail::full_detail(
+                snapshot
+                    .raw_input
+                    .as_ref()
+                    .map(crate::events::stable_json_text),
+                snapshot.full_raw_output.clone(),
+                display_output.clone(),
+                diffs,
+                diffs_truncated || snapshot.full_raw_output_truncated,
+            )
+        })
+        .flatten();
+    let mut events = normalize_agent_event(
         event_enricher,
         &AgentEventInput {
             source: AgentEventInputSource::Live,
@@ -8887,10 +9265,40 @@ fn normalize_tool_call_snapshot(
             locations: snapshot.locations,
             meta: snapshot.meta,
         },
-    )
-    .into_iter()
-    .map(AcpEvent::Canonical)
-    .collect()
+    );
+    if display_output.is_some() || full_detail.is_some() {
+        // The detail belongs to the event that renders the tool, which is the
+        // first one; a file enricher can add more events for the same call.
+        if let Some(extension) = events
+            .first_mut()
+            .and_then(|event| event.event.raw_extension_slot())
+        {
+            let current = extension.take().unwrap_or_else(|| {
+                vibex_core::AgentEventRawExtension::new(
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    false,
+                )
+            });
+            *extension = Some(
+                current
+                    .with_display_output(display_output)
+                    .with_full_detail(full_detail),
+            );
+        }
+    }
+    events.into_iter().map(AcpEvent::Canonical).collect()
+}
+
+/// Whether Vibex asks this Agent for `_meta.terminal_output_delta`.
+///
+/// Only `claude-agent-acp` reads it, and it runs commands itself: the host
+/// gets their output to show, never a terminal to run.
+pub(crate) fn process_streams_terminal_output_deltas(agent_id: &AgentId) -> bool {
+    agent_id.as_str() == crate::registry::CLAUDE_AGENT_ID
 }
 
 impl Drop for AcpSessionAttachment {
@@ -28250,6 +28658,61 @@ fn streamed_terminal_output(update: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// One chunk of a running command's output, to append to what came before.
+///
+/// Sent instead of `terminal_output` to a client that declared
+/// `_meta.terminal_output_delta` (`claude-agent-acp`).
+fn streamed_terminal_output_delta(update: &Value) -> Option<&str> {
+    update
+        .get("_meta")
+        .and_then(|meta| meta.get("terminal_output_delta"))
+        .and_then(|terminal| terminal.get("data"))
+        .and_then(Value::as_str)
+}
+
+/// An update that only moves a terminal: output or exit, and nothing else.
+///
+/// `claude-agent-acp` sends the exit of a command that went to the background
+/// when its task ends, long after the tool call settled. With no snapshot left
+/// to attach it to, it would otherwise open an empty "tool" row.
+fn is_terminal_only_update(update: &Value) -> bool {
+    let Some(object) = update.as_object() else {
+        return false;
+    };
+    let only_identity_and_meta = object.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "sessionUpdate" | "toolCallId" | "id" | "_meta"
+        )
+    });
+    let Some(meta) = object.get("_meta").and_then(Value::as_object) else {
+        return false;
+    };
+    only_identity_and_meta
+        && !meta.is_empty()
+        && meta.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "terminal_output"
+                    | "terminal_output_delta"
+                    | "terminal_exit"
+                    | "terminal_info"
+                    | "claudeCode"
+            )
+        })
+        && meta.keys().any(|key| key.starts_with("terminal_"))
+}
+
+/// `text` cut to what a tool call's full detail keeps, and whether it had to
+/// be cut.
+fn bounded_full_detail_text(text: &str) -> (String, bool) {
+    let limit = vibex_core::FULL_DETAIL_TEXT_LIMIT;
+    if text.len() <= limit {
+        return (text.to_string(), false);
+    }
+    (text[..floor_char_boundary(text, limit)].to_string(), true)
+}
+
 /// The exit status an adapter reports beside the settled terminal tail.
 fn streamed_terminal_exit_code(update: &Value) -> Option<i64> {
     update
@@ -31975,6 +32438,7 @@ mod tests {
             locations: Vec::new(),
             meta: BTreeMap::from([("exitCode".to_string(), "0".to_string())]),
             started: true,
+            ..ToolCallSnapshot::default()
         };
         let raw_output = AgentEventRawOutput::new(AgentEventRawOutputMode::Append, "ok").0;
         let codex = normalize_tool_call_snapshot(
@@ -32240,6 +32704,586 @@ mod tests {
         assert_eq!(
             claude_params["clientCapabilities"]["fs"],
             json!({ "readTextFile": true, "writeTextFile": true })
+        );
+    }
+
+    fn tool_call_of(events: &[AcpEvent]) -> &vibex_core::ToolCallPayload {
+        events
+            .iter()
+            .find_map(|event| match event {
+                AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                    event: crate::CanonicalAgentEvent::ToolCall(call),
+                    ..
+                }) => Some(call),
+                _ => None,
+            })
+            .expect("a tool call event")
+    }
+
+    #[test]
+    fn claude_command_output_streams_as_a_tail_and_settles_whole_with_its_full_detail() {
+        let mut snapshot = ToolCallSnapshot {
+            terminal_output_replaces: true,
+            ..ToolCallSnapshot::default()
+        };
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "bash-1",
+                "title": "cargo test",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": { "command": "cargo test" },
+                "content": [{ "type": "content", "content": { "type": "text", "text": "Run tests" } }],
+                "_meta": { "terminal_info": { "terminal_id": "bash-1" } }
+            }),
+        );
+        let chunk: String = (0..400)
+            .map(|line| format!("test case {line} ... ok\n"))
+            .collect();
+        let (status, running) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "_meta": { "terminal_output_delta": { "terminal_id": "bash-1", "data": chunk } }
+            }),
+        );
+        assert_eq!(status, ToolCallStatus::Progress);
+        let running = running.expect("a running command reports its output");
+        assert_eq!(running.mode, AgentEventRawOutputMode::Snapshot);
+        assert!(running.text.starts_with("...\n"));
+        assert!(running.text.ends_with("test case 399 ... ok\n"));
+        // The start frame's description is not mistaken for the result.
+        assert!(snapshot.result_content.is_none());
+
+        let whole = format!("{chunk}test result: ok. 400 passed\n");
+        let (status, settled) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "status": "completed",
+                "content": [{ "type": "terminal", "terminalId": "bash-1" }],
+                "_meta": {
+                    "terminal_info": { "terminal_id": "bash-1" },
+                    "terminal_output": { "terminal_id": "bash-1", "data": whole },
+                    "terminal_exit": { "terminal_id": "bash-1", "exit_code": 0, "signal": null }
+                }
+            }),
+        );
+        assert_eq!(status, ToolCallStatus::Completed);
+        // `terminal_output` replaced the streamed chunks instead of repeating them.
+        assert_eq!(snapshot.terminal_output, whole);
+        assert_eq!(
+            settled.as_ref().unwrap().mode,
+            AgentEventRawOutputMode::Snapshot
+        );
+        assert!(
+            settled
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("test case 0 ... ok")
+        );
+
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "bash-1".to_string(),
+            status,
+            snapshot,
+            settled,
+        );
+        let call = tool_call_of(&events);
+        let extension = call.raw_extension.as_ref().unwrap();
+        assert_eq!(
+            extension.meta.get("exit_code").map(String::as_str),
+            Some("0")
+        );
+        let detail = extension
+            .full_detail
+            .as_ref()
+            .expect("the whole output is kept");
+        assert_eq!(detail.raw_output.as_deref(), Some(whole.as_str()));
+        assert_eq!(detail.display_output.as_deref(), Some(whole.trim_end()));
+        assert_eq!(extension.reader_output(), Some(whole.trim_end()));
+    }
+
+    /// A command that prints more than a full detail keeps holds its head
+    /// and a short tail, not its whole output, and its stored detail says it
+    /// was cut.
+    #[test]
+    fn a_long_command_output_is_held_bounded_and_settles_marked_cut() {
+        let mut snapshot = ToolCallSnapshot {
+            terminal_output_replaces: true,
+            ..ToolCallSnapshot::default()
+        };
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({ "toolCallId": "bash-1", "title": "yes", "kind": "execute", "status": "pending" }),
+        );
+        let chunk = "y\n".repeat(32 * 1024);
+        let chunks = vibex_core::FULL_DETAIL_TEXT_LIMIT / chunk.len() + 4;
+        for index in 0..chunks {
+            let data = format!("{chunk}chunk {index}\n");
+            let (_, running) = merge_tool_call_snapshot(
+                &mut snapshot,
+                "tool_call_update",
+                &json!({
+                    "toolCallId": "bash-1",
+                    "_meta": { "terminal_output_delta": { "terminal_id": "bash-1", "data": data } }
+                }),
+            );
+            let running = running.expect("a running command reports its newest lines");
+            assert!(running.text.ends_with(&format!("chunk {index}\n")));
+            assert!(snapshot.terminal_output.len() <= vibex_core::FULL_DETAIL_TEXT_LIMIT);
+            assert!(snapshot.terminal_output_tail.len() <= 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT);
+            assert!(
+                snapshot.full_raw_output.is_none(),
+                "a running command's output is read whole once, when it ends"
+            );
+            // What a running update's events carry is the tail, not the head.
+            let live = snapshot.live_copy();
+            assert!(live.terminal_output.len() <= 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT);
+        }
+        assert!(snapshot.terminal_output_truncated);
+        assert!(snapshot.terminal_output.starts_with("y\ny\n"));
+
+        // An empty chunk leaves what streamed before it.
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "_meta": { "terminal_output": { "terminal_id": "bash-1", "data": "" } }
+            }),
+        );
+        assert_eq!(
+            snapshot.terminal_output.len(),
+            vibex_core::FULL_DETAIL_TEXT_LIMIT
+        );
+
+        let (status, settled) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "status": "completed",
+                "_meta": { "terminal_exit": { "terminal_id": "bash-1", "exit_code": 0 } }
+            }),
+        );
+        assert!(snapshot.full_raw_output_truncated);
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "bash-1".to_string(),
+            status,
+            snapshot,
+            settled,
+        );
+        let detail = tool_call_of(&events)
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the head is kept");
+        assert!(detail.truncated, "the detail says the output was cut");
+        assert_eq!(
+            detail.raw_output.as_ref().map(String::len),
+            Some(vibex_core::FULL_DETAIL_TEXT_LIMIT)
+        );
+    }
+
+    /// An output an Agent reports whole, past the limit, is kept cut and
+    /// said to be.
+    #[test]
+    fn a_reported_output_past_the_limit_is_marked_cut() {
+        let (text, cut) = bounded_full_detail_text(&"é".repeat(vibex_core::FULL_DETAIL_TEXT_LIMIT));
+        assert!(cut);
+        assert!(text.len() <= vibex_core::FULL_DETAIL_TEXT_LIMIT);
+        assert_eq!(bounded_full_detail_text("ok"), ("ok".to_string(), false));
+
+        let mut snapshot = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({ "toolCallId": "grep-1", "title": "Grep", "kind": "search", "status": "pending" }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "grep-1",
+                "status": "completed",
+                "rawOutput": "m".repeat(vibex_core::FULL_DETAIL_TEXT_LIMIT + 1)
+            }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::StandardCoding,
+            "standard-test",
+            "grep-1".to_string(),
+            status,
+            snapshot,
+            raw_output,
+        );
+        let detail = tool_call_of(&events)
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the output is kept");
+        assert!(detail.truncated);
+    }
+
+    #[test]
+    fn claude_results_read_as_the_adapter_rendered_them_and_keep_their_diffs() {
+        let mut snapshot = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "read-1",
+                "title": "Read src/lib.rs",
+                "kind": "read",
+                "status": "pending",
+                "rawInput": { "file_path": "/w/src/lib.rs" }
+            }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "read-1",
+                "status": "completed",
+                "rawOutput": "     1\tpub fn a() {}\n\n<system-reminder>\nmodel only\n</system-reminder>\n",
+                "content": [{
+                    "type": "content",
+                    "content": { "type": "text", "text": "```\n     1\tpub fn a() {}\n```" }
+                }]
+            }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "read-1".to_string(),
+            status,
+            snapshot,
+            raw_output,
+        );
+        let extension = tool_call_of(&events).raw_extension.clone().unwrap();
+        assert_eq!(
+            extension.display_output.as_deref(),
+            Some("     1\tpub fn a() {}")
+        );
+        assert_eq!(extension.reader_output(), Some("     1\tpub fn a() {}"));
+        // Short text needs nothing beside the row.
+        assert!(extension.full_detail.is_none());
+
+        let mut edit = ToolCallSnapshot::default();
+        let long = "y".repeat(vibex_core::AgentEventRawExtension::ROW_TEXT_LIMIT * 2);
+        let _ = merge_tool_call_snapshot(
+            &mut edit,
+            "tool_call",
+            &json!({
+                "toolCallId": "edit-1",
+                "title": "Edit src/lib.rs",
+                "kind": "edit",
+                "status": "pending",
+                "rawInput": { "file_path": "/w/src/lib.rs", "old_string": "a", "new_string": long },
+                "content": [{ "type": "diff", "path": "/w/src/lib.rs", "oldText": "a", "newText": long }]
+            }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut edit,
+            "tool_call_update",
+            &json!({ "toolCallId": "edit-1", "status": "completed", "rawOutput": "Updated" }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "edit-1".to_string(),
+            status,
+            edit,
+            raw_output,
+        );
+        let extension = tool_call_of(&events).raw_extension.clone().unwrap();
+        let detail = extension
+            .full_detail
+            .as_ref()
+            .expect("the edit keeps its diff and input");
+        assert_eq!(detail.diffs.len(), 1);
+        assert_eq!(detail.diffs[0].new_text, long);
+        assert!(detail.raw_input.as_ref().unwrap().contains(&long));
+        assert_eq!(
+            extension.full_raw_input(),
+            detail.raw_input.as_deref(),
+            "the full input wins over the row's cut one"
+        );
+    }
+
+    /// Claude Code's final patch of an Edit arrives in the status-less
+    /// PostToolUse update after the call finished. The row keeps its status,
+    /// title and output, and the final diff replaces the one built from the
+    /// input.
+    #[test]
+    fn a_late_final_patch_reaches_the_finished_row_without_reopening_it() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_edit".to_string();
+        let started = json!({
+            "toolCallId": id,
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "status": "pending",
+            "content": [{ "type": "diff", "path": "src/lib.rs", "oldText": "one", "newText": "uno" }]
+        });
+        let finished = json!({
+            "toolCallId": id,
+            "status": "completed",
+            "rawOutput": "The file src/lib.rs has been updated."
+        });
+        let mut finished_status = ToolCallStatus::Started;
+        let mut finished_output = None;
+        for (kind, update) in [("tool_call", &started), ("tool_call_update", &finished)] {
+            let snapshot = state.tool_calls.entry(id.clone()).or_default();
+            let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
+            if status == ToolCallStatus::Completed {
+                let snapshot = state.tool_calls.remove(&id).unwrap();
+                remember_completed_tool_call(&mut state, &id);
+                retain_finished_patch_call(&mut state, &id, status, &snapshot, raw_output.as_ref());
+                finished_status = status;
+                finished_output = raw_output;
+            }
+        }
+        assert_eq!(finished_status, ToolCallStatus::Completed);
+        assert!(finished_output.is_some());
+
+        let hook = json!({
+            "toolCallId": id,
+            "content": [
+                { "type": "diff", "path": "src/lib.rs", "oldText": "a\none", "newText": "a\nuno" },
+                { "type": "diff", "path": "src/lib.rs", "oldText": "two", "newText": "dos" }
+            ],
+            "locations": [{ "path": "src/lib.rs", "line": 2 }],
+            "_meta": { "claudeCode": { "toolName": "Edit" } }
+        });
+        assert!(is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
+        let late = apply_late_final_patch(&mut state, &id, &hook).expect("the call is kept");
+        assert_eq!(late.status, ToolCallStatus::Completed);
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            late.status,
+            late.snapshot,
+            late.raw_output,
+        );
+        let call = tool_call_of(&events);
+        assert_eq!(call.status, ToolCallStatus::Completed);
+        assert_eq!(call.summary, "Edit `src/lib.rs`");
+        let detail = call
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the final diffs are kept");
+        let new_texts: Vec<&str> = detail
+            .diffs
+            .iter()
+            .map(|diff| diff.new_text.as_str())
+            .collect();
+        assert_eq!(new_texts, ["a\nuno", "dos"]);
+
+        // An update without a diff, or for a call that reported none, adds
+        // nothing and stays dropped.
+        let marker_only = json!({
+            "toolCallId": id,
+            "_meta": { "claudeCode": { "toolResponse": { "filePath": "src/lib.rs" } } }
+        });
+        assert!(apply_late_final_patch(&mut state, &id, &marker_only).is_none());
+        let mut plain = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut plain,
+            "tool_call",
+            &json!({ "toolCallId": "toolu_read", "title": "Read", "kind": "read", "status": "completed" }),
+        );
+        retain_finished_patch_call(
+            &mut state,
+            "toolu_read",
+            ToolCallStatus::Completed,
+            &plain,
+            None,
+        );
+        assert!(apply_late_final_patch(&mut state, "toolu_read", &hook).is_none());
+
+        // The memory is bounded and keeps the newest calls.
+        let mut kept = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(&mut kept, "tool_call", &started);
+        for index in 0..(ACP_FINISHED_PATCH_CALL_MEMORY + 4) {
+            retain_finished_patch_call(
+                &mut state,
+                &format!("toolu_e{index}"),
+                ToolCallStatus::Completed,
+                &kept,
+                None,
+            );
+        }
+        assert_eq!(
+            state.finished_patch_calls.len(),
+            ACP_FINISHED_PATCH_CALL_MEMORY
+        );
+        assert!(apply_late_final_patch(&mut state, &id, &hook).is_none());
+    }
+
+    /// A kept Write holds its input cut, not the whole file it wrote, and
+    /// its late patch leaves the stored whole input alone while the row's
+    /// own cut reads the same.
+    #[test]
+    fn a_kept_call_holds_its_input_cut_and_its_patch_keeps_the_stored_input() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_write".to_string();
+        let content = "w".repeat(ACP_FINISHED_PATCH_OUTPUT_LIMIT * 8);
+        let mut snapshot = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": id,
+                "title": "Write src/big.rs",
+                "kind": "edit",
+                "status": "pending",
+                "rawInput": { "file_path": "src/big.rs", "content": content },
+                "content": [{ "type": "diff", "path": "src/big.rs", "oldText": null, "newText": content }]
+            }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({ "toolCallId": id, "status": "completed", "rawOutput": "Wrote it" }),
+        );
+        let settled = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            status,
+            snapshot.clone(),
+            raw_output.clone(),
+        );
+        retain_finished_patch_call(&mut state, &id, status, &snapshot, raw_output.as_ref());
+        let kept = &state.finished_patch_calls[0];
+        assert!(kept.input_trimmed);
+        assert!(kept.snapshot.content.is_none());
+        assert!(
+            kept.snapshot.raw_input.as_ref().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= ACP_FINISHED_PATCH_OUTPUT_LIMIT
+        );
+
+        let hook = json!({
+            "toolCallId": id,
+            "content": [{ "type": "diff", "path": "src/big.rs", "oldText": null, "newText": "final" }]
+        });
+        let late = apply_late_final_patch(&mut state, &id, &hook).unwrap();
+        assert!(late.input_trimmed);
+        let mut events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            late.status,
+            late.snapshot,
+            late.raw_output,
+        );
+        drop_full_detail_input(&mut events);
+        let patched = tool_call_of(&events).raw_extension.clone().unwrap();
+        let original = tool_call_of(&settled).raw_extension.clone().unwrap();
+        assert_eq!(
+            patched.raw_input, original.raw_input,
+            "the row reads the same"
+        );
+        let detail = patched.full_detail.expect("the final diff is kept");
+        assert!(detail.raw_input.is_none(), "the stored whole input stays");
+        assert_eq!(detail.diffs[0].new_text, "final");
+    }
+
+    #[test]
+    fn other_agents_keep_their_raw_output_and_still_keep_long_text_in_full() {
+        let mut snapshot = ToolCallSnapshot::default();
+        let long = "z".repeat(vibex_core::AgentEventRawExtension::ROW_TEXT_LIMIT + 100);
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({ "toolCallId": "t-1", "title": "Grep", "kind": "search", "status": "pending" }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "t-1",
+                "status": "completed",
+                "rawOutput": long,
+                "content": [{ "type": "content", "content": { "type": "text", "text": "summary" } }]
+            }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::StandardCoding,
+            "standard-test",
+            "t-1".to_string(),
+            status,
+            snapshot,
+            raw_output,
+        );
+        let extension = tool_call_of(&events).raw_extension.clone().unwrap();
+        assert_eq!(extension.display_output, None);
+        assert_eq!(extension.reader_output(), Some(long.as_str()));
+    }
+
+    #[test]
+    fn a_terminal_only_update_is_recognized() {
+        assert!(is_terminal_only_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bash-1",
+            "_meta": { "terminal_exit": { "terminal_id": "bash-1", "exit_code": null, "signal": null } }
+        })));
+        assert!(!is_terminal_only_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bash-1",
+            "status": "completed",
+            "_meta": { "terminal_exit": { "terminal_id": "bash-1", "exit_code": 0 } }
+        })));
+        assert!(!is_terminal_only_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "edit-1",
+            "_meta": { "claudeCode": { "toolName": "Edit" } }
+        })));
+    }
+
+    #[test]
+    fn claude_asks_for_streamed_command_output_without_a_host_terminal() {
+        let claude = AgentId::parse("claude").unwrap();
+        let params = build_agent_initialize_params(&claude, true, true, false, true, true);
+        let capabilities = &params["clientCapabilities"];
+        assert_eq!(capabilities["terminal"], json!(false));
+        assert_eq!(capabilities["_meta"]["terminal_output"], json!(true));
+        assert_eq!(capabilities["_meta"]["terminal_output_delta"], json!(true));
+        assert_eq!(capabilities["meta"]["terminal_output"], json!(true));
+
+        // Other Agents keep their terminal capability as configured.
+        let gemini = AgentId::parse("gemini").unwrap();
+        let params = build_agent_initialize_params(&gemini, true, true, false, true, true);
+        assert_eq!(
+            params["clientCapabilities"]["_meta"]["terminal_output"],
+            json!(false)
+        );
+        assert!(
+            params["clientCapabilities"]["_meta"]
+                .get("terminal_output_delta")
+                .is_none()
         );
     }
 
