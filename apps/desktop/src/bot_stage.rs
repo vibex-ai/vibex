@@ -18,16 +18,19 @@
 //!
 //! Strictly governed by `docs/specs/surfaces/bot-live-stage.md`.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
-    IntoElement as _, MouseButton, ParentElement as _, Styled as _, Subscription, Task, Window,
-    WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, prelude::FluentBuilder as _,
-    px, size,
+    AccessibleAction, AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, Orientation,
+    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -53,20 +56,47 @@ use crate::browser_surface::{BrowserSurface, BrowserSurfaceEvent};
 use crate::browser_transport::LocalBrowserTransport;
 use crate::computer_surface::{ComputerSurface, ComputerSurfaceEvent};
 use crate::locale;
+use crate::motion::hover_listener;
 use crate::phone_surface::{PhoneSurface, PhoneSurfaceEvent};
+use crate::resize_seam;
 use crate::theme;
 
 pub(super) const BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX: f32 = 360.0;
 pub(super) const BOT_STAGE_LANDSCAPE_DEFAULT_WIDTH_PX: f32 = 540.0;
 pub(super) const BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX: f32 = 1080.0;
+pub(super) const BOT_STAGE_LANDSCAPE_MAX_SHARE: f32 = 0.62;
 
 pub(super) const BOT_STAGE_PORTRAIT_MIN_WIDTH_PX: f32 = 320.0;
 pub(super) const BOT_STAGE_PORTRAIT_DEFAULT_WIDTH_PX: f32 = 380.0;
 pub(super) const BOT_STAGE_PORTRAIT_MAX_WIDTH_PX: f32 = 640.0;
+pub(super) const BOT_STAGE_PORTRAIT_MAX_SHARE: f32 = 0.46;
+
+/// Minimum width preserved for the Bot chat/inspector column when dragging the
+/// right companion stage wider (see `docs/specs/surfaces/bot-live-stage.md`).
+pub(super) const BOT_STAGE_CHAT_MIN_WIDTH_PX: f32 = 420.0;
+const BOT_STAGE_RESIZE_KEYBOARD_STEP_PX: f32 = 24.0;
 
 /// Desktop viewport width threshold below which landscape stages expand to
 /// fullscreen instead of cramping the Bot chat stream below ~380 px.
 pub(super) const BOT_STAGE_NARROW_WINDOW_THRESHOLD_PX: f32 = 1040.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in super::super) struct BotStageResizeDragState {
+    pub modality: BotStageModality,
+    pub start_window_x: f32,
+    pub start_width: f32,
+    pub min_width: f32,
+    pub max_width: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BotStageResizeDrag;
+
+impl Render for BotStageResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 /// Per-Bot-session Embedded Browser state hosted inside [`BotStageManager`].
 pub(in super::super) struct BotBrowserSessionState {
@@ -152,6 +182,8 @@ pub(in super::super) struct BotStageManager {
     pub active_modality_by_bot: HashMap<BotId, BotStageModality>,
     pub landscape_width_px: f32,
     pub portrait_width_px: f32,
+    pub container_width_px: Rc<Cell<f32>>,
+    pub resize_drag: Option<BotStageResizeDragState>,
     pub auto_open_on_control: bool,
 
     // Embedded Browser state per Bot direct session.
@@ -194,6 +226,8 @@ impl Default for BotStageManager {
             active_modality_by_bot: HashMap::new(),
             landscape_width_px: BOT_STAGE_LANDSCAPE_DEFAULT_WIDTH_PX,
             portrait_width_px: BOT_STAGE_PORTRAIT_DEFAULT_WIDTH_PX,
+            container_width_px: Rc::new(Cell::new(0.0)),
+            resize_drag: None,
             auto_open_on_control: false,
             browser_sessions: HashMap::new(),
             browser_session_to_agent: HashMap::new(),
@@ -238,6 +272,7 @@ impl BotStageManager {
         self.fullscreen = false;
         self.active_modality = None;
         self.active_modality_by_bot.clear();
+        self.resize_drag = None;
         self.browser_sessions.clear();
         self.browser_session_to_agent.clear();
         self.browser_tab_to_agent.clear();
@@ -275,22 +310,92 @@ impl BotStageManager {
         }
     }
 
-    pub(super) fn adjust_width_px(&mut self, modality: BotStageModality, delta_px: f32) {
+    pub(super) fn set_width_px(&mut self, modality: BotStageModality, width_px: f32) {
         match modality {
             BotStageModality::Phone => {
-                self.portrait_width_px = (self.portrait_width_px + delta_px).clamp(
+                self.portrait_width_px = width_px.clamp(
                     BOT_STAGE_PORTRAIT_MIN_WIDTH_PX,
                     BOT_STAGE_PORTRAIT_MAX_WIDTH_PX,
                 );
             }
             BotStageModality::Browser | BotStageModality::Computer | BotStageModality::Canvas => {
-                self.landscape_width_px = (self.landscape_width_px + delta_px).clamp(
+                self.landscape_width_px = width_px.clamp(
                     BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX,
                     BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX,
                 );
             }
         }
     }
+
+    pub(super) fn reset_width_px(&mut self, modality: BotStageModality) {
+        match modality {
+            BotStageModality::Phone => {
+                self.portrait_width_px = BOT_STAGE_PORTRAIT_DEFAULT_WIDTH_PX;
+            }
+            BotStageModality::Browser | BotStageModality::Computer | BotStageModality::Canvas => {
+                self.landscape_width_px = BOT_STAGE_LANDSCAPE_DEFAULT_WIDTH_PX;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn adjust_width_px(&mut self, modality: BotStageModality, delta_px: f32) {
+        let next = self.resolve_width_px(modality) + delta_px;
+        self.set_width_px(modality, next);
+    }
+}
+
+pub(super) fn bot_stage_min_width_px(modality: BotStageModality) -> f32 {
+    match modality {
+        BotStageModality::Phone => BOT_STAGE_PORTRAIT_MIN_WIDTH_PX,
+        BotStageModality::Browser | BotStageModality::Computer | BotStageModality::Canvas => {
+            BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX
+        }
+    }
+}
+
+pub(super) fn bot_stage_max_share(modality: BotStageModality) -> f32 {
+    match modality {
+        BotStageModality::Phone => BOT_STAGE_PORTRAIT_MAX_SHARE,
+        BotStageModality::Browser | BotStageModality::Computer | BotStageModality::Canvas => {
+            BOT_STAGE_LANDSCAPE_MAX_SHARE
+        }
+    }
+}
+
+/// Computes `(min_width, max_width)` for the right-side `Bot Live Stage` pane
+/// inside `bot-nsh-main`, capping it by both the orientation max share and the
+/// minimum readable Bot chat column width.
+pub(super) fn bot_stage_width_limits(
+    modality: BotStageModality,
+    container_width_px: f32,
+) -> (f32, f32) {
+    let min_w = bot_stage_min_width_px(modality);
+    let hard_max = match modality {
+        BotStageModality::Phone => BOT_STAGE_PORTRAIT_MAX_WIDTH_PX,
+        BotStageModality::Browser | BotStageModality::Computer | BotStageModality::Canvas => {
+            BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX
+        }
+    };
+    if !container_width_px.is_finite() || container_width_px <= 1.0 {
+        return (min_w, hard_max);
+    }
+    let share_max = (container_width_px * bot_stage_max_share(modality)).floor();
+    let chat_preserving_max = (container_width_px - BOT_STAGE_CHAT_MIN_WIDTH_PX).floor();
+    let effective_max = hard_max.min(share_max).min(chat_preserving_max).max(min_w);
+    (min_w, effective_max)
+}
+
+pub(super) fn resized_bot_stage_width(
+    start_width: f32,
+    start_window_x: f32,
+    window_x: f32,
+    min_width: f32,
+    max_width: f32,
+) -> f32 {
+    (start_width - (window_x - start_window_x))
+        .round()
+        .clamp(min_width, max_width)
 }
 
 /// Returns `true` when the desktop viewport is narrow enough that a landscape
@@ -334,6 +439,73 @@ impl VibexWorkbench {
     pub(in super::super) fn bot_stage_is_fullscreen(&self) -> bool {
         self.bot_shell.stage_manager.is_fullscreen()
             || self.bot_shell.canvas_manager.side_panel_is_fullscreen()
+    }
+
+    pub(in super::super) fn bot_stage_is_effective_fullscreen(
+        &self,
+        viewport_width_px: f32,
+    ) -> bool {
+        if self.bot_stage_is_fullscreen() {
+            return true;
+        }
+        if self.bot_shell.stage_manager.open
+            && let Some(modality) = self.bot_shell.stage_manager.active_modality
+        {
+            return should_force_narrow_fullscreen(viewport_width_px, modality);
+        }
+        false
+    }
+
+    pub(in super::super) fn adjust_bot_stage_width(
+        &mut self,
+        modality: BotStageModality,
+        delta_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let container_w = self.bot_shell.stage_manager.container_width_px.get();
+        let (min_w, max_w) = bot_stage_width_limits(modality, container_w);
+        let current = self
+            .bot_shell
+            .stage_manager
+            .resolve_width_px(modality)
+            .clamp(min_w, max_w);
+        let next = (current + delta_px).round().clamp(min_w, max_w);
+        if (next - current).abs() < f32::EPSILON {
+            return;
+        }
+        self.bot_shell.stage_manager.set_width_px(modality, next);
+        cx.notify();
+    }
+
+    pub(in super::super) fn update_bot_stage_resize(
+        &mut self,
+        window_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.bot_shell.stage_manager.resize_drag else {
+            return;
+        };
+        let next = resized_bot_stage_width(
+            drag.start_width,
+            drag.start_window_x,
+            window_x,
+            drag.min_width,
+            drag.max_width,
+        );
+        let current = self.bot_shell.stage_manager.resolve_width_px(drag.modality);
+        if (next - current).abs() < f32::EPSILON {
+            return;
+        }
+        self.bot_shell
+            .stage_manager
+            .set_width_px(drag.modality, next);
+        cx.notify();
+    }
+
+    pub(in super::super) fn finish_bot_stage_resize(&mut self, cx: &mut Context<Self>) {
+        if self.bot_shell.stage_manager.resize_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn current_direct_bot_and_session(&self) -> Option<(BotId, Option<VibexSessionId>)> {
@@ -1550,6 +1722,7 @@ impl VibexWorkbench {
         }
 
         self.bot_shell.stage_manager.open = true;
+        self.bot_shell.stage_manager.resize_drag = None;
         self.bot_shell.stage_manager.active_modality = Some(modality);
         self.bot_shell
             .stage_manager
@@ -1589,6 +1762,7 @@ impl VibexWorkbench {
         self.bot_shell.stage_manager.open = false;
         self.bot_shell.stage_manager.fullscreen = false;
         self.bot_shell.stage_manager.active_modality = None;
+        self.bot_shell.stage_manager.resize_drag = None;
         self.drop_bot_docked_phone(true);
         self.sync_bot_browser_surface_activity(cx);
         if self.bot_shell.canvas_manager.side_panel.is_some() {
@@ -1611,6 +1785,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.drop_bot_docked_phone(true);
+        self.bot_shell.stage_manager.resize_drag = None;
         if keep_session_id.is_none() {
             self.bot_shell.stage_manager.open = false;
             self.bot_shell.stage_manager.fullscreen = false;
@@ -2527,8 +2702,9 @@ impl VibexWorkbench {
         }
 
         let viewport_w: f32 = window.viewport_size().width.into();
-        let effective_fullscreen = self.bot_shell.stage_manager.fullscreen
-            || should_force_narrow_fullscreen(viewport_w, modality);
+        let forced_narrow_fullscreen = should_force_narrow_fullscreen(viewport_w, modality);
+        let effective_fullscreen =
+            self.bot_shell.stage_manager.fullscreen || forced_narrow_fullscreen;
 
         let modality_label = |m: BotStageModality| match m {
             BotStageModality::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
@@ -2689,28 +2865,31 @@ impl VibexWorkbench {
             BotStageModality::Canvas => {}
         }
 
-        // Width quick-step buttons (narrow / wider) + Fullscreen + Collapse.
+        // Fullscreen + Collapse controls.
         trailing = trailing
-            .child(
-                Button::new("bot-stage-fullscreen")
-                    .xsmall()
-                    .ghost()
-                    .icon(if effective_fullscreen {
-                        IconName::Minimize
-                    } else {
-                        IconName::Maximize
-                    })
-                    .tooltip(if effective_fullscreen {
-                        locale::text("Restore split view", "还原分栏", "還原分割檢視")
-                    } else {
-                        locale::text("Full screen", "全屏查看", "全螢幕檢視")
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.bot_shell.stage_manager.fullscreen =
-                            !this.bot_shell.stage_manager.fullscreen;
-                        cx.notify();
-                    })),
-            )
+            .when(!forced_narrow_fullscreen, |bar| {
+                bar.child(
+                    Button::new("bot-stage-fullscreen")
+                        .xsmall()
+                        .ghost()
+                        .icon(if effective_fullscreen {
+                            IconName::Minimize
+                        } else {
+                            IconName::Maximize
+                        })
+                        .tooltip(if effective_fullscreen {
+                            locale::text("Restore split view", "还原分栏", "還原分割檢視")
+                        } else {
+                            locale::text("Full screen", "全屏查看", "全螢幕檢視")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bot_shell.stage_manager.fullscreen =
+                                !this.bot_shell.stage_manager.fullscreen;
+                            this.bot_shell.stage_manager.resize_drag = None;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Button::new("bot-stage-close")
                     .xsmall()
@@ -2868,89 +3047,155 @@ impl VibexWorkbench {
                 }
             }
             BotStageModality::Canvas => self
-                .render_bot_canvas_side_panel(cx)
+                .render_bot_canvas_side_panel_embedded(cx)
                 .unwrap_or_else(|| div().flex_1().into_any_element()),
         };
 
-        let min_w = match modality {
-            BotStageModality::Phone => BOT_STAGE_PORTRAIT_MIN_WIDTH_PX,
-            _ => BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX,
-        };
-        let mut stage_col = v_flex()
+        let stage_col = v_flex()
             .id("bot-live-stage-panel")
-            .h_full()
+            .size_full()
+            .min_w_0()
             .min_h_0()
-            .min_w(px(min_w))
             .overflow_hidden()
             .bg(cx.theme().background)
-            .border_l_1()
-            .border_color(cx.theme().border)
+            .when(!effective_fullscreen, |el| {
+                el.border_l_1().border_color(cx.theme().border)
+            })
             .child(header)
             .when_some(handoff_banner, |el, banner| el.child(banner))
             .when_some(browser_tab_bar, |el, strip| el.child(strip))
             .child(body);
 
         if effective_fullscreen {
-            stage_col = stage_col.flex_1().w_full();
+            return Some(stage_col.into_any_element());
+        }
+
+        let max_share = bot_stage_max_share(modality);
+        let container_w = self.bot_shell.stage_manager.container_width_px.get();
+        let (clamp_min_w, clamp_max_w) = bot_stage_width_limits(modality, container_w);
+        let width = self
+            .bot_shell
+            .stage_manager
+            .resolve_width_px(modality)
+            .clamp(clamp_min_w, clamp_max_w);
+        let shell_min_w = if container_w.is_finite() && container_w > 1.0 {
+            clamp_min_w.min(container_w)
         } else {
-            let width = self.bot_shell.stage_manager.resolve_width_px(modality);
-            let max_share = if modality == BotStageModality::Phone {
-                0.46
-            } else {
-                0.62
-            };
-            stage_col = stage_col
-                .w(px(width))
-                .max_w(gpui::relative(max_share))
-                .flex_none();
-        }
-
-        // Attach a subtle interactive resize edge (double-click resets default width,
-        // left/right nudges adjust width cleanly without heavy drag complexity).
-        if !effective_fullscreen {
-            let mod_resize = modality;
-            let resize_strip = div()
-                .id("bot-live-stage-resize-handle")
-                .w(px(4.0))
-                .h_full()
-                .flex_none()
-                .cursor_col_resize()
-                .hover(|s| s.bg(cx.theme().primary.opacity(0.28)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                        if ev.click_count >= 2 {
-                            match mod_resize {
-                                BotStageModality::Phone => {
-                                    this.bot_shell.stage_manager.portrait_width_px =
-                                        BOT_STAGE_PORTRAIT_DEFAULT_WIDTH_PX;
-                                }
-                                _ => {
-                                    this.bot_shell.stage_manager.landscape_width_px =
-                                        BOT_STAGE_LANDSCAPE_DEFAULT_WIDTH_PX;
-                                }
-                            }
-                            cx.notify();
-                        } else {
-                            this.bot_shell
-                                .stage_manager
-                                .adjust_width_px(mod_resize, 48.0);
-                            cx.notify();
-                        }
-                    }),
-                );
-            return Some(
-                h_flex()
-                    .h_full()
-                    .min_h_0()
-                    .flex_none()
-                    .child(resize_strip)
-                    .child(stage_col)
-                    .into_any_element(),
+            clamp_min_w
+        };
+        let resize_active = self.bot_shell.stage_manager.resize_drag.is_some();
+        let seam_key = resize_seam::seam_hover_key("bot-live-stage");
+        let mod_resize = modality;
+        let increment_target = cx.weak_entity();
+        let decrement_target = cx.weak_entity();
+        let resize_handle = div()
+            .id("bot-live-stage-resize-handle")
+            .role(Role::Splitter)
+            .aria_label(locale::text(
+                "Resize device panel",
+                "调整设备分栏宽度",
+                "調整裝置分欄寬度",
+            ))
+            .aria_numeric_value(width as f64)
+            .aria_numeric_value_step(BOT_STAGE_RESIZE_KEYBOARD_STEP_PX as f64)
+            .aria_min_numeric_value(clamp_min_w as f64)
+            .aria_max_numeric_value(clamp_max_w as f64)
+            .aria_orientation(Orientation::Vertical)
+            .focusable()
+            .tab_index(0)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-3.0))
+            .w(px(6.0))
+            .cursor_col_resize()
+            .occlude()
+            .on_hover(hover_listener(cx.entity_id(), seam_key.clone()))
+            .focus_visible(|style| style.bg(cx.theme().border.opacity(0.16)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let delta = match event.keystroke.key.as_str() {
+                    "left" => BOT_STAGE_RESIZE_KEYBOARD_STEP_PX,
+                    "right" => -BOT_STAGE_RESIZE_KEYBOARD_STEP_PX,
+                    _ => return,
+                };
+                this.adjust_bot_stage_width(mod_resize, delta, cx);
+                cx.stop_propagation();
+            }))
+            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
+                let _ = increment_target.update(cx, |this, cx| {
+                    this.adjust_bot_stage_width(mod_resize, BOT_STAGE_RESIZE_KEYBOARD_STEP_PX, cx);
+                });
+            })
+            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
+                let _ = decrement_target.update(cx, |this, cx| {
+                    this.adjust_bot_stage_width(mod_resize, -BOT_STAGE_RESIZE_KEYBOARD_STEP_PX, cx);
+                });
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        this.bot_shell.stage_manager.resize_drag = None;
+                        this.bot_shell.stage_manager.reset_width_px(mod_resize);
+                        cx.notify();
+                        return;
+                    }
+                    this.bot_shell.stage_manager.resize_drag = Some(BotStageResizeDragState {
+                        modality: mod_resize,
+                        start_window_x: f32::from(ev.position.x),
+                        start_width: width,
+                        min_width: clamp_min_w,
+                        max_width: clamp_max_w,
+                    });
+                    cx.notify();
+                }),
+            )
+            .on_drag(BotStageResizeDrag, |_, _, _, cx| {
+                cx.new(|_| BotStageResizeDrag)
+            })
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<BotStageResizeDrag>, _, cx| {
+                    cx.stop_propagation();
+                    this.update_bot_stage_resize(f32::from(event.event.position.x), cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_bot_stage_resize(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_bot_stage_resize(cx)),
+            )
+            .child(
+                resize_seam::seam_line(&seam_key, cx.theme().border, false, resize_active, false)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(3.0))
+                    .w(px(1.0)),
             );
-        }
 
-        Some(stage_col.into_any_element())
+        // Size and cap the direct child of `bot-nsh-main`'s flex row so
+        // `max_w(relative(max_share))` resolves against the full Bot workspace
+        // width rather than an inner wrapper, keeping the stage flush to the
+        // right edge with zero dead space.
+        Some(
+            div()
+                .id("bot-live-stage-shell")
+                .relative()
+                .h_full()
+                .min_h_0()
+                .w(px(width))
+                .min_w(px(shell_min_w))
+                .max_w(gpui::relative(max_share))
+                .flex_none()
+                .child(stage_col)
+                .child(resize_handle)
+                .into_any_element(),
+        )
     }
 
     fn render_bot_stage_handoff_banner(
@@ -3252,6 +3497,73 @@ mod tests {
         assert_eq!(
             browser_tab_display_title(&make_tab("", "https://github.com/vibex/pulls")),
             "github.com"
+        );
+    }
+
+    #[test]
+    fn bot_stage_width_limits_respect_share_and_minimum_chat_width() {
+        // Wide Bot container (e.g. 1259 px): share cap (62% / 46%) wins.
+        assert_eq!(
+            bot_stage_width_limits(BotStageModality::Browser, 1259.0),
+            (BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX, 780.0)
+        );
+        assert_eq!(
+            bot_stage_width_limits(BotStageModality::Computer, 1259.0),
+            (BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX, 780.0)
+        );
+        assert_eq!(
+            bot_stage_width_limits(BotStageModality::Phone, 1259.0),
+            (BOT_STAGE_PORTRAIT_MIN_WIDTH_PX, 579.0)
+        );
+
+        // Medium Bot container (900 px): preserving 420 px chat caps Browser at 480 px.
+        assert_eq!(
+            bot_stage_width_limits(BotStageModality::Browser, 900.0),
+            (BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX, 480.0)
+        );
+
+        // Ultrawide container: hard max cap applies.
+        assert_eq!(
+            bot_stage_width_limits(BotStageModality::Browser, 2400.0),
+            (
+                BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX,
+                BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX
+            )
+        );
+        assert_eq!(
+            bot_stage_width_limits(BotStageModality::Phone, 2400.0),
+            (
+                BOT_STAGE_PORTRAIT_MIN_WIDTH_PX,
+                BOT_STAGE_PORTRAIT_MAX_WIDTH_PX
+            )
+        );
+
+        // Unmeasured first frame: falls back cleanly to orientation hard limits.
+        assert_eq!(
+            bot_stage_width_limits(BotStageModality::Browser, 0.0),
+            (
+                BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX,
+                BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX
+            )
+        );
+    }
+
+    #[test]
+    fn resized_bot_stage_width_widens_left_and_narrows_right_within_bounds() {
+        // Dragging the left seam leftward (smaller x) widens the right panel.
+        assert_eq!(
+            resized_bot_stage_width(540.0, 700.0, 620.0, 360.0, 780.0),
+            620.0
+        );
+        // Dragging rightward (larger x) narrows it and clamps to min_width.
+        assert_eq!(
+            resized_bot_stage_width(540.0, 700.0, 980.0, 360.0, 780.0),
+            360.0
+        );
+        // Dragging far leftward clamps cleanly to max_width.
+        assert_eq!(
+            resized_bot_stage_width(540.0, 700.0, 100.0, 360.0, 780.0),
+            780.0
         );
     }
 }

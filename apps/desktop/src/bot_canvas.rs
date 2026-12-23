@@ -1309,6 +1309,24 @@ impl VibexWorkbench {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.render_bot_canvas_side_panel_inner(false, cx)
+    }
+
+    /// Renders the Bot Canvas inside the unified multi-modality `Bot Live Stage`
+    /// body, filling the stage shell without re-applying outer split width caps
+    /// or duplicate window chrome.
+    pub(super) fn render_bot_canvas_side_panel_embedded(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.render_bot_canvas_side_panel_inner(true, cx)
+    }
+
+    fn render_bot_canvas_side_panel_inner(
+        &mut self,
+        embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let panel = self.bot_shell.canvas_manager.side_panel.clone()?;
         let surface_id = panel.surface_id.clone();
         let meta = panel.meta.clone();
@@ -1479,43 +1497,45 @@ impl VibexWorkbench {
                                 );
                             })),
                     )
-                    .child(
-                        Button::new("bot-canvas-side-fullscreen")
-                            .xsmall()
-                            .ghost()
-                            .icon(if is_fullscreen {
-                                IconName::Minimize
-                            } else {
-                                IconName::Maximize
-                            })
-                            .tooltip(if is_fullscreen {
-                                locale::text("Restore split view", "还原分栏", "還原分割檢視")
-                            } else {
-                                locale::text("Expand canvas", "展开全屏", "展開全螢幕")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(panel) =
-                                    this.bot_shell.canvas_manager.side_panel.as_mut()
-                                {
-                                    panel.fullscreen = !panel.fullscreen;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("bot-canvas-side-close")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Close)
-                            .tooltip(locale::text(
-                                "Close side canvas",
-                                "关闭侧边画布",
-                                "關閉側邊畫布",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_bot_canvas_side_panel(cx);
-                            })),
-                    ),
+                    .when(!embedded, |bar| {
+                        bar.child(
+                            Button::new("bot-canvas-side-fullscreen")
+                                .xsmall()
+                                .ghost()
+                                .icon(if is_fullscreen {
+                                    IconName::Minimize
+                                } else {
+                                    IconName::Maximize
+                                })
+                                .tooltip(if is_fullscreen {
+                                    locale::text("Restore split view", "还原分栏", "還原分割檢視")
+                                } else {
+                                    locale::text("Expand canvas", "展开全屏", "展開全螢幕")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(panel) =
+                                        this.bot_shell.canvas_manager.side_panel.as_mut()
+                                    {
+                                        panel.fullscreen = !panel.fullscreen;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("bot-canvas-side-close")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip(locale::text(
+                                    "Close side canvas",
+                                    "关闭侧边画布",
+                                    "關閉側邊畫布",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_bot_canvas_side_panel(cx);
+                                })),
+                        )
+                    }),
             );
 
         let body: AnyElement = if let Some(browser) = slot_browser {
@@ -1632,6 +1652,22 @@ impl VibexWorkbench {
                 .into_any_element()
         };
 
+        if embedded {
+            return Some(
+                v_flex()
+                    .id("bot-canvas-side-panel")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .bg(cx.theme().background)
+                    .child(header)
+                    .child(body)
+                    .into_any_element(),
+            );
+        }
+
         let mut container = v_flex()
             .id("bot-canvas-side-panel")
             .h_full()
@@ -1639,8 +1675,9 @@ impl VibexWorkbench {
             .min_w(px(BOT_CANVAS_SIDE_MIN_WIDTH_PX))
             .overflow_hidden()
             .bg(cx.theme().background)
-            .border_l_1()
-            .border_color(cx.theme().border)
+            .when(!is_fullscreen, |el| {
+                el.border_l_1().border_color(cx.theme().border)
+            })
             .child(header)
             .child(body);
 

@@ -14,7 +14,8 @@ use futures_util::StreamExt as _;
 use gpui::{
     AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity,
     EntityInputHandler as _, ExternalPaths, Image, InteractiveElement as _, IntoElement as _,
-    KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
+    KeyDownEvent, MouseButton, ParentElement as _, Styled as _, Task, Window, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::{ActiveTheme as _, WindowExt as _, h_flex};
@@ -635,8 +636,10 @@ impl VibexWorkbench {
                 .expect("nsh_host initialized");
             (host.main_view.clone(), host.bridge.clone())
         };
-        let side_fullscreen = self.bot_stage_is_fullscreen();
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let side_fullscreen = self.bot_stage_is_effective_fullscreen(viewport_w);
         let side_canvas = self.render_bot_live_stage(window, cx);
+        let container_width_slot = self.bot_shell.stage_manager.container_width_px.clone();
 
         let stage_geom_slot = self.bot_shell.nsh_main_stage_geometry.clone();
         let main_stage_with_probe = div()
@@ -662,6 +665,7 @@ impl VibexWorkbench {
             panel
         } else if let Some(panel) = side_canvas {
             h_flex()
+                .items_stretch()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
@@ -682,11 +686,33 @@ impl VibexWorkbench {
 
         div()
             .id("bot-nsh-main")
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().background)
+            .when(self.bot_shell.stage_manager.resize_drag.is_some(), |el| {
+                el.cursor_col_resize()
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_bot_stage_resize(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_bot_stage_resize(cx)),
+            )
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        container_width_slot.set(f32::from(bounds.size.width));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let mods = &event.keystroke.modifiers;
                 if this.attachment_image_preview.is_some()
