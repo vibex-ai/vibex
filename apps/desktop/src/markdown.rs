@@ -167,9 +167,14 @@ pub enum MarkdownPresentation {
 pub fn text_view_style(presentation: MarkdownPresentation, cx: &App) -> Option<TextViewStyle> {
     let theme = cx.theme();
     match presentation {
-        MarkdownPresentation::Thought => {
-            Some(themed_text_view_style(theme).with_foreground(theme.muted_foreground))
-        }
+        MarkdownPresentation::Thought => Some(
+            themed_text_view_style(theme)
+                .with_foreground(theme.muted_foreground)
+                .with_strong(HighlightStyle {
+                    color: Some(theme.foreground),
+                    ..Default::default()
+                }),
+        ),
         MarkdownPresentation::Document | MarkdownPresentation::Agent => {
             Some(themed_text_view_style(theme))
         }

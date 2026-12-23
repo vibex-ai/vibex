@@ -4121,6 +4121,7 @@ fn timeline_view(
                                     .estimated_item_size(px(72.0))
                                     .element_ref(&list_ref)
                                     .test_id("transcript")
+                                    .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
                                     .alignment(ListAlignment::Bottom)
                                     .follow_end(px(120.0))
                                     .follow_end_animated(move || {

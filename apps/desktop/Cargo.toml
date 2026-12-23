@@ -130,7 +130,7 @@ vibex-terminal = { path = "../../crates/terminal" }
 vibex-workspace-snapshot = { path = "../../crates/workspace-snapshot" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.23" }
+gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.24" }
 libc.workspace = true
 # Same version gpui-fast already resolves; needed so the Linux `PlatformWindow`
 # wrapper in `platform::bounded_text` can forward `HasWindowHandle` and
@@ -145,16 +145,13 @@ gtk = { version = "0.19" }
 tray-icon = { workspace = true, features = ["ksni"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# Same versions gpui-fast already resolves; needed so the Windows
-# `PlatformWindow` wrapper in `platform::windows_frame_schedule` can forward
-# `HasWindowHandle`, `HasDisplayHandle`, and `get_raw_handle`, and drive Win32
-# VSync invalidation without adding new crates to the graph.
+# Same versions gpui-fast already resolves; needed by `bot_live_overlay` and
+# `code_workbench::trash` without adding new crates to the graph.
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
-  "Win32_System_Performance",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell"] }

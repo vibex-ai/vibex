@@ -6514,7 +6514,11 @@ fn selecting_message_text_pauses_pager_horizontal_swipe_until_cleared() {
         "pager must pause horizontal swipe while a plain user message is selected"
     );
 
-    // The outside pointer-down above cleared the selection, restoring pager pan.
+    // Since nsh 0.11 (#7486), pressing a button preserves active text selection
+    // so toolbar actions can act on it; tapping blank space in the transcript
+    // clears the selection and immediately restores horizontal pager panning.
+    app.drag("id:transcript", travel(0.0), DragOptions::default())
+        .unwrap();
     app.drag(
         "role:button[Sessions]",
         travel(130.0),

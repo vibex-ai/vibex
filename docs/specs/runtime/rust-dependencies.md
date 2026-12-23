@@ -20,21 +20,21 @@ beyond one reviewed exception: the small first-party `gpui-tokio` bridge.
 ```toml
 # Cargo.toml
 [workspace.dependencies]
-gpui = { package = "gpui-fast", version = "=0.1.23" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.23", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui = { package = "gpui-fast", version = "=0.1.24" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.24", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
-gpui-fps = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
-gpui-kit-assets = { version = "1.0.0", default-features = false, features = ["gpui-fast", "bundled"] }
-gpui-base = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-component = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit-assets = { version = "1.1.0", default-features = false, features = ["gpui-fast", "bundled"] }
+gpui-base = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
 ```
 
 ```toml
 # Cargo.toml (workspace dependencies)
-nsh-core = { version = "0.10.0", default-features = false, features = ["svg", "animation"] }
-nsh-base = { version = "0.10.0", default-features = false, features = ["term", "editor", "highlight"] }
-nsh-extra = { version = "0.10.0", default-features = false, features = ["share"] }
-nsh-platform-gpui = { version = "0.10.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
+nsh-core = { version = "0.11.0", default-features = false, features = ["svg", "animation"] }
+nsh-base = { version = "0.11.0", default-features = false, features = ["term", "editor", "highlight"] }
+nsh-extra = { version = "0.11.0", default-features = false, features = ["share"] }
+nsh-platform-gpui = { version = "0.11.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
 ```
 
 ```text
@@ -50,11 +50,11 @@ apps/mobile/scripts/check-upgrade.mjs
 
 ### 3. Contracts
 
-- The `gpui-fast` family resolves from crates.io at the exact `=0.1.23` pins. Do not
+- The `gpui-fast` family resolves from crates.io at the exact `=0.1.24` pins. Do not
   reintroduce a `[patch.crates-io]` block that redirects it to a local fork, and do
   not rename a fork to satisfy the version constraint.
 - The mobile client's framework is the published `nsh` family on crates.io at
-  `0.10.0` (`nsh-core`, `nsh-base`, `nsh-extra`, `nsh-platform-gpui`). Every `nsh`
+  `0.11.0` (`nsh-core`, `nsh-base`, `nsh-extra`, `nsh-platform-gpui`). Every `nsh`
   crate in the graph must stay on one version. It is not a Git pin, a fork, or a
   vendored tree: a bump moves the workspace requirements and `Cargo.lock` together,
   and nothing in this repository patches it. A behaviour that only a fork provides
@@ -69,7 +69,7 @@ apps/mobile/scripts/check-upgrade.mjs
   one renames a symbol the other side exports; `scripts/check-mobile-native.mjs`
   compares the two.
 - The gpui-kit family (`gpui-component`, `gpui-base`, `gpui-fps`, `gpui-kit-assets`)
-  resolves from crates.io on caret requirements (`"1.0.0"`) with
+  resolves from crates.io on caret requirements (`"1.1.0"`) with
   `default-features = false` and `features = ["gpui-fast"]` (plus `"bundled"` on
   `gpui-kit-assets`) so the graph compiles only `gpui-fast` and never pulls the
   default upstream `gpui` engine alongside it. A patch release is picked up by
@@ -93,11 +93,6 @@ apps/mobile/scripts/check-upgrade.mjs
     must be forwarded there (`on_displays_changed`, `platform_info`, `power_mode`,
     `on_power_mode_change`, and any newly added `Platform` or `PlatformWindow`
     trait methods).
-  - `apps/desktop/src/platform/windows_frame_schedule.rs` implements `Platform`
-    and `PlatformWindow` by delegation on Windows to work around
-    `gpui-fast-windows 0.1.23`'s lost VSync wakeup bug (upstream
-    `longbridge/gpui-fast#268`). Remove it once `gpui-fast >= 0.1.24` is
-    published and adopted.
 - An `nsh` bump is not complete until the mobile host still matches the
   framework: `cargo check -p vibex-mobile --target aarch64-linux-android`
   compiles the JNI module the desktop gates skip, and
@@ -183,9 +178,9 @@ This reintroduces a renamed GPUI fork and a vendored component tree.
 #### Correct
 
 ```toml
-gpui = { package = "gpui-fast", version = "=0.1.23" }
+gpui = { package = "gpui-fast", version = "=0.1.24" }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-component = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
 ```
 
 ## Scenario: Redistributed Native Runtime With A Bounded Package Transform

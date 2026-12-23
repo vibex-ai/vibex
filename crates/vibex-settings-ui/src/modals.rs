@@ -9,7 +9,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use nsh_base::button;
+use nsh_base::{button, shortcut_input};
+use nsh_core::keymap::{Key, Keystroke};
 use nsh_core::prelude::*;
 
 use crate::bridge::{
@@ -934,6 +935,144 @@ fn render_custom_shell_modal(
     )
 }
 
+/// Convert an `nsh/keymap` recorded keystroke (`ctrl+shift+t`, `cmd+-`, `f11`)
+/// into GPUI's `-`-delimited chord syntax (`ctrl-shift-t`, `cmd--`, `f11`).
+fn nsh_stroke_to_gpui_chord(stroke: &str) -> String {
+    let trimmed = stroke.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) = Keystroke::parse_with(trimmed, cfg!(target_os = "macos")) else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if parsed.modifiers.ctrl {
+        parts.push("ctrl".to_string());
+    }
+    if parsed.modifiers.alt {
+        parts.push("alt".to_string());
+    }
+    if parsed.modifiers.shift {
+        parts.push("shift".to_string());
+    }
+    if parsed.modifiers.cmd {
+        parts.push("cmd".to_string());
+    }
+    let key = match parsed.key {
+        Key::Char(' ') => "space".to_string(),
+        Key::Char('-') => {
+            if parts.is_empty() {
+                return "-".to_string();
+            }
+            // GPUI parses a trailing `--` after modifiers as the literal `-` key.
+            let mut joined = parts.join("-");
+            joined.push_str("--");
+            return joined;
+        }
+        Key::Char(c) => c.to_ascii_lowercase().to_string(),
+        Key::Enter => "enter".to_string(),
+        Key::Escape => "escape".to_string(),
+        Key::Tab => "tab".to_string(),
+        Key::Backspace => "backspace".to_string(),
+        Key::Delete => "delete".to_string(),
+        Key::Insert => "insert".to_string(),
+        Key::Up => "up".to_string(),
+        Key::Down => "down".to_string(),
+        Key::Left => "left".to_string(),
+        Key::Right => "right".to_string(),
+        Key::Home => "home".to_string(),
+        Key::End => "end".to_string(),
+        Key::PageUp => "pageup".to_string(),
+        Key::PageDown => "pagedown".to_string(),
+        Key::F(n) => format!("f{n}"),
+    };
+    parts.push(key);
+    parts.join("-")
+}
+
+/// Convert a single GPUI `-`-delimited chord (`cmd-k`, `secondary-shift-p`,
+/// `cmd--`) into `nsh/keymap` `+`-delimited syntax so `ShortcutInput` renders
+/// native platform keycaps. Returns an empty string for incomplete/unparsed
+/// manual drafts so the recorder shows its placeholder cleanly.
+fn gpui_chord_to_nsh_stroke(chord: &str) -> String {
+    let trimmed = chord.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return String::new();
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut cmd = false;
+    let mut key: Option<String> = None;
+
+    let tokens: Vec<&str> = trimmed.split('-').collect();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        let is_last = idx + 1 == tokens.len();
+        if tok.is_empty() && idx + 1 < tokens.len() && tokens[idx + 1].is_empty() {
+            key = Some("-".to_string());
+            idx += 2;
+            continue;
+        }
+        match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" if !is_last => ctrl = true,
+            "alt" | "opt" | "option" if !is_last => alt = true,
+            "shift" if !is_last => shift = true,
+            "cmd" | "super" | "win" | "meta" | "platform" if !is_last => cmd = true,
+            "secondary" if !is_last => {
+                if cfg!(target_os = "macos") {
+                    cmd = true;
+                } else {
+                    ctrl = true;
+                }
+            }
+            other => {
+                let normalized = match other {
+                    "return" => "enter",
+                    "esc" => "escape",
+                    "del" => "delete",
+                    "minus" => "-",
+                    "equal" | "equals" => "=",
+                    "comma" => ",",
+                    "period" => ".",
+                    "slash" => "/",
+                    "backslash" => "\\",
+                    k => k,
+                };
+                if !normalized.is_empty() {
+                    key = Some(normalized.to_string());
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(key) = key else {
+        return String::new();
+    };
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if ctrl {
+        parts.push("ctrl");
+    }
+    if alt {
+        parts.push("alt");
+    }
+    if shift {
+        parts.push("shift");
+    }
+    if cmd {
+        parts.push("cmd");
+    }
+    parts.push(&key);
+    let candidate = parts.join("+");
+    if Keystroke::parse_with(&candidate, cfg!(target_os = "macos")).is_ok() {
+        candidate
+    } else {
+        String::new()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_edit_shortcut_modal(
     action: &str,
@@ -946,8 +1085,65 @@ fn render_edit_shortcut_modal(
     theme: SettingsTheme,
 ) -> AnyElement {
     let b_clear = bridge.clone();
+    let b_record_clear = bridge.clone();
     let action_submit = action.to_string();
     let b_submit = bridge.clone();
+    let recording = signal(false);
+
+    let recorder = shortcut_input()
+        .w_full()
+        .h(px(38.0))
+        .px(px(12.0))
+        .rounded(px(8.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .bg(move || {
+            if recording.get() {
+                mix_hsla(theme.input_bg, theme.primary, 0.14)
+            } else {
+                theme.input_bg
+            }
+        })
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || {
+            if recording.get() {
+                theme.primary
+            } else if gpui_chord_to_nsh_stroke(&signals.shortcut_draft.get()).is_empty() {
+                theme.fg_muted
+            } else {
+                theme.fg
+            }
+        })
+        .cursor(Cursor::Pointer)
+        .value(move || {
+            let stroke = gpui_chord_to_nsh_stroke(&signals.shortcut_draft.get());
+            Some(SharedString::from(stroke))
+        })
+        .placeholder(move || {
+            Some(SharedString::from(if recording.get() {
+                loc.tr(
+                    "Press keys now… (Esc to cancel, Backspace to clear)",
+                    "请直接按下组合键…（Esc 取消，Backspace 清空）",
+                    "請直接按下組合鍵…（Esc 取消，Backspace 清空）",
+                )
+            } else {
+                loc.tr(
+                    "Click to record a shortcut",
+                    "点击此处直接录制快捷键",
+                    "點擊此處直接錄製快捷鍵",
+                )
+            }))
+        })
+        .accessibility_label(Some(SharedString::from(label.to_string())))
+        .on_focus(move || recording.set(true))
+        .on_blur(move || recording.set(false))
+        .on_change(move |recorded: &SharedString| {
+            let next = nsh_stroke_to_gpui_chord(recorded.as_str());
+            signals.shortcut_draft.set(next);
+            b_record_clear.send(SettingsCommand::ClearShortcutValidationError);
+        });
 
     let body = view()
         .w_full()
@@ -974,11 +1170,12 @@ fn render_edit_shortcut_modal(
                     theme,
                 )),
         )
+        .child(recorder)
         .child(
             text(loc.tr(
-                "Use GPUI chord syntax such as cmd-k, ctrl-shift-p, or alt-1.",
-                "使用快捷键组合语法，例如 cmd-k、ctrl-shift-p 或 alt-1。",
-                "使用快捷鍵組合語法，例如 cmd-k、ctrl-shift-p 或 alt-1。",
+                "Click the box above to record keys, or type GPUI chord syntax (e.g. cmd-k, ctrl-shift-p, alt-1).",
+                "点击上方录制框直接按键录制，或手动输入快捷键组合语法（如 cmd-k、ctrl-shift-p、alt-1）。",
+                "點擊上方錄製框直接按鍵錄製，或手動輸入快捷鍵組合語法（如 cmd-k、ctrl-shift-p、alt-1）。",
             ))
             .text_size(px(11.5))
             .text_color(theme.fg_muted),
@@ -988,7 +1185,7 @@ fn render_edit_shortcut_modal(
             default_binding,
             true,
             false,
-            true,
+            false,
             None,
             true,
             true,
@@ -2795,4 +2992,28 @@ fn render_archived_preview_shell(
         theme,
         move || b_close2.send(SettingsCommand::CloseArchivedSessionPreview),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gpui_chord_to_nsh_stroke, nsh_stroke_to_gpui_chord};
+
+    #[test]
+    fn shortcut_chord_conversion_roundtrips_common_and_edge_keys() {
+        assert_eq!(nsh_stroke_to_gpui_chord("ctrl+shift+p"), "ctrl-shift-p");
+        assert_eq!(nsh_stroke_to_gpui_chord("cmd+k"), "cmd-k");
+        assert_eq!(nsh_stroke_to_gpui_chord("cmd+-"), "cmd--");
+        assert_eq!(nsh_stroke_to_gpui_chord("-"), "-");
+        assert_eq!(nsh_stroke_to_gpui_chord("alt+space"), "alt-space");
+        assert_eq!(nsh_stroke_to_gpui_chord("f11"), "f11");
+        assert_eq!(nsh_stroke_to_gpui_chord(""), "");
+
+        assert_eq!(gpui_chord_to_nsh_stroke("ctrl-shift-p"), "ctrl+shift+p");
+        assert_eq!(gpui_chord_to_nsh_stroke("cmd-k"), "cmd+k");
+        assert_eq!(gpui_chord_to_nsh_stroke("cmd--"), "cmd+-");
+        assert_eq!(gpui_chord_to_nsh_stroke("alt-space"), "alt+space");
+        assert_eq!(gpui_chord_to_nsh_stroke("ctrl-esc"), "ctrl+escape");
+        assert_eq!(gpui_chord_to_nsh_stroke(""), "");
+        assert_eq!(gpui_chord_to_nsh_stroke("invalid chord with spaces"), "");
+    }
 }

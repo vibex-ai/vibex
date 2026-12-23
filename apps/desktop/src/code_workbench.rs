@@ -1059,16 +1059,15 @@ fn observe_markdown_find_parse(
 
 /// Paint the find bar's hits over the preview's rendered document.
 ///
-/// Every hit gets the find's own tint, and the current one a stronger tint
-/// painted after it, so the match the bar stepped to stays identifiable inside
-/// a wall of text.
+/// Every hit gets the find's own tint, and the current one a solid warning
+/// highlight with paired warning foreground ink (`gpui-base 1.1` text
+/// recoloring) so the active match stays legible inside a wall of text.
 fn paint_markdown_find_highlights(find: &MarkdownFindState, cx: &mut App) {
     let background = session_search_keyword_highlight(false, cx)
         .background_color
         .unwrap_or_default();
-    let active = session_search_keyword_highlight(true, cx)
-        .background_color
-        .unwrap_or_default();
+    let active_bg = cx.theme().warning;
+    let active_fg = cx.theme().warning_foreground;
     let mut highlights = find
         .matches
         .iter()
@@ -1076,7 +1075,7 @@ fn paint_markdown_find_highlights(find: &MarkdownFindState, cx: &mut App) {
         .map(|range| RangeHighlight::new(range, background))
         .collect::<Vec<_>>();
     if let Some(range) = find.matches.get(find.current) {
-        highlights.push(RangeHighlight::new(range.clone(), active));
+        highlights.push(RangeHighlight::new(range.clone(), active_bg).with_foreground(active_fg));
     }
     find.state.update(cx, |state, cx| {
         let _ = state.set_range_highlights(highlights, cx);
