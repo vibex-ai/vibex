@@ -3,10 +3,10 @@
 > Design for vibex-ai/vibex#45 (ephemeral compute worker) and #46 (port a
 > complete project between machines), indexed under "Remote, Relay & SSH
 > Runtime" in `docs/specs/README.md`. Status: **#45 Phases 1–2 & #46 Phases 1–2
-> implemented** (worker role/pairing/`device.exec.status`, see §B.8; ephemeral
+> implemented, #46 Move mode implemented** (worker role/pairing/`device.exec.status`, see §B.8; ephemeral
 > job engine, wipe receipts and the `vibex_remote_*` tools, see §B.9; local →
 > local snapshot + multi-root path rewriting, see §10; chunked remote transfer
-> and the desktop import dialog, see §11); everything else is still a proposal.
+> and the desktop import dialog, see §11; Move mode, see §12); everything else is still a proposal.
 
 Related references: [Remote Protocol v2](./remote-protocol.md), [Remote Domain APIs](./remote-domain-apis.md),
 [Remote Relay](./remote-relay.md), [Vibex Use](./vibex-use.md), [Worktree Coordinator](./worktree-coordinator.md),
@@ -1076,7 +1076,7 @@ in move mode; importing sessions before files commit.
 | 0 | This spec merged; `docs/specs/README.md` index row | same |
 | 1 | **First PR:** `crates/workspace-snapshot` packer/unpacker (git `all` mode with stash + index refs, overlay of untracked/selected ignored, manifest, hashes, path safety, secret hook) + `PathRewriteMap` replacing `remap_workspace_path_string` for every root incl. worktrees, applied to Vibex timeline + Claude + Codex importers; per-session `sourceWorkspaceRoot` in the bundle. Local→local only (no remote RPCs), fixture tests from §A.6/§C.6. | **First PR:** core DTOs + `compute_exec.v1` constant, `RemoteDeviceRole` column/migration with the empty action-class mapping, capability-aware connection selection in the gateway, and `device.exec.status` end-to-end (worker subcommand skeleton that pairs and answers status). No exec yet. |
 | 2 | Remote snapshot RPCs (`FullControl` + `MutateFile`/`MutateGit` gate, chunk RPCs with per-chunk hash + device binding + activity TTL), dialog Workspace step with preview, conflict matrix, resume journal. | Job engine (tempdir isolation, submit/read/cancel/collect/release, wipe receipts, crash sweep), `ComputeRuntime` + ledger, `vibex_remote_exec` / `vibex_remote_job` / `vibex_remote_job_cancel`, approvals, desktop status view. |
-| 3 | Move mode, same-repo adopt, OpenCode/Antigravity/generic rewrite with all roots, native artifacts on snapshot parts, binary-frame fast path. | Leases + incremental `have`, dependency caches, fairness tuning, container isolation, artifacts download, optional `RemoteAcpTerminalHost`. |
+| 3 | Move mode (done, §12), same-repo adopt, OpenCode/Antigravity/generic rewrite with all roots, native artifacts on snapshot parts, binary-frame fast path. | Leases + incremental `have`, dependency caches, fairness tuning, container isolation, artifacts download, optional `RemoteAcpTerminalHost`. |
 | 4 | Direct runtime-to-runtime transfer, rsync-over-SSH fast path for SSH targets. | Native Windows worker; multi-worker selection policies. |
 
 ---
@@ -1329,3 +1329,104 @@ adopt; Move mode (§C.3, kept for Phase 3: it needs a remote CAS archive RPC and
 a "moved" project marker migration); binary-frame chunks; Phase 4 transports.
 A crash after restore renamed the project into place but before the journal
 recorded it resumes into `port_target_conflict`; the restored copy is intact.
+
+---
+
+## 12. Phase 3 Implementation Notes (#46): Move mode
+
+What shipped of §C.3 "Move mode", and where it differs. Move mode finishes a
+Phase 2 pull: the source is a paired runtime, the receiver is the desktop's own
+runtime, and the desktop drives every step.
+
+**Capability.** The gateway advertises `project_port.move.v1`
+(`REMOTE_CAPABILITY_PROJECT_PORT_MOVE_V1`) beside `project_port.v1`. The dialog
+offers *Move* only when the source advertises it, and the client refuses to
+send either new RPC to a runtime that does not, so an older source is never
+asked to archive through the unconditional `ArchiveSession`.
+
+| RPC | Classification | Authorization | Audit |
+| --- | --- | --- | --- |
+| agent `archive_session_if_unchanged { sessionId, expectedEndSequence }` → `{ outcome }` | mutation (not cancellable); idempotent by its outcome, so no key is required, the client sends one | `MutateAgentSession` (as `ArchiveSession`) | per-call row "Agent session archive (project moved)" |
+| workbench `project_port_set_moved { projectId, movedTo? }` → `{ project }` | mutation, idempotency key required | `MutateFile` (as `RenameProject`) | per-call row "Project moved to <label>" / "Project move marker cleared" |
+
+The archive is an agent RPC because it is an agent-session mutation and goes
+through `AgentManager` (provider release, root session update); the marker is
+a workbench RPC next to the other project mutations, and records a
+`Workspaces` catalog change so every client relists projects. Neither needs
+`FullControl`: archiving and hiding are reversible and hand nothing over.
+
+**1. Busy check and end sequences.** `ExportedCloneSession` gained
+`timelineEndSequence` (additive): the clone exporter reads
+`TimelineRepository::timeline_end_sequence` *before* the items, so an item
+appended while they are read makes the recorded end older than the copy and
+the archive is refused rather than losing that item. Phase 2 exports sessions
+after the restore, not at snapshot export, so the end recorded is the end of
+the copy the receiver imported, which is what the compare-and-set must
+protect. The busy check (`port_session_busy`) runs in `prepare`, before the
+journal is created or the source packs anything: any active, non-terminal
+session of the project in `running`, `needs_input` or `initializing` refuses
+the move, and the error names those sessions. A move always includes
+sessions (the checkbox is locked on), so no session is left active behind a
+hidden project.
+
+**2. Archive after a verified import.** A new journal phase `finalizing`
+follows `sessions` in move mode. Nothing is archived unless
+`RestoredLayout.verified` is true (the summary reports `port_verify_failed`).
+Each imported session with a recorded end is sent to
+`archive_session_if_unchanged` one at a time. The runtime side,
+`SessionRepository::archive_for_port`, wraps the existing
+`archive_if_timeline_unchanged` compare-and-set and turns every other case into
+an outcome instead of an error:
+
+| Outcome | Meaning | Receiver |
+| --- | --- | --- |
+| `archived` | timeline unchanged, idle or error state: archived now | counted as moved |
+| `already_archived` | archived before (a rerun after a crash, or by the user) | counted as moved |
+| `source_changed` | the timeline gained items since the export (`port_source_changed`) | stays active; the copy is kept |
+| `busy` | timeline unchanged but a turn is running or waiting for input | stays active; reported with the changed ones |
+| `not_found` | the session is gone or deleted | ignored |
+| `unknown` | outcome from a newer source | not journaled, retried on the next run |
+
+**3. The "moved" marker.** Migration **114** (`project_moved_marker`) adds the
+nullable `projects.moved_to_label` and `projects.moved_at_ms`; both are set or
+cleared together, and setting the marker again keeps the first move time.
+`ProjectRecord` gained `moved: Option<ProjectMovedMarker { targetLabel,
+movedAtMs }>` (additive, omitted when unset, ignored by older clients). The
+label is the receiving runtime's display label, trimmed, 1–128 printable
+characters. The marker is set only when **everything moved**: every imported
+session archived (or gone), no session failed to import, and no active
+session of the project exists that the port never copied (one created on the
+source after the session step). Otherwise the project stays visible on the
+source and the summary says why; the copy on this machine is complete either
+way. Temporary and Bot home projects cannot be marked.
+
+The desktop hides moved projects (and any session in them) from the sidebar,
+the project pickers and the offline sidebar mirrors, in the same places it
+hides Bot homes; the port dialog does not offer a moved project again. A
+muted "Moved projects (n)" row under the live runtime's projects opens a list
+with where and when each project moved and a *Show again* button, which
+clears the marker on the runtime that owns it. Showing a project again does
+not unarchive its sessions. Source files, Git data and native transcripts are
+never touched; the explicit "archive files" relocation of §C.3 is not built.
+
+**4. Idempotent finalisation.** The journal records each session's outcome as
+soon as the source answers (`moveOutcomes`) and whether the marker is set
+(`sourceMarkedMoved`); `sessionEndSequences` and `sessionTitles` come from the
+exported bundles. A finalisation run again after a crash or a dropped
+connection sends only sessions without an outcome; a session the source
+archived before the crash answers `already_archived`. Each call carries an
+idempotency key derived from the import id and session id
+(`project-port-archive:<importId>:<sessionId>`, `project-port-moved:<importId>`).
+
+**Result summary.** The completed view lists how many sessions were archived
+on the source, which changed or were busy and stay active there (their copies
+here predate the change), which were not moved, and whether the project is
+hidden on the source.
+
+**Not in Phase 3 (move).** A local source (the desktop's own runtime as the
+source: `NativeBackend` keeps the trait defaults, since Phase 2 only pulls);
+pushing to a remote target; mobile and TUI hiding moved projects (they ignore
+the marker and still list the project); clearing the marker automatically
+when the user opens the folder again on the source; relocating source files.
+Cancelling during `finalizing` keeps whatever was archived so far and leaves
+the project visible.
