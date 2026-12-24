@@ -709,6 +709,31 @@ fn render_discover_view(
     body.into_element()
 }
 
+pub(super) fn localized_plugin_description<'a>(
+    default_desc: &'a str,
+    locales: &'a std::collections::BTreeMap<String, String>,
+    locale: NshLocale,
+) -> &'a str {
+    let tag = locale.bcp47();
+    let short = tag.split('-').next().unwrap_or(tag);
+    let extra: &[&str] = match locale {
+        NshLocale::ZhCn => &["zh-Hans"],
+        NshLocale::ZhTw => &["zh-Hant", "zh-CN"],
+        _ => &[],
+    };
+    for key in std::iter::once(&tag)
+        .chain(extra.iter())
+        .chain(std::iter::once(&short))
+    {
+        if let Some(text) = locales.get(*key).map(String::as_str)
+            && !text.trim().is_empty()
+        {
+            return text;
+        }
+    }
+    default_desc
+}
+
 fn render_discover_card(
     snap: &ManagementSnapshot,
     entry: &PluginMarketEntry,
@@ -766,7 +791,11 @@ fn render_discover_card(
         .w_full()
         .flex_col()
         .gap(px(8.0))
-        .child(card_summary_text(entry.description.as_str(), false, theme));
+        .child(card_summary_text(
+            localized_plugin_description(&entry.description, &entry.description_locales, locale),
+            false,
+            theme,
+        ));
     if !chips.is_empty() {
         let mut chip_row = view().flex_row().flex_wrap().gap(px(5.0));
         for chip in chips {
@@ -1381,10 +1410,17 @@ fn render_installed_row(
                                 .child(badges),
                         )
                         .child(
-                            text(plugin.manifest.description.clone())
-                                .text_size(px(12.0))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
+                            text(
+                                localized_plugin_description(
+                                    &plugin.manifest.description,
+                                    &plugin.manifest.description_locales,
+                                    locale,
+                                )
+                                .to_owned(),
+                            )
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
                         ),
                 ),
         )

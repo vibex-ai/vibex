@@ -35,8 +35,8 @@ use vibex_db::PluginRepository;
 use crate::plugin::{
     PluginConfigService, advisory_matches_version, assert_not_blocked_by_advisory,
     build_permission_grants, default_expose_tools, ensure_vibex_compatible,
-    is_manifest_compatible_with_vibex, is_version_compatible_with_vibex, sha256_hex,
-    sync_plugin_layer1_resources, theme_json_contains_slug, validate_plugin_theme_json,
+    first_theme_slug_in_json, is_manifest_compatible_with_vibex, is_version_compatible_with_vibex,
+    sha256_hex, sync_plugin_layer1_resources, theme_json_contains_slug, validate_plugin_theme_json,
 };
 
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -313,6 +313,10 @@ impl PluginConfigService {
                 )
             })?;
 
+        let requested_slug = req.theme_slug.trim();
+        let allow_default_fallback = requested_slug.is_empty() || requested_slug == item.entry.slug;
+        let mut fallback_candidate: Option<(String, String, String)> = None;
+
         for contribution in &item.manifest.contributes.themes {
             if !is_safe_plugin_relative_path(&contribution.path) {
                 continue;
@@ -322,7 +326,7 @@ impl PluginConfigService {
                 continue;
             };
             let raw = String::from_utf8_lossy(&bytes).into_owned();
-            if theme_json_contains_slug(&raw, &req.theme_slug) {
+            if !requested_slug.is_empty() && theme_json_contains_slug(&raw, requested_slug) {
                 let mut findings = Vec::new();
                 validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
                 if findings
@@ -336,10 +340,34 @@ impl PluginConfigService {
                 }
                 return Ok(PluginThemePreviewPayload {
                     plugin_id: req.plugin_id,
-                    theme_id: format!("{}--{}", item.entry.slug, req.theme_slug),
+                    theme_id: format!("{}--{}", item.entry.slug, requested_slug),
                     theme_json: raw,
                 });
             }
+            if allow_default_fallback
+                && fallback_candidate.is_none()
+                && let Some(first_slug) = first_theme_slug_in_json(&raw)
+            {
+                fallback_candidate = Some((contribution.path.clone(), first_slug, raw));
+            }
+        }
+        if let Some((path, resolved_slug, raw)) = fallback_candidate {
+            let mut findings = Vec::new();
+            validate_plugin_theme_json(&raw, &path, &mut findings);
+            if findings
+                .iter()
+                .any(|f| f.severity == vibex_core::PluginCheckSeverity::Error)
+            {
+                return Err(VibexError::validation(
+                    "plugin_theme_invalid",
+                    "marketplace theme preview failed validation",
+                ));
+            }
+            return Ok(PluginThemePreviewPayload {
+                plugin_id: req.plugin_id,
+                theme_id: format!("{}--{}", item.entry.slug, resolved_slug),
+                theme_json: raw,
+            });
         }
         Err(VibexError::validation(
             "plugin_theme_invalid",
@@ -1894,5 +1922,99 @@ mod tests {
         tampered[0] ^= 0x01;
         let err = verify_ed25519_signature(&tampered, &sig_b64, &pub_b64).unwrap_err();
         assert_eq!(err.code, "plugin_catalog_untrusted");
+    }
+
+    #[test]
+    fn preview_plugin_theme_falls_back_to_first_palette_when_given_plugin_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let db = home.join("vibex.db");
+        let svc = PluginConfigService::new(&home, &db);
+
+        let plugin_dir = dir.path().join("christmas-theme");
+        fs::create_dir_all(plugin_dir.join("themes")).unwrap();
+        fs::write(
+            plugin_dir.join("vibex-plugin.json"),
+            serde_json::json!({
+                "schemaVersion": "vibex-plugin.v1",
+                "id": "vibex-ai.christmas-theme",
+                "slug": "christmas-theme",
+                "name": "Christmas Theme",
+                "version": "0.1.0",
+                "minVibexVersion": "0.2.0",
+                "publisher": "vibex-ai",
+                "license": "MIT",
+                "description": "Paired Light & Dark holiday themes",
+                "category": "theme",
+                "contributes": {
+                    "themes": [{ "path": "themes/christmas.json" }]
+                },
+                "capabilities": {
+                    "theme": ["provide"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("themes/christmas.json"),
+            serde_json::json!({
+                "schemaVersion": "vibex-theme-file.v1",
+                "themes": [
+                    {
+                        "id": "christmas-hearth-dark",
+                        "name": "Christmas Hearth Dark",
+                        "mode": "dark",
+                        "semanticColors": { "background": "#0c1410", "foreground": "#f4efe4" }
+                    },
+                    {
+                        "id": "christmas-snow-light",
+                        "name": "Christmas Snow Light",
+                        "mode": "light",
+                        "semanticColors": { "background": "#fcf9f2", "foreground": "#1a261f" }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        svc.attach_local_plugin(PluginLocalAttachRequest {
+            directory: plugin_dir.to_string_lossy().into_owned(),
+            created_by_session_id: None,
+            approved_permissions: vec!["theme.provide".to_owned()],
+        })
+        .unwrap();
+
+        // Passing the plugin slug (as Marketplace/Detail "Try theme" buttons do)
+        // resolves to the first concrete theme palette in the pack.
+        let preview = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: PluginId::parse("vibex-ai.christmas-theme").unwrap(),
+                version: None,
+                theme_slug: "christmas-theme".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(preview.theme_id, "christmas-theme--christmas-hearth-dark");
+
+        // Passing an explicit palette slug selects that exact palette.
+        let light = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: PluginId::parse("vibex-ai.christmas-theme").unwrap(),
+                version: None,
+                theme_slug: "christmas-snow-light".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(light.theme_id, "christmas-theme--christmas-snow-light");
+
+        // An unknown explicit slug is still rejected.
+        let err = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: PluginId::parse("vibex-ai.christmas-theme").unwrap(),
+                version: None,
+                theme_slug: "nonexistent-palette".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "plugin_theme_invalid");
     }
 }

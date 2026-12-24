@@ -811,7 +811,8 @@ impl PluginConfigService {
         &self,
         req: PluginThemePreviewRequest,
     ) -> VibexResult<PluginThemePreviewPayload> {
-        if !is_plugin_segment(&req.theme_slug, 48) {
+        let requested_slug = req.theme_slug.trim();
+        if !requested_slug.is_empty() && !is_plugin_segment(requested_slug, 48) {
             return Err(VibexError::validation(
                 "plugin_theme_invalid",
                 format!(
@@ -832,12 +833,17 @@ impl PluginConfigService {
                 .map(|rec| PathBuf::from(&rec.install_dir))
                 .or_else(|| active_install_dir_for_plugin(&installed, &versions));
             if let Some(dir) = target_dir {
+                let allow_default_fallback =
+                    requested_slug.is_empty() || requested_slug == installed.slug;
+                let mut fallback_candidate: Option<(String, String, String)> = None;
                 for contribution in &installed.manifest.contributes.themes {
                     if !is_safe_plugin_relative_path(&contribution.path) {
                         continue;
                     }
-                    if let Ok(raw) = fs::read_to_string(dir.join(&contribution.path))
-                        && theme_json_contains_slug(&raw, &req.theme_slug)
+                    let Ok(raw) = fs::read_to_string(dir.join(&contribution.path)) else {
+                        continue;
+                    };
+                    if !requested_slug.is_empty() && theme_json_contains_slug(&raw, requested_slug)
                     {
                         let mut findings = Vec::new();
                         validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
@@ -852,10 +858,34 @@ impl PluginConfigService {
                         }
                         return Ok(PluginThemePreviewPayload {
                             plugin_id: req.plugin_id,
-                            theme_id: format!("{}--{}", installed.slug, req.theme_slug),
+                            theme_id: format!("{}--{}", installed.slug, requested_slug),
                             theme_json: raw,
                         });
                     }
+                    if allow_default_fallback
+                        && fallback_candidate.is_none()
+                        && let Some(first_slug) = first_theme_slug_in_json(&raw)
+                    {
+                        fallback_candidate = Some((contribution.path.clone(), first_slug, raw));
+                    }
+                }
+                if let Some((path, resolved_slug, raw)) = fallback_candidate {
+                    let mut findings = Vec::new();
+                    validate_plugin_theme_json(&raw, &path, &mut findings);
+                    if findings
+                        .iter()
+                        .any(|f| f.severity == PluginCheckSeverity::Error)
+                    {
+                        return Err(VibexError::validation(
+                            "plugin_theme_invalid",
+                            "theme preview JSON failed validation",
+                        ));
+                    }
+                    return Ok(PluginThemePreviewPayload {
+                        plugin_id: req.plugin_id,
+                        theme_id: format!("{}--{}", installed.slug, resolved_slug),
+                        theme_json: raw,
+                    });
                 }
             }
         }
@@ -1900,6 +1930,18 @@ pub(crate) fn theme_json_contains_slug(raw: &str, slug: &str) -> bool {
             themes
                 .iter()
                 .any(|item| item.get("id").and_then(Value::as_str) == Some(slug))
+        })
+}
+
+pub(crate) fn first_theme_slug_in_json(raw: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(raw).ok()?;
+    parsed
+        .get("themes")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            is_plugin_segment(id, 48).then(|| id.to_owned())
         })
 }
 

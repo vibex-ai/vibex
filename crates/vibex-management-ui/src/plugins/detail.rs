@@ -439,7 +439,14 @@ fn render_identity_plate(
             status_badge(i18n::plugin_trust_label(trust_tier, locale), trust_color).into_element(),
         ),
         Some(manifest.id.as_str().to_string()),
-        Some(manifest.description.clone()),
+        Some(
+            super::localized_plugin_description(
+                &manifest.description,
+                &manifest.description_locales,
+                locale,
+            )
+            .to_owned(),
+        ),
         specs,
         header_actions,
         None,
