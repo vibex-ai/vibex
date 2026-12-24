@@ -21,15 +21,18 @@ use vibex_core::{
     PluginThemePreviewRequest, PluginToolsExposedRequest, PluginTrustTier, PluginUninstallRequest,
     PluginUpdateCandidate, PluginUpdateRequest, PublishedPluginsResponse,
 };
+use vibex_management_ui::bridge::{PluginDiagnosticLogItem, PluginRuntimeDiagnosticsView};
 use vibex_management_ui::{
     ManagementCommand, PluginMarketSort, PluginThemePreviewBannerView, PluginsSlice, PluginsSubView,
 };
 
-use super::{ManagementCenter, management_locale_text, management_off_thread};
+use super::{ManagementCenter, ManagementEvent, management_locale_text, management_off_thread};
+use crate::plugin_host::PluginDiagnosticsRegistry;
 
 #[derive(Default)]
 pub(super) struct PluginCenterHostState {
     pub initialized: bool,
+    pub diagnostics: Option<PluginDiagnosticsRegistry>,
     pub sub_view: PluginsSubView,
     pub loading: bool,
     pub busy_action: Option<String>,
@@ -78,6 +81,16 @@ impl PluginCenterHostState {
 }
 
 impl ManagementCenter {
+    pub(crate) fn set_plugin_diagnostics(&mut self, diagnostics: PluginDiagnosticsRegistry) {
+        self.plugins.diagnostics = Some(diagnostics);
+    }
+
+    pub(crate) fn open_plugin_diagnostics(&mut self, plugin_id: &PluginId, cx: &mut Context<Self>) {
+        self.select_section(vibex_desktop_model::ManagementSection::Plugins, false, cx);
+        self.plugins.sub_view = PluginsSubView::Installed;
+        self.open_plugin_detail(plugin_id.as_str().to_owned(), false, cx);
+    }
+
     pub(super) fn open_plugins_section(&mut self, cx: &mut Context<Self>) {
         self.plugins.error = None;
         self.refresh_plugins_installed(cx);
@@ -124,6 +137,31 @@ impl ManagementCenter {
             import_report: p.import_report.clone(),
             published: p.published.clone(),
             theme_preview: p.theme_preview.clone(),
+            runtime_diagnostics: p
+                .selected_detail_id
+                .as_deref()
+                .and_then(|raw| PluginId::parse(raw).ok())
+                .and_then(|pid| p.diagnostics.as_ref().map(|reg| reg.snapshot(&pid)))
+                .map(|snap| PluginRuntimeDiagnosticsView {
+                    active_mounts: snap.metrics.active_mounts,
+                    total_mounts: snap.metrics.total_mounts,
+                    rpc_allowed_count: snap.metrics.rpc_allowed_count,
+                    rpc_denied_count: snap.metrics.rpc_denied_count,
+                    error_count: snap.metrics.error_count,
+                    reload_count: snap.metrics.reload_count,
+                    last_error: snap.metrics.last_error,
+                    recent_logs: snap
+                        .entries
+                        .into_iter()
+                        .map(|e| PluginDiagnosticLogItem {
+                            timestamp_ms: e.timestamp_ms,
+                            level: e.level.tag().to_owned(),
+                            source: e.source,
+                            code: e.code,
+                            message: e.message,
+                        })
+                        .collect(),
+                }),
         }
     }
 
@@ -352,6 +390,10 @@ impl ManagementCenter {
                 self.revert_plugin_theme_preview(cx);
                 None
             }
+            ManagementCommand::OpenPluginView { plugin_id, view_id } => {
+                cx.emit(ManagementEvent::OpenPluginView { plugin_id, view_id });
+                None
+            }
             ManagementCommand::StartCreatePluginWithAi => {
                 self.plugins.notice = Some(
                     management_locale_text(
@@ -372,6 +414,7 @@ impl ManagementCenter {
         if let Some(runtime) = self.runtime.as_ref() {
             crate::theme::reapply_installed_themes(&runtime.config().home_dir, cx);
         }
+        cx.emit(ManagementEvent::PluginsCatalogChanged);
     }
 
     fn refresh_plugins_installed(&mut self, cx: &mut Context<Self>) {

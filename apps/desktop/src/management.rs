@@ -208,6 +208,15 @@ pub(crate) enum ManagementEvent {
         agent_id: String,
         policy: Option<vibex_core::AgentPerAgentUpdatePolicy>,
     },
+    /// User asked to open an installed plugin's `nsh(js)` UI view from Config
+    /// Center into its declared desktop extension slot.
+    OpenPluginView {
+        plugin_id: String,
+        view_id: String,
+    },
+    /// Installed plugins or their permissions/lifecycle changed and the
+    /// desktop `PluginSlotManager` should synchronize active slots & watchers.
+    PluginsCatalogChanged,
 }
 
 /// Why the MCP market is asking the runtime for a window of the registry.

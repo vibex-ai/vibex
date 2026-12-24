@@ -9025,9 +9025,16 @@ impl crate::PluginBackend for NativeBackend {
 
     fn fetch_plugin_ui_bundle(
         &self,
-        _request: vibex_core::PluginUiBundleRequest,
+        request: vibex_core::PluginUiBundleRequest,
     ) -> BackendFuture<'_, vibex_core::PluginUiBundleBytes> {
-        plugin_phase_unsupported("Plugin UI bundle hydration is scheduled for Phase 2")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.fetch_plugin_ui_bundle(request)
+            })
+            .await
+        })
     }
 }
 

@@ -295,6 +295,29 @@ pub struct PluginThemePreviewBannerView {
     pub installed: bool,
 }
 
+/// Redacted runtime diagnostic log entry projected from `PluginHost`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginDiagnosticLogItem {
+    pub timestamp_ms: i64,
+    pub level: String,
+    pub source: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// Live per-plugin runtime sandbox metrics & recent redacted diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginRuntimeDiagnosticsView {
+    pub active_mounts: usize,
+    pub total_mounts: u64,
+    pub rpc_allowed_count: u64,
+    pub rpc_denied_count: u64,
+    pub error_count: u64,
+    pub reload_count: u64,
+    pub last_error: Option<String>,
+    pub recent_logs: Vec<PluginDiagnosticLogItem>,
+}
+
 /// Sharded Plugins & Marketplace state pushed from the desktop runtime host.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginsSlice {
@@ -331,6 +354,7 @@ pub struct PluginsSlice {
     pub import_report: Option<PluginCheckReport>,
     pub published: Option<PublishedPluginsResponse>,
     pub theme_preview: Option<PluginThemePreviewBannerView>,
+    pub runtime_diagnostics: Option<PluginRuntimeDiagnosticsView>,
 }
 
 // ── Agents Section Projections (Phase 2) ─────────────────────────────────────
@@ -2406,6 +2430,10 @@ pub enum ManagementCommand {
     ClosePluginImportModal,
     PickLocalPluginFolder,
     PickLocalPluginArchive,
+    OpenPluginView {
+        plugin_id: String,
+        view_id: String,
+    },
     StartCreatePluginWithAi,
 }
 

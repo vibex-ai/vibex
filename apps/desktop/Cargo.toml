@@ -118,6 +118,7 @@ vibex-remote-client = { path = "../../crates/vibex-remote-client" }
 vibex-ui = { path = "../../crates/vibex-ui" }
 nsh-base.workspace = true
 nsh-core.workspace = true
+nsh-engine.workspace = true
 nsh-platform-gpui.workspace = true
 vibex-bot-ui = { path = "../../crates/vibex-bot-ui" }
 vibex-forge-ui = { path = "../../crates/vibex-forge-ui" }

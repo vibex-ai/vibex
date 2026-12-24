@@ -1,0 +1,161 @@
+//! Desktop `nsh(js)` Plugin Host — isolated QuickJS sandbox runtime,
+//! `@vibex/api` capability-gated `HostChannel` router, redacted diagnostics,
+//! local dev file watcher, and GPUI `PluginViewMount` error boundary.
+//!
+//! Strictly governed by `docs/specs/runtime/plugins.md` §5 and
+//! `docs/specs/surfaces/plugins.md` §4.
+
+pub mod diagnostics;
+pub mod router;
+pub mod sandbox;
+pub mod view;
+pub mod watcher;
+
+#[cfg(test)]
+mod sandbox_tests;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures_channel::mpsc::UnboundedSender;
+use vibex_backend::BackendFacade;
+use vibex_core::{InstalledPlugin, PluginId, PluginSlotKind, PluginSourceKind};
+
+pub use diagnostics::{
+    PluginDiagnosticEntry, PluginDiagnosticLevel, PluginDiagnosticsRegistry,
+    PluginDiagnosticsSnapshot, PluginRuntimeMetrics,
+};
+pub use router::{
+    PluginHostContext, PluginKvStore, PluginSessionSnapshot, PluginSharedRuntimeState,
+    PluginThemeSnapshot, PluginUiHostAction, PluginWorkspaceSnapshot, attach_vibex_host_channel,
+};
+pub use sandbox::{
+    ALL_VIBEX_HOST_METHODS, EffectivePluginGrants, HostPolicyCeiling,
+    PLUGIN_DEFAULT_MAX_FLOATING_WINDOWS, VerifiedOutboundUrl, build_sandboxed_bundle,
+    inspect_plugin_outbound_url, plugin_sandbox_limits, resolve_confined_workspace_path,
+};
+pub use view::{
+    PluginViewMount, PluginViewMountEvent, PluginViewMountState, ensure_nsh_js_ui_sets_registered,
+};
+pub use watcher::{PluginDevWatchEvent, PluginDevWatcher, evaluate_local_plugin_change};
+
+/// Coordinates shared plugin host state, policy ceiling, diagnostics, KV
+/// storage, and local dev watching across all desktop extension slots.
+pub struct PluginHost {
+    pub home_dir: Option<PathBuf>,
+    pub policy_ceiling: HostPolicyCeiling,
+    pub shared: Arc<PluginSharedRuntimeState>,
+    pub diagnostics: PluginDiagnosticsRegistry,
+    pub ui_tx: UnboundedSender<PluginUiHostAction>,
+    pub dev_watcher: PluginDevWatcher,
+}
+
+impl PluginHost {
+    pub fn new(
+        home_dir: Option<PathBuf>,
+        ui_tx: UnboundedSender<PluginUiHostAction>,
+        watch_tx: UnboundedSender<PluginDevWatchEvent>,
+    ) -> Self {
+        Self {
+            home_dir,
+            policy_ceiling: HostPolicyCeiling::default(),
+            shared: Arc::new(PluginSharedRuntimeState::default()),
+            diagnostics: PluginDiagnosticsRegistry::new(),
+            ui_tx,
+            dev_watcher: PluginDevWatcher::start(watch_tx),
+        }
+    }
+
+    pub fn set_home_dir(&mut self, home_dir: Option<PathBuf>) {
+        self.home_dir = home_dir;
+    }
+
+    /// Computes effective grants and constructs a [`PluginHostContext`] for a
+    /// plugin view mount.
+    pub fn build_context(
+        &self,
+        plugin: &InstalledPlugin,
+        user_grants: &BTreeMap<String, bool>,
+        slot: PluginSlotKind,
+        view_id: String,
+        backend: Option<Arc<BackendFacade>>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+    ) -> (EffectivePluginGrants, Arc<PluginHostContext>) {
+        let grants = EffectivePluginGrants::compute(
+            &plugin.manifest,
+            user_grants,
+            plugin.source_kind,
+            &self.policy_ceiling,
+        );
+        let kv_store = Arc::new(PluginKvStore::open(
+            self.home_dir.as_deref(),
+            &plugin.plugin_id,
+        ));
+        let ctx = Arc::new(PluginHostContext::new(
+            plugin.plugin_id.clone(),
+            plugin.installed_version.clone(),
+            slot,
+            view_id,
+            plugin.manifest.clone(),
+            grants.clone(),
+            self.shared.clone(),
+            backend,
+            tokio_handle,
+            kv_store,
+            self.diagnostics.clone(),
+            Some(self.ui_tx.clone()),
+        ));
+        (grants, ctx)
+    }
+
+    /// Synchronizes local development directory watchers for all enabled
+    /// `LocalDirectory` and `AiAuthored` plugins.
+    pub fn sync_dev_watchers(&mut self, installed: &[InstalledPlugin]) {
+        for plugin in installed {
+            let watchable = matches!(
+                plugin.source_kind,
+                PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
+            ) && plugin.lifecycle_state
+                == vibex_core::PluginLifecycleState::Enabled;
+            if watchable
+                && let Some(dir) = plugin.source_uri.as_deref().map(Path::new)
+                && dir.is_dir()
+            {
+                self.dev_watcher.watch_plugin(
+                    plugin.plugin_id.clone(),
+                    dir.to_path_buf(),
+                    plugin.manifest.clone(),
+                );
+            } else {
+                self.dev_watcher.unwatch_plugin(&plugin.plugin_id);
+            }
+        }
+    }
+
+    /// Resolves the on-disk asset directory for an installed plugin when running
+    /// against a local runtime.
+    pub fn resolve_asset_dir(&self, plugin: &InstalledPlugin) -> Option<PathBuf> {
+        if matches!(
+            plugin.source_kind,
+            PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
+        ) {
+            return plugin
+                .source_uri
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir());
+        }
+        let home = self.home_dir.as_deref()?;
+        let store_dir = home
+            .join("plugins")
+            .join("store")
+            .join(plugin.plugin_id.as_str())
+            .join(&plugin.installed_version);
+        store_dir.is_dir().then_some(store_dir)
+    }
+
+    pub fn diagnostics_snapshot(&self, plugin_id: &PluginId) -> PluginDiagnosticsSnapshot {
+        self.diagnostics.snapshot(plugin_id)
+    }
+}

@@ -21,7 +21,7 @@ use vibex_nsh_ui::{
 use crate::{
     bridge::{
         ManagementBridge, ManagementCommand, ManagementSnapshot, PluginDetailTab,
-        PluginPermissionRiskTier, classify_plugin_permission_tier,
+        PluginPermissionRiskTier, PluginRuntimeDiagnosticsView, classify_plugin_permission_tier,
     },
     i18n,
     plugins::PluginsLocalState,
@@ -195,6 +195,7 @@ pub fn render_plugin_detail_workbench(
         }
         PluginDetailTab::Diagnostics => render_diagnostics_tab(
             installed_detail.expect("diagnostics tab requires installed detail"),
+            plugins.runtime_diagnostics.as_ref(),
             locale,
             theme,
         ),
@@ -461,7 +462,7 @@ fn render_overview_tab(
     if !manifest.contributes.themes.is_empty() {
         let pid = manifest.id.as_str().to_string();
         let slug = manifest.slug.clone();
-        let b_try = bridge;
+        let b_try = bridge.clone();
         col = col.child(
             tonal_tile(theme).p(px(14.0)).child(
                 view()
@@ -551,6 +552,47 @@ fn render_overview_tab(
             None,
             None,
             vec![view().p(px(12.0)).child(strip).into_element()],
+            theme,
+        ));
+    }
+
+    // Launchable `nsh(js)` UI views when this plugin is installed and enabled.
+    if !c.views.is_empty()
+        && let Some(detail) = installed_detail
+        && detail.plugin.lifecycle_state == PluginLifecycleState::Enabled
+    {
+        let mut view_rows: Vec<AnyElement> = Vec::new();
+        for contrib in &c.views {
+            let pid = detail.plugin.plugin_id.as_str().to_string();
+            let vid = contrib.id.clone();
+            let b = bridge.clone();
+            view_rows.push(setting_row(
+                contrib.title.clone(),
+                Some(format!("{:?} · {}", contrib.slot, contrib.entry)),
+                secondary_btn(
+                    locale.tr("Open view", "打开视图", "開啟檢視"),
+                    None,
+                    false,
+                    false,
+                    26.0,
+                    theme,
+                    move || {
+                        b.send(ManagementCommand::OpenPluginView {
+                            plugin_id: pid.clone(),
+                            view_id: vid.clone(),
+                        })
+                    },
+                ),
+                false,
+                false,
+                theme,
+            ));
+        }
+        col = col.child(section_card(
+            Some(locale.tr("Interactive views", "交互视图入口", "互動檢視入口")),
+            None,
+            None,
+            view_rows,
             theme,
         ));
     }
@@ -1246,6 +1288,7 @@ fn render_versions_tab(
 
 fn render_diagnostics_tab(
     detail: &PluginDetailResponse,
+    runtime_diagnostics: Option<&PluginRuntimeDiagnosticsView>,
     locale: NshLocale,
     theme: NshTheme,
 ) -> AnyElement {
@@ -1278,6 +1321,45 @@ fn render_diagnostics_tab(
             theme,
         ));
     }
+    if let Some(rt) = runtime_diagnostics {
+        rows.push(kv_row(
+            locale.tr("Active mounted views", "活跃视图数", "活躍檢視數"),
+            format!("{} (total {})", rt.active_mounts, rt.total_mounts),
+            true,
+            theme,
+        ));
+        rows.push(kv_row(
+            locale.tr(
+                "HostChannel RPC calls",
+                "HostChannel RPC 统计",
+                "HostChannel RPC 統計",
+            ),
+            format!(
+                "{} allowed / {} denied",
+                rt.rpc_allowed_count, rt.rpc_denied_count
+            ),
+            true,
+            theme,
+        ));
+        rows.push(kv_row(
+            locale.tr(
+                "Hot reloads / errors",
+                "热重载 / 异常次数",
+                "熱重載 / 異常次數",
+            ),
+            format!("{} reloads / {} errors", rt.reload_count, rt.error_count),
+            true,
+            theme,
+        ));
+        if let Some(last_err) = rt.last_error.as_deref() {
+            rows.push(kv_row(
+                locale.tr("Last sandbox error", "最近沙箱异常", "最近沙箱異常"),
+                last_err.to_owned(),
+                true,
+                theme,
+            ));
+        }
+    }
     if let Some(code) = p.last_error_code.as_deref() {
         rows.push(kv_row(
             locale.tr("Last error", "最近错误", "最近錯誤"),
@@ -1297,6 +1379,36 @@ fn render_diagnostics_tab(
         rows,
         theme,
     ));
+
+    if let Some(rt) = runtime_diagnostics
+        && !rt.recent_logs.is_empty()
+    {
+        let log_rows: Vec<AnyElement> = rt
+            .recent_logs
+            .iter()
+            .rev()
+            .take(30)
+            .map(|entry| {
+                kv_row(
+                    format!("[{}] {}", entry.level, entry.code),
+                    format!("({}) {}", entry.source, entry.message),
+                    true,
+                    theme,
+                )
+            })
+            .collect();
+        col = col.child(section_card(
+            Some(locale.tr(
+                "Recent sandbox events",
+                "最近沙箱诊断日志",
+                "最近沙箱診斷日誌",
+            )),
+            None,
+            None,
+            log_rows,
+            theme,
+        ));
+    }
 
     if !detail.advisories.is_empty() {
         for adv in &detail.advisories {

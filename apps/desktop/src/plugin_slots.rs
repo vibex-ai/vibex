@@ -1,0 +1,1581 @@
+//! Desktop extension slot manager (`RightRail`, `WorkbenchTab`, `BotStage`,
+//! `BotInspector`, `SettingsPage`, `FloatingWindow`) for `nsh(js)` plugins.
+//!
+//! Coordinates [`PluginHost`], mounted [`PluginViewMount`] instances, bounded
+//! floating windows (`windows.maxCount` enforced), dev-watcher hot reloads,
+//! outbound URL phishing confirmations, and visibility pausing when slots hide.
+//!
+//! Strictly governed by `docs/specs/surfaces/plugins.md` §4.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures_channel::mpsc::{self, UnboundedReceiver};
+use gpui::{
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _, Subscription, Window,
+    WindowBounds, WindowDecorations, WindowOptions, div, prelude::FluentBuilder as _, px, size,
+};
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::{DialogAction, DialogClose, DialogFooter},
+    h_flex,
+    notification::NotificationType,
+    v_flex,
+};
+use nsh_platform_gpui::titlebar_options;
+use serde_json::json;
+use vibex_backend::{BackendFacade, MutationRequest};
+use vibex_core::{
+    InstalledPlugin, PluginDetailRequest, PluginId, PluginLifecycleState,
+    PluginPermissionsUpdateRequest, PluginSetEnabledRequest, PluginSlotKind, PluginUiBundleRequest,
+    PluginViewContribution,
+};
+
+use crate::app::VibexWorkbench;
+use crate::locale;
+use crate::platform::open_external_url;
+use crate::plugin_host::{
+    EffectivePluginGrants, PLUGIN_DEFAULT_MAX_FLOATING_WINDOWS, PluginDevWatchEvent,
+    PluginDiagnosticLevel, PluginDiagnosticsRegistry, PluginHost, PluginSessionSnapshot,
+    PluginThemeSnapshot, PluginUiHostAction, PluginViewMount, PluginViewMountEvent,
+    PluginWorkspaceSnapshot,
+};
+
+/// Stable composite key identifying one mounted plugin view instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PluginSlotKey {
+    pub plugin_id: PluginId,
+    pub view_id: String,
+}
+
+impl PluginSlotKey {
+    pub fn new(plugin_id: PluginId, view_id: impl Into<String>) -> Self {
+        Self {
+            plugin_id,
+            view_id: view_id.into(),
+        }
+    }
+
+    pub fn persisted_id(&self) -> String {
+        format!("plugin:{}:{}", self.plugin_id.as_str(), self.view_id)
+    }
+}
+
+/// Summary descriptor for one contributed plugin view available in a slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSlotEntry {
+    pub key: PluginSlotKey,
+    pub plugin_name: String,
+    pub view_title: String,
+    pub slot: PluginSlotKind,
+}
+
+/// Standalone bounded GPUI window hosting one `FloatingWindow` plugin view.
+struct PluginFloatingWindow {
+    title: String,
+    mount: Entity<PluginViewMount>,
+}
+
+impl PluginFloatingWindow {
+    fn new(title: String, mount: Entity<PluginViewMount>) -> Self {
+        Self { title, mount }
+    }
+}
+
+impl Drop for PluginFloatingWindow {
+    fn drop(&mut self) {
+        // `AppView`'s own Drop stops the QuickJS engine when the last Entity
+        // handle drops; explicitly kept lightweight here.
+    }
+}
+
+impl Render for PluginFloatingWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mount_for_close = self.mount.clone();
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    mount_for_close.read(cx).stop(cx);
+                    window.remove_window();
+                }
+            })
+            .child(
+                TitleBar::new().child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.foreground)
+                                .child(self.title.clone()),
+                        ),
+                ),
+            )
+            .child(div().flex_1().size_full().child(self.mount.clone()))
+    }
+}
+
+/// Owns all mounted `nsh(js)` plugin surfaces across desktop extension slots.
+pub struct PluginSlotManager {
+    pub host: PluginHost,
+    pub installed: Vec<InstalledPlugin>,
+    pub grants_by_plugin: HashMap<String, BTreeMap<String, bool>>,
+    pub mounts: HashMap<PluginSlotKey, Entity<PluginViewMount>>,
+    pub mount_subs: HashMap<PluginSlotKey, Subscription>,
+    pub active_right_rail: Option<PluginSlotKey>,
+    pub open_workbench_tabs: Vec<PluginSlotKey>,
+    pub active_workbench_tab: Option<PluginSlotKey>,
+    pub active_bot_stage: Option<PluginSlotKey>,
+    pub active_bot_inspector: Option<PluginSlotKey>,
+    pub active_settings_page: Option<PluginSlotKey>,
+    pub floating_windows: HashMap<PluginSlotKey, AnyWindowHandle>,
+    pub status_badges: HashMap<String, String>,
+}
+
+impl PluginSlotManager {
+    pub fn new(
+        home_dir: Option<PathBuf>,
+    ) -> (
+        Self,
+        UnboundedReceiver<PluginUiHostAction>,
+        UnboundedReceiver<PluginDevWatchEvent>,
+    ) {
+        let (ui_tx, ui_rx) = mpsc::unbounded();
+        let (watch_tx, watch_rx) = mpsc::unbounded();
+        let manager = Self {
+            host: PluginHost::new(home_dir, ui_tx, watch_tx),
+            installed: Vec::new(),
+            grants_by_plugin: HashMap::new(),
+            mounts: HashMap::new(),
+            mount_subs: HashMap::new(),
+            active_right_rail: None,
+            open_workbench_tabs: Vec::new(),
+            active_workbench_tab: None,
+            active_bot_stage: None,
+            active_bot_inspector: None,
+            active_settings_page: None,
+            floating_windows: HashMap::new(),
+            status_badges: HashMap::new(),
+        };
+        (manager, ui_rx, watch_rx)
+    }
+
+    pub fn diagnostics(&self) -> PluginDiagnosticsRegistry {
+        self.host.diagnostics.clone()
+    }
+
+    pub fn set_home_dir(&mut self, home_dir: Option<PathBuf>) {
+        self.host.set_home_dir(home_dir);
+    }
+
+    pub fn set_active_workspace(&self, ws: Option<PluginWorkspaceSnapshot>, cx: &App) {
+        let payload = ws.as_ref().map(|w| {
+            json!({
+                "workspaceId": w.workspace_id.as_str(),
+                "projectName": w.project_name,
+                "rootPath": w.root_path.to_string_lossy(),
+            })
+        });
+        self.host.shared.set_active_workspace(ws);
+        for mount in self.mounts.values() {
+            mount
+                .read(cx)
+                .push_host_event("workspace.changed", payload.clone().unwrap_or(json!(null)));
+        }
+    }
+
+    pub fn set_active_session(&self, session: Option<PluginSessionSnapshot>, cx: &App) {
+        let payload = session.as_ref().map(|s| {
+            json!({
+                "sessionId": s.session_id,
+                "mode": s.mode,
+                "title": s.title,
+                "workspaceId": s.workspace_id,
+            })
+        });
+        self.host.shared.set_active_session(session);
+        for mount in self.mounts.values() {
+            mount
+                .read(cx)
+                .push_host_event("session.changed", payload.clone().unwrap_or(json!(null)));
+        }
+    }
+
+    pub fn set_current_theme(&self, theme: Option<PluginThemeSnapshot>, cx: &App) {
+        let payload = theme.as_ref().map(|t| {
+            json!({
+                "themeId": t.theme_id,
+                "mode": t.mode,
+                "isDark": t.is_dark,
+                "catalogGeneration": t.catalog_generation,
+            })
+        });
+        self.host.shared.set_current_theme(theme);
+        for mount in self.mounts.values() {
+            mount
+                .read(cx)
+                .push_host_event("theme.changed", payload.clone().unwrap_or(json!(null)));
+        }
+    }
+
+    /// Replaces the cached installed plugin inventory, updates local dev
+    /// watchers, and disposes any mounted views for plugins that were disabled,
+    /// uninstalled, or blocked by a security advisory.
+    pub fn sync_installed(
+        &mut self,
+        installed: Vec<InstalledPlugin>,
+        grants: HashMap<String, BTreeMap<String, bool>>,
+        cx: &mut App,
+    ) {
+        let enabled_ids: HashMap<String, &InstalledPlugin> = installed
+            .iter()
+            .filter(|p| p.lifecycle_state == PluginLifecycleState::Enabled)
+            .map(|p| (p.plugin_id.as_str().to_owned(), p))
+            .collect();
+
+        let keys_to_remove: Vec<PluginSlotKey> = self
+            .mounts
+            .keys()
+            .filter(|key| !enabled_ids.contains_key(key.plugin_id.as_str()))
+            .cloned()
+            .collect();
+        for key in keys_to_remove {
+            self.dispose_slot_mount(&key, cx);
+        }
+
+        self.host.sync_dev_watchers(&installed);
+        self.installed = installed;
+        self.grants_by_plugin = grants;
+    }
+
+    /// Returns all enabled plugin view contributions targeting `slot`.
+    pub fn entries_for_slot(&self, slot: PluginSlotKind) -> Vec<PluginSlotEntry> {
+        let mut out = Vec::new();
+        for plugin in &self.installed {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+                continue;
+            }
+            for view in &plugin.manifest.contributes.views {
+                if view.slot == slot {
+                    out.push(PluginSlotEntry {
+                        key: PluginSlotKey::new(plugin.plugin_id.clone(), view.id.clone()),
+                        plugin_name: plugin.display_name.clone(),
+                        view_title: view.title.clone(),
+                        slot: view.slot,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Looks up an enabled plugin and one of its declared views.
+    pub fn find_enabled_view(
+        &self,
+        plugin_id: &PluginId,
+        view_id: &str,
+    ) -> Option<(&InstalledPlugin, &PluginViewContribution)> {
+        let plugin = self.installed.iter().find(|p| {
+            p.plugin_id == *plugin_id && p.lifecycle_state == PluginLifecycleState::Enabled
+        })?;
+        let view = plugin
+            .manifest
+            .contributes
+            .views
+            .iter()
+            .find(|v| v.id == view_id)?;
+        Some((plugin, view))
+    }
+
+    /// Computes effective grants for an installed plugin using its approved
+    /// grant map (defaulting to declared keys when not yet loaded from detail).
+    pub fn effective_grants_for(&self, plugin: &InstalledPlugin) -> EffectivePluginGrants {
+        let grants_map = self
+            .grants_by_plugin
+            .get(plugin.plugin_id.as_str())
+            .cloned()
+            .unwrap_or_else(|| {
+                plugin
+                    .manifest
+                    .capabilities
+                    .canonical_keys()
+                    .into_iter()
+                    .map(|k| (k, true))
+                    .collect()
+            });
+        EffectivePluginGrants::compute(
+            &plugin.manifest,
+            &grants_map,
+            plugin.source_kind,
+            &self.host.policy_ceiling,
+        )
+    }
+
+    /// Pauses visibility (`visibility: "hidden"`) on the currently active
+    /// right-rail plugin mount without destroying its state.
+    pub fn deactivate_right_rail(&mut self, cx: &mut App) {
+        if let Some(key) = self.active_right_rail.take()
+            && let Some(mount) = self.mounts.get(&key)
+        {
+            mount.update(cx, |m, cx| m.set_visible(false, cx));
+        }
+    }
+
+    /// Stops and removes a single mounted plugin view and closes any floating
+    /// window hosting it.
+    pub fn dispose_slot_mount(&mut self, key: &PluginSlotKey, cx: &mut App) {
+        if self.active_right_rail.as_ref() == Some(key) {
+            self.active_right_rail = None;
+        }
+        if self.active_workbench_tab.as_ref() == Some(key) {
+            self.active_workbench_tab = None;
+        }
+        self.open_workbench_tabs.retain(|k| k != key);
+        if self.active_workbench_tab.is_none() {
+            self.active_workbench_tab = self.open_workbench_tabs.last().cloned();
+        }
+        if self.active_bot_stage.as_ref() == Some(key) {
+            self.active_bot_stage = None;
+        }
+        if self.active_bot_inspector.as_ref() == Some(key) {
+            self.active_bot_inspector = None;
+        }
+        if self.active_settings_page.as_ref() == Some(key) {
+            self.active_settings_page = None;
+        }
+        if let Some(handle) = self.floating_windows.remove(key) {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+        self.mount_subs.remove(key);
+        if let Some(mount) = self.mounts.remove(key) {
+            mount.read(cx).stop(cx);
+        }
+    }
+
+    /// Stops all mounted plugin VMs for a plugin (e.g. disable / uninstall).
+    pub fn dispose_plugin(&mut self, plugin_id: &PluginId, cx: &mut App) {
+        let keys: Vec<PluginSlotKey> = self
+            .mounts
+            .keys()
+            .filter(|k| &k.plugin_id == plugin_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            self.dispose_slot_mount(&key, cx);
+        }
+        self.status_badges.remove(plugin_id.as_str());
+    }
+
+    /// Creates or retrieves the mounted [`PluginViewMount`] for `key` and
+    /// hydrates its SHA-256 verified JS bundle asynchronously.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_mount(
+        &mut self,
+        key: &PluginSlotKey,
+        backend: Option<Arc<BackendFacade>>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+        reduced_motion: bool,
+        window: &mut Window,
+        cx: &mut Context<VibexWorkbench>,
+    ) -> Option<Entity<PluginViewMount>> {
+        if let Some(existing) = self.mounts.get(key) {
+            return Some(existing.clone());
+        }
+
+        let (plugin, view) = self.find_enabled_view(&key.plugin_id, &key.view_id)?;
+        let plugin = plugin.clone();
+        let view = view.clone();
+        let user_grants = self
+            .grants_by_plugin
+            .get(plugin.plugin_id.as_str())
+            .cloned()
+            .unwrap_or_else(|| {
+                plugin
+                    .manifest
+                    .capabilities
+                    .canonical_keys()
+                    .into_iter()
+                    .map(|k| (k, true))
+                    .collect()
+            });
+        let (grants, host_ctx) = self.host.build_context(
+            &plugin,
+            &user_grants,
+            view.slot,
+            view.id.clone(),
+            backend.clone(),
+            tokio_handle.clone(),
+        );
+        let asset_dir = self.host.resolve_asset_dir(&plugin);
+
+        let mount = cx.new(|cx| {
+            PluginViewMount::new(
+                plugin.plugin_id.clone(),
+                plugin.display_name.clone(),
+                view.id.clone(),
+                view.title.clone(),
+                view.slot,
+                view.entry.clone(),
+                plugin.installed_version.clone(),
+                asset_dir,
+                host_ctx,
+                reduced_motion,
+                window,
+                cx,
+            )
+        });
+
+        let sub = cx.subscribe_in(
+            &mount,
+            window,
+            |this, _, event: &PluginViewMountEvent, window, cx| {
+                this.handle_plugin_mount_event(event.clone(), window, cx);
+            },
+        );
+        self.mounts.insert(key.clone(), mount.clone());
+        self.mount_subs.insert(key.clone(), sub);
+
+        hydrate_mount_bundle(
+            mount.clone(),
+            plugin,
+            view,
+            grants,
+            backend,
+            tokio_handle,
+            cx,
+        );
+
+        Some(mount)
+    }
+
+    /// Reloads an existing mounted view in place with fresh bundle bytes and
+    /// effective grants.
+    pub fn reload_mount(
+        &mut self,
+        key: &PluginSlotKey,
+        backend: Option<Arc<BackendFacade>>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+        cx: &mut Context<VibexWorkbench>,
+    ) {
+        let Some(mount) = self.mounts.get(key).cloned() else {
+            return;
+        };
+        let Some((plugin, view)) = self.find_enabled_view(&key.plugin_id, &key.view_id) else {
+            return;
+        };
+        let plugin = plugin.clone();
+        let view = view.clone();
+        let user_grants = self
+            .grants_by_plugin
+            .get(plugin.plugin_id.as_str())
+            .cloned()
+            .unwrap_or_else(|| {
+                plugin
+                    .manifest
+                    .capabilities
+                    .canonical_keys()
+                    .into_iter()
+                    .map(|k| (k, true))
+                    .collect()
+            });
+        let (grants, host_ctx) = self.host.build_context(
+            &plugin,
+            &user_grants,
+            view.slot,
+            view.id.clone(),
+            backend.clone(),
+            tokio_handle.clone(),
+        );
+        mount.update(cx, |m, _| m.rebind_host_context(host_ctx));
+        self.host
+            .diagnostics
+            .record_reload(&plugin.plugin_id, &format!("Reloaded view `{}`", view.id));
+        hydrate_mount_bundle(mount, plugin, view, grants, backend, tokio_handle, cx);
+    }
+
+    /// Opens a bounded standalone floating window for `(plugin_id, view_id)`,
+    /// strictly enforcing `windows.maxCount` (hard ceiling 2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_floating_window(
+        &mut self,
+        key: PluginSlotKey,
+        title_override: Option<String>,
+        width: Option<f32>,
+        height: Option<f32>,
+        backend: Option<Arc<BackendFacade>>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+        reduced_motion: bool,
+        cx: &mut Context<VibexWorkbench>,
+    ) -> Result<(), String> {
+        let (plugin, view) = self
+            .find_enabled_view(&key.plugin_id, &key.view_id)
+            .ok_or_else(|| {
+                format!(
+                    "plugin view `{}:{}` is not enabled",
+                    key.plugin_id, key.view_id
+                )
+            })?;
+        let plugin = plugin.clone();
+        let view = view.clone();
+        let grants = self.effective_grants_for(&plugin);
+        let max_windows = grants
+            .max_windows
+            .max(if view.slot == PluginSlotKind::FloatingWindow {
+                1
+            } else {
+                0
+            })
+            .min(PLUGIN_DEFAULT_MAX_FLOATING_WINDOWS);
+        if max_windows == 0 {
+            return Err(
+                "permission/plugin_capability_denied: floating windows not permitted".to_owned(),
+            );
+        }
+
+        // Prune closed floating windows first.
+        self.floating_windows
+            .retain(|_, handle| handle.update(cx, |_, _, _| ()).is_ok());
+
+        if let Some(existing) = self.floating_windows.get(&key) {
+            let _ = existing.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+            return Ok(());
+        }
+
+        let open_for_plugin = self
+            .floating_windows
+            .keys()
+            .filter(|k| k.plugin_id == key.plugin_id)
+            .count();
+        if open_for_plugin >= usize::from(max_windows) {
+            return Err(format!(
+                "permission/plugin_window_limit_reached: plugin `{}` reached its maximum of {max_windows} floating window(s)",
+                key.plugin_id
+            ));
+        }
+
+        let title =
+            title_override.unwrap_or_else(|| format!("{} — {}", plugin.display_name, view.title));
+        let win_w = width.unwrap_or(560.0).clamp(320.0, 1440.0);
+        let win_h = height.unwrap_or(440.0).clamp(240.0, 1080.0);
+        let asset_dir = self.host.resolve_asset_dir(&plugin);
+        let user_grants = self
+            .grants_by_plugin
+            .get(plugin.plugin_id.as_str())
+            .cloned()
+            .unwrap_or_else(|| {
+                plugin
+                    .manifest
+                    .capabilities
+                    .canonical_keys()
+                    .into_iter()
+                    .map(|k| (k, true))
+                    .collect()
+            });
+        let (effective, host_ctx) = self.host.build_context(
+            &plugin,
+            &user_grants,
+            PluginSlotKind::FloatingWindow,
+            view.id.clone(),
+            backend.clone(),
+            tokio_handle.clone(),
+        );
+
+        let plugin_clone = plugin.clone();
+        let view_clone = view.clone();
+        let title_clone = title.clone();
+        let key_insert = key.clone();
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_decorations: Some(WindowDecorations::Client),
+                titlebar: Some(titlebar_options(&title)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let mount = cx.new(|cx| {
+                    PluginViewMount::new(
+                        plugin_clone.plugin_id.clone(),
+                        plugin_clone.display_name.clone(),
+                        view_clone.id.clone(),
+                        view_clone.title.clone(),
+                        PluginSlotKind::FloatingWindow,
+                        view_clone.entry.clone(),
+                        plugin_clone.installed_version.clone(),
+                        asset_dir,
+                        host_ctx,
+                        reduced_motion,
+                        window,
+                        cx,
+                    )
+                });
+                hydrate_mount_bundle_on_app(
+                    mount.clone(),
+                    plugin_clone,
+                    view_clone,
+                    effective,
+                    backend,
+                    tokio_handle,
+                    cx,
+                );
+                let root_view = cx.new(|_| PluginFloatingWindow::new(title_clone, mount));
+                cx.new(|cx| Root::new(root_view, window, cx))
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.plugin_slots
+                        .floating_windows
+                        .insert(key_insert, handle.into());
+                });
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    /// Renders the active `RightRail` plugin view panel (painting
+    /// `right-rail-surface`) with a compact header bar.
+    pub fn render_right_rail_panel(&self, cx: &mut Context<VibexWorkbench>) -> Option<AnyElement> {
+        let key = self.active_right_rail.as_ref()?;
+        let mount = self.mounts.get(key)?.clone();
+        let title = mount.read(cx).view_title.clone();
+        let plugin_name = mount.read(cx).plugin_name.clone();
+        let reload_key = key.clone();
+        let close_key = key.clone();
+        let theme = cx.theme();
+
+        Some(
+            v_flex()
+                .size_full()
+                .bg(theme.sidebar)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/boxes.svg")
+                                        .size(px(14.0))
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(plugin_name),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    Button::new("plugin-rail-reload")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(locale::text("Reload", "重载", "重載"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reload_plugin_slot(&reload_key, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("plugin-rail-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Close))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.close_plugin_slot(&close_key, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .child(div().flex_1().size_full().child(mount))
+                .into_any_element(),
+        )
+    }
+
+    /// Renders open `WorkbenchTab` plugin views inside a closable tab strip
+    /// drawer when one or more workbench plugin tabs are open.
+    pub fn render_workbench_plugin_pane(
+        &self,
+        cx: &mut Context<VibexWorkbench>,
+    ) -> Option<AnyElement> {
+        if self.open_workbench_tabs.is_empty() {
+            return None;
+        }
+        let active_key = self
+            .active_workbench_tab
+            .as_ref()
+            .or_else(|| self.open_workbench_tabs.first())?;
+        let active_mount = self.mounts.get(active_key)?.clone();
+        let theme = cx.theme();
+
+        let mut tab_strip = h_flex()
+            .w_full()
+            .h(px(34.0))
+            .px(px(8.0))
+            .gap(px(4.0))
+            .items_center()
+            .bg(theme.tab_bar)
+            .border_b_1()
+            .border_color(theme.border);
+
+        for (idx, tab_key) in self.open_workbench_tabs.iter().enumerate() {
+            let selected = tab_key == active_key;
+            let label = self
+                .mounts
+                .get(tab_key)
+                .map(|m| m.read(cx).view_title.clone())
+                .unwrap_or_else(|| tab_key.view_id.clone());
+            let select_key = tab_key.clone();
+            let close_key = tab_key.clone();
+            tab_strip = tab_strip.child(
+                h_flex()
+                    .id(("plugin-wb-tab", idx))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .rounded(px(6.0))
+                    .when(selected, |this| this.bg(theme.secondary))
+                    .child(
+                        Button::new(("plugin-wb-tab-btn", idx))
+                            .ghost()
+                            .xsmall()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.activate_workbench_plugin_tab(select_key.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("plugin-wb-tab-close", idx))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Close))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_plugin_slot(&close_key, cx);
+                            })),
+                    ),
+            );
+        }
+
+        Some(
+            v_flex()
+                .size_full()
+                .bg(theme.background)
+                .child(tab_strip)
+                .child(div().flex_1().size_full().child(active_mount))
+                .into_any_element(),
+        )
+    }
+
+    /// Renders active `BotStage` or `BotInspector` plugin slot inside Bot mode
+    /// without opening Project `CodeWorkbench`.
+    pub fn render_bot_plugin_slot(&self, cx: &mut Context<VibexWorkbench>) -> Option<AnyElement> {
+        let key = self
+            .active_bot_stage
+            .as_ref()
+            .or(self.active_bot_inspector.as_ref())?;
+        let mount = self.mounts.get(key)?.clone();
+        let title = mount.read(cx).view_title.clone();
+        let close_key = key.clone();
+        let theme = cx.theme();
+
+        Some(
+            v_flex()
+                .w(px(380.0))
+                .h_full()
+                .flex_none()
+                .bg(theme.sidebar)
+                .border_l_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            Button::new("plugin-bot-slot-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Close))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_plugin_slot(&close_key, cx);
+                                })),
+                        ),
+                )
+                .child(div().flex_1().size_full().child(mount))
+                .into_any_element(),
+        )
+    }
+
+    /// Renders the active `SettingsPage` plugin view when opened.
+    pub fn render_settings_plugin_page(
+        &self,
+        _cx: &mut Context<VibexWorkbench>,
+    ) -> Option<AnyElement> {
+        let key = self.active_settings_page.as_ref()?;
+        let mount = self.mounts.get(key)?.clone();
+        Some(div().size_full().child(mount).into_any_element())
+    }
+}
+
+/// Hydrates verified UI bundle bytes via `PluginBackend::fetch_plugin_ui_bundle`
+/// (with local dev fallback) off the GPUI thread and loads them into `mount`.
+fn hydrate_mount_bundle(
+    mount: Entity<PluginViewMount>,
+    plugin: InstalledPlugin,
+    view: PluginViewContribution,
+    grants: EffectivePluginGrants,
+    backend: Option<Arc<BackendFacade>>,
+    tokio_handle: Option<tokio::runtime::Handle>,
+    cx: &mut Context<VibexWorkbench>,
+) {
+    let version = plugin.installed_version.clone();
+    let plugin_id = plugin.plugin_id.clone();
+    let entry = view.entry.clone();
+    let source_dir = plugin.source_uri.clone();
+    let is_local = matches!(
+        plugin.source_kind,
+        vibex_core::PluginSourceKind::LocalDirectory | vibex_core::PluginSourceKind::AiAuthored
+    );
+
+    cx.spawn(async move |_this, cx| {
+        let loaded = fetch_bundle_bytes_async(
+            backend,
+            tokio_handle,
+            plugin_id,
+            version.clone(),
+            entry,
+            is_local,
+            source_dir,
+        )
+        .await;
+        mount.update(cx, |m, cx| match loaded {
+            Ok(bytes) => m.load_bundle(version, &bytes, &grants, true, cx),
+            Err((code, msg)) => m.set_load_error(&code, &msg, cx),
+        });
+    })
+    .detach();
+}
+
+fn hydrate_mount_bundle_on_app(
+    mount: Entity<PluginViewMount>,
+    plugin: InstalledPlugin,
+    view: PluginViewContribution,
+    grants: EffectivePluginGrants,
+    backend: Option<Arc<BackendFacade>>,
+    tokio_handle: Option<tokio::runtime::Handle>,
+    cx: &mut App,
+) {
+    let version = plugin.installed_version.clone();
+    let plugin_id = plugin.plugin_id.clone();
+    let entry = view.entry.clone();
+    let source_dir = plugin.source_uri.clone();
+    let is_local = matches!(
+        plugin.source_kind,
+        vibex_core::PluginSourceKind::LocalDirectory | vibex_core::PluginSourceKind::AiAuthored
+    );
+
+    cx.spawn(async move |cx| {
+        let loaded = fetch_bundle_bytes_async(
+            backend,
+            tokio_handle,
+            plugin_id,
+            version.clone(),
+            entry,
+            is_local,
+            source_dir,
+        )
+        .await;
+        mount.update(cx, |m, cx| match loaded {
+            Ok(bytes) => m.load_bundle(version, &bytes, &grants, true, cx),
+            Err((code, msg)) => m.set_load_error(&code, &msg, cx),
+        });
+    })
+    .detach();
+}
+
+async fn fetch_bundle_bytes_async(
+    backend: Option<Arc<BackendFacade>>,
+    tokio_handle: Option<tokio::runtime::Handle>,
+    plugin_id: PluginId,
+    version: String,
+    entry: String,
+    is_local: bool,
+    source_dir: Option<String>,
+) -> Result<Vec<u8>, (String, String)> {
+    if let (Some(backend), Some(handle)) = (backend, tokio_handle) {
+        let req = PluginUiBundleRequest {
+            plugin_id,
+            version,
+            entry,
+        };
+        let joined = handle
+            .spawn(async move { backend.plugin().fetch_plugin_ui_bundle(req).await })
+            .await
+            .map_err(|err| ("plugin_bundle_task_failed".to_owned(), err.to_string()))?;
+        return joined
+            .map(|b| b.bytes)
+            .map_err(|err| (err.code, err.message));
+    }
+    if is_local && let Some(dir) = source_dir {
+        let path =
+            crate::plugin_host::resolve_confined_workspace_path(std::path::Path::new(&dir), &entry)
+                .map_err(|e| (e.code, e.message))?;
+        return std::fs::read(path)
+            .map_err(|err| ("plugin_bundle_read_failed".to_owned(), err.to_string()));
+    }
+    Err((
+        "plugin_backend_unavailable".to_owned(),
+        "plugin backend is unavailable".to_owned(),
+    ))
+}
+
+/// Helper methods wired into [`VibexWorkbench`] so slot orchestration,
+/// dev-watcher reloads, and `@vibex/api` UI host actions stay cleanly isolated
+/// in this module instead of bloating `app.rs`.
+impl VibexWorkbench {
+    /// Refreshes installed plugins + permission grants from the active backend
+    /// into [`PluginSlotManager`].
+    pub(crate) fn refresh_plugin_slots(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.plugin_backend() else {
+            return;
+        };
+        let home_dir = self.plugin_runtime().map(|rt| rt.config().home_dir.clone());
+        self.plugin_slots.set_home_dir(home_dir);
+        let Some(handle) = self.plugin_tokio_handle(cx) else {
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let fetched = handle
+                .spawn(async move {
+                    let list = backend.plugin().list_installed_plugins().await?;
+                    let mut grants = HashMap::new();
+                    for plugin in &list.plugins {
+                        if let Ok(detail) = backend
+                            .plugin()
+                            .get_plugin_detail(PluginDetailRequest {
+                                plugin_id: plugin.plugin_id.clone(),
+                            })
+                            .await
+                        {
+                            let map = detail
+                                .permissions
+                                .into_iter()
+                                .map(|g| (g.capability_key, g.granted))
+                                .collect();
+                            grants.insert(plugin.plugin_id.as_str().to_owned(), map);
+                        }
+                    }
+                    Ok::<_, vibex_backend::BackendError>((list.plugins, grants))
+                })
+                .await;
+
+            if let Ok(Ok((plugins, grants))) = fetched {
+                let _ = this.update(cx, |this, cx| {
+                    this.plugin_slots.sync_installed(plugins, grants, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Opens a plugin view in its declared extension slot (`RightRail`,
+    /// `WorkbenchTab`, `BotStage`, `BotInspector`, `SettingsPage`, or
+    /// `FloatingWindow`).
+    pub(crate) fn open_plugin_view_by_id(
+        &mut self,
+        plugin_id_str: &str,
+        view_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(plugin_id) = PluginId::parse(plugin_id_str) else {
+            return;
+        };
+        let Some((_, view)) = self.plugin_slots.find_enabled_view(&plugin_id, view_id) else {
+            self.refresh_plugin_slots(cx);
+            return;
+        };
+        let slot = view.slot;
+        let key = PluginSlotKey::new(plugin_id, view_id);
+        let backend = self.plugin_backend();
+        let tokio_handle = self.plugin_tokio_handle(cx);
+        let reduced_motion = self.plugin_reduced_motion();
+
+        match slot {
+            PluginSlotKind::FloatingWindow => {
+                if let Err(err) = self.plugin_slots.open_floating_window(
+                    key,
+                    None,
+                    None,
+                    None,
+                    backend,
+                    tokio_handle,
+                    reduced_motion,
+                    cx,
+                ) {
+                    window.push_notification((NotificationType::Warning, err), cx);
+                }
+            }
+            PluginSlotKind::RightRail => {
+                self.activate_right_rail_plugin(key, window, cx);
+            }
+            PluginSlotKind::WorkbenchTab | PluginSlotKind::CustomEditor => {
+                if let Some(mount) = self.plugin_slots.ensure_mount(
+                    &key,
+                    backend,
+                    tokio_handle,
+                    reduced_motion,
+                    window,
+                    cx,
+                ) {
+                    if !self.plugin_slots.open_workbench_tabs.contains(&key) {
+                        self.plugin_slots.open_workbench_tabs.push(key.clone());
+                    }
+                    if let Some(prev) = &self.plugin_slots.active_workbench_tab
+                        && prev != &key
+                        && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+                    {
+                        prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+                    }
+                    self.plugin_slots.active_workbench_tab = Some(key);
+                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    self.leave_management_for_plugin_slot(cx);
+                    cx.notify();
+                }
+            }
+            PluginSlotKind::BotStage => {
+                if let Some(mount) = self.plugin_slots.ensure_mount(
+                    &key,
+                    backend,
+                    tokio_handle,
+                    reduced_motion,
+                    window,
+                    cx,
+                ) {
+                    self.plugin_slots.active_bot_stage = Some(key);
+                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    self.leave_management_for_plugin_slot(cx);
+                    cx.notify();
+                }
+            }
+            PluginSlotKind::BotInspector => {
+                if let Some(mount) = self.plugin_slots.ensure_mount(
+                    &key,
+                    backend,
+                    tokio_handle,
+                    reduced_motion,
+                    window,
+                    cx,
+                ) {
+                    self.plugin_slots.active_bot_inspector = Some(key);
+                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    self.leave_management_for_plugin_slot(cx);
+                    cx.notify();
+                }
+            }
+            PluginSlotKind::SettingsPage => {
+                // Mount SettingsPage inside a bounded floating settings panel
+                // when opened directly from Config Center so it is immediately
+                // interactive without colliding with native Settings sections.
+                if let Err(err) = self.plugin_slots.open_floating_window(
+                    key.clone(),
+                    None,
+                    Some(640.0),
+                    Some(520.0),
+                    backend,
+                    tokio_handle,
+                    reduced_motion,
+                    cx,
+                ) {
+                    window.push_notification((NotificationType::Warning, err), cx);
+                } else {
+                    self.plugin_slots.active_settings_page = Some(key);
+                }
+            }
+            PluginSlotKind::StatusBar => {}
+        }
+    }
+
+    pub(crate) fn toggle_right_rail_plugin(
+        &mut self,
+        key: PluginSlotKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_active = self.plugin_slots.active_right_rail.as_ref() == Some(&key)
+            && self.plugin_right_rail_open();
+        if already_active {
+            self.plugin_slots.deactivate_right_rail(cx);
+            self.set_right_rail_panel_visible(false, cx);
+        } else {
+            self.activate_right_rail_plugin(key, window, cx);
+        }
+    }
+
+    pub(crate) fn activate_right_rail_plugin(
+        &mut self,
+        key: PluginSlotKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = self.plugin_backend();
+        let tokio_handle = self.plugin_tokio_handle(cx);
+        let reduced_motion = self.plugin_reduced_motion();
+        if let Some(mount) =
+            self.plugin_slots
+                .ensure_mount(&key, backend, tokio_handle, reduced_motion, window, cx)
+        {
+            if let Some(prev) = &self.plugin_slots.active_right_rail
+                && prev != &key
+                && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+            {
+                prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+            }
+            self.plugin_slots.active_right_rail = Some(key);
+            mount.update(cx, |m, cx| m.set_visible(true, cx));
+            self.open_right_rail_for_plugin(cx);
+            self.leave_management_for_plugin_slot(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn activate_workbench_plugin_tab(
+        &mut self,
+        key: PluginSlotKey,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = &self.plugin_slots.active_workbench_tab
+            && prev != &key
+            && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+        {
+            prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+        }
+        self.plugin_slots.active_workbench_tab = Some(key.clone());
+        if let Some(mount) = self.plugin_slots.mounts.get(&key) {
+            mount.update(cx, |m, cx| m.set_visible(true, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reload_plugin_slot(&mut self, key: &PluginSlotKey, cx: &mut Context<Self>) {
+        let backend = self.plugin_backend();
+        let tokio_handle = self.plugin_tokio_handle(cx);
+        self.plugin_slots
+            .reload_mount(key, backend, tokio_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_plugin_slot(&mut self, key: &PluginSlotKey, cx: &mut Context<Self>) {
+        self.plugin_slots.dispose_slot_mount(key, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_plugin_mount_event(
+        &mut self,
+        event: PluginViewMountEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PluginViewMountEvent::ReloadRequested { plugin_id, view_id } => {
+                self.reload_plugin_slot(&PluginSlotKey::new(plugin_id, view_id), cx);
+            }
+            PluginViewMountEvent::OpenDiagnosticsRequested { plugin_id } => {
+                self.open_plugin_diagnostics_in_management(&plugin_id, cx);
+            }
+            PluginViewMountEvent::DisablePluginRequested { plugin_id } => {
+                self.plugin_slots.dispose_plugin(&plugin_id, cx);
+                if let (Some(backend), Some(handle)) =
+                    (self.plugin_backend(), self.plugin_tokio_handle(cx))
+                {
+                    cx.spawn(async move |this, cx| {
+                        let _ = handle
+                            .spawn(async move {
+                                backend
+                                    .plugin()
+                                    .set_plugin_enabled(MutationRequest::new(
+                                        PluginSetEnabledRequest {
+                                            plugin_id,
+                                            enabled: false,
+                                        },
+                                    ))
+                                    .await
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.refresh_plugin_slots(cx);
+                        });
+                    })
+                    .detach();
+                }
+            }
+            PluginViewMountEvent::ApproveAndReloadRequested {
+                plugin_id,
+                next_manifest,
+            } => {
+                self.plugin_slots
+                    .host
+                    .dev_watcher
+                    .approve_manifest(&plugin_id, (*next_manifest).clone());
+                let grants: BTreeMap<String, bool> = next_manifest
+                    .capabilities
+                    .canonical_keys()
+                    .into_iter()
+                    .map(|k| (k, true))
+                    .collect();
+                self.plugin_slots
+                    .grants_by_plugin
+                    .insert(plugin_id.as_str().to_owned(), grants.clone());
+                if let Some(installed) = self
+                    .plugin_slots
+                    .installed
+                    .iter_mut()
+                    .find(|p| p.plugin_id == plugin_id)
+                {
+                    installed.manifest = (*next_manifest).clone();
+                }
+
+                // Persist newly approved grants asynchronously and reload mounted views.
+                let pid_persist = plugin_id.clone();
+                if let (Some(backend), Some(handle)) =
+                    (self.plugin_backend(), self.plugin_tokio_handle(cx))
+                {
+                    handle.spawn(async move {
+                        let _ = backend
+                            .plugin()
+                            .set_plugin_permissions(MutationRequest::new(
+                                PluginPermissionsUpdateRequest {
+                                    plugin_id: pid_persist,
+                                    grants,
+                                },
+                            ))
+                            .await;
+                    });
+                }
+
+                let keys: Vec<PluginSlotKey> = self
+                    .plugin_slots
+                    .mounts
+                    .keys()
+                    .filter(|k| k.plugin_id == plugin_id)
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    self.reload_plugin_slot(&key, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_plugin_dev_watch_event(
+        &mut self,
+        event: PluginDevWatchEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PluginDevWatchEvent::HotReload {
+                plugin_id,
+                manifest,
+                themes_changed,
+                ..
+            } => {
+                if let Some(installed) = self
+                    .plugin_slots
+                    .installed
+                    .iter_mut()
+                    .find(|p| p.plugin_id == plugin_id)
+                {
+                    installed.manifest = *manifest;
+                }
+                if themes_changed && let Some(runtime) = self.plugin_runtime() {
+                    crate::theme::reapply_installed_themes(&runtime.config().home_dir, cx);
+                }
+                let keys: Vec<PluginSlotKey> = self
+                    .plugin_slots
+                    .mounts
+                    .keys()
+                    .filter(|k| k.plugin_id == plugin_id)
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    self.reload_plugin_slot(&key, cx);
+                }
+            }
+            PluginDevWatchEvent::PermissionsChanged {
+                plugin_id,
+                delta,
+                next_manifest,
+            } => {
+                let mounts: Vec<Entity<PluginViewMount>> = self
+                    .plugin_slots
+                    .mounts
+                    .iter()
+                    .filter(|(k, _)| k.plugin_id == plugin_id)
+                    .map(|(_, m)| m.clone())
+                    .collect();
+                for mount in mounts {
+                    let delta = (*delta).clone();
+                    let next_manifest = (*next_manifest).clone();
+                    mount.update(cx, |m, cx| {
+                        m.set_pending_approval(delta, next_manifest, cx);
+                    });
+                }
+                cx.notify();
+            }
+            PluginDevWatchEvent::CheckFailed {
+                plugin_id,
+                findings,
+            } => {
+                let summary = findings
+                    .first()
+                    .map(|f| f.message.as_str())
+                    .unwrap_or("Local plugin check failed");
+                self.plugin_slots.host.diagnostics.record(
+                    &plugin_id,
+                    PluginDiagnosticLevel::Error,
+                    "watcher",
+                    "plugin_manifest_invalid",
+                    summary,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn handle_plugin_ui_action(
+        &mut self,
+        action: PluginUiHostAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PluginUiHostAction::Toast {
+                title,
+                message,
+                level,
+                ..
+            } => {
+                let kind = match level.as_str() {
+                    "success" => NotificationType::Success,
+                    "warning" => NotificationType::Warning,
+                    "error" | "danger" => NotificationType::Error,
+                    _ => NotificationType::Info,
+                };
+                let text = if message.is_empty() {
+                    title
+                } else {
+                    format!("{title}: {message}")
+                };
+                window.push_notification((kind, text), cx);
+            }
+            PluginUiHostAction::SetStatusBadge { plugin_id, text } => {
+                match text {
+                    Some(badge) => {
+                        self.plugin_slots
+                            .status_badges
+                            .insert(plugin_id.as_str().to_owned(), badge);
+                    }
+                    None => {
+                        self.plugin_slots.status_badges.remove(plugin_id.as_str());
+                    }
+                }
+                cx.notify();
+            }
+            PluginUiHostAction::OpenSlot { plugin_id, view_id } => {
+                self.open_plugin_view_by_id(plugin_id.as_str(), &view_id, window, cx);
+            }
+            PluginUiHostAction::CloseSlot { plugin_id, view_id } => {
+                self.close_plugin_slot(&PluginSlotKey::new(plugin_id, view_id), cx);
+            }
+            PluginUiHostAction::OpenFloatingWindow {
+                plugin_id,
+                view_id,
+                title,
+                width,
+                height,
+            } => {
+                let backend = self.plugin_backend();
+                let tokio_handle = self.plugin_tokio_handle(cx);
+                let reduced_motion = self.plugin_reduced_motion();
+                if let Err(err) = self.plugin_slots.open_floating_window(
+                    PluginSlotKey::new(plugin_id, view_id),
+                    Some(title),
+                    width,
+                    height,
+                    backend,
+                    tokio_handle,
+                    reduced_motion,
+                    cx,
+                ) {
+                    window.push_notification((NotificationType::Warning, err), cx);
+                }
+            }
+            PluginUiHostAction::OpenFileAt { relative_path, .. } => {
+                window.push_notification(
+                    (
+                        NotificationType::Info,
+                        format!(
+                            "{}: {relative_path}",
+                            locale::text("Opened file", "已打开文件", "已開啟檔案")
+                        ),
+                    ),
+                    cx,
+                );
+            }
+            PluginUiHostAction::ThemeApplyPreview {
+                plugin_id,
+                theme_json,
+            } => {
+                if let Some(runtime) = self.plugin_runtime() {
+                    let theme_id = format!("{}--preview", plugin_id.slug());
+                    let _ = crate::theme::preview_live_plugin_theme(
+                        &runtime.config().home_dir,
+                        &plugin_id,
+                        plugin_id.slug(),
+                        &theme_id,
+                        &theme_json,
+                        cx,
+                    );
+                }
+            }
+            PluginUiHostAction::ThemeClearPreview { .. } => {
+                if let Some(runtime) = self.plugin_runtime() {
+                    crate::theme::revert_live_plugin_theme_preview(&runtime.config().home_dir, cx);
+                }
+            }
+            PluginUiHostAction::ConfirmOpenUrl {
+                plugin_id,
+                display_url,
+                ascii_host,
+                request,
+            } => {
+                // Outbound URL phishing confirmation dialog (§5.5): always
+                // displays the ASCII punycode host alongside the full URL
+                // before invoking the OS URL opener.
+                let request_slot = Arc::new(std::sync::Mutex::new(Some(request)));
+                let req_open = request_slot.clone();
+                let req_cancel = request_slot.clone();
+                let url_for_open = display_url.clone();
+                let host_label = if ascii_host.is_empty() {
+                    display_url.clone()
+                } else {
+                    ascii_host.clone()
+                };
+                let body = format!(
+                    "{}\n\n{}: {}\nURL: {}",
+                    locale::text(
+                        "A plugin asked to open an external link. Verify the destination host before continuing.",
+                        "插件请求打开外部链接，请在继续前核对目标域名。",
+                        "外掛請求開啟外部連結，請繼續前核對目標網域。",
+                    ),
+                    locale::text("Host", "目标主机", "目標主機"),
+                    host_label,
+                    display_url
+                );
+                let title = format!(
+                    "{} ({})",
+                    locale::text("Open external link", "打开外部链接", "開啟外部連結"),
+                    plugin_id.as_str()
+                );
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let req_open = req_open.clone();
+                    let req_cancel = req_cancel.clone();
+                    let url_for_open = url_for_open.clone();
+                    dialog
+                        .title(title.clone())
+                        .child(div().text_sm().child(body.clone()))
+                        .footer(
+                            DialogFooter::new()
+                                .child(
+                                    DialogClose::new().child(
+                                        Button::new("plugin-url-cancel")
+                                            .outline()
+                                            .label(locale::text("Cancel", "取消", "取消"))
+                                            .on_click(move |_, _, _| {
+                                                if let Some(req) = req_cancel
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .take()
+                                                {
+                                                    req.handled();
+                                                }
+                                            }),
+                                    ),
+                                )
+                                .child(
+                                    DialogAction::new().child(
+                                        Button::new("plugin-url-open")
+                                            .primary()
+                                            .label(locale::text(
+                                                "Open link",
+                                                "打开链接",
+                                                "開啟連結",
+                                            ))
+                                            .on_click(move |_, _, _| {
+                                                if let Some(req) = req_open
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .take()
+                                                {
+                                                    req.handled();
+                                                }
+                                                let _ = open_external_url(&url_for_open);
+                                            }),
+                                    ),
+                                ),
+                        )
+                });
+            }
+        }
+    }
+}

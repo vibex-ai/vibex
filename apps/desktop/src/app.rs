@@ -16985,6 +16985,9 @@ pub struct VibexWorkbench {
     child_agent_tabs: Vec<VibexSessionId>,
     child_agent_active_tab: Option<VibexSessionId>,
     child_agent_panel_active: bool,
+    pub(crate) plugin_slots: crate::plugin_slots::PluginSlotManager,
+    _plugin_ui_action_task: Task<()>,
+    _plugin_dev_watch_task: Task<()>,
     /// The scroller state of each child Agent transcript the rail has drawn.
     ///
     /// Keyed by child session so a tab switch returns to the place that tab
@@ -18661,6 +18664,10 @@ impl VibexWorkbench {
                     enabled,
                 } => this.set_agent_tool_enabled(agent_id.clone(), *tool, *enabled, cx),
                 ManagementEvent::OpenComputerSettings => {}
+                ManagementEvent::OpenPluginView { .. } => {}
+                ManagementEvent::PluginsCatalogChanged => {
+                    this.refresh_plugin_slots(cx);
+                }
                 ManagementEvent::RouteGroupOrderChanged {
                     agent_id,
                     ordered_route_ids,
@@ -18712,12 +18719,38 @@ impl VibexWorkbench {
         agent_subscriptions.push(cx.subscribe_in(
             &management_view,
             window,
-            |this, _, event: &ManagementEvent, window, cx| {
-                if matches!(event, ManagementEvent::OpenComputerSettings) {
+            |this, _, event: &ManagementEvent, window, cx| match event {
+                ManagementEvent::OpenComputerSettings => {
                     this.open_computer_settings(window, cx);
                 }
+                ManagementEvent::OpenPluginView { plugin_id, view_id } => {
+                    this.open_plugin_view_by_id(plugin_id, view_id, window, cx);
+                }
+                _ => {}
             },
         ));
+        let (plugin_slots, mut plugin_ui_rx, mut plugin_watch_rx) =
+            crate::plugin_slots::PluginSlotManager::new(None);
+        let plugin_diagnostics_registry = plugin_slots.diagnostics();
+        management_view.update(cx, |management, _| {
+            management.set_plugin_diagnostics(plugin_diagnostics_registry);
+        });
+        let plugin_ui_action_task = cx.spawn_in(window, async move |this, cx| {
+            use futures_util::StreamExt as _;
+            while let Some(action) = plugin_ui_rx.next().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.handle_plugin_ui_action(action, window, cx);
+                });
+            }
+        });
+        let plugin_dev_watch_task = cx.spawn(async move |this, cx| {
+            use futures_util::StreamExt as _;
+            while let Some(event) = plugin_watch_rx.next().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.handle_plugin_dev_watch_event(event, cx);
+                });
+            }
+        });
         // The cards render the persisted answers from the first frame; the
         // runtime learns them when the local authority is installed, and a
         // remote seat simply has no authority to tell.
@@ -19359,6 +19392,9 @@ impl VibexWorkbench {
             child_agent_tabs: Vec::new(),
             child_agent_active_tab: None,
             child_agent_panel_active: false,
+            plugin_slots,
+            _plugin_ui_action_task: plugin_ui_action_task,
+            _plugin_dev_watch_task: plugin_dev_watch_task,
             child_agent_timeline_scrollers: BTreeMap::new(),
             child_agent_timeline_scroller_revisions: BTreeMap::new(),
             child_agent_render_session: None,
@@ -19596,6 +19632,7 @@ impl VibexWorkbench {
             this.start_fps_monitor_recording(window.window_handle().window_id(), cx);
         }
         this.sync_onboarding_welcome_carousel(cx);
+        this.refresh_plugin_slots(cx);
         this
     }
 
@@ -19684,6 +19721,74 @@ impl VibexWorkbench {
 
     pub(crate) fn open_management_from_tray(&mut self, cx: &mut Context<Self>) {
         self.open_management(cx);
+    }
+
+    pub(crate) fn plugin_backend(&self) -> Option<Arc<BackendFacade>> {
+        self.backend.clone().map(Arc::new)
+    }
+
+    pub(crate) fn plugin_tokio_handle(&self, cx: &App) -> Option<tokio::runtime::Handle> {
+        gpui_tokio::Tokio::initialized(cx)
+            .then(|| gpui_tokio::Tokio::handle(cx))
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+    }
+
+    pub(crate) fn plugin_runtime(&self) -> Option<&Arc<DesktopRuntime>> {
+        self.runtime.as_ref()
+    }
+
+    pub(crate) fn plugin_reduced_motion(&self) -> bool {
+        self.ui_state.appearance.reduced_motion
+    }
+
+    pub(crate) fn plugin_right_rail_open(&self) -> bool {
+        self.right_rail_panel_open()
+    }
+
+    pub(crate) fn open_right_rail_for_plugin(&mut self, cx: &mut Context<Self>) {
+        self.child_agent_panel_active = false;
+        self.computer_panel_active = false;
+        self.drop_embedded_phone_panel(true);
+        self.set_right_rail_panel_visible(true, cx);
+    }
+
+    pub(crate) fn set_right_rail_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let changed = self.ui_state.workbench.right_rail_visible != visible;
+        self.ui_state.workbench.right_rail_visible = visible;
+        if visible {
+            if !self.right_rail_docks_when_open(cx) {
+                self.right_rail_overlay_open = true;
+                self.preview_overlay_open = false;
+            } else {
+                self.right_rail_overlay_open = false;
+            }
+        } else {
+            self.right_rail_overlay_open = false;
+        }
+        if changed {
+            self.queue_ui_state();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn leave_management_for_plugin_slot(&mut self, cx: &mut Context<Self>) {
+        if self.ui_state.workbench.active_tab == "management" {
+            self.ui_state.workbench.active_tab = "agent".to_owned();
+            self.queue_ui_state();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_plugin_diagnostics_in_management(
+        &mut self,
+        plugin_id: &vibex_core::PluginId,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_management(cx);
+        let pid = plugin_id.clone();
+        self.management_view.update(cx, |mgmt, cx| {
+            mgmt.open_plugin_diagnostics(&pid, cx);
+        });
     }
 
     pub(crate) fn open_settings_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -76122,6 +76227,7 @@ impl VibexWorkbench {
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
         if visibility_changed {
             self.queue_ui_state();
@@ -76223,6 +76329,7 @@ impl VibexWorkbench {
         }
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
         let activity_id = right_rail_activity_id(mode).to_string();
         let mode_changed =
@@ -76287,7 +76394,11 @@ impl VibexWorkbench {
     }
 
     fn right_rail_panel_open(&self) -> bool {
-        if self.child_agent_panel_active || self.computer_panel_active || self.phone_panel_active {
+        if self.child_agent_panel_active
+            || self.computer_panel_active
+            || self.phone_panel_active
+            || self.plugin_slots.active_right_rail.is_some()
+        {
             return if self.last_visibility.right_rail_docked {
                 self.ui_state.workbench.right_rail_visible
             } else {
@@ -76328,6 +76439,9 @@ impl VibexWorkbench {
     /// the workbench's render pass — the panel that owns an element tree also
     /// owns its frame requests. See [`ChildAgentRailView`].
     fn render_right_rail_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(plugin_panel) = self.plugin_slots.render_right_rail_panel(cx) {
+            return plugin_panel;
+        }
         if self.phone_panel_active
             && let Some(surface) = self.phone_panel_embedded.clone()
         {
@@ -76648,6 +76762,38 @@ impl VibexWorkbench {
                     .when_some(drop_position, |this, position| {
                         this.child(right_rail_activity_drop_line(position, cx))
                     })
+                    .into_any_element(),
+            );
+        }
+
+        for entry in self
+            .plugin_slots
+            .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
+        {
+            let selected = panel_open
+                && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
+            let click_key = entry.key.clone();
+            let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
+            let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
+            activities.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "right-rail-plugin-slot-{}",
+                        entry.key.persisted_id()
+                    )))
+                    .relative()
+                    .flex_none()
+                    .child(
+                        right_rail_activity_button(
+                            id,
+                            Icon::default().path("icons/vibex/boxes.svg"),
+                        )
+                        .tooltip(tooltip_text)
+                        .selected(selected)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_right_rail_plugin(click_key.clone(), window, cx);
+                        })),
+                    )
                     .into_any_element(),
             );
         }
@@ -122054,7 +122200,18 @@ impl VibexWorkbench {
             self.new_session_agent_tabs_revealed = None;
         }
         let center_content: AnyElement = if bot_mode {
-            self.render_bot_nsh_main(window, cx)
+            let main = self.render_bot_nsh_main(window, cx);
+            if let Some(plugin_slot) = self.plugin_slots.render_bot_plugin_slot(cx) {
+                h_flex()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(main))
+                    .child(plugin_slot)
+                    .into_any_element()
+            } else {
+                main
+            }
         } else if management_open {
             let picker = self.build_instance_scope_picker_snapshot();
             let target_offline =
@@ -122334,6 +122491,24 @@ impl VibexWorkbench {
             right_rail_animation,
             right_rail_panel,
         ));
+        if agent_open
+            && !new_session_open
+            && let Some(plugin_wb_pane) = self.plugin_slots.render_workbench_plugin_pane(cx)
+        {
+            shell = shell.child(
+                div()
+                    .w(px(420.0))
+                    .h_full()
+                    .flex_none()
+                    .pt(px(TITLE_BAR_HEIGHT))
+                    .child(Self::inset_right_panel_frame(
+                        plugin_wb_pane,
+                        RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                        false,
+                        cx,
+                    )),
+            );
+        }
         if agent_open && !new_session_open {
             shell = shell.child(self.render_right_rail_activity_bar(cx));
         }

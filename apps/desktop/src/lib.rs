@@ -42,6 +42,8 @@ pub mod peer_pool_adapter;
 pub mod performance_log;
 pub mod phone_surface;
 pub mod platform;
+pub mod plugin_host;
+pub mod plugin_slots;
 pub mod primitives;
 pub mod remote_access_pairing;
 pub mod remote_client;

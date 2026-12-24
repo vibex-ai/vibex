@@ -24,10 +24,11 @@ use vibex_core::{
     PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginSecretSetRequest,
     PluginSecretStatus, PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSourceKind,
     PluginThemePreviewPayload, PluginThemePreviewRequest, PluginToolsExposedRequest,
-    PluginTrustTier, PluginUninstallRequest, PluginVersionRecord, Prompt, PromptId, PromptKind,
-    PromptScopeKind, PromptStatus, PublishedPluginsResponse, Skill, SkillId, SkillScopeKind,
-    SkillSourceKind, SkillStatus, VibexError, VibexResult, is_plugin_segment,
-    is_safe_plugin_relative_path, is_valid_plugin_semver, unix_timestamp_ms,
+    PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest, PluginUninstallRequest,
+    PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind, PromptStatus,
+    PublishedPluginsResponse, Skill, SkillId, SkillScopeKind, SkillSourceKind, SkillStatus,
+    VibexError, VibexResult, is_plugin_segment, is_safe_plugin_relative_path,
+    is_valid_plugin_semver, unix_timestamp_ms,
 };
 use vibex_db::{
     DbConnection, McpServerRepository, PluginActionClaim, PluginRepository, PromptRepository,
@@ -850,6 +851,189 @@ impl PluginConfigService {
 
         // Fall back to marketplace raw theme preview fetch.
         self.preview_marketplace_theme(req)
+    }
+
+    // -----------------------------------------------------------------------
+    // Verified UI Bundle Hydration (Phase 2 `nsh(js)`)
+    // -----------------------------------------------------------------------
+
+    /// Resolves the active on-disk installation directory for a plugin (either
+    /// its versioned store directory or its attached local dev folder).
+    pub fn resolve_plugin_install_dir(&self, plugin_id: &PluginId) -> VibexResult<Option<PathBuf>> {
+        let conn = self.open_migrated_db()?;
+        let Some(plugin) = PluginRepository::get_plugin(&conn, plugin_id)? else {
+            return Ok(None);
+        };
+        let versions = PluginRepository::list_versions(&conn, plugin_id)?;
+        Ok(active_install_dir_for_plugin(&plugin, &versions))
+    }
+
+    /// Reads and SHA-256-verifies a declared UI bundle entry (`.js` or `.nshc`)
+    /// from an installed plugin version, strictly confining reads to the
+    /// plugin's active directory with zero symlink escapes.
+    pub fn fetch_plugin_ui_bundle(
+        &self,
+        req: PluginUiBundleRequest,
+    ) -> VibexResult<PluginUiBundleBytes> {
+        let entry = req.entry.trim();
+        if !is_safe_plugin_relative_path(entry) {
+            return Err(VibexError::validation(
+                "plugin_manifest_entry_path_invalid",
+                format!("plugin UI bundle entry `{entry}` must be a safe relative path"),
+            ));
+        }
+
+        let conn = self.open_migrated_db()?;
+        let plugin = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            )
+        })?;
+        if plugin.lifecycle_state == PluginLifecycleState::DisabledByAdvisory {
+            return Err(VibexError::permission(
+                "plugin_blocked_by_advisory",
+                format!(
+                    "plugin `{}` is disabled by a security advisory",
+                    req.plugin_id
+                ),
+            ));
+        }
+
+        let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
+        let requested_version = if req.version.trim().is_empty() {
+            plugin.installed_version.as_str()
+        } else {
+            req.version.trim()
+        };
+
+        let (resolved_version, target_manifest, install_dir) =
+            if let Some(rec) = versions.iter().find(|rec| rec.version == requested_version) {
+                (
+                    rec.version.clone(),
+                    rec.manifest.clone(),
+                    PathBuf::from(&rec.install_dir),
+                )
+            } else if requested_version == plugin.installed_version {
+                let dir = active_install_dir_for_plugin(&plugin, &versions).ok_or_else(|| {
+                    VibexError::storage(
+                        "plugin_install_dir_missing",
+                        format!(
+                            "no installation directory found for plugin `{}` v{}",
+                            req.plugin_id, requested_version
+                        ),
+                    )
+                })?;
+                (
+                    plugin.installed_version.clone(),
+                    plugin.manifest.clone(),
+                    dir,
+                )
+            } else {
+                return Err(VibexError::storage(
+                    "plugin_version_not_found",
+                    format!(
+                        "plugin `{}` version `{requested_version}` is not installed",
+                        req.plugin_id
+                    ),
+                ));
+            };
+
+        // Only entries explicitly declared as views or custom editors may be
+        // hydrated via `fetch_plugin_ui_bundle`.
+        let declared = target_manifest
+            .contributes
+            .views
+            .iter()
+            .any(|v| v.entry == entry)
+            || target_manifest
+                .contributes
+                .custom_editors
+                .iter()
+                .any(|e| e.entry == entry);
+        if !declared {
+            return Err(VibexError::permission(
+                "plugin_capability_denied",
+                format!(
+                    "bundle entry `{entry}` is not declared in plugin `{}` manifest",
+                    req.plugin_id
+                ),
+            ));
+        }
+
+        let canonical_root = fs::canonicalize(&install_dir).map_err(|err| {
+            VibexError::storage(
+                "plugin_install_dir_missing",
+                format!("plugin install directory unavailable: {err}"),
+            )
+        })?;
+
+        // Walk each path segment and reject symlinks before opening the file.
+        let mut cursor = canonical_root.clone();
+        for segment in entry.split('/') {
+            cursor.push(segment);
+            let meta = fs::symlink_metadata(&cursor).map_err(|err| {
+                VibexError::storage(
+                    "plugin_bundle_not_found",
+                    format!("plugin UI bundle `{entry}` not found: {err}"),
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("plugin UI bundle `{entry}` traverses a symbolic link"),
+                ));
+            }
+        }
+
+        let canonical_entry = fs::canonicalize(&cursor).map_err(|err| {
+            VibexError::storage(
+                "plugin_bundle_not_found",
+                format!("failed to resolve plugin UI bundle `{entry}`: {err}"),
+            )
+        })?;
+        if !canonical_entry.starts_with(&canonical_root) {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("plugin UI bundle `{entry}` escapes the plugin installation directory"),
+            ));
+        }
+
+        let file_meta = fs::metadata(&canonical_entry).map_err(|err| {
+            VibexError::storage(
+                "plugin_bundle_read_failed",
+                format!("failed to stat plugin UI bundle `{entry}`: {err}"),
+            )
+        })?;
+        if !file_meta.is_file() {
+            return Err(VibexError::validation(
+                "plugin_manifest_entry_path_invalid",
+                format!("plugin UI bundle `{entry}` is not a regular file"),
+            ));
+        }
+        if file_meta.len() > PLUGIN_MAX_SINGLE_FILE_BYTES {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!(
+                    "plugin UI bundle `{entry}` exceeds maximum file size ({PLUGIN_MAX_SINGLE_FILE_BYTES} bytes)"
+                ),
+            ));
+        }
+
+        let bytes = fs::read(&canonical_entry).map_err(|err| {
+            VibexError::storage(
+                "plugin_bundle_read_failed",
+                format!("failed to read plugin UI bundle `{entry}`: {err}"),
+            )
+        })?;
+        let sha256 = sha256_hex(&bytes);
+
+        Ok(PluginUiBundleBytes {
+            plugin_id: req.plugin_id,
+            version: resolved_version,
+            sha256,
+            bytes,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1970,4 +2154,114 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> VibexResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ui_bundle_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_service_and_plugin() -> (tempfile::TempDir, PluginConfigService, PluginId, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-plugin-bundle-")
+            .tempdir_in(
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join("tmp"))
+                    .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+                    .unwrap_or_else(std::env::temp_dir),
+            )
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+        let service = PluginConfigService::new(&home, &db_path);
+
+        let plugin_dir = dir.path().join("demo-ui-plugin");
+        fs::create_dir_all(plugin_dir.join("ui")).expect("ui dir");
+        fs::write(
+            plugin_dir.join("ui/bundle.js"),
+            "export default function App() { return 'ok'; }\n",
+        )
+        .expect("bundle.js");
+        fs::write(plugin_dir.join("ui/secret.txt"), "not declared\n").expect("secret.txt");
+        let manifest = json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "local.demo-ui",
+            "slug": "demo-ui",
+            "name": "Demo UI",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "local",
+            "license": "MIT",
+            "description": "Demo native UI plugin",
+            "category": "native_ui",
+            "contributes": {
+                "views": [{
+                    "id": "panel",
+                    "title": "Demo Panel",
+                    "slot": "right_rail",
+                    "entry": "ui/bundle.js"
+                }]
+            },
+            "capabilities": {
+                "storage": true
+            }
+        });
+        fs::write(
+            plugin_dir.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        let installed = service
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: plugin_dir.to_string_lossy().into_owned(),
+                created_by_session_id: None,
+                approved_permissions: vec!["storage".to_owned()],
+            })
+            .expect("attach local plugin");
+        (dir, service, installed.plugin_id, plugin_dir)
+    }
+
+    #[test]
+    fn fetch_plugin_ui_bundle_reads_declared_entry_and_hashes_sha256() {
+        let (_dir, service, plugin_id, _plugin_dir) = make_service_and_plugin();
+        let bundle = service
+            .fetch_plugin_ui_bundle(PluginUiBundleRequest {
+                plugin_id: plugin_id.clone(),
+                version: "1.0.0".to_owned(),
+                entry: "ui/bundle.js".to_owned(),
+            })
+            .expect("fetch bundle");
+        assert_eq!(bundle.plugin_id, plugin_id);
+        assert_eq!(bundle.version, "1.0.0");
+        assert_eq!(
+            String::from_utf8(bundle.bytes.clone()).expect("utf8"),
+            "export default function App() { return 'ok'; }\n"
+        );
+        assert_eq!(bundle.sha256, sha256_hex(&bundle.bytes));
+    }
+
+    #[test]
+    fn fetch_plugin_ui_bundle_rejects_traversal_and_undeclared_entries() {
+        let (_dir, service, plugin_id, _plugin_dir) = make_service_and_plugin();
+
+        let err = service
+            .fetch_plugin_ui_bundle(PluginUiBundleRequest {
+                plugin_id: plugin_id.clone(),
+                version: "1.0.0".to_owned(),
+                entry: "../escape.js".to_owned(),
+            })
+            .expect_err("path traversal must fail");
+        assert_eq!(err.code, "plugin_manifest_entry_path_invalid");
+
+        let err = service
+            .fetch_plugin_ui_bundle(PluginUiBundleRequest {
+                plugin_id,
+                version: "1.0.0".to_owned(),
+                entry: "ui/secret.txt".to_owned(),
+            })
+            .expect_err("undeclared entry must fail");
+        assert_eq!(err.code, "plugin_capability_denied");
+    }
 }

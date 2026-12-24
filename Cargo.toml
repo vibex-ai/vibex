@@ -144,8 +144,9 @@ gpui-base = { version = "1.1.0", default-features = false, features = ["gpui-fas
 # `crates/vibex-mobile-ui`; `nsh-extra` carries `Share` since nsh 0.8.0.
 nsh-core = { version = "0.11.0", default-features = false, features = ["svg", "animation"] }
 nsh-base = { version = "0.11.0", default-features = false, features = ["term", "editor", "highlight"] }
+nsh-engine = { version = "0.11.0", default-features = false, features = ["js-core"] }
 nsh-extra = { version = "0.11.0", default-features = false, features = ["share"] }
-nsh-platform-gpui = { version = "0.11.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
+nsh-platform-gpui = { version = "0.11.0", default-features = false, features = ["svg", "highlight", "editor", "shader", "js"] }
 image = { version = "=0.25.10", default-features = false }
 # The Linux backend is chosen per target in the desktop crate: `ksni` on Linux
 # so the tray does not drag in the GTK 3 binding, and no default feature
