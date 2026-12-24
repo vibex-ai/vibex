@@ -1,0 +1,1649 @@
+//! Zero-server GitHub OAuth 2.0 Device Flow authentication and one-click
+//! public / private ("Only me") plugin publishing.
+//!
+//! - Publisher OAuth tokens are stored strictly in the host OS keychain (or
+//!   host secret file on headless servers) via [`crate::secrets`]. They are
+//!   never returned to Agents, plugins, logs, or remote clients.
+//! - Public plugins publish to `github.com/<handle>/vibex-plugin-<slug>` tagged
+//!   `vibex-plugin`, attach deterministic `<slug>-<version>.vbxpkg` +
+//!   `CHECKSUMS.sha256` release assets, and optionally open a fast-track PR
+//!   against `vibex-ai/vibex-plugins`.
+//! - Private plugins ("Only me") publish to a user-owned GitHub Private
+//!   Repository tagged `vibex-plugin-private` for zero-cost cross-device sync.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use vibex_core::{
+    ErrorCategory, PLUGIN_GITHUB_PRIVATE_TOPIC, PLUGIN_GITHUB_TOPIC, PLUGIN_MAX_ARCHIVE_BYTES,
+    PLUGIN_MAX_FILES, PLUGIN_MAX_RELEASE_NOTES_CHARS, PLUGIN_MAX_SINGLE_FILE_BYTES,
+    PLUGIN_MAX_THEME_ARCHIVE_BYTES, PLUGIN_REGISTRY_REPO, PluginActionKind, PluginActionStatus,
+    PluginCategory, PluginId, PluginManifest, PluginPublishRequest, PluginPublishedDraft,
+    PluginPublisherAccount, PluginPublisherDeviceAuthChallenge,
+    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthState,
+    PluginPublisherDeviceAuthStatus, PluginVisibility, PluginVisibilityRequest,
+    PluginWithdrawVersionRequest, PublishedPluginSummary, PublishedPluginVersion,
+    PublishedPluginsResponse, RequestId, VibexError, VibexResult, unix_timestamp_ms,
+};
+use vibex_db::PluginRepository;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, DateTime, ZipWriter};
+
+use crate::plugin::PluginConfigService;
+use crate::secrets::{
+    delete_provider_secret, provider_secret_write_backend, resolve_provider_secret_reference,
+    store_provider_secret,
+};
+
+/// OS keychain lookup key holding the publisher's GitHub OAuth access token.
+pub const PLUGIN_PUBLISHER_SECRET_KEY: &str = "vibex.plugin_publisher.github";
+
+/// Default GitHub OAuth App client ID for Vibex plugin publishing Device Flow.
+/// Can be overridden via `VIBEX_GITHUB_OAUTH_CLIENT_ID`.
+pub const DEFAULT_GITHUB_OAUTH_CLIENT_ID: &str = "Ov23liVibexPluginPublisher";
+
+const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
+const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+const GITHUB_USER_AGENT: &str = "vibex-plugin-publisher/0.2";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone)]
+struct PendingDeviceFlow {
+    device_code: String,
+    expires_at_ms: i64,
+}
+
+fn pending_device_flows() -> &'static Mutex<HashMap<String, PendingDeviceFlow>> {
+    static FLOWS: OnceLock<Mutex<HashMap<String, PendingDeviceFlow>>> = OnceLock::new();
+    FLOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredPublisherAccount {
+    account: PluginPublisherAccount,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubDeviceCodeResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    expires_in: u64,
+    #[serde(default = "default_device_interval")]
+    interval: u64,
+}
+
+fn default_device_interval() -> u64 {
+    5
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubDeviceTokenResponse {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubUserProfile {
+    login: String,
+    #[serde(default)]
+    avatar_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRepoInfo {
+    name: String,
+    html_url: String,
+    private: bool,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    topics: Vec<String>,
+    #[serde(default)]
+    stargazers_count: u64,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseInfo {
+    id: u64,
+    html_url: String,
+    upload_url: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// Result of deterministic `.vbxpkg` archive creation.
+#[derive(Debug, Clone)]
+pub struct DeterministicPluginArchive {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub files: Vec<String>,
+}
+
+impl PluginConfigService {
+    fn github_client_id(&self) -> String {
+        std::env::var("VIBEX_GITHUB_OAUTH_CLIENT_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_OAUTH_CLIENT_ID.to_owned())
+    }
+
+    fn github_web_base(&self) -> &str {
+        self.github_web_base_override
+            .as_deref()
+            .unwrap_or(DEFAULT_GITHUB_WEB_BASE)
+    }
+
+    fn github_api_base(&self) -> &str {
+        self.github_api_base_override
+            .as_deref()
+            .unwrap_or(DEFAULT_GITHUB_API_BASE)
+    }
+
+    fn publisher_account_path(&self) -> PathBuf {
+        self.plugins_root().join("publisher_account.json")
+    }
+
+    fn build_github_client(&self) -> VibexResult<Client> {
+        Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .user_agent(GITHUB_USER_AGENT)
+            .build()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publisher_http_client_failed",
+                    format!("failed to construct GitHub HTTP client: {err}"),
+                )
+            })
+    }
+
+    fn read_publisher_token(&self) -> VibexResult<Option<String>> {
+        let backend = provider_secret_write_backend();
+        resolve_provider_secret_reference(
+            backend,
+            vibex_core::ProviderSecretSetupState::Available,
+            PLUGIN_PUBLISHER_SECRET_KEY,
+        )
+    }
+
+    /// Returns the currently connected GitHub publisher account when both the
+    /// local non-secret profile and OS keychain token exist.
+    pub fn get_publisher_account(&self) -> VibexResult<Option<PluginPublisherAccount>> {
+        let path = self.publisher_account_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Ok(None);
+        };
+        let Ok(stored) = serde_json::from_str::<StoredPublisherAccount>(&raw) else {
+            return Ok(None);
+        };
+        if self.read_publisher_token()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(stored.account))
+    }
+
+    /// Starts GitHub's OAuth 2.0 Device Authorization Grant flow without any
+    /// Vibex OAuth backend.
+    pub fn start_publisher_device_auth(&self) -> VibexResult<PluginPublisherDeviceAuthChallenge> {
+        let client = self.build_github_client()?;
+        let url = format!(
+            "{}/login/device/code",
+            self.github_web_base().trim_end_matches('/')
+        );
+        let resp = client
+            .post(&url)
+            .header("Accept", "application/json")
+            .json(&json!({
+                "client_id": self.github_client_id(),
+                "scope": "repo read:user"
+            }))
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publisher_device_start_failed",
+                    format!("failed to start GitHub Device Flow: {err}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_publisher_device_start_failed",
+                format!(
+                    "GitHub Device Flow rejected request with HTTP {}",
+                    resp.status()
+                ),
+            ));
+        }
+        let parsed: GitHubDeviceCodeResponse = resp.json().map_err(|err| {
+            VibexError::provider(
+                "plugin_publisher_device_start_failed",
+                format!("malformed GitHub Device Flow response: {err}"),
+            )
+        })?;
+
+        let now = unix_timestamp_ms();
+        let expires_at_ms = now.saturating_add((parsed.expires_in as i64).saturating_mul(1000));
+        let device_code_id = format!("dev_{}", RequestId::new());
+        {
+            let mut guard = pending_device_flows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, flow| flow.expires_at_ms > now);
+            guard.insert(
+                device_code_id.clone(),
+                PendingDeviceFlow {
+                    device_code: parsed.device_code,
+                    expires_at_ms,
+                },
+            );
+        }
+
+        Ok(PluginPublisherDeviceAuthChallenge {
+            device_code_id,
+            user_code: parsed.user_code,
+            verification_uri: parsed.verification_uri,
+            interval_secs: parsed.interval.max(1),
+            expires_at_ms,
+        })
+    }
+
+    /// Polls GitHub once for completion of an active Device Flow challenge.
+    pub fn poll_publisher_device_auth(
+        &self,
+        req: PluginPublisherDeviceAuthPollRequest,
+    ) -> VibexResult<PluginPublisherDeviceAuthStatus> {
+        let now = unix_timestamp_ms();
+        let pending = {
+            let guard = pending_device_flows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(&req.device_code_id).cloned()
+        };
+        let Some(flow) = pending else {
+            return Ok(PluginPublisherDeviceAuthStatus {
+                state: PluginPublisherDeviceAuthState::Expired,
+                account: None,
+                message: Some("Device authorization challenge expired or was cancelled".to_owned()),
+            });
+        };
+        if now >= flow.expires_at_ms {
+            pending_device_flows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req.device_code_id);
+            return Ok(PluginPublisherDeviceAuthStatus {
+                state: PluginPublisherDeviceAuthState::Expired,
+                account: None,
+                message: Some("GitHub Device Flow code expired; start sign-in again".to_owned()),
+            });
+        }
+
+        let client = self.build_github_client()?;
+        let url = format!(
+            "{}/login/oauth/access_token",
+            self.github_web_base().trim_end_matches('/')
+        );
+        let resp = client
+            .post(&url)
+            .header("Accept", "application/json")
+            .json(&json!({
+                "client_id": self.github_client_id(),
+                "device_code": flow.device_code,
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+            }))
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publisher_device_poll_failed",
+                    format!("failed to poll GitHub Device Flow: {err}"),
+                )
+            })?;
+        let token_resp: GitHubDeviceTokenResponse = resp.json().map_err(|err| {
+            VibexError::provider(
+                "plugin_publisher_device_poll_failed",
+                format!("malformed GitHub token response: {err}"),
+            )
+        })?;
+
+        if let Some(access_token) = token_resp.access_token.filter(|t| !t.trim().is_empty()) {
+            let profile = self.fetch_github_user_profile(&client, &access_token)?;
+            store_provider_secret(PLUGIN_PUBLISHER_SECRET_KEY, &access_token)?;
+
+            let account = PluginPublisherAccount {
+                provider: "github".to_owned(),
+                handle: profile.login,
+                avatar_url: profile.avatar_url,
+                connected_at_ms: unix_timestamp_ms(),
+            };
+            fs::create_dir_all(self.plugins_root()).map_err(|err| {
+                VibexError::storage("plugin_publisher_profile_save_failed", err.to_string())
+            })?;
+            let stored = StoredPublisherAccount {
+                account: account.clone(),
+            };
+            let raw = serde_json::to_vec_pretty(&stored).map_err(|err| {
+                VibexError::storage("plugin_publisher_profile_save_failed", err.to_string())
+            })?;
+            fs::write(self.publisher_account_path(), raw).map_err(|err| {
+                VibexError::storage("plugin_publisher_profile_save_failed", err.to_string())
+            })?;
+            pending_device_flows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req.device_code_id);
+
+            return Ok(PluginPublisherDeviceAuthStatus {
+                state: PluginPublisherDeviceAuthState::Authorized,
+                account: Some(account),
+                message: None,
+            });
+        }
+
+        let code = token_resp
+            .error
+            .as_deref()
+            .unwrap_or("authorization_pending");
+        let state = match code {
+            "authorization_pending" => PluginPublisherDeviceAuthState::Pending,
+            "slow_down" => PluginPublisherDeviceAuthState::SlowDown,
+            "expired_token" => {
+                pending_device_flows()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req.device_code_id);
+                PluginPublisherDeviceAuthState::Expired
+            }
+            "access_denied" => {
+                pending_device_flows()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req.device_code_id);
+                PluginPublisherDeviceAuthState::Denied
+            }
+            _ => PluginPublisherDeviceAuthState::Pending,
+        };
+        Ok(PluginPublisherDeviceAuthStatus {
+            state,
+            account: None,
+            message: token_resp.error_description,
+        })
+    }
+
+    /// Removes the publisher's OS keychain token and local non-secret profile.
+    pub fn sign_out_publisher(&self) -> VibexResult<()> {
+        let _ = delete_provider_secret(PLUGIN_PUBLISHER_SECRET_KEY);
+        let path = self.publisher_account_path();
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    /// Lists both saved local publish drafts and (when connected to GitHub) the
+    /// publisher's GitHub-hosted public & private Vibex plugin repositories.
+    pub fn list_published_plugins_full(&self) -> VibexResult<PublishedPluginsResponse> {
+        let conn = self.open_migrated_db()?;
+        let drafts = PluginRepository::list_published_drafts(&conn)?;
+        let account = self.get_publisher_account()?;
+
+        let mut plugins = Vec::new();
+        if let (Some(acct), Some(token)) = (&account, self.read_publisher_token()?)
+            && let Ok(client) = self.build_github_client()
+            && let Ok(repos) = self.list_github_plugin_repos(&client, &token, &acct.handle)
+        {
+            plugins = repos;
+        }
+
+        Ok(PublishedPluginsResponse {
+            account,
+            plugins,
+            drafts,
+        })
+    }
+
+    /// Validates a local plugin directory, packs a deterministic `.vbxpkg`
+    /// archive + `CHECKSUMS.sha256`, pushes metadata & immutable GitHub Release
+    /// assets to the publisher's GitHub repository, and optionally opens a
+    /// fast-track indexing PR to `vibex-ai/vibex-plugins`.
+    pub fn publish_plugin(
+        &self,
+        req: PluginPublishRequest,
+        idempotency_key: Option<&str>,
+    ) -> VibexResult<PublishedPluginVersion> {
+        if req.release_notes.chars().count() > PLUGIN_MAX_RELEASE_NOTES_CHARS {
+            return Err(VibexError::validation(
+                "plugin_release_notes_too_long",
+                format!(
+                    "release notes must be at most {PLUGIN_MAX_RELEASE_NOTES_CHARS} characters"
+                ),
+            ));
+        }
+
+        let source_dir = PathBuf::from(req.source_dir.trim());
+        let report = self.check_local_plugin(&source_dir)?;
+        if !report.valid {
+            let detail = report
+                .findings
+                .iter()
+                .find(|f| f.severity == vibex_core::PluginCheckSeverity::Error)
+                .map(|f| format!("{}: {}", f.code, f.message))
+                .unwrap_or_else(|| "plugin check failed".to_owned());
+            return Err(VibexError::validation("plugin_manifest_invalid", detail));
+        }
+        let manifest = report.manifest.ok_or_else(|| {
+            VibexError::validation("plugin_manifest_missing", "plugin manifest missing")
+        })?;
+
+        let account = self.get_publisher_account()?.ok_or_else(|| {
+            VibexError::provider(
+                "plugin_publisher_auth_required",
+                "connect your GitHub account via Device Flow before publishing",
+            )
+        })?;
+        let token = self.read_publisher_token()?.ok_or_else(|| {
+            VibexError::provider(
+                "plugin_publisher_auth_required",
+                "GitHub publisher token missing from OS keychain; sign in again",
+            )
+        })?;
+
+        let mut conn = self.open_migrated_db()?;
+        Self::claim_ledger_action(
+            &mut conn,
+            idempotency_key,
+            &manifest.id,
+            PluginActionKind::Publish,
+        )?;
+
+        let result = self.execute_github_publish(&account, &token, &source_dir, &manifest, &req);
+        match &result {
+            Ok(_) => {
+                let draft = PluginPublishedDraft {
+                    draft_id: format!("draft_{}", manifest.slug),
+                    slug: manifest.slug.clone(),
+                    source_dir: source_dir.to_string_lossy().into_owned(),
+                    version: manifest.version.clone(),
+                    visibility: req.visibility,
+                    release_notes: req.release_notes.clone(),
+                    last_check: serde_json::to_value(&report.findings).unwrap_or(Value::Null),
+                    updated_at_ms: unix_timestamp_ms(),
+                };
+                let _ = PluginRepository::upsert_published_draft(&conn, &draft);
+                Self::settle_ledger_action(
+                    &conn,
+                    idempotency_key,
+                    PluginActionStatus::Succeeded,
+                    None,
+                );
+            }
+            Err(err) => {
+                Self::settle_ledger_action(
+                    &conn,
+                    idempotency_key,
+                    PluginActionStatus::Failed,
+                    Some(&err.code),
+                );
+            }
+        }
+        result
+    }
+
+    /// Updates a published plugin's visibility (public discovery topic,
+    /// private sync topic, or unlisted).
+    pub fn set_published_visibility(
+        &self,
+        req: PluginVisibilityRequest,
+    ) -> VibexResult<PublishedPluginSummary> {
+        let account = self.get_publisher_account()?.ok_or_else(|| {
+            VibexError::provider(
+                "plugin_publisher_auth_required",
+                "connect your GitHub account before changing visibility",
+            )
+        })?;
+        let token = self.read_publisher_token()?.ok_or_else(|| {
+            VibexError::provider(
+                "plugin_publisher_auth_required",
+                "GitHub publisher token missing; sign in again",
+            )
+        })?;
+        let client = self.build_github_client()?;
+        let repo_name = format!("vibex-plugin-{}", req.plugin_id.slug());
+        let private = req.visibility == PluginVisibility::Private;
+
+        self.patch_github_repo_private(&client, &token, &account.handle, &repo_name, private)?;
+        let topics: Vec<&str> = match req.visibility {
+            PluginVisibility::Public => vec![PLUGIN_GITHUB_TOPIC],
+            PluginVisibility::Private => vec![PLUGIN_GITHUB_PRIVATE_TOPIC],
+            PluginVisibility::Unlisted => vec![],
+        };
+        self.set_github_repo_topics(&client, &token, &account.handle, &repo_name, &topics)?;
+
+        Ok(PublishedPluginSummary {
+            plugin_id: req.plugin_id.clone(),
+            slug: req.plugin_id.slug().to_owned(),
+            name: req.plugin_id.slug().to_owned(),
+            category: PluginCategory::NativeUi,
+            visibility: req.visibility,
+            latest_version: String::new(),
+            repository_url: format!(
+                "{}/{}/{}",
+                self.github_web_base().trim_end_matches('/'),
+                account.handle,
+                repo_name
+            ),
+            stars: 0,
+            downloads: 0,
+            indexed: req.visibility == PluginVisibility::Public,
+            updated_at_ms: unix_timestamp_ms(),
+        })
+    }
+
+    /// Marks a published GitHub release tag as withdrawn (`draft: true` +
+    /// withdrawal note) so clients and indexers stop offering it.
+    pub fn withdraw_published_version(&self, req: PluginWithdrawVersionRequest) -> VibexResult<()> {
+        let account = self.get_publisher_account()?.ok_or_else(|| {
+            VibexError::provider(
+                "plugin_publisher_auth_required",
+                "connect your GitHub account before withdrawing a release",
+            )
+        })?;
+        let token = self.read_publisher_token()?.ok_or_else(|| {
+            VibexError::provider(
+                "plugin_publisher_auth_required",
+                "GitHub publisher token missing; sign in again",
+            )
+        })?;
+        let client = self.build_github_client()?;
+        let repo_name = format!("vibex-plugin-{}", req.plugin_id.slug());
+        let tag = format!("v{}", req.version.trim().trim_start_matches('v'));
+        let get_url = format!(
+            "{}/repos/{}/{}/releases/tags/{}",
+            self.github_api_base().trim_end_matches('/'),
+            account.handle,
+            repo_name,
+            tag
+        );
+        let resp = client
+            .get(&get_url)
+            .bearer_auth(&token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_withdraw_failed",
+                    format!("failed to query GitHub release `{tag}`: {err}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_withdraw_failed",
+                format!(
+                    "release `{tag}` not found on GitHub (HTTP {})",
+                    resp.status()
+                ),
+            ));
+        }
+        let release: GitHubReleaseInfo = resp.json().map_err(|err| {
+            VibexError::provider(
+                "plugin_withdraw_failed",
+                format!("invalid release JSON: {err}"),
+            )
+        })?;
+        let patch_url = format!(
+            "{}/repos/{}/{}/releases/{}",
+            self.github_api_base().trim_end_matches('/'),
+            account.handle,
+            repo_name,
+            release.id
+        );
+        let next_body = format!(
+            "[WITHDRAWN] This plugin release was withdrawn by the publisher.\n\n{}",
+            release.body.unwrap_or_default()
+        );
+        let patch = client
+            .patch(&patch_url)
+            .bearer_auth(&token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&json!({ "draft": true, "body": next_body }))
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_withdraw_failed",
+                    format!("failed to withdraw release `{tag}`: {err}"),
+                )
+            })?;
+        if !patch.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_withdraw_failed",
+                format!(
+                    "GitHub refused release withdrawal (HTTP {})",
+                    patch.status()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn execute_github_publish(
+        &self,
+        account: &PluginPublisherAccount,
+        token: &str,
+        source_dir: &Path,
+        manifest: &PluginManifest,
+        req: &PluginPublishRequest,
+    ) -> VibexResult<PublishedPluginVersion> {
+        let archive = build_deterministic_vbxpkg(source_dir, manifest)?;
+        let client = self.build_github_client()?;
+        let repo_name = format!("vibex-plugin-{}", manifest.slug);
+        let is_private = req.visibility == PluginVisibility::Private;
+
+        // 1. Ensure publisher repository exists with requested visibility.
+        let repo = self.ensure_github_repo(
+            &client,
+            token,
+            &account.handle,
+            &repo_name,
+            &manifest.description,
+            is_private,
+        )?;
+
+        // 2. Apply discovery or private-sync topic.
+        let topics: Vec<&str> = match req.visibility {
+            PluginVisibility::Public => vec![PLUGIN_GITHUB_TOPIC],
+            PluginVisibility::Private => vec![PLUGIN_GITHUB_PRIVATE_TOPIC],
+            PluginVisibility::Unlisted => vec![],
+        };
+        self.set_github_repo_topics(&client, token, &account.handle, &repo_name, &topics)?;
+
+        // 3. Push `vibex-plugin.json` and optional `README.md` to repo contents.
+        let manifest_bytes = fs::read(source_dir.join("vibex-plugin.json"))
+            .map_err(|err| VibexError::storage("plugin_publish_read_failed", err.to_string()))?;
+        let branch = repo.default_branch.as_deref().unwrap_or("main");
+        self.upsert_github_file(
+            &client,
+            token,
+            &account.handle,
+            &repo_name,
+            branch,
+            "vibex-plugin.json",
+            &manifest_bytes,
+            &format!(
+                "chore(plugin): publish {} v{}",
+                manifest.slug, manifest.version
+            ),
+        )?;
+        let readme_path = source_dir.join("README.md");
+        if readme_path.is_file()
+            && let Ok(readme_bytes) = fs::read(&readme_path)
+        {
+            let _ = self.upsert_github_file(
+                &client,
+                token,
+                &account.handle,
+                &repo_name,
+                branch,
+                "README.md",
+                &readme_bytes,
+                &format!("docs(plugin): update README for v{}", manifest.version),
+            );
+        }
+
+        // 4. Create immutable GitHub Release + attach `.vbxpkg` & `CHECKSUMS.sha256`.
+        let tag = format!("v{}", manifest.version);
+        let release = self.create_github_release(
+            &client,
+            token,
+            &account.handle,
+            &repo_name,
+            &tag,
+            &format!("{} v{}", manifest.name, manifest.version),
+            &req.release_notes,
+        )?;
+
+        let asset_name = format!("{}-{}.vbxpkg", manifest.slug, manifest.version);
+        let checksum_text = format!("{}  {asset_name}\n", archive.sha256);
+        let upload_base = release
+            .upload_url
+            .split('{')
+            .next()
+            .unwrap_or(&release.upload_url);
+        self.upload_github_release_asset(
+            &client,
+            token,
+            upload_base,
+            &asset_name,
+            "application/zip",
+            &archive.bytes,
+        )?;
+        self.upload_github_release_asset(
+            &client,
+            token,
+            upload_base,
+            "CHECKSUMS.sha256",
+            "text/plain",
+            checksum_text.as_bytes(),
+        )?;
+
+        // 5. Optional fast-track PR to `vibex-ai/vibex-plugins`.
+        let registry_pr_url =
+            if req.visibility == PluginVisibility::Public && req.submit_registry_pr {
+                self.submit_fast_track_registry_pr(
+                    &client,
+                    token,
+                    &account.handle,
+                    manifest,
+                    &repo.html_url,
+                )
+                .ok()
+            } else {
+                None
+            };
+
+        Ok(PublishedPluginVersion {
+            plugin_id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            visibility: req.visibility,
+            repository_url: repo.html_url,
+            release_url: release.html_url,
+            registry_pr_url,
+            sha256: archive.sha256,
+            published_at_ms: unix_timestamp_ms(),
+        })
+    }
+
+    fn fetch_github_user_profile(
+        &self,
+        client: &Client,
+        token: &str,
+    ) -> VibexResult<GitHubUserProfile> {
+        let url = format!("{}/user", self.github_api_base().trim_end_matches('/'));
+        let resp = client
+            .get(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publisher_profile_failed",
+                    format!("failed to load GitHub profile: {err}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_publisher_profile_failed",
+                format!("GitHub /user failed with HTTP {}", resp.status()),
+            ));
+        }
+        resp.json().map_err(|err| {
+            VibexError::provider(
+                "plugin_publisher_profile_failed",
+                format!("malformed GitHub /user JSON: {err}"),
+            )
+        })
+    }
+
+    fn list_github_plugin_repos(
+        &self,
+        client: &Client,
+        token: &str,
+        handle: &str,
+    ) -> VibexResult<Vec<PublishedPluginSummary>> {
+        let url = format!(
+            "{}/user/repos?per_page=100&sort=updated&affiliation=owner",
+            self.github_api_base().trim_end_matches('/')
+        );
+        let resp = client
+            .get(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_published_list_failed",
+                    err.to_string(),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let repos: Vec<GitHubRepoInfo> = resp.json().unwrap_or_default();
+        let mut out = Vec::new();
+        for repo in repos {
+            let has_pub = repo.topics.iter().any(|t| t == PLUGIN_GITHUB_TOPIC);
+            let has_priv = repo.topics.iter().any(|t| t == PLUGIN_GITHUB_PRIVATE_TOPIC);
+            if !has_pub && !has_priv && !repo.name.starts_with("vibex-plugin-") {
+                continue;
+            }
+            let slug = repo
+                .name
+                .strip_prefix("vibex-plugin-")
+                .unwrap_or(&repo.name)
+                .to_ascii_lowercase();
+            let publisher = handle.to_ascii_lowercase().replace('_', "-");
+            let Ok(plugin_id) = PluginId::parse(format!("{publisher}.{slug}")) else {
+                continue;
+            };
+            let visibility = if repo.private {
+                PluginVisibility::Private
+            } else if has_pub {
+                PluginVisibility::Public
+            } else {
+                PluginVisibility::Unlisted
+            };
+            out.push(PublishedPluginSummary {
+                plugin_id,
+                slug: slug.clone(),
+                name: repo.description.unwrap_or(repo.name),
+                category: PluginCategory::NativeUi,
+                visibility,
+                latest_version: String::new(),
+                repository_url: repo.html_url,
+                stars: repo.stargazers_count,
+                downloads: 0,
+                indexed: visibility == PluginVisibility::Public,
+                updated_at_ms: unix_timestamp_ms(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn ensure_github_repo(
+        &self,
+        client: &Client,
+        token: &str,
+        owner: &str,
+        repo_name: &str,
+        description: &str,
+        private: bool,
+    ) -> VibexResult<GitHubRepoInfo> {
+        let get_url = format!(
+            "{}/repos/{}/{}",
+            self.github_api_base().trim_end_matches('/'),
+            owner,
+            repo_name
+        );
+        let resp = client
+            .get(&get_url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publish_repo_failed",
+                    err.to_string(),
+                )
+            })?;
+        if resp.status().is_success() {
+            let existing: GitHubRepoInfo = resp.json().map_err(|err| {
+                VibexError::provider("plugin_publish_repo_failed", err.to_string())
+            })?;
+            if existing.private != private {
+                self.patch_github_repo_private(client, token, owner, repo_name, private)?;
+            }
+            return Ok(existing);
+        }
+
+        let create_url = format!(
+            "{}/user/repos",
+            self.github_api_base().trim_end_matches('/')
+        );
+        let create = client
+            .post(&create_url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&json!({
+                "name": repo_name,
+                "description": description,
+                "private": private,
+                "auto_init": true
+            }))
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publish_repo_failed",
+                    err.to_string(),
+                )
+            })?;
+        if !create.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_publish_repo_failed",
+                format!(
+                    "failed to create GitHub repository `{repo_name}` (HTTP {})",
+                    create.status()
+                ),
+            ));
+        }
+        create
+            .json()
+            .map_err(|err| VibexError::provider("plugin_publish_repo_failed", err.to_string()))
+    }
+
+    fn patch_github_repo_private(
+        &self,
+        client: &Client,
+        token: &str,
+        owner: &str,
+        repo_name: &str,
+        private: bool,
+    ) -> VibexResult<()> {
+        let url = format!(
+            "{}/repos/{}/{}",
+            self.github_api_base().trim_end_matches('/'),
+            owner,
+            repo_name
+        );
+        let resp = client
+            .patch(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&json!({ "private": private }))
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_visibility_failed",
+                    err.to_string(),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_visibility_failed",
+                format!(
+                    "failed to update repository privacy (HTTP {})",
+                    resp.status()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn set_github_repo_topics(
+        &self,
+        client: &Client,
+        token: &str,
+        owner: &str,
+        repo_name: &str,
+        topics: &[&str],
+    ) -> VibexResult<()> {
+        let url = format!(
+            "{}/repos/{}/{}/topics",
+            self.github_api_base().trim_end_matches('/'),
+            owner,
+            repo_name
+        );
+        let resp = client
+            .put(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&json!({ "names": topics }))
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publish_topics_failed",
+                    err.to_string(),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_publish_topics_failed",
+                format!(
+                    "failed to update repository topics (HTTP {})",
+                    resp.status()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_github_file(
+        &self,
+        client: &Client,
+        token: &str,
+        owner: &str,
+        repo_name: &str,
+        branch: &str,
+        path: &str,
+        bytes: &[u8],
+        message: &str,
+    ) -> VibexResult<()> {
+        let url = format!(
+            "{}/repos/{}/{}/contents/{}",
+            self.github_api_base().trim_end_matches('/'),
+            owner,
+            repo_name,
+            path
+        );
+        let existing_sha = client
+            .get(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.json::<Value>().ok())
+            .and_then(|v| v.get("sha").and_then(Value::as_str).map(str::to_owned));
+
+        let mut payload = json!({
+            "message": message,
+            "content": BASE64_STANDARD.encode(bytes),
+            "branch": branch,
+        });
+        if let Some(sha) = existing_sha {
+            payload["sha"] = Value::String(sha);
+        }
+        let resp = client
+            .put(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&payload)
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publish_push_failed",
+                    err.to_string(),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_publish_push_failed",
+                format!(
+                    "failed to upload `{path}` to GitHub (HTTP {})",
+                    resp.status()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_github_release(
+        &self,
+        client: &Client,
+        token: &str,
+        owner: &str,
+        repo_name: &str,
+        tag: &str,
+        name: &str,
+        notes: &str,
+    ) -> VibexResult<GitHubReleaseInfo> {
+        let url = format!(
+            "{}/repos/{}/{}/releases",
+            self.github_api_base().trim_end_matches('/'),
+            owner,
+            repo_name
+        );
+        let resp = client
+            .post(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&json!({
+                "tag_name": tag,
+                "name": name,
+                "body": notes,
+                "draft": false,
+                "prerelease": false
+            }))
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publish_release_failed",
+                    err.to_string(),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_publish_release_failed",
+                format!(
+                    "failed to create GitHub Release `{tag}` (HTTP {})",
+                    resp.status()
+                ),
+            ));
+        }
+        resp.json()
+            .map_err(|err| VibexError::provider("plugin_publish_release_failed", err.to_string()))
+    }
+
+    fn upload_github_release_asset(
+        &self,
+        client: &Client,
+        token: &str,
+        upload_base: &str,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> VibexResult<()> {
+        let url = format!("{upload_base}?name={filename}");
+        let resp = client
+            .post(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("Content-Type", content_type)
+            .body(bytes.to_vec())
+            .send()
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "plugin_publish_asset_failed",
+                    err.to_string(),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_publish_asset_failed",
+                format!(
+                    "failed to upload release asset `{filename}` (HTTP {})",
+                    resp.status()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn submit_fast_track_registry_pr(
+        &self,
+        client: &Client,
+        token: &str,
+        handle: &str,
+        manifest: &PluginManifest,
+        repo_url: &str,
+    ) -> VibexResult<String> {
+        let api = self.github_api_base().trim_end_matches('/');
+        // 1. Ensure user fork of `vibex-ai/vibex-plugins` exists.
+        let _ = client
+            .post(format!("{api}/repos/{PLUGIN_REGISTRY_REPO}/forks"))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send();
+
+        // 2. Commit `registry/<slug>.json` onto fork default branch.
+        let entry = json!({
+            "id": manifest.id.as_str(),
+            "slug": manifest.slug,
+            "repository": repo_url,
+            "trustTier": "community"
+        });
+        let entry_bytes = serde_json::to_vec_pretty(&entry).unwrap_or_default();
+        self.upsert_github_file(
+            client,
+            token,
+            handle,
+            "vibex-plugins",
+            "main",
+            &format!("registry/{}.json", manifest.slug),
+            &entry_bytes,
+            &format!("registry: add {} v{}", manifest.slug, manifest.version),
+        )?;
+
+        // 3. Open PR against `vibex-ai/vibex-plugins`.
+        let pr_resp = client
+            .post(format!("{api}/repos/{PLUGIN_REGISTRY_REPO}/pulls"))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&json!({
+                "title": format!("Register plugin {} v{}", manifest.slug, manifest.version),
+                "head": format!("{handle}:main"),
+                "base": "main",
+                "body": format!("Automated fast-track registry entry for `{}` ({repo_url}).", manifest.id)
+            }))
+            .send()
+            .map_err(|err| VibexError::new(ErrorCategory::Remote,"plugin_registry_pr_failed", err.to_string()))?;
+        let pr_json: Value = pr_resp
+            .json()
+            .map_err(|err| VibexError::provider("plugin_registry_pr_failed", err.to_string()))?;
+        pr_json
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                VibexError::provider("plugin_registry_pr_failed", "PR response missing html_url")
+            })
+    }
+}
+
+/// Packs `directory` into a deterministic `.vbxpkg` ZIP archive (sorted paths,
+/// fixed mtime, zero symlinks, strict file/byte ceilings) and returns its bytes,
+/// SHA-256 hex digest, and relative file inventory.
+pub fn build_deterministic_vbxpkg(
+    directory: &Path,
+    manifest: &PluginManifest,
+) -> VibexResult<DeterministicPluginArchive> {
+    let mut files = BTreeMap::new();
+    collect_publishable_files(directory, directory, &mut files, 0)?;
+
+    let max_archive_bytes =
+        if manifest.category == PluginCategory::Theme || !manifest.contributes.themes.is_empty() {
+            PLUGIN_MAX_THEME_ARCHIVE_BYTES
+        } else {
+            PLUGIN_MAX_ARCHIVE_BYTES
+        };
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default());
+        for (rel_path, bytes) in &files {
+            zip.start_file(rel_path, options).map_err(|err| {
+                VibexError::storage(
+                    "plugin_pack_failed",
+                    format!("failed to start ZIP entry `{rel_path}`: {err}"),
+                )
+            })?;
+            zip.write_all(bytes).map_err(|err| {
+                VibexError::storage(
+                    "plugin_pack_failed",
+                    format!("failed to write ZIP entry `{rel_path}`: {err}"),
+                )
+            })?;
+        }
+        zip.finish().map_err(|err| {
+            VibexError::storage(
+                "plugin_pack_failed",
+                format!("failed to finalize ZIP: {err}"),
+            )
+        })?;
+    }
+
+    let bytes = cursor.into_inner();
+    if bytes.len() as u64 > max_archive_bytes {
+        return Err(VibexError::validation(
+            "plugin_archive_unsafe",
+            format!(
+                "packed .vbxpkg archive ({} bytes) exceeds ceiling ({max_archive_bytes} bytes)",
+                bytes.len()
+            ),
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut sha256 = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha256, "{b:02x}");
+    }
+
+    Ok(DeterministicPluginArchive {
+        bytes,
+        sha256,
+        files: files.into_keys().collect(),
+    })
+}
+
+fn collect_publishable_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+    depth: usize,
+) -> VibexResult<()> {
+    if depth > 12 {
+        return Err(VibexError::validation(
+            "plugin_archive_unsafe",
+            "plugin directory nesting exceeds safe limit",
+        ));
+    }
+    let entries = fs::read_dir(dir).map_err(|err| {
+        VibexError::storage("plugin_pack_read_failed", format!("read_dir failed: {err}"))
+    })?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| VibexError::storage("plugin_pack_read_failed", err.to_string()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "node_modules" | "target" | ".DS_Store"
+        ) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| VibexError::storage("plugin_pack_read_failed", err.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("plugin contains forbidden symbolic link `{name_str}`"),
+            ));
+        }
+        if meta.is_dir() {
+            collect_publishable_files(root, &path, out, depth + 1)?;
+        } else if meta.is_file() {
+            if out.len() >= PLUGIN_MAX_FILES {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("plugin exceeds maximum file count ({PLUGIN_MAX_FILES})"),
+                ));
+            }
+            if meta.len() > PLUGIN_MAX_SINGLE_FILE_BYTES {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!(
+                        "file `{name_str}` exceeds single-file ceiling ({PLUGIN_MAX_SINGLE_FILE_BYTES} bytes)"
+                    ),
+                ));
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|err| VibexError::storage("plugin_pack_read_failed", err.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&path)
+                .map_err(|err| VibexError::storage("plugin_pack_read_failed", err.to_string()))?;
+            out.insert(rel, bytes);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn home_tmp_dir(prefix: &str) -> tempfile::TempDir {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(base)
+            .expect("tempdir")
+    }
+
+    fn spawn_mock_github_server() -> (String, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock github");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let base = format!("http://{addr}");
+        let base_for_thread = base.clone();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_thread = recorded.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+
+        std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut sink = vec![0u8; content_len.min(1024 * 1024)];
+                    let _ = reader.read_exact(&mut sink);
+                }
+
+                let parts: Vec<&str> = request_line.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or("GET");
+                let path = parts.get(1).copied().unwrap_or("/");
+                recorded_thread
+                    .lock()
+                    .unwrap()
+                    .push(format!("{method} {path}"));
+
+                let (status, body) = match (method, path) {
+                    ("POST", "/login/device/code") => (
+                        "200 OK",
+                        json!({
+                            "device_code": "dev_secret_code_123",
+                            "user_code": "ABCD-1234",
+                            "verification_uri": format!("{base_for_thread}/login/device"),
+                            "expires_in": 900,
+                            "interval": 1
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/login/oauth/access_token") => (
+                        "200 OK",
+                        json!({ "access_token": "gho_mock_publisher_token" }).to_string(),
+                    ),
+                    ("GET", "/user") => (
+                        "200 OK",
+                        json!({
+                            "login": "octodev",
+                            "avatar_url": "https://github.com/octodev.png"
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", p) if p.starts_with("/repos/octodev/vibex-plugin-") && !p.contains("/contents/") && !p.contains("/releases/") => {
+                        ("404 Not Found", json!({ "message": "Not Found" }).to_string())
+                    }
+                    ("POST", "/user/repos") => (
+                        "201 Created",
+                        json!({
+                            "name": "vibex-plugin-hello-panel",
+                            "html_url": format!("{base_for_thread}/octodev/vibex-plugin-hello-panel"),
+                            "private": false,
+                            "default_branch": "main",
+                            "topics": [],
+                            "stargazers_count": 0
+                        })
+                        .to_string(),
+                    ),
+                    ("PUT", p) if p.contains("/topics") => {
+                        ("200 OK", json!({ "names": ["vibex-plugin"] }).to_string())
+                    }
+                    ("GET", p) if p.contains("/contents/") => {
+                        ("404 Not Found", json!({ "message": "Not Found" }).to_string())
+                    }
+                    ("PUT", p) if p.contains("/contents/") => {
+                        ("201 Created", json!({ "content": { "sha": "abc123" } }).to_string())
+                    }
+                    ("POST", p) if p.ends_with("/releases") => (
+                        "201 Created",
+                        json!({
+                            "id": 99,
+                            "html_url": format!("{base_for_thread}/octodev/vibex-plugin-hello-panel/releases/tag/v1.0.0"),
+                            "upload_url": format!("{base_for_thread}/uploads/releases/99/assets{{?name,label}}")
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", p) if p.starts_with("/uploads/releases/99/assets") => {
+                        ("201 Created", json!({ "id": 1 }).to_string())
+                    }
+                    ("GET", p) if p.contains("/releases/tags/v1.0.0") => (
+                        "200 OK",
+                        json!({
+                            "id": 99,
+                            "html_url": format!("{base_for_thread}/octodev/vibex-plugin-hello-panel/releases/tag/v1.0.0"),
+                            "upload_url": format!("{base_for_thread}/uploads/releases/99/assets{{?name,label}}"),
+                            "body": "Initial release"
+                        })
+                        .to_string(),
+                    ),
+                    ("PATCH", p) if p.contains("/releases/99") || p.starts_with("/repos/octodev/") => {
+                        ("200 OK", json!({ "ok": true }).to_string())
+                    }
+                    ("POST", p) if p.ends_with("/forks") => {
+                        ("202 Accepted", json!({ "full_name": "octodev/vibex-plugins" }).to_string())
+                    }
+                    ("POST", p) if p.ends_with("/pulls") => (
+                        "201 Created",
+                        json!({ "html_url": format!("{base_for_thread}/vibex-ai/vibex-plugins/pull/42") })
+                            .to_string(),
+                    ),
+                    _ => ("200 OK", json!({}).to_string()),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (base, recorded, stop)
+    }
+
+    #[test]
+    fn device_flow_deterministic_pack_publish_and_withdraw_work_end_to_end() {
+        let dir = home_tmp_dir("vibex-publish-test-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+
+        let (mock_base, recorded, stop) = spawn_mock_github_server();
+        let service = PluginConfigService::new(&home, &db_path)
+            .with_test_github_bases(&mock_base, &mock_base);
+
+        // 1. Device Flow start & poll -> stores token in secret store and returns account
+        let challenge = service
+            .start_publisher_device_auth()
+            .expect("start device auth");
+        assert_eq!(challenge.user_code, "ABCD-1234");
+        let poll = service
+            .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                device_code_id: challenge.device_code_id,
+            })
+            .expect("poll device auth");
+        assert_eq!(poll.state, PluginPublisherDeviceAuthState::Authorized);
+        assert_eq!(poll.account.as_ref().unwrap().handle, "octodev");
+        assert_eq!(
+            service.get_publisher_account().unwrap().unwrap().handle,
+            "octodev"
+        );
+
+        // 2. Scaffold a valid plugin folder & verify deterministic `.vbxpkg` SHA-256
+        let plugin_dir = dir.path().join("hello-panel");
+        fs::create_dir_all(plugin_dir.join("ui")).expect("ui");
+        fs::write(plugin_dir.join("ui/bundle.js"), "console.log('hi');\n").expect("js");
+        fs::write(plugin_dir.join("README.md"), "# Hello Panel\n").expect("readme");
+        let manifest_json = json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "octodev.hello-panel",
+            "slug": "hello-panel",
+            "name": "Hello Panel",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "octodev",
+            "license": "MIT",
+            "description": "Demo native panel plugin",
+            "category": "native_ui",
+            "contributes": {
+                "views": [{
+                    "id": "main",
+                    "title": "Hello",
+                    "slot": "right_rail",
+                    "entry": "ui/bundle.js"
+                }]
+            },
+            "capabilities": { "storage": true }
+        });
+        fs::write(
+            plugin_dir.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&manifest_json).unwrap(),
+        )
+        .expect("manifest");
+
+        let manifest: PluginManifest = serde_json::from_value(manifest_json).unwrap();
+        let pack1 = build_deterministic_vbxpkg(&plugin_dir, &manifest).expect("pack 1");
+        let pack2 = build_deterministic_vbxpkg(&plugin_dir, &manifest).expect("pack 2");
+        assert_eq!(pack1.sha256, pack2.sha256, "archive must be deterministic");
+        assert!(pack1.files.contains(&"vibex-plugin.json".to_owned()));
+
+        // 3. Publish publicly with fast-track registry PR
+        let published = service
+            .publish_plugin(
+                PluginPublishRequest {
+                    source_dir: plugin_dir.to_string_lossy().into_owned(),
+                    visibility: PluginVisibility::Public,
+                    release_notes: "Initial public release".to_owned(),
+                    submit_registry_pr: true,
+                },
+                Some("pub-idem-1"),
+            )
+            .expect("publish plugin");
+        assert_eq!(published.version, "1.0.0");
+        assert_eq!(published.sha256, pack1.sha256);
+        assert!(published.registry_pr_url.is_some());
+
+        // 4. Toggle visibility to Private & withdraw v1.0.0
+        let priv_summary = service
+            .set_published_visibility(PluginVisibilityRequest {
+                plugin_id: manifest.id.clone(),
+                visibility: PluginVisibility::Private,
+            })
+            .expect("set private visibility");
+        assert_eq!(priv_summary.visibility, PluginVisibility::Private);
+
+        service
+            .withdraw_published_version(PluginWithdrawVersionRequest {
+                plugin_id: manifest.id.clone(),
+                version: "1.0.0".to_owned(),
+            })
+            .expect("withdraw release");
+
+        // 5. Sign out clears account
+        service.sign_out_publisher().expect("sign out");
+        assert!(service.get_publisher_account().unwrap().is_none());
+
+        let log = recorded.lock().unwrap().clone();
+        assert!(log.iter().any(|r| r.contains("POST /user/repos")));
+        assert!(
+            log.iter()
+                .any(|r| r.contains("/uploads/releases/99/assets?name=hello-panel-1.0.0.vbxpkg"))
+        );
+        assert!(
+            log.iter()
+                .any(|r| r.contains("/uploads/releases/99/assets?name=CHECKSUMS.sha256"))
+        );
+        assert!(log.iter().any(|r| r.contains("/pulls")));
+        stop.store(true, Ordering::Relaxed);
+    }
+}

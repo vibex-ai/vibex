@@ -574,6 +574,7 @@ pub enum RemoteAgentOperationKind {
     AcknowledgeTeamEvents,
     BotRpc,
     ForgeRpc,
+    PluginRpc,
 
     ListSessions,
     ListSessionsSince,
@@ -1796,6 +1797,7 @@ pub enum RemoteAgentRequest {
     AcknowledgeTeamEvents(crate::RemoteTeamMutationRequest<crate::TeamAcknowledgeRequest>),
     BotRpc(crate::RemoteBotRpcRequest),
     ForgeRpc(crate::RemoteForgeRpcRequest),
+    PluginRpc(crate::RemotePluginRpcRequest),
 
     ListSessions(RemoteAgentSessionListRequest),
     /// Sent only to a runtime that advertises `catalog_delta_v1`: an older one
@@ -1916,6 +1918,7 @@ impl RemoteAgentRequest {
             | Self::DownloadSessionCloneArtifactChunk(_) => true,
             Self::BotRpc(request) => request.request.is_read_only(),
             Self::ForgeRpc(request) => request.request.is_read_only(),
+            Self::PluginRpc(request) => request.request.is_read_only(),
             Self::SendMessageWithMentions(_)
             | Self::SetSessionAccess(_)
             | Self::DelegateSession(_)
@@ -1979,6 +1982,7 @@ impl RemoteAgentRequest {
             Self::AcknowledgeTeamEvents(_) => RemoteAgentOperationKind::AcknowledgeTeamEvents,
             Self::BotRpc(_) => RemoteAgentOperationKind::BotRpc,
             Self::ForgeRpc(_) => RemoteAgentOperationKind::ForgeRpc,
+            Self::PluginRpc(_) => RemoteAgentOperationKind::PluginRpc,
 
             Self::ListSessions(_) => RemoteAgentOperationKind::ListSessions,
             Self::ListSessionsSince(_) => RemoteAgentOperationKind::ListSessionsSince,

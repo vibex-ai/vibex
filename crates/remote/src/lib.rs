@@ -93,6 +93,7 @@ mod bot;
 pub use bot::RemoteBotService;
 mod forge;
 pub use forge::RemoteForgeService;
+mod plugin;
 mod team;
 pub use team::RemoteTeamService;
 
@@ -5995,6 +5996,7 @@ async fn dispatch_agent_request(
         | RemoteAgentRequest::AcknowledgeTeamEvents(..)
         | RemoteAgentRequest::BotRpc(..)
         | RemoteAgentRequest::ForgeRpc(..)
+        | RemoteAgentRequest::PluginRpc(..)
         | RemoteAgentRequest::ListSessions(..)
         | RemoteAgentRequest::ListSessionsSince(..)
         | RemoteAgentRequest::ListArchivedSessions(..)
@@ -6455,6 +6457,36 @@ async fn dispatch_agent_request_part_1(
                     RemoteAuditTargetKind::AgentSession,
                     "forge",
                     "Forge request from a paired device",
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
+        }
+        RemoteAgentRequest::PluginRpc(request) => {
+            let is_mutation = request.request.is_mutation();
+            let action_class = if is_mutation {
+                RemoteActionClass::MutateAgentSession
+            } else {
+                RemoteActionClass::ReadAgentSession
+            };
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let db_path = manager.database_path().to_path_buf();
+            let result = plugin::execute_plugin_action(db_path, request.request).await;
+            if is_mutation {
+                audit_agent_mutation(
+                    &manager,
+                    Some(auth.device_id),
+                    RemoteAuditTargetKind::AgentSession,
+                    "plugin",
+                    "Plugin request from a paired device",
                     result.is_ok(),
                     Some(request_id),
                     correlation_id,

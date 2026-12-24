@@ -318,6 +318,40 @@ pub struct PluginRuntimeDiagnosticsView {
     pub recent_logs: Vec<PluginDiagnosticLogItem>,
 }
 
+/// Starter template kind selected inside the `Create with AI` plugin modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginCreateStarterTemplate {
+    #[default]
+    NativeUi,
+    Theme,
+    McpBundle,
+}
+
+/// Active GitHub OAuth 2.0 Device Flow authorization dialog state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginDeviceAuthView {
+    pub device_code_id: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub interval_secs: u64,
+    pub expires_at_ms: i64,
+    pub state: vibex_core::PluginPublisherDeviceAuthState,
+    pub message: Option<String>,
+}
+
+/// Active Native Publish Confirmation Card state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginPublishModalState {
+    pub source_dir_nonce: u64,
+    pub source_dir_seed: String,
+    pub visibility: vibex_core::PluginVisibility,
+    pub release_notes: String,
+    pub submit_registry_pr: bool,
+    pub report: Option<PluginCheckReport>,
+    pub busy: bool,
+    pub published_result: Option<vibex_core::PublishedPluginVersion>,
+}
+
 /// Sharded Plugins & Marketplace state pushed from the desktop runtime host.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginsSlice {
@@ -355,6 +389,9 @@ pub struct PluginsSlice {
     pub published: Option<PublishedPluginsResponse>,
     pub theme_preview: Option<PluginThemePreviewBannerView>,
     pub runtime_diagnostics: Option<PluginRuntimeDiagnosticsView>,
+    pub create_ai_modal_open: bool,
+    pub device_auth: Option<PluginDeviceAuthView>,
+    pub publish_modal: Option<PluginPublishModalState>,
 }
 
 // ── Agents Section Projections (Phase 2) ─────────────────────────────────────
@@ -2435,6 +2472,41 @@ pub enum ManagementCommand {
         view_id: String,
     },
     StartCreatePluginWithAi,
+    CloseCreatePluginWithAi,
+    ScaffoldPluginWithAi {
+        template: PluginCreateStarterTemplate,
+        slug: String,
+        name: String,
+        description: String,
+    },
+    StartPublisherDeviceAuth,
+    PollPublisherDeviceAuth {
+        device_code_id: String,
+    },
+    CancelPublisherDeviceAuth,
+    SignOutPublisher,
+    OpenPluginPublishModal {
+        source_dir: Option<String>,
+    },
+    ClosePluginPublishModal,
+    PickPublishPluginFolder,
+    CheckPublishPluginFolder {
+        directory: String,
+    },
+    ConfirmPublishPlugin {
+        source_dir: String,
+        visibility: vibex_core::PluginVisibility,
+        release_notes: String,
+        submit_registry_pr: bool,
+    },
+    SetPublishedPluginVisibility {
+        plugin_id: String,
+        visibility: vibex_core::PluginVisibility,
+    },
+    WithdrawPublishedPluginVersion {
+        plugin_id: String,
+        version: String,
+    },
 }
 
 // ── Plugin Pure Domain Helpers ───────────────────────────────────────────────

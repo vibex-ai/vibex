@@ -8597,15 +8597,6 @@ fn plugin_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn plugin_phase_unsupported<T>(message: &'static str) -> BackendFuture<'static, T> {
-    Box::pin(async move {
-        Err(BackendError::unsupported(
-            "plugin_phase_not_implemented",
-            message,
-        ))
-    })
-}
-
 impl crate::PluginBackend for NativeBackend {
     fn list_installed_plugins(&self) -> BackendFuture<'_, vibex_core::PluginInstalledListResponse> {
         let home_dir = self.runtime.config().home_dir.clone();
@@ -8971,24 +8962,50 @@ impl crate::PluginBackend for NativeBackend {
     fn get_publisher_account(
         &self,
     ) -> BackendFuture<'_, Option<vibex_core::PluginPublisherAccount>> {
-        plugin_phase_unsupported("Publisher Device Flow authentication is scheduled for Phase 3")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.get_publisher_account()
+            })
+            .await
+        })
     }
 
     fn start_publisher_device_auth(
         &self,
     ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthChallenge> {
-        plugin_phase_unsupported("Publisher Device Flow authentication is scheduled for Phase 3")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.start_publisher_device_auth()
+            })
+            .await
+        })
     }
 
     fn poll_publisher_device_auth(
         &self,
-        _request: vibex_core::PluginPublisherDeviceAuthPollRequest,
+        request: vibex_core::PluginPublisherDeviceAuthPollRequest,
     ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthStatus> {
-        plugin_phase_unsupported("Publisher Device Flow authentication is scheduled for Phase 3")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.poll_publisher_device_auth(request)
+            })
+            .await
+        })
     }
 
     fn sign_out_publisher(&self, _request: MutationRequest<()>) -> BackendFuture<'_, ()> {
-        plugin_phase_unsupported("Publisher Device Flow authentication is scheduled for Phase 3")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| service.sign_out_publisher())
+                .await
+        })
     }
 
     fn list_my_published_plugins(&self) -> BackendFuture<'_, vibex_core::PublishedPluginsResponse> {
@@ -8996,7 +9013,7 @@ impl crate::PluginBackend for NativeBackend {
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             run_plugin_service_blocking(home_dir, db_path, |service| {
-                service.list_my_published_plugins()
+                service.list_published_plugins_full()
             })
             .await
         })
@@ -9004,23 +9021,48 @@ impl crate::PluginBackend for NativeBackend {
 
     fn publish_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginPublishRequest>,
+        request: MutationRequest<vibex_core::PluginPublishRequest>,
     ) -> BackendFuture<'_, vibex_core::PublishedPluginVersion> {
-        plugin_phase_unsupported("Zero-server plugin publishing is scheduled for Phase 3")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        let idem = request.idempotency_key.clone();
+        let payload = request.payload;
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.publish_plugin(payload, idem.as_deref())
+            })
+            .await
+        })
     }
 
     fn set_published_visibility(
         &self,
-        _request: MutationRequest<vibex_core::PluginVisibilityRequest>,
+        request: MutationRequest<vibex_core::PluginVisibilityRequest>,
     ) -> BackendFuture<'_, vibex_core::PublishedPluginSummary> {
-        plugin_phase_unsupported("Published plugin visibility updates are scheduled for Phase 3")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        let payload = request.payload;
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_published_visibility(payload)
+            })
+            .await
+        })
     }
 
     fn withdraw_published_version(
         &self,
-        _request: MutationRequest<vibex_core::PluginWithdrawVersionRequest>,
+        request: MutationRequest<vibex_core::PluginWithdrawVersionRequest>,
     ) -> BackendFuture<'_, ()> {
-        plugin_phase_unsupported("Published plugin withdrawal is scheduled for Phase 3")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        let payload = request.payload;
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.withdraw_published_version(payload)
+            })
+            .await
+        })
     }
 
     fn fetch_plugin_ui_bundle(

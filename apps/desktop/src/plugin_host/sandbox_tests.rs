@@ -505,3 +505,63 @@ fn capability_intersection_blocks_private_hosts_on_public_plugins_and_omits_fs_p
     assert!(nsh_json.get("webview").is_none());
     assert!(nsh_json.get("application").is_none());
 }
+
+#[test]
+fn custom_editor_glob_matching_prioritizes_default_over_option() {
+    use vibex_core::{
+        InstalledPlugin, PluginAutoUpdatePolicy, PluginCustomEditorContribution,
+        PluginCustomEditorPriority, PluginLifecycleState, PluginTrustTier,
+    };
+
+    let (mut slots, _ui_rx, _watch_rx) = crate::plugin_slots::PluginSlotManager::new(None);
+    let mut manifest = sample_manifest(PluginCapabilities::default());
+    manifest.contributes.custom_editors = vec![
+        PluginCustomEditorContribution {
+            id: "csv-table-opt".to_owned(),
+            title: "CSV Table (Option)".to_owned(),
+            entry: "ui/csv.js".to_owned(),
+            file_patterns: vec!["*.csv".to_owned()],
+            priority: PluginCustomEditorPriority::Option,
+        },
+        PluginCustomEditorContribution {
+            id: "csv-pro-default".to_owned(),
+            title: "CSV Pro (Default)".to_owned(),
+            entry: "ui/csv-pro.js".to_owned(),
+            file_patterns: vec!["data/*.csv".to_owned()],
+            priority: PluginCustomEditorPriority::Default,
+        },
+    ];
+    slots.installed.push(InstalledPlugin {
+        plugin_id: manifest.id.clone(),
+        slug: manifest.slug.clone(),
+        display_name: manifest.name.clone(),
+        source_kind: PluginSourceKind::LocalDirectory,
+        trust_tier: PluginTrustTier::LocalDev,
+        category: PluginCategory::NativeUi,
+        lifecycle_state: PluginLifecycleState::Enabled,
+        installed_version: manifest.version.clone(),
+        pinned_version: None,
+        auto_update_policy: PluginAutoUpdatePolicy::Manual,
+        expose_tools_to_agents: false,
+        idle_keep_forever: false,
+        source_uri: None,
+        created_by_session_id: None,
+        active_content_sha256: "0".repeat(64),
+        manifest,
+        last_used_at_ms: None,
+        last_error_code: None,
+        last_error_message: None,
+        installed_at_ms: 0,
+        updated_at_ms: 0,
+    });
+
+    let matched = slots.matching_custom_editors_for_path("data/sales.csv");
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].editor_id, "csv-pro-default");
+    assert_eq!(matched[1].editor_id, "csv-table-opt");
+    assert!(
+        slots
+            .matching_custom_editors_for_path("src/main.rs")
+            .is_empty()
+    );
+}

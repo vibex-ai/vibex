@@ -72,6 +72,8 @@ pub struct PluginConfigService {
     pub(crate) db_path: PathBuf,
     pub(crate) catalog_endpoints: Vec<String>,
     pub(crate) catalog_public_key_b64: String,
+    pub(crate) github_web_base_override: Option<String>,
+    pub(crate) github_api_base_override: Option<String>,
     #[cfg(test)]
     pub(crate) allow_insecure_local_test_urls: bool,
 }
@@ -86,6 +88,8 @@ impl PluginConfigService {
                 .map(|url| (*url).to_owned())
                 .collect(),
             catalog_public_key_b64: OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64.to_owned(),
+            github_web_base_override: None,
+            github_api_base_override: None,
             #[cfg(test)]
             allow_insecure_local_test_urls: false,
         }
@@ -116,6 +120,13 @@ impl PluginConfigService {
         self.catalog_endpoints = endpoints;
         self.catalog_public_key_b64 = public_key_b64;
         self.allow_insecure_local_test_urls = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_github_bases(mut self, web_base: &str, api_base: &str) -> Self {
+        self.github_web_base_override = Some(web_base.to_owned());
+        self.github_api_base_override = Some(api_base.to_owned());
         self
     }
 

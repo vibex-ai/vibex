@@ -1601,6 +1601,155 @@ pub struct PluginUiBundleBytes {
     pub bytes: Vec<u8>,
 }
 
+// ---------------------------------------------------------------------------
+// Remote v2 Plugin RPC Envelope
+// ---------------------------------------------------------------------------
+
+/// Typed Remote v2 plugin operations routed over `RemoteAgentRequest::PluginRpc`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RemotePluginAction {
+    ListInstalled,
+    GetDetail {
+        request: PluginDetailRequest,
+    },
+    SetEnabled {
+        request: PluginSetEnabledRequest,
+        idempotency_key: Option<String>,
+    },
+    SetSettings {
+        request: PluginSettingsUpdateRequest,
+        idempotency_key: Option<String>,
+    },
+    SetSecret {
+        request: PluginSecretSetRequest,
+        idempotency_key: Option<String>,
+    },
+    SetPermissions {
+        request: PluginPermissionsUpdateRequest,
+        idempotency_key: Option<String>,
+    },
+    SetAutoUpdate {
+        request: PluginAutoUpdateRequest,
+        idempotency_key: Option<String>,
+    },
+    SetToolsExposed {
+        request: PluginToolsExposedRequest,
+        idempotency_key: Option<String>,
+    },
+    MarkKept {
+        request: PluginBatchIdsRequest,
+        idempotency_key: Option<String>,
+    },
+    BatchDisable {
+        request: PluginBatchIdsRequest,
+        idempotency_key: Option<String>,
+    },
+    BatchUninstall {
+        request: PluginBatchIdsRequest,
+        idempotency_key: Option<String>,
+    },
+    SearchMarket {
+        request: PluginMarketSearchRequest,
+    },
+    GetMarketDetail {
+        request: PluginMarketDetailRequest,
+    },
+    GetMarketIcon {
+        plugin_id: PluginId,
+    },
+    InspectInstall {
+        request: PluginInstallInspectRequest,
+    },
+    Install {
+        request: PluginInstallRequest,
+        idempotency_key: Option<String>,
+    },
+    CheckUpdates,
+    Update {
+        request: PluginUpdateRequest,
+        idempotency_key: Option<String>,
+    },
+    SwitchVersion {
+        request: PluginSwitchVersionRequest,
+        idempotency_key: Option<String>,
+    },
+    PinVersion {
+        request: PluginPinVersionRequest,
+        idempotency_key: Option<String>,
+    },
+    Uninstall {
+        request: PluginUninstallRequest,
+        idempotency_key: Option<String>,
+    },
+    CheckLocal {
+        request: PluginLocalCheckRequest,
+    },
+    AttachLocal {
+        request: PluginLocalAttachRequest,
+        idempotency_key: Option<String>,
+    },
+    PreviewTheme {
+        request: PluginThemePreviewRequest,
+    },
+    GetPublisherAccount,
+    StartPublisherDeviceAuth,
+    PollPublisherDeviceAuth {
+        request: PluginPublisherDeviceAuthPollRequest,
+    },
+    SignOutPublisher {
+        idempotency_key: Option<String>,
+    },
+    ListMyPublished,
+    Publish {
+        request: PluginPublishRequest,
+        idempotency_key: Option<String>,
+    },
+    SetPublishedVisibility {
+        request: PluginVisibilityRequest,
+        idempotency_key: Option<String>,
+    },
+    WithdrawPublishedVersion {
+        request: PluginWithdrawVersionRequest,
+        idempotency_key: Option<String>,
+    },
+    FetchUiBundle {
+        request: PluginUiBundleRequest,
+    },
+}
+
+impl RemotePluginAction {
+    pub const fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ListInstalled
+                | Self::GetDetail { .. }
+                | Self::SearchMarket { .. }
+                | Self::GetMarketDetail { .. }
+                | Self::GetMarketIcon { .. }
+                | Self::InspectInstall { .. }
+                | Self::CheckUpdates
+                | Self::CheckLocal { .. }
+                | Self::PreviewTheme { .. }
+                | Self::GetPublisherAccount
+                | Self::ListMyPublished
+                | Self::FetchUiBundle { .. }
+        )
+    }
+
+    pub const fn is_mutation(&self) -> bool {
+        !self.is_read_only()
+    }
+}
+
+/// Authenticated Remote v2 plugin RPC payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePluginRpcRequest {
+    pub auth: crate::RemoteAuthProof,
+    pub request: RemotePluginAction,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

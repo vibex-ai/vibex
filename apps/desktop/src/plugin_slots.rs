@@ -29,9 +29,9 @@ use nsh_platform_gpui::titlebar_options;
 use serde_json::json;
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
-    InstalledPlugin, PluginDetailRequest, PluginId, PluginLifecycleState,
-    PluginPermissionsUpdateRequest, PluginSetEnabledRequest, PluginSlotKind, PluginUiBundleRequest,
-    PluginViewContribution,
+    InstalledPlugin, PluginCustomEditorPriority, PluginDetailRequest, PluginId,
+    PluginLifecycleState, PluginPermissionsUpdateRequest, PluginSetEnabledRequest, PluginSlotKind,
+    PluginUiBundleRequest, PluginViewContribution, WorkspaceId,
 };
 
 use crate::app::VibexWorkbench;
@@ -71,6 +71,17 @@ pub struct PluginSlotEntry {
     pub plugin_name: String,
     pub view_title: String,
     pub slot: PluginSlotKind,
+}
+
+/// Matched custom editor association for an opened workspace file path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginCustomEditorMatch {
+    pub plugin_id: PluginId,
+    pub plugin_name: String,
+    pub editor_id: String,
+    pub title: String,
+    pub entry: String,
+    pub priority: PluginCustomEditorPriority,
 }
 
 /// Standalone bounded GPUI window hosting one `FloatingWindow` plugin view.
@@ -218,6 +229,8 @@ impl PluginSlotManager {
                 "mode": t.mode,
                 "isDark": t.is_dark,
                 "catalogGeneration": t.catalog_generation,
+                "reducedMotion": t.reduced_motion,
+                "ambientShaderAllowed": !t.reduced_motion,
             })
         });
         self.host.shared.set_current_theme(theme);
@@ -277,6 +290,84 @@ impl PluginSlotManager {
             }
         }
         out
+    }
+
+    /// Resolves all enabled plugin custom editors matching `relative_path` via
+    /// glob patterns, ordering `Default` priority before `Option`.
+    pub fn matching_custom_editors_for_path(
+        &self,
+        relative_path: &str,
+    ) -> Vec<PluginCustomEditorMatch> {
+        let normalized = relative_path.trim().replace('\\', "/");
+        let file_name = std::path::Path::new(&normalized)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&normalized);
+        let mut matches = Vec::new();
+        for plugin in &self.installed {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+                continue;
+            }
+            for editor in &plugin.manifest.contributes.custom_editors {
+                let matched = editor.file_patterns.iter().any(|pat| {
+                    glob::Pattern::new(pat)
+                        .is_ok_and(|g| g.matches(&normalized) || g.matches(file_name))
+                });
+                if matched {
+                    matches.push(PluginCustomEditorMatch {
+                        plugin_id: plugin.plugin_id.clone(),
+                        plugin_name: plugin.display_name.clone(),
+                        editor_id: editor.id.clone(),
+                        title: editor.title.clone(),
+                        entry: editor.entry.clone(),
+                        priority: editor.priority,
+                    });
+                }
+            }
+        }
+        matches.sort_by_key(|m| match m.priority {
+            PluginCustomEditorPriority::Default => 0u8,
+            PluginCustomEditorPriority::Option => 1u8,
+        });
+        matches
+    }
+
+    /// Looks up an enabled plugin and either a declared view or custom editor
+    /// projected as a view contribution.
+    pub fn find_enabled_view_or_editor(
+        &self,
+        plugin_id: &PluginId,
+        view_id: &str,
+    ) -> Option<(&InstalledPlugin, PluginViewContribution)> {
+        let plugin = self.installed.iter().find(|p| {
+            p.plugin_id == *plugin_id && p.lifecycle_state == PluginLifecycleState::Enabled
+        })?;
+        if let Some(view) = plugin
+            .manifest
+            .contributes
+            .views
+            .iter()
+            .find(|v| v.id == view_id)
+        {
+            return Some((plugin, view.clone()));
+        }
+        let editor = plugin
+            .manifest
+            .contributes
+            .custom_editors
+            .iter()
+            .find(|e| e.id == view_id)?;
+        Some((
+            plugin,
+            PluginViewContribution {
+                id: editor.id.clone(),
+                title: editor.title.clone(),
+                slot: PluginSlotKind::CustomEditor,
+                entry: editor.entry.clone(),
+                icon: None,
+                supports_compact_mobile: false,
+            },
+        ))
     }
 
     /// Looks up an enabled plugin and one of its declared views.
@@ -394,9 +485,8 @@ impl PluginSlotManager {
             return Some(existing.clone());
         }
 
-        let (plugin, view) = self.find_enabled_view(&key.plugin_id, &key.view_id)?;
+        let (plugin, view) = self.find_enabled_view_or_editor(&key.plugin_id, &key.view_id)?;
         let plugin = plugin.clone();
-        let view = view.clone();
         let user_grants = self
             .grants_by_plugin
             .get(plugin.plugin_id.as_str())
@@ -1190,6 +1280,44 @@ impl VibexWorkbench {
         }
     }
 
+    /// Opens a plugin `CustomEditor` bound to a specific workspace file path,
+    /// pushing a scoped `customEditor.fileOpened` event to the mounted VM.
+    pub(crate) fn open_custom_editor_for_file(
+        &mut self,
+        plugin_id: PluginId,
+        editor_id: String,
+        workspace_id: WorkspaceId,
+        relative_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = PluginSlotKey::new(plugin_id, editor_id);
+        let backend = self.plugin_backend();
+        let tokio_handle = self.plugin_tokio_handle(cx);
+        let reduced_motion = self.plugin_reduced_motion();
+        if let Some(mount) =
+            self.plugin_slots
+                .ensure_mount(&key, backend, tokio_handle, reduced_motion, window, cx)
+        {
+            if !self.plugin_slots.open_workbench_tabs.contains(&key) {
+                self.plugin_slots.open_workbench_tabs.push(key.clone());
+            }
+            self.plugin_slots.active_workbench_tab = Some(key);
+            mount.update(cx, |m, cx| {
+                m.set_visible(true, cx);
+                m.push_host_event(
+                    "customEditor.fileOpened",
+                    json!({
+                        "workspaceId": workspace_id.as_str(),
+                        "path": relative_path,
+                    }),
+                );
+            });
+            self.leave_management_for_plugin_slot(cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn activate_workbench_plugin_tab(
         &mut self,
         key: PluginSlotKey,
@@ -1460,24 +1588,48 @@ impl VibexWorkbench {
                     window.push_notification((NotificationType::Warning, err), cx);
                 }
             }
-            PluginUiHostAction::OpenFileAt { relative_path, .. } => {
-                window.push_notification(
-                    (
-                        NotificationType::Info,
-                        format!(
-                            "{}: {relative_path}",
-                            locale::text("Opened file", "已打开文件", "已開啟檔案")
+            PluginUiHostAction::OpenFileAt {
+                workspace_id,
+                relative_path,
+                ..
+            } => {
+                if let Some(editor) = self
+                    .plugin_slots
+                    .matching_custom_editors_for_path(&relative_path)
+                    .into_iter()
+                    .find(|m| m.priority == PluginCustomEditorPriority::Default)
+                {
+                    self.open_custom_editor_for_file(
+                        editor.plugin_id,
+                        editor.editor_id,
+                        workspace_id,
+                        relative_path,
+                        window,
+                        cx,
+                    );
+                } else {
+                    window.push_notification(
+                        (
+                            NotificationType::Info,
+                            format!(
+                                "{}: {relative_path}",
+                                locale::text("Opened file", "已打开文件", "已開啟檔案")
+                            ),
                         ),
-                    ),
-                    cx,
-                );
+                        cx,
+                    );
+                }
             }
             PluginUiHostAction::ThemeApplyPreview {
                 plugin_id,
                 theme_json,
+            }
+            | PluginUiHostAction::ThemeRegisterRuntimeVariant {
+                plugin_id,
+                theme_json,
             } => {
                 if let Some(runtime) = self.plugin_runtime() {
-                    let theme_id = format!("{}--preview", plugin_id.slug());
+                    let theme_id = format!("{}--runtime", plugin_id.slug());
                     let _ = crate::theme::preview_live_plugin_theme(
                         &runtime.config().home_dir,
                         &plugin_id,

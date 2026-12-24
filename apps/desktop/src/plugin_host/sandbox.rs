@@ -72,6 +72,7 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     "vibex.theme.current",
     "vibex.theme.applyPreview",
     "vibex.theme.clearPreview",
+    "vibex.theme.registerRuntimeVariant",
     // Storage & Secrets
     "vibex.storage.kv.get",
     "vibex.storage.kv.set",
@@ -256,6 +257,7 @@ impl EffectivePluginGrants {
         if has_key("theme.provide") || has_key("theme.control") {
             allowed_host_rpcs.insert("vibex.theme.applyPreview".to_owned());
             allowed_host_rpcs.insert("vibex.theme.clearPreview".to_owned());
+            allowed_host_rpcs.insert("vibex.theme.registerRuntimeVariant".to_owned());
         }
         if has_key("storage") {
             for method in [

@@ -11564,321 +11564,303 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
     }
 }
 
+impl WebRemoteBackend {
+    fn plugin_rpc<T: DeserializeOwned + Send + 'static>(
+        &self,
+        action: vibex_core::RemotePluginAction,
+    ) -> BackendFuture<'_, T> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                auth: this.auth(),
+                request: action,
+            });
+            let response = this
+                .rpc_response(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            decode::<T>(response.payload.unwrap_or(serde_json::Value::Null))
+        })
+    }
+}
+
 impl vibex_backend::PluginBackend for WebRemoteBackend {
     fn list_installed_plugins(&self) -> BackendFuture<'_, vibex_core::PluginInstalledListResponse> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::ListInstalled)
     }
 
     fn get_plugin_detail(
         &self,
-        _request: vibex_core::PluginDetailRequest,
+        request: vibex_core::PluginDetailRequest,
     ) -> BackendFuture<'_, vibex_core::PluginDetailResponse> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetDetail { request })
     }
 
     fn set_plugin_enabled(
         &self,
-        _request: MutationRequest<vibex_core::PluginSetEnabledRequest>,
+        request: MutationRequest<vibex_core::PluginSetEnabledRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetEnabled {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn set_plugin_settings(
         &self,
-        _request: MutationRequest<vibex_core::PluginSettingsUpdateRequest>,
+        request: MutationRequest<vibex_core::PluginSettingsUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetSettings {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn set_plugin_secret(
         &self,
-        _request: MutationRequest<vibex_core::PluginSecretSetRequest>,
+        request: MutationRequest<vibex_core::PluginSecretSetRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginSecretStatus> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetSecret {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn set_plugin_permissions(
         &self,
-        _request: MutationRequest<vibex_core::PluginPermissionsUpdateRequest>,
+        request: MutationRequest<vibex_core::PluginPermissionsUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetPermissions {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn set_plugin_auto_update(
         &self,
-        _request: MutationRequest<vibex_core::PluginAutoUpdateRequest>,
+        request: MutationRequest<vibex_core::PluginAutoUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetAutoUpdate {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn set_plugin_tools_exposed(
         &self,
-        _request: MutationRequest<vibex_core::PluginToolsExposedRequest>,
+        request: MutationRequest<vibex_core::PluginToolsExposedRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetToolsExposed {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn mark_plugins_kept(
         &self,
-        _request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, ()> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::MarkKept {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn batch_disable_plugins(
         &self,
-        _request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::BatchDisable {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn batch_uninstall_plugins(
         &self,
-        _request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::BatchUninstall {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn search_plugin_market(
         &self,
-        _request: vibex_core::PluginMarketSearchRequest,
+        request: vibex_core::PluginMarketSearchRequest,
     ) -> BackendFuture<'_, vibex_core::PluginMarketSearchResponse> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SearchMarket { request })
     }
 
     fn get_plugin_market_detail(
         &self,
-        _request: vibex_core::PluginMarketDetailRequest,
+        request: vibex_core::PluginMarketDetailRequest,
     ) -> BackendFuture<'_, vibex_core::PluginMarketDetail> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetMarketDetail { request })
     }
 
     fn get_plugin_market_icon(
         &self,
-        _plugin_id: vibex_core::PluginId,
+        plugin_id: vibex_core::PluginId,
     ) -> BackendFuture<'_, vibex_core::MarketIcon> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetMarketIcon { plugin_id })
     }
 
     fn inspect_plugin_install(
         &self,
-        _request: vibex_core::PluginInstallInspectRequest,
+        request: vibex_core::PluginInstallInspectRequest,
     ) -> BackendFuture<'_, vibex_core::PluginInstallPlan> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::InspectInstall { request })
     }
 
     fn install_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginInstallRequest>,
+        request: MutationRequest<vibex_core::PluginInstallRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::Install {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn check_plugin_updates(&self) -> BackendFuture<'_, vibex_core::PluginUpdateCheckResponse> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::CheckUpdates)
     }
 
     fn update_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginUpdateRequest>,
+        request: MutationRequest<vibex_core::PluginUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::Update {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn switch_plugin_version(
         &self,
-        _request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
+        request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SwitchVersion {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn pin_plugin_version(
         &self,
-        _request: MutationRequest<vibex_core::PluginPinVersionRequest>,
+        request: MutationRequest<vibex_core::PluginPinVersionRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::PinVersion {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn uninstall_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginUninstallRequest>,
+        request: MutationRequest<vibex_core::PluginUninstallRequest>,
     ) -> BackendFuture<'_, ()> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::Uninstall {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn check_local_plugin(
         &self,
-        _request: vibex_core::PluginLocalCheckRequest,
+        request: vibex_core::PluginLocalCheckRequest,
     ) -> BackendFuture<'_, vibex_core::PluginCheckReport> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::CheckLocal { request })
     }
 
     fn attach_local_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
+        request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::AttachLocal {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn preview_plugin_theme(
         &self,
-        _request: vibex_core::PluginThemePreviewRequest,
+        request: vibex_core::PluginThemePreviewRequest,
     ) -> BackendFuture<'_, vibex_core::PluginThemePreviewPayload> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::PreviewTheme { request })
     }
 
     fn get_publisher_account(
         &self,
     ) -> BackendFuture<'_, Option<vibex_core::PluginPublisherAccount>> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetPublisherAccount)
     }
 
     fn start_publisher_device_auth(
         &self,
     ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthChallenge> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::StartPublisherDeviceAuth)
     }
 
     fn poll_publisher_device_auth(
         &self,
-        _request: vibex_core::PluginPublisherDeviceAuthPollRequest,
+        request: vibex_core::PluginPublisherDeviceAuthPollRequest,
     ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthStatus> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::PollPublisherDeviceAuth { request })
     }
 
-    fn sign_out_publisher(&self, _request: MutationRequest<()>) -> BackendFuture<'_, ()> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+    fn sign_out_publisher(&self, request: MutationRequest<()>) -> BackendFuture<'_, ()> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SignOutPublisher {
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn list_my_published_plugins(&self) -> BackendFuture<'_, vibex_core::PublishedPluginsResponse> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::ListMyPublished)
     }
 
     fn publish_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginPublishRequest>,
+        request: MutationRequest<vibex_core::PluginPublishRequest>,
     ) -> BackendFuture<'_, vibex_core::PublishedPluginVersion> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::Publish {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn set_published_visibility(
         &self,
-        _request: MutationRequest<vibex_core::PluginVisibilityRequest>,
+        request: MutationRequest<vibex_core::PluginVisibilityRequest>,
     ) -> BackendFuture<'_, vibex_core::PublishedPluginSummary> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetPublishedVisibility {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn withdraw_published_version(
         &self,
-        _request: MutationRequest<vibex_core::PluginWithdrawVersionRequest>,
+        request: MutationRequest<vibex_core::PluginWithdrawVersionRequest>,
     ) -> BackendFuture<'_, ()> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::WithdrawPublishedVersion {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 
     fn fetch_plugin_ui_bundle(
         &self,
-        _request: vibex_core::PluginUiBundleRequest,
+        request: vibex_core::PluginUiBundleRequest,
     ) -> BackendFuture<'_, vibex_core::PluginUiBundleBytes> {
-        self.unsupported(
-            "remote_plugin_rpc_not_implemented",
-            "Remote plugin RPCs are not enabled on this transport yet",
-        )
+        self.plugin_rpc(vibex_core::RemotePluginAction::FetchUiBundle { request })
     }
 }
 

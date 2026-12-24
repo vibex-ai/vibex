@@ -57,6 +57,7 @@ pub struct PluginThemeSnapshot {
     pub mode: String,
     pub is_dark: bool,
     pub catalog_generation: u64,
+    pub reduced_motion: bool,
 }
 
 /// Shared host environment state pushed from `VibexWorkbench` into all active
@@ -127,6 +128,10 @@ pub enum PluginUiHostAction {
         column: Option<u32>,
     },
     ThemeApplyPreview {
+        plugin_id: PluginId,
+        theme_json: String,
+    },
+    ThemeRegisterRuntimeVariant {
         plugin_id: PluginId,
         theme_json: String,
     },
@@ -1079,11 +1084,13 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     "mode": t.mode,
                     "isDark": t.is_dark,
                     "catalogGeneration": t.catalog_generation,
+                    "reducedMotion": t.reduced_motion,
+                    "ambientShaderAllowed": !t.reduced_motion,
                 })),
                 None => call.resolve(Value::Null),
             }
         }
-        "vibex.theme.applyPreview" => {
+        "vibex.theme.applyPreview" | "vibex.theme.registerRuntimeVariant" => {
             if let Err(err) = ctx.check_theme_rate_limit() {
                 call.reject(err);
                 return;
@@ -1106,10 +1113,17 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 call.reject(format!("validation/plugin_theme_invalid: {err}"));
                 return;
             }
-            ctx.emit_ui_action(PluginUiHostAction::ThemeApplyPreview {
-                plugin_id: ctx.plugin_id.clone(),
-                theme_json,
-            });
+            if method == "vibex.theme.registerRuntimeVariant" {
+                ctx.emit_ui_action(PluginUiHostAction::ThemeRegisterRuntimeVariant {
+                    plugin_id: ctx.plugin_id.clone(),
+                    theme_json,
+                });
+            } else {
+                ctx.emit_ui_action(PluginUiHostAction::ThemeApplyPreview {
+                    plugin_id: ctx.plugin_id.clone(),
+                    theme_json,
+                });
+            }
             call.resolve(json!({ "ok": true }));
         }
         "vibex.theme.clearPreview" => {

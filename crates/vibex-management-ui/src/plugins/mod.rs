@@ -4,6 +4,7 @@
 //! pill, and external link confirmation guard.
 
 pub mod detail;
+pub mod publish;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{
     InstalledPlugin, PluginCategory, PluginCheckSeverity, PluginLifecycleState, PluginMarketEntry,
-    PluginSourceKind, PluginTrustTier, PluginUpdateCandidate,
+    PluginSourceKind, PluginTrustTier, PluginUpdateCandidate, PluginVisibility,
 };
 use vibex_nsh_ui::{
     FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
@@ -25,8 +26,9 @@ use vibex_nsh_ui::{
 
 use crate::{
     bridge::{
-        ManagementBridge, ManagementCommand, ManagementSnapshot, PluginDetailTab, PluginMarketSort,
-        PluginsSubView, group_installed_plugins, parse_safe_external_link_host,
+        ManagementBridge, ManagementCommand, ManagementSnapshot, PluginCreateStarterTemplate,
+        PluginDetailTab, PluginMarketSort, PluginsSubView, group_installed_plugins,
+        parse_safe_external_link_host,
     },
     i18n,
     shared::{
@@ -95,6 +97,15 @@ pub struct PluginsLocalState {
     pub uninstall_confirm: Signal<Option<(String, String)>>,
     pub secret_drafts: Signal<BTreeMap<String, String>>,
     pub settings_drafts: Signal<BTreeMap<String, String>>,
+    pub create_template: Signal<PluginCreateStarterTemplate>,
+    pub create_slug: Signal<String>,
+    pub create_name: Signal<String>,
+    pub create_description: Signal<String>,
+    pub publish_dir_nonce: Signal<u64>,
+    pub publish_dir_input: Signal<String>,
+    pub publish_visibility: Signal<PluginVisibility>,
+    pub publish_release_notes: Signal<String>,
+    pub publish_submit_pr: Signal<bool>,
 }
 
 impl PluginsLocalState {
@@ -114,6 +125,15 @@ impl PluginsLocalState {
             uninstall_confirm: signal(None),
             secret_drafts: signal(BTreeMap::new()),
             settings_drafts: signal(BTreeMap::new()),
+            create_template: signal(PluginCreateStarterTemplate::NativeUi),
+            create_slug: signal(String::new()),
+            create_name: signal(String::new()),
+            create_description: signal(String::new()),
+            publish_dir_nonce: signal(0),
+            publish_dir_input: signal(String::new()),
+            publish_visibility: signal(PluginVisibility::Public),
+            publish_release_notes: signal(String::new()),
+            publish_submit_pr: signal(true),
         }
     }
 
@@ -126,6 +146,17 @@ impl PluginsLocalState {
         if self.import_path_nonce.get_untracked() != plugins.import_path_nonce {
             self.import_path_nonce.set(plugins.import_path_nonce);
             self.import_path_input.set(plugins.import_path_seed.clone());
+        }
+        if let Some(pub_modal) = plugins.publish_modal.as_ref()
+            && self.publish_dir_nonce.get_untracked() != pub_modal.source_dir_nonce
+        {
+            self.publish_dir_nonce.set(pub_modal.source_dir_nonce);
+            self.publish_dir_input
+                .set(pub_modal.source_dir_seed.clone());
+            self.publish_visibility.set(pub_modal.visibility);
+            self.publish_release_notes
+                .set(pub_modal.release_notes.clone());
+            self.publish_submit_pr.set(pub_modal.submit_registry_pr);
         }
         if plugins.selected_detail_id.is_none()
             && self.detail_tab.get_untracked() != PluginDetailTab::Overview
@@ -173,7 +204,30 @@ pub fn render_plugins_workbench_live(
         }
 
         // Modal overlays owned by the Plugins surface.
-        if let Some(candidate) = snap.plugins.pending_update_review.as_ref() {
+        if let Some(auth) = snap.plugins.device_auth.as_ref() {
+            root = root.child(publish::render_device_auth_modal(
+                auth,
+                locale,
+                theme,
+                b_body.clone(),
+            ));
+        } else if let Some(pub_modal) = snap.plugins.publish_modal.as_ref() {
+            root = root.child(publish::render_publish_confirmation_modal(
+                &snap,
+                pub_modal,
+                local,
+                locale,
+                theme,
+                b_body.clone(),
+            ));
+        } else if snap.plugins.create_ai_modal_open {
+            root = root.child(publish::render_create_with_ai_modal(
+                local,
+                locale,
+                theme,
+                b_body.clone(),
+            ));
+        } else if let Some(candidate) = snap.plugins.pending_update_review.as_ref() {
             root = root.child(render_update_delta_modal(
                 candidate,
                 locale,
@@ -1349,93 +1403,7 @@ fn render_published_view(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let drafts = snap
-        .plugins
-        .published
-        .as_ref()
-        .map(|p| p.drafts.as_slice())
-        .unwrap_or(&[]);
-
-    let dock = workbench_toolbar_dock(switcher, view().size(px(0.0)).into_element());
-    let mut body = view().w_full().flex_col().gap(px(16.0)).child(dock);
-
-    let b_create = bridge;
-    body = body.child(empty_state(
-        icons::upload(),
-        locale.tr(
-            "Publish to GitHub with zero servers",
-            "零服务器一键发布至 GitHub",
-            "零伺服器一鍵發佈至 GitHub",
-        ),
-        Some(
-            locale
-                .tr(
-                    "Public plugins publish to your GitHub repository with topic vibex-plugin and index automatically into vibex-ai/vibex-plugins. Private plugins sync across your devices via your own GitHub Private Repository. Interactive GitHub Device Flow publishing arrives in Phase 3.",
-                    "公开插件将发布至你自己的 GitHub 仓库并自动收录至 vibex-ai/vibex-plugins 索引；“仅自己可见”插件通过你自己的 GitHub 私有仓库免费跨设备同步。一键 GitHub Device Flow 登录发布将在 Phase 3 开放。",
-                    "公開外掛將發佈至你自己的 GitHub 儲存庫並自動收錄至 vibex-ai/vibex-plugins 索引；「僅自己可見」外掛透過你自己的 GitHub 私有儲存庫免費跨裝置同步。一鍵 GitHub Device Flow 登入發佈將於 Phase 3 開放。",
-                )
-                .to_string(),
-        ),
-        Some(secondary_btn(
-            locale.tr("Import local plugin", "导入本地插件测试", "匯入本機外掛測試"),
-            Some(icons::folder()),
-            false,
-            false,
-            30.0,
-            theme,
-            move || b_create.send(ManagementCommand::OpenPluginImportModal),
-        )),
-        theme,
-    ));
-
-    if !drafts.is_empty() {
-        let rows: Vec<AnyElement> = drafts
-            .iter()
-            .map(|draft| {
-                view()
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                text(format!("{} · v{}", draft.slug, draft.version))
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg),
-                            )
-                            .child(
-                                text(draft.source_dir.clone())
-                                    .text_size(px(11.5))
-                                    .font_family(SharedString::from("monospace"))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(muted_pill(
-                        i18n::plugin_visibility_label(draft.visibility, locale),
-                        false,
-                        theme,
-                    ))
-                    .into_element()
-            })
-            .collect();
-        body = body.child(section_card(
-            Some(locale.tr("Saved publish drafts", "本地发布草稿", "本機發佈草稿")),
-            None,
-            None,
-            rows,
-            theme,
-        ));
-    }
-
-    body.into_element()
+    publish::render_published_workbench(snap, switcher, locale, theme, bridge)
 }
 
 // ---------------------------------------------------------------------------

@@ -46,6 +46,8 @@ export function createVibexApi(host) {
     theme: {
       current: () => host.call("vibex.theme.current", {}),
       applyPreview: (themeJson) => host.call("vibex.theme.applyPreview", { themeJson }),
+      registerRuntimeVariant: (themeJson) =>
+        host.call("vibex.theme.registerRuntimeVariant", { themeJson }),
       clearPreview: () => host.call("vibex.theme.clearPreview", {}),
       onChange: (listener) => host.on("theme.changed", listener),
     },

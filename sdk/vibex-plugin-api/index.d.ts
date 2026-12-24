@@ -163,6 +163,8 @@ declare module "@vibex/api" {
     mode: string;
     isDark: boolean;
     catalogGeneration: number;
+    reducedMotion: boolean;
+    ambientShaderAllowed: boolean;
   }
 
   export interface HelperCompletionParams {
@@ -292,6 +294,10 @@ declare module "@vibex/api" {
       params: { themeJson: string } | { theme: Record<string, unknown> };
       result: { ok: boolean };
     };
+    "vibex.theme.registerRuntimeVariant": {
+      params: { themeJson: string } | { theme: Record<string, unknown> };
+      result: { ok: boolean };
+    };
     "vibex.theme.clearPreview": {
       params: Record<string, never> | undefined;
       result: { ok: boolean };
@@ -332,6 +338,7 @@ declare module "@vibex/api" {
     "workspace.changed": WorkspaceSummary | null;
     "session.changed": ActiveSessionSummary | null;
     "theme.changed": ThemeSnapshot | null;
+    "customEditor.fileOpened": { workspaceId: string; path: string };
   }
 
   export interface VibexHostChannel {
@@ -402,6 +409,7 @@ declare module "@vibex/api" {
     readonly theme: {
       current(): Promise<ThemeSnapshot | null>;
       applyPreview(themeJson: string): Promise<{ ok: boolean }>;
+      registerRuntimeVariant(themeJson: string): Promise<{ ok: boolean }>;
       clearPreview(): Promise<{ ok: boolean }>;
       onChange(listener: (theme: ThemeSnapshot | null) => void): () => void;
     };

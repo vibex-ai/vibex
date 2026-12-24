@@ -16,12 +16,17 @@ use vibex_core::{
     PluginCategory, PluginCheckReport, PluginDetailRequest, PluginDetailResponse, PluginId,
     PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest, PluginLocalCheckRequest,
     PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry, PluginMarketSearchRequest,
-    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginSecretSetRequest,
+    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginPublishRequest,
+    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthState, PluginSecretSetRequest,
     PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSwitchVersionRequest,
     PluginThemePreviewRequest, PluginToolsExposedRequest, PluginTrustTier, PluginUninstallRequest,
-    PluginUpdateCandidate, PluginUpdateRequest, PublishedPluginsResponse,
+    PluginUpdateCandidate, PluginUpdateRequest, PluginVisibility, PluginVisibilityRequest,
+    PluginWithdrawVersionRequest, PublishedPluginsResponse,
 };
-use vibex_management_ui::bridge::{PluginDiagnosticLogItem, PluginRuntimeDiagnosticsView};
+use vibex_management_ui::bridge::{
+    PluginCreateStarterTemplate, PluginDeviceAuthView, PluginDiagnosticLogItem,
+    PluginPublishModalState, PluginRuntimeDiagnosticsView,
+};
 use vibex_management_ui::{
     ManagementCommand, PluginMarketSort, PluginThemePreviewBannerView, PluginsSlice, PluginsSubView,
 };
@@ -67,6 +72,12 @@ pub(super) struct PluginCenterHostState {
     pub import_report: Option<PluginCheckReport>,
     pub published: Option<PublishedPluginsResponse>,
     pub theme_preview: Option<PluginThemePreviewBannerView>,
+    pub create_ai_modal_open: bool,
+    pub device_auth: Option<PluginDeviceAuthView>,
+    pub device_auth_poll_task: Option<Task<()>>,
+    pub publish_modal: Option<PluginPublishModalState>,
+    pub publish_modal_nonce: u64,
+    pub pending_publish_after_auth: Option<Option<String>>,
     pub icon_requested: BTreeSet<String>,
     pub installed_task: Option<Task<()>>,
     pub market_task: Option<Task<()>>,
@@ -162,6 +173,9 @@ impl ManagementCenter {
                         })
                         .collect(),
                 }),
+            create_ai_modal_open: p.create_ai_modal_open,
+            device_auth: p.device_auth.clone(),
+            publish_modal: p.publish_modal.clone(),
         }
     }
 
@@ -395,15 +409,85 @@ impl ManagementCenter {
                 None
             }
             ManagementCommand::StartCreatePluginWithAi => {
-                self.plugins.notice = Some(
-                    management_locale_text(
-                        "AI plugin authoring skill & one-click scaffold launches in Phase 3. You can import and live-test any local plugin folder right now via Import.",
-                        "AI 一键创建插件工作流将在 Phase 3 上线。现在已可通过右上角“导入插件”加载本地目录并实时预览主题与能力包。",
-                        "AI 一鍵建立外掛工作流將於 Phase 3 上線。現在已可透過右上角「匯入外掛」載入本機資料夾並即時預覽主題與能力包。",
-                    )
-                    .to_string(),
-                );
+                self.plugins.create_ai_modal_open = true;
+                self.plugins.error = None;
                 cx.notify();
+                None
+            }
+            ManagementCommand::CloseCreatePluginWithAi => {
+                self.plugins.create_ai_modal_open = false;
+                cx.notify();
+                None
+            }
+            ManagementCommand::ScaffoldPluginWithAi {
+                template,
+                slug,
+                name,
+                description,
+            } => {
+                self.run_scaffold_plugin_with_ai(template, slug, name, description, cx);
+                None
+            }
+            ManagementCommand::StartPublisherDeviceAuth => {
+                self.run_start_publisher_device_auth(cx);
+                None
+            }
+            ManagementCommand::PollPublisherDeviceAuth { device_code_id } => {
+                self.run_poll_publisher_device_auth_once(device_code_id, cx);
+                None
+            }
+            ManagementCommand::CancelPublisherDeviceAuth => {
+                self.plugins.device_auth = None;
+                self.plugins.device_auth_poll_task = None;
+                self.plugins.pending_publish_after_auth = None;
+                cx.notify();
+                None
+            }
+            ManagementCommand::SignOutPublisher => {
+                self.run_sign_out_publisher(cx);
+                None
+            }
+            ManagementCommand::OpenPluginPublishModal { source_dir } => {
+                self.open_plugin_publish_modal(source_dir, cx);
+                None
+            }
+            ManagementCommand::ClosePluginPublishModal => {
+                self.plugins.publish_modal = None;
+                cx.notify();
+                None
+            }
+            ManagementCommand::PickPublishPluginFolder => {
+                self.pick_publish_plugin_folder(cx);
+                None
+            }
+            ManagementCommand::CheckPublishPluginFolder { directory } => {
+                self.run_check_publish_plugin_folder(directory, cx);
+                None
+            }
+            ManagementCommand::ConfirmPublishPlugin {
+                source_dir,
+                visibility,
+                release_notes,
+                submit_registry_pr,
+            } => {
+                self.run_confirm_publish_plugin(
+                    source_dir,
+                    visibility,
+                    release_notes,
+                    submit_registry_pr,
+                    cx,
+                );
+                None
+            }
+            ManagementCommand::SetPublishedPluginVisibility {
+                plugin_id,
+                visibility,
+            } => {
+                self.run_set_published_visibility(plugin_id, visibility, cx);
+                None
+            }
+            ManagementCommand::WithdrawPublishedPluginVersion { plugin_id, version } => {
+                self.run_withdraw_published_version(plugin_id, version, cx);
                 None
             }
             other => Some(other),
@@ -1425,5 +1509,502 @@ impl ManagementCenter {
             crate::theme::revert_live_plugin_theme_preview(&runtime.config().home_dir, cx);
         }
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3: Create with AI Scaffold, GitHub Device Flow & Publishing
+    // -----------------------------------------------------------------------
+
+    fn run_scaffold_plugin_with_ai(
+        &mut self,
+        template: PluginCreateStarterTemplate,
+        slug: String,
+        name: String,
+        description: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtime.clone() else {
+            self.plugins.error = Some("Local runtime required to scaffold a plugin".to_owned());
+            cx.notify();
+            return;
+        };
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
+        let starter_tpl = match template {
+            PluginCreateStarterTemplate::NativeUi => {
+                vibex_config_switch::PluginStarterTemplate::NativeUi
+            }
+            PluginCreateStarterTemplate::Theme => vibex_config_switch::PluginStarterTemplate::Theme,
+            PluginCreateStarterTemplate::McpBundle => {
+                vibex_config_switch::PluginStarterTemplate::McpBundle
+            }
+        };
+        let publisher = self
+            .plugins
+            .published
+            .as_ref()
+            .and_then(|p| p.account.as_ref())
+            .map(|a| a.handle.to_ascii_lowercase().replace('_', "-"));
+        self.plugins.busy_action = Some("scaffold".to_owned());
+        self.plugins.error = None;
+        cx.notify();
+
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                let svc = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+                let scaffolded = svc
+                    .scaffold_plugin(vibex_config_switch::PluginScaffoldRequest {
+                        template: starter_tpl,
+                        slug,
+                        name,
+                        publisher,
+                        description: Some(description),
+                        target_parent_dir: None,
+                    })
+                    .map_err(vibex_backend::BackendError::from)?;
+                let installed = svc
+                    .attach_local_plugin(PluginLocalAttachRequest {
+                        directory: scaffolded.directory.clone(),
+                        created_by_session_id: None,
+                        approved_permissions: Vec::new(),
+                    })
+                    .map_err(vibex_backend::BackendError::from)?;
+                Ok((scaffolded, installed))
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.plugins.busy_action = None;
+                match res {
+                    Ok((scaffolded, installed)) => {
+                        this.plugins.create_ai_modal_open = false;
+                        this.plugins.sub_view = PluginsSubView::Installed;
+                        this.plugins.notice = Some(format!(
+                            "Created `{}` in {} and attached in local dev mode with live hot reload.",
+                            installed.display_name, scaffolded.directory
+                        ));
+                        this.reload_desktop_plugin_themes(cx);
+                        this.refresh_plugins_installed(cx);
+                        this.open_plugin_detail(installed.plugin_id.as_str().to_owned(), false, cx);
+                    }
+                    Err(err) => {
+                        this.plugins.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_start_publisher_device_auth(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.plugins.busy_action = Some("device-auth".to_owned());
+        self.plugins.error = None;
+        cx.notify();
+
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend.plugin().start_publisher_device_auth().await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.plugins.busy_action = None;
+                match res {
+                    Ok(challenge) => {
+                        let device_code_id = challenge.device_code_id.clone();
+                        let interval_secs = challenge.interval_secs.max(2);
+                        this.plugins.device_auth = Some(PluginDeviceAuthView {
+                            device_code_id: challenge.device_code_id,
+                            user_code: challenge.user_code,
+                            verification_uri: challenge.verification_uri,
+                            interval_secs: challenge.interval_secs,
+                            expires_at_ms: challenge.expires_at_ms,
+                            state: PluginPublisherDeviceAuthState::Pending,
+                            message: None,
+                        });
+                        this.start_device_auth_poll_loop(device_code_id, interval_secs, cx);
+                    }
+                    Err(err) => {
+                        this.plugins.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn start_device_auth_poll_loop(
+        &mut self,
+        device_code_id: String,
+        interval_secs: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.plugins.device_auth_poll_task = Some(cx.spawn(async move |this, cx| {
+            let mut delay_secs = interval_secs.max(2);
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(delay_secs))
+                    .await;
+                let still_active = this
+                    .read_with(cx, |this, _| {
+                        this.plugins
+                            .device_auth
+                            .as_ref()
+                            .is_some_and(|a| a.device_code_id == device_code_id)
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    break;
+                }
+                let backend_poll = backend.clone();
+                let id_poll = device_code_id.clone();
+                let res = management_off_thread(cx, async move {
+                    backend_poll
+                        .plugin()
+                        .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                            device_code_id: id_poll,
+                        })
+                        .await
+                })
+                .await;
+
+                let mut done = false;
+                let _ = this.update(cx, |this, cx| {
+                    if let Ok(status) = res {
+                        match status.state {
+                            PluginPublisherDeviceAuthState::Authorized => {
+                                this.plugins.device_auth = None;
+                                this.plugins.device_auth_poll_task = None;
+                                this.plugins.notice = status
+                                    .account
+                                    .as_ref()
+                                    .map(|a| format!("Connected GitHub publisher @{}", a.handle));
+                                this.refresh_published_plugins(cx);
+                                if let Some(pending_dir) =
+                                    this.plugins.pending_publish_after_auth.take()
+                                {
+                                    this.open_publish_modal_direct(pending_dir, cx);
+                                }
+                                done = true;
+                            }
+                            PluginPublisherDeviceAuthState::SlowDown => {
+                                delay_secs = delay_secs.saturating_add(5);
+                                if let Some(view) = this.plugins.device_auth.as_mut() {
+                                    view.state = status.state;
+                                    view.message = status.message;
+                                }
+                            }
+                            PluginPublisherDeviceAuthState::Expired
+                            | PluginPublisherDeviceAuthState::Denied => {
+                                if let Some(view) = this.plugins.device_auth.as_mut() {
+                                    view.state = status.state;
+                                    view.message = status.message;
+                                }
+                                done = true;
+                            }
+                            PluginPublisherDeviceAuthState::Pending => {}
+                        }
+                        cx.notify();
+                    }
+                });
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn run_poll_publisher_device_auth_once(
+        &mut self,
+        device_code_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                        device_code_id,
+                    })
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(status) = res {
+                    if status.state == PluginPublisherDeviceAuthState::Authorized {
+                        this.plugins.device_auth = None;
+                        this.plugins.device_auth_poll_task = None;
+                        this.refresh_published_plugins(cx);
+                        if let Some(pending_dir) = this.plugins.pending_publish_after_auth.take() {
+                            this.open_publish_modal_direct(pending_dir, cx);
+                        }
+                    } else if let Some(view) = this.plugins.device_auth.as_mut() {
+                        view.state = status.state;
+                        view.message = status.message;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_sign_out_publisher(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .sign_out_publisher(MutationRequest::new(()))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.plugins.notice =
+                            Some("Signed out GitHub publisher account".to_owned());
+                        this.refresh_published_plugins(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn open_plugin_publish_modal(&mut self, source_dir: Option<String>, cx: &mut Context<Self>) {
+        let connected = self
+            .plugins
+            .published
+            .as_ref()
+            .and_then(|p| p.account.as_ref())
+            .is_some();
+        if !connected {
+            self.plugins.pending_publish_after_auth = Some(source_dir);
+            self.run_start_publisher_device_auth(cx);
+            return;
+        }
+        self.open_publish_modal_direct(source_dir, cx);
+    }
+
+    fn open_publish_modal_direct(&mut self, source_dir: Option<String>, cx: &mut Context<Self>) {
+        self.plugins.publish_modal_nonce = self.plugins.publish_modal_nonce.wrapping_add(1);
+        let seed = source_dir.clone().unwrap_or_default();
+        self.plugins.publish_modal = Some(PluginPublishModalState {
+            source_dir_nonce: self.plugins.publish_modal_nonce,
+            source_dir_seed: seed.clone(),
+            visibility: PluginVisibility::Public,
+            release_notes: String::new(),
+            submit_registry_pr: true,
+            report: None,
+            busy: false,
+            published_result: None,
+        });
+        cx.notify();
+        if !seed.trim().is_empty() {
+            self.run_check_publish_plugin_folder(seed, cx);
+        }
+    }
+
+    fn pick_publish_plugin_folder(&mut self, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                management_locale_text(
+                    "Select plugin directory to publish",
+                    "选择要发布的插件目录",
+                    "選擇要發佈的外掛資料夾",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = prompt.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let chosen = first.to_string_lossy().into_owned();
+                let _ = this.update(cx, |this, cx| {
+                    this.plugins.publish_modal_nonce =
+                        this.plugins.publish_modal_nonce.wrapping_add(1);
+                    if let Some(modal) = this.plugins.publish_modal.as_mut() {
+                        modal.source_dir_nonce = this.plugins.publish_modal_nonce;
+                        modal.source_dir_seed = chosen.clone();
+                    }
+                    this.run_check_publish_plugin_folder(chosen, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_check_publish_plugin_folder(&mut self, directory: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .check_local_plugin(PluginLocalCheckRequest { directory })
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(report) => {
+                        if let Some(modal) = this.plugins.publish_modal.as_mut() {
+                            modal.report = Some(report);
+                        }
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_confirm_publish_plugin(
+        &mut self,
+        source_dir: String,
+        visibility: PluginVisibility,
+        release_notes: String,
+        submit_registry_pr: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if let Some(modal) = self.plugins.publish_modal.as_mut() {
+            modal.busy = true;
+            modal.published_result = None;
+        }
+        self.plugins.error = None;
+        cx.notify();
+
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .publish_plugin(MutationRequest::new(PluginPublishRequest {
+                        source_dir,
+                        visibility,
+                        release_notes,
+                        submit_registry_pr,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(modal) = this.plugins.publish_modal.as_mut() {
+                    modal.busy = false;
+                    match res {
+                        Ok(published) => {
+                            this.plugins.notice = Some(format!(
+                                "Published {} v{} to {}",
+                                published.plugin_id, published.version, published.release_url
+                            ));
+                            modal.published_result = Some(published);
+                            this.refresh_published_plugins(cx);
+                        }
+                        Err(err) => {
+                            this.plugins.error = Some(err.message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_set_published_visibility(
+        &mut self,
+        plugin_id: String,
+        visibility: PluginVisibility,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed) = PluginId::parse(plugin_id) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .set_published_visibility(MutationRequest::new(PluginVisibilityRequest {
+                        plugin_id: parsed,
+                        visibility,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(summary) => {
+                        this.plugins.notice = Some(format!(
+                            "Updated visibility for `{}` to {:?}",
+                            summary.slug, summary.visibility
+                        ));
+                        this.refresh_published_plugins(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_withdraw_published_version(
+        &mut self,
+        plugin_id: String,
+        version: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed) = PluginId::parse(plugin_id) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .withdraw_published_version(MutationRequest::new(
+                        PluginWithdrawVersionRequest {
+                            plugin_id: parsed,
+                            version,
+                        },
+                    ))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.plugins.notice = Some("Release withdrawn on GitHub".to_owned());
+                        this.refresh_published_plugins(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
     }
 }

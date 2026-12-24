@@ -88,12 +88,23 @@ mod native_export;
 mod native_import;
 mod native_surface;
 pub mod plugin;
+pub mod plugin_authoring;
 mod plugin_market;
+pub mod plugin_publish;
 pub mod program_resolution;
 mod provider_projection;
 pub use model_gateway::*;
 pub use plugin::{
     EnabledPluginThemeSource, OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64, PluginConfigService,
+};
+pub use plugin_authoring::{
+    BUILTIN_PLUGIN_DEV_SKILL_ID, BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN, ExposedPluginAgentTool,
+    PluginPublishDraftPreview, PluginScaffoldRequest, PluginScaffoldResult, PluginStarterTemplate,
+    canonical_plugin_tool_name, validate_agent_tool_arguments,
+};
+pub use plugin_publish::{
+    DEFAULT_GITHUB_OAUTH_CLIENT_ID, DeterministicPluginArchive, PLUGIN_PUBLISHER_SECRET_KEY,
+    build_deterministic_vbxpkg,
 };
 pub use program_resolution::{
     ResolvedAgentProgram, apply_user_cli_compatibility_policy,
