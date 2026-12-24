@@ -1186,6 +1186,7 @@ impl PluginConfigService {
 
         // 2. Commit `registry/<slug>.json` onto fork default branch.
         let entry = json!({
+            "schemaVersion": "vibex-plugin-registry-entry.v1",
             "id": manifest.id.as_str(),
             "slug": manifest.slug,
             "repository": repo_url,

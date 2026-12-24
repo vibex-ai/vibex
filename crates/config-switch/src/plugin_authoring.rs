@@ -562,7 +562,8 @@ fn write_theme_starter(
     )
     .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
 
-    // Paired WCAG AA (>= 4.5:1) Light & Dark theme pack.
+    // Paired WCAG AA (>= 4.5:1) Light & Dark theme pack using canonical
+    // kebab-case semantic roles matching `crates/vibex-ui/theme/tokens.json`.
     let theme_json = json!({
         "schemaVersion": "vibex-theme-file.v1",
         "themes": [
@@ -574,11 +575,11 @@ fn write_theme_starter(
                     "background": "#f8f9fb",
                     "foreground": "#111827",
                     "primary": "#1d4ed8",
-                    "primaryForeground": "#ffffff",
+                    "primary-foreground": "#ffffff",
                     "secondary": "#eef2f7",
-                    "secondaryForeground": "#1f2937",
+                    "secondary-foreground": "#1f2937",
                     "muted": "#f1f5f9",
-                    "mutedForeground": "#475569",
+                    "muted-foreground": "#475569",
                     "border": "#d6dde8"
                 }
             },
@@ -590,11 +591,11 @@ fn write_theme_starter(
                     "background": "#0f141c",
                     "foreground": "#f3f6fc",
                     "primary": "#60a5fa",
-                    "primaryForeground": "#0b1220",
+                    "primary-foreground": "#0b1220",
                     "secondary": "#18202c",
-                    "secondaryForeground": "#e5ecf7",
+                    "secondary-foreground": "#e5ecf7",
                     "muted": "#161d28",
-                    "mutedForeground": "#94a3b8",
+                    "muted-foreground": "#94a3b8",
                     "border": "#263244"
                 }
             }
