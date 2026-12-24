@@ -10,7 +10,7 @@
 //! light/dark families alongside standalone light and dark themes using crisp
 //! layered UI swatches so every built-in and custom theme stays scannable.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use gpui::{
     AnyElement, App, ClickEvent, Hsla, IntoElement, MouseButton, Role, SharedString,
@@ -25,7 +25,9 @@ use gpui_component::{
     v_flex,
 };
 use vibex_desktop_model::{ThemeMode, ThemeSelection};
-use vibex_ui::{GpuiThemeDefinition, GpuiThemeMode, resolve_selection, themes_for};
+use vibex_ui::{
+    GpuiThemeDefinition, GpuiThemeMode, ThemeOrigin, resolve_selection, theme_origin, themes_for,
+};
 
 use crate::theme;
 
@@ -834,13 +836,114 @@ pub struct ThemePaletteCard {
 }
 
 /// Builds the ordered catalog of theme palette cards covering every theme in
-/// `themes_for(Light)` and `themes_for(Dark)` (built-in and custom) once.
+/// `themes_for(Light)` and `themes_for(Dark)` (installed plugins, custom user
+/// files, and built-in themes) once.
+///
+/// User-installed plugin themes and custom theme files are paired into
+/// combined Light/Dark cards and placed ahead of built-in themes so installed
+/// themes are immediately reachable without expanding the full grid.
 pub fn theme_palette_catalog() -> Vec<ThemePaletteCard> {
-    let light_all: Vec<&'static GpuiThemeDefinition> = themes_for(GpuiThemeMode::Light).collect();
-    let dark_all: Vec<&'static GpuiThemeDefinition> = themes_for(GpuiThemeMode::Dark).collect();
+    let entries: Vec<(&'static GpuiThemeDefinition, ThemeOrigin)> =
+        themes_for(GpuiThemeMode::Light)
+            .chain(themes_for(GpuiThemeMode::Dark))
+            .map(|def| (def, theme_origin(def.id).unwrap_or(ThemeOrigin::BuiltIn)))
+            .collect();
+    build_theme_palette_catalog(&entries)
+}
+
+fn build_theme_palette_catalog(
+    entries: &[(&'static GpuiThemeDefinition, ThemeOrigin)],
+) -> Vec<ThemePaletteCard> {
+    let mut light_all = Vec::new();
+    let mut dark_all = Vec::new();
+    for &(def, _) in entries {
+        match def.mode {
+            GpuiThemeMode::Light => light_all.push(def),
+            GpuiThemeMode::Dark => dark_all.push(def),
+        }
+    }
+
+    let builtin_family_ids: HashSet<&'static str> = PAIRED_THEME_FAMILIES
+        .iter()
+        .flat_map(|&(_, _, l, d)| [l, d])
+        .collect();
+
     let mut used: HashSet<&'static str> = HashSet::new();
     let mut cards = Vec::new();
 
+    // 1. Installed plugin themes first, grouped per plugin so paired Light &
+    //    Dark variants combine into one dual-swatch card just like built-ins.
+    let mut plugin_order: Vec<String> = Vec::new();
+    let mut plugin_groups: BTreeMap<
+        String,
+        (
+            String,
+            Vec<&'static GpuiThemeDefinition>,
+            Vec<&'static GpuiThemeDefinition>,
+        ),
+    > = BTreeMap::new();
+    for (def, origin) in entries {
+        if let ThemeOrigin::Plugin {
+            plugin_id,
+            plugin_slug,
+            ..
+        } = origin
+        {
+            if !plugin_groups.contains_key(plugin_id) {
+                plugin_order.push(plugin_id.clone());
+            }
+            let entry = plugin_groups
+                .entry(plugin_id.clone())
+                .or_insert_with(|| (plugin_slug.clone(), Vec::new(), Vec::new()));
+            match def.mode {
+                GpuiThemeMode::Light => entry.1.push(*def),
+                GpuiThemeMode::Dark => entry.2.push(*def),
+            }
+        }
+    }
+
+    for plugin_id in plugin_order {
+        let Some((plugin_slug, lights, darks)) = plugin_groups.remove(&plugin_id) else {
+            continue;
+        };
+        let paired_cards = pair_custom_theme_group(&plugin_slug, &lights, &darks, true);
+        for card in paired_cards {
+            if let Some(def) = card.light {
+                used.insert(def.id);
+            }
+            if let Some(def) = card.dark {
+                used.insert(def.id);
+            }
+            cards.push(card);
+        }
+    }
+
+    // 2. Standalone user-file themes next (excluding files that shadow a
+    //    built-in slot, which stay in that built-in family's card).
+    let mut user_lights = Vec::new();
+    let mut user_darks = Vec::new();
+    for (def, origin) in entries {
+        if matches!(origin, ThemeOrigin::UserFile)
+            && !builtin_family_ids.contains(def.id)
+            && !used.contains(def.id)
+        {
+            match def.mode {
+                GpuiThemeMode::Light => user_lights.push(*def),
+                GpuiThemeMode::Dark => user_darks.push(*def),
+            }
+        }
+    }
+    for card in pair_custom_theme_group("", &user_lights, &user_darks, false) {
+        if let Some(def) = card.light {
+            used.insert(def.id);
+        }
+        if let Some(def) = card.dark {
+            used.insert(def.id);
+        }
+        cards.push(card);
+    }
+
+    // 3. Built-in paired families in authored order.
     for &(slug, family_name, light_id, dark_id) in PAIRED_THEME_FAMILIES {
         let light = light_all.iter().copied().find(|def| def.id == light_id);
         let dark = dark_all.iter().copied().find(|def| def.id == dark_id);
@@ -860,6 +963,7 @@ pub fn theme_palette_catalog() -> Vec<ThemePaletteCard> {
         }
     }
 
+    // 4. Any remaining standalone built-in themes.
     for def in light_all {
         if used.insert(def.id) {
             cards.push(ThemePaletteCard {
@@ -883,6 +987,164 @@ pub fn theme_palette_catalog() -> Vec<ThemePaletteCard> {
     }
 
     cards
+}
+
+/// Pairs Light and Dark variants belonging to a single plugin (or loose user
+/// theme set) into combined dual-swatch cards.
+fn pair_custom_theme_group(
+    plugin_slug: &str,
+    lights: &[&'static GpuiThemeDefinition],
+    darks: &[&'static GpuiThemeDefinition],
+    zip_unmatched_within_plugin: bool,
+) -> Vec<ThemePaletteCard> {
+    let mut paired: Vec<(
+        Option<&'static GpuiThemeDefinition>,
+        Option<&'static GpuiThemeDefinition>,
+    )> = Vec::new();
+    let mut dark_used = vec![false; darks.len()];
+    let mut unmatched_lights = Vec::new();
+
+    // Pass 1: exact stem match after stripping mode suffix ("Ocean Light" <-> "Ocean Dark").
+    for &light in lights {
+        let light_stem = normalized_theme_stem(light.name, light.id);
+        if let Some(dark_idx) = darks.iter().enumerate().find_map(|(idx, dark)| {
+            (!dark_used[idx] && normalized_theme_stem(dark.name, dark.id) == light_stem)
+                .then_some(idx)
+        }) {
+            dark_used[dark_idx] = true;
+            paired.push((Some(light), Some(darks[dark_idx])));
+        } else {
+            unmatched_lights.push(light);
+        }
+    }
+
+    let mut unmatched_darks: Vec<&'static GpuiThemeDefinition> = darks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &dark)| (!dark_used[idx]).then_some(dark))
+        .collect();
+
+    // Pass 2 (within a single plugin): zip remaining Light + Dark palettes so a
+    // theme pack like "Christmas Snow Light" + "Christmas Hearth Dark" always
+    // renders as one unified Light/Dark card.
+    if zip_unmatched_within_plugin {
+        let mut light_iter = unmatched_lights.into_iter();
+        let mut dark_iter = unmatched_darks.into_iter();
+        loop {
+            match (light_iter.next(), dark_iter.next()) {
+                (Some(l), Some(d)) => paired.push((Some(l), Some(d))),
+                (Some(l), None) => paired.push((Some(l), None)),
+                (None, Some(d)) => paired.push((None, Some(d))),
+                (None, None) => break,
+            }
+        }
+    } else {
+        for l in unmatched_lights {
+            paired.push((Some(l), None));
+        }
+        for d in unmatched_darks.drain(..) {
+            paired.push((None, Some(d)));
+        }
+    }
+
+    let single_card_plugin = zip_unmatched_within_plugin && paired.len() == 1;
+    paired
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (light, dark))| {
+            let (id, name) = match (light, dark) {
+                (Some(l), Some(d)) => {
+                    let card_id = if single_card_plugin && !plugin_slug.is_empty() {
+                        format!("plugin-{plugin_slug}")
+                    } else if !plugin_slug.is_empty() {
+                        format!("plugin-{plugin_slug}-{idx}")
+                    } else {
+                        format!("custom-{}", l.id)
+                    };
+                    let card_name = paired_custom_family_name(
+                        l.name,
+                        d.name,
+                        if single_card_plugin { plugin_slug } else { "" },
+                    );
+                    (card_id, card_name)
+                }
+                (Some(def), None) | (None, Some(def)) => (def.id.to_string(), def.name.to_string()),
+                (None, None) => unreachable!(),
+            };
+            ThemePaletteCard {
+                id,
+                name,
+                light,
+                dark,
+            }
+        })
+        .collect()
+}
+
+fn strip_mode_suffix_words(name: &str) -> String {
+    let mut words: Vec<&str> = name.split_whitespace().collect();
+    while let Some(&last) = words.last() {
+        let lower = last.to_ascii_lowercase();
+        if matches!(lower.as_str(), "light" | "dark" | "day" | "night") && words.len() > 1 {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
+fn normalized_theme_stem(name: &str, id: &str) -> String {
+    let stripped = strip_mode_suffix_words(name).to_ascii_lowercase();
+    if !stripped.is_empty() {
+        return stripped;
+    }
+    let tail = id.rsplit_once("--").map_or(id, |(_, t)| t);
+    tail.trim_end_matches("-light")
+        .trim_end_matches("-dark")
+        .to_ascii_lowercase()
+}
+
+fn humanize_slug(slug: &str) -> String {
+    slug.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().to_string();
+                    word.push_str(&chars.as_str().to_ascii_lowercase());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn paired_custom_family_name(light_name: &str, dark_name: &str, plugin_slug: &str) -> String {
+    let light_stem = strip_mode_suffix_words(light_name);
+    let dark_stem = strip_mode_suffix_words(dark_name);
+    if !light_stem.is_empty() && light_stem.eq_ignore_ascii_case(&dark_stem) {
+        return light_stem;
+    }
+    if !plugin_slug.is_empty() {
+        let humanized = humanize_slug(plugin_slug);
+        if !humanized.is_empty() {
+            return humanized;
+        }
+    }
+    let common_words: Vec<&str> = light_stem
+        .split_whitespace()
+        .zip(dark_stem.split_whitespace())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .map(|(a, _)| a)
+        .collect();
+    if !common_words.is_empty() {
+        return common_words.join(" ");
+    }
+    light_name.to_string()
 }
 
 /// Localized labels for tooltips, accessibility names, and mode tags in
@@ -1541,5 +1803,87 @@ mod tests {
         assert_eq!(theme_palette_visible_count(4, 3, false), 4);
         assert_eq!(theme_palette_visible_count(18, 3, true), 18);
         assert_eq!(theme_palette_visible_count(18, 2, true), 18);
+    }
+
+    #[test]
+    fn installed_plugin_and_user_themes_pair_light_dark_and_lead_builtins() {
+        let builtin_light = themes_for(GpuiThemeMode::Light)
+            .find(|d| d.id == "vibex-light")
+            .unwrap();
+        let builtin_dark = themes_for(GpuiThemeMode::Dark)
+            .find(|d| d.id == "vibex-dark")
+            .unwrap();
+
+        let xmas_light: &'static GpuiThemeDefinition = Box::leak(Box::new(GpuiThemeDefinition {
+            id: "christmas-theme--christmas-snow-light",
+            name: "Christmas Snow Light",
+            mode: GpuiThemeMode::Light,
+            tokens: builtin_light.tokens,
+            highlight_json: builtin_light.highlight_json,
+        }));
+        let xmas_dark: &'static GpuiThemeDefinition = Box::leak(Box::new(GpuiThemeDefinition {
+            id: "christmas-theme--christmas-hearth-dark",
+            name: "Christmas Hearth Dark",
+            mode: GpuiThemeMode::Dark,
+            tokens: builtin_dark.tokens,
+            highlight_json: builtin_dark.highlight_json,
+        }));
+        let user_light: &'static GpuiThemeDefinition = Box::leak(Box::new(GpuiThemeDefinition {
+            id: "ocean-breeze-light",
+            name: "Ocean Breeze Light",
+            mode: GpuiThemeMode::Light,
+            tokens: builtin_light.tokens,
+            highlight_json: builtin_light.highlight_json,
+        }));
+        let user_dark: &'static GpuiThemeDefinition = Box::leak(Box::new(GpuiThemeDefinition {
+            id: "ocean-breeze-dark",
+            name: "Ocean Breeze Dark",
+            mode: GpuiThemeMode::Dark,
+            tokens: builtin_dark.tokens,
+            highlight_json: builtin_dark.highlight_json,
+        }));
+
+        let entries = vec![
+            (builtin_light, ThemeOrigin::BuiltIn),
+            (builtin_dark, ThemeOrigin::BuiltIn),
+            (
+                xmas_light,
+                ThemeOrigin::Plugin {
+                    plugin_id: "vibex-ai.christmas-theme".to_owned(),
+                    plugin_slug: "christmas-theme".to_owned(),
+                    version: "0.2.0".to_owned(),
+                    theme_slug: "christmas-snow-light".to_owned(),
+                },
+            ),
+            (
+                xmas_dark,
+                ThemeOrigin::Plugin {
+                    plugin_id: "vibex-ai.christmas-theme".to_owned(),
+                    plugin_slug: "christmas-theme".to_owned(),
+                    version: "0.2.0".to_owned(),
+                    theme_slug: "christmas-hearth-dark".to_owned(),
+                },
+            ),
+            (user_light, ThemeOrigin::UserFile),
+            (user_dark, ThemeOrigin::UserFile),
+        ];
+
+        let catalog = build_theme_palette_catalog(&entries);
+        assert_eq!(catalog.len(), 3);
+
+        // Installed plugin theme comes first, paired into one dual-swatch card.
+        assert_eq!(catalog[0].name, "Christmas Theme");
+        assert_eq!(catalog[0].light.map(|d| d.id), Some(xmas_light.id));
+        assert_eq!(catalog[0].dark.map(|d| d.id), Some(xmas_dark.id));
+
+        // Paired user-file theme comes next, ahead of built-ins.
+        assert_eq!(catalog[1].name, "Ocean Breeze");
+        assert_eq!(catalog[1].light.map(|d| d.id), Some(user_light.id));
+        assert_eq!(catalog[1].dark.map(|d| d.id), Some(user_dark.id));
+
+        // Built-in families follow afterwards.
+        assert_eq!(catalog[2].id, "vibex");
+        assert_eq!(catalog[2].light.map(|d| d.id), Some(builtin_light.id));
+        assert_eq!(catalog[2].dark.map(|d| d.id), Some(builtin_dark.id));
     }
 }
