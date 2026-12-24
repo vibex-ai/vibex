@@ -20,11 +20,15 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use crate::{
     copy, theme,
     ui::{
-        action, field,
+        action, field, markdown,
         sheet::{bottom_sheet, sheet_body, sheet_header},
         surface,
     },
 };
+
+/// Collapsed preview budget for long Skill Markdown documents (`SKILL.md`).
+const SKILL_DOC_PREVIEW_LINES: usize = 14;
+const SKILL_DOC_PREVIEW_CHARS: usize = 900;
 
 /// Semantic tone for Config Center status pills and banners.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -395,9 +399,11 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
     let agent_filter = signal(AgentFilterMode::All);
     let active_sheet = signal(ActiveSheet::None);
     let confirm_delete_id = signal(None::<String>);
+    let skill_content_expanded = signal(false);
     let prompt_title = signal(String::new());
     let prompt_body = signal(String::new());
     let prompt_enabled = signal(true);
+    let prompt_preview_mode = signal(false);
 
     let last_tab = stored(active_tab.get_untracked());
     effect(move || {
@@ -405,6 +411,7 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
         if last_tab.replace(current) != current {
             search_query.set(String::new());
             confirm_delete_id.set(None);
+            skill_content_expanded.set(false);
             active_sheet.set(ActiveSheet::None);
         }
     });
@@ -415,6 +422,7 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
             prompt_title.set(p.display_name.clone());
             prompt_body.set(p.body.clone());
             prompt_enabled.set(p.enabled);
+            prompt_preview_mode.set(!p.body.trim().is_empty());
             active_sheet.set(ActiveSheet::Prompt {
                 id: Some(p.id.clone()),
             });
@@ -422,6 +430,7 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
             prompt_title.set(String::new());
             prompt_body.set(String::new());
             prompt_enabled.set(true);
+            prompt_preview_mode.set(false);
             active_sheet.set(ActiveSheet::Prompt { id: None });
         }
     });
@@ -459,6 +468,7 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
                             if !matches!(active_sheet.get_untracked(), ActiveSheet::None) {
                                 active_sheet.set(ActiveSheet::None);
                                 confirm_delete_id.set(None);
+                                skill_content_expanded.set(false);
                             } else {
                                 on_close();
                             }
@@ -697,6 +707,7 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
                                 search_query,
                                 active_sheet,
                                 confirm_delete_id,
+                                skill_content_expanded,
                             )
                             .into_element(),
                             ManagementTabView::Prompts => {
@@ -712,9 +723,11 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
             host,
             active_sheet,
             confirm_delete_id,
+            skill_content_expanded,
             prompt_title,
             prompt_body,
             prompt_enabled,
+            prompt_preview_mode,
             item_feedback,
             busy,
         ))
@@ -1464,6 +1477,7 @@ fn render_skills_tab(
     search_query: Signal<String>,
     active_sheet: Signal<ActiveSheet>,
     confirm_delete_id: Signal<Option<String>>,
+    skill_content_expanded: Signal<bool>,
 ) -> impl IntoElement {
     let items = host.skills.get();
     let is_loading = host.loading.get();
@@ -1532,6 +1546,7 @@ fn render_skills_tab(
                     .gap(px(12.0))
                     .child(
                         button()
+                            .test_id(&format!("management-skill-row-{}", item.id))
                             .flex_1()
                             .min_w(px(0.0))
                             .flex_row()
@@ -1541,6 +1556,7 @@ fn render_skills_tab(
                             .on_press(move || {
                                 dismiss_keyboard();
                                 confirm_delete_id.set(None);
+                                skill_content_expanded.set(false);
                                 active_sheet.set(ActiveSheet::Skill(id_detail.clone()));
                             })
                             .child(resource_icon_tile(
@@ -1699,6 +1715,7 @@ fn render_prompts_tab(
                     .gap(px(12.0))
                     .child(
                         button()
+                            .test_id(&format!("management-prompt-row-{}", item.id))
                             .flex_1()
                             .min_w(px(0.0))
                             .flex_row()
@@ -1755,9 +1772,11 @@ fn detail_sheet(
     host: ManagementHost,
     active_sheet: Signal<ActiveSheet>,
     confirm_delete_id: Signal<Option<String>>,
+    skill_content_expanded: Signal<bool>,
     prompt_title: Signal<String>,
     prompt_body: Signal<String>,
     prompt_enabled: Signal<bool>,
+    prompt_preview_mode: Signal<bool>,
     item_feedback: Signal<Option<ItemFeedbackView>>,
     busy: Signal<bool>,
 ) -> impl IntoElement {
@@ -1767,6 +1786,7 @@ fn detail_sheet(
             dismiss_keyboard();
             active_sheet.set(ActiveSheet::None);
             confirm_delete_id.set(None);
+            skill_content_expanded.set(false);
         },
         dynamic(move || match active_sheet.get() {
             ActiveSheet::None => view().into_element(),
@@ -1794,6 +1814,7 @@ fn detail_sheet(
                 &id,
                 active_sheet,
                 confirm_delete_id,
+                skill_content_expanded,
                 item_feedback,
                 busy,
             )
@@ -1806,6 +1827,7 @@ fn detail_sheet(
                 prompt_title,
                 prompt_body,
                 prompt_enabled,
+                prompt_preview_mode,
                 busy,
             )
             .into_element(),
@@ -2196,11 +2218,14 @@ fn render_route_detail_sheet(
                     .agent_model_id
                     .map(|id| kv_line(copy::text("Model ID", "对外模型 ID", "對外模型 ID"), id)),
             )
-            .children(route.description.map(|desc| {
-                text(desc)
-                    .text_size(px(theme::font_caption()))
-                    .text_color(theme::text_secondary)
-            })),
+            .children(
+                route
+                    .description
+                    .filter(|desc| !desc.trim().is_empty())
+                    .map(|desc| {
+                        markdown::static_block(desc, theme::font_caption(), theme::text_secondary)
+                    }),
+            ),
     );
 
     if !route.members.is_empty() {
@@ -2357,11 +2382,18 @@ fn render_mcp_detail_sheet(
                         item.endpoint_summary.clone(),
                     )
                 }))
-                .children(item.description.clone().map(|desc| {
-                    text(desc)
-                        .text_size(px(theme::font_caption()))
-                        .text_color(theme::text_secondary)
-                })),
+                .children(
+                    item.description
+                        .clone()
+                        .filter(|desc| !desc.trim().is_empty())
+                        .map(|desc| {
+                            markdown::static_block(
+                                desc,
+                                theme::font_caption(),
+                                theme::text_secondary,
+                            )
+                        }),
+                ),
         )
         .child(
             tonal_card().child(
@@ -2445,11 +2477,13 @@ fn render_mcp_detail_sheet(
         .into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_skill_detail_sheet(
     host: &ManagementHost,
     skill_id: &str,
     active_sheet: Signal<ActiveSheet>,
     confirm_delete_id: Signal<Option<String>>,
+    skill_content_expanded: Signal<bool>,
     item_feedback: Signal<Option<ItemFeedbackView>>,
     busy: Signal<bool>,
 ) -> impl IntoElement {
@@ -2515,11 +2549,18 @@ fn render_skill_detail_sheet(
                                 ),
                         ),
                 )
-                .children(item.description.clone().map(|desc| {
-                    text(desc)
-                        .text_size(px(theme::font_caption()))
-                        .text_color(theme::text_secondary)
-                })),
+                .children(
+                    item.description
+                        .clone()
+                        .filter(|desc| !desc.trim().is_empty())
+                        .map(|desc| {
+                            markdown::static_block(
+                                desc,
+                                theme::font_caption(),
+                                theme::text_secondary,
+                            )
+                        }),
+                ),
         )
         .child(
             tonal_card().child(
@@ -2560,23 +2601,80 @@ fn render_skill_detail_sheet(
     if let Some(preview) = item.content_preview
         && !preview.trim().is_empty()
     {
-        body = body.child(
-            tonal_card()
-                .p(px(14.0))
-                .gap(px(6.0))
-                .child(
-                    text(copy::text("Content preview", "内容预览", "內容預覽"))
-                        .text_size(px(theme::font_hint()))
+        let doc = markdown::strip_yaml_frontmatter(&preview).to_owned();
+        let excerpt =
+            markdown::preview_excerpt(&doc, SKILL_DOC_PREVIEW_LINES, SKILL_DOC_PREVIEW_CHARS);
+        let truncated = excerpt.truncated;
+        let total_lines = excerpt.total_lines;
+        let collapsed_text = excerpt.text;
+        let full_text = doc;
+
+        let mut content_card = tonal_card()
+            .p(px(14.0))
+            .gap(px(8.0))
+            .child(
+                text(copy::text(
+                    "Instructions (SKILL.md)",
+                    "技能说明（SKILL.md）",
+                    "技能說明（SKILL.md）",
+                ))
+                .text_size(px(theme::font_hint()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_muted),
+            )
+            .child(
+                view()
+                    .test_id("management-skill-content-markdown")
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(theme::RADIUS_BUTTON))
+                    .bg(theme::block_inset)
+                    .child(markdown::reactive_block(
+                        move || {
+                            if skill_content_expanded.get() || !truncated {
+                                full_text.clone()
+                            } else {
+                                collapsed_text.clone()
+                            }
+                        },
+                        theme::font_caption(),
+                        theme::foreground,
+                    )),
+            );
+
+        if truncated {
+            content_card = content_card.child(
+                button()
+                    .test_id("management-skill-content-expand")
+                    .w_full()
+                    .h(px(34.0))
+                    .rounded(px(theme::RADIUS_BUTTON))
+                    .bg(theme::block_inset)
+                    .items_center()
+                    .justify_center()
+                    .active(|style| style.opacity(0.72))
+                    .on_press(move || skill_content_expanded.update(|v| *v = !*v))
+                    .child(
+                        text(move || {
+                            if skill_content_expanded.get() {
+                                copy::text("Show less", "收起", "收合").to_owned()
+                            } else {
+                                copy::fill(
+                                    "Show full ({count} lines)",
+                                    "展开全部（{count} 行）",
+                                    "展開全部（{count} 行）",
+                                    &[("count", total_lines.to_string())],
+                                )
+                            }
+                        })
+                        .text_size(px(theme::font_caption()))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_muted),
-                )
-                .child(
-                    text(preview)
-                        .text_size(px(theme::font_hint()))
-                        .line_height(theme::line_height_for(theme::font_hint()))
                         .text_color(theme::text_secondary),
-                ),
-        );
+                    ),
+            );
+        }
+
+        body = body.child(content_card);
     }
 
     body = body.child(
@@ -2602,6 +2700,7 @@ fn render_skill_detail_sheet(
                     move || {
                         if armed_delete {
                             confirm_delete_id.set(None);
+                            skill_content_expanded.set(false);
                             active_sheet.set(ActiveSheet::None);
                             on_delete(id_delete.clone());
                         } else {
@@ -2620,6 +2719,7 @@ fn render_skill_detail_sheet(
         .child(sheet_header(item.display_name, move || {
             active_sheet.set(ActiveSheet::None);
             confirm_delete_id.set(None);
+            skill_content_expanded.set(false);
         }))
         .child(scroll().w_full().max_h(px(540.0)).child(body))
         .into_element()
@@ -2634,6 +2734,7 @@ fn render_prompt_editor_sheet(
     prompt_title: Signal<String>,
     prompt_body: Signal<String>,
     prompt_enabled: Signal<bool>,
+    prompt_preview_mode: Signal<bool>,
     busy: Signal<bool>,
 ) -> impl IntoElement {
     let on_save = host.on_save_prompt.clone();
@@ -2672,29 +2773,148 @@ fn render_prompt_editor_sheet(
                 .w_full()
                 .flex_col()
                 .gap(px(6.0))
-                .child(surface::group_label(copy::text("Content", "内容", "內容")))
                 .child(
-                    input()
-                        .multiline(true)
-                        .value(move || prompt_body.get())
-                        .on_change(move |value: &str| prompt_body.set(value.to_owned()))
-                        .placeholder(copy::text(
-                            "Write reusable prompt text…",
-                            "输入常用提示词内容…",
-                            "輸入常用提示詞內容…",
-                        ))
-                        .placeholder_color(theme::muted_foreground)
-                        .caret_color(theme::primary)
+                    view()
                         .w_full()
-                        .min_h(px(136.0))
-                        .max_h(px(220.0))
-                        .px(px(theme::SPACING_MD))
-                        .py(px(theme::SPACING_SM))
-                        .rounded(px(theme::RADIUS_BUTTON))
-                        .bg(theme::fill)
-                        .text_size(px(theme::font_detail()))
-                        .text_color(theme::foreground),
-                ),
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACING_SM))
+                        .child(surface::group_label(copy::text(
+                            "Content (Markdown)",
+                            "内容（Markdown）",
+                            "內容（Markdown）",
+                        )))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .p(px(2.0))
+                                .rounded(px(9.0))
+                                .bg(theme::fill)
+                                .child(
+                                    button()
+                                        .test_id("management-prompt-mode-preview")
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(move || {
+                                            if prompt_preview_mode.get() {
+                                                theme::block_surface()
+                                            } else {
+                                                clear_bg()
+                                            }
+                                        })
+                                        .active(|s| s.opacity(0.75))
+                                        .on_press(move || {
+                                            dismiss_keyboard();
+                                            prompt_preview_mode.set(true);
+                                        })
+                                        .child(
+                                            text(copy::text("Preview", "预览", "預覽"))
+                                                .text_size(px(theme::font_hint()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if prompt_preview_mode.get() {
+                                                        theme::foreground()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    button()
+                                        .test_id("management-prompt-mode-edit")
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(move || {
+                                            if !prompt_preview_mode.get() {
+                                                theme::block_surface()
+                                            } else {
+                                                clear_bg()
+                                            }
+                                        })
+                                        .active(|s| s.opacity(0.75))
+                                        .on_press(move || prompt_preview_mode.set(false))
+                                        .child(
+                                            text(copy::text("Edit", "编辑", "編輯"))
+                                                .text_size(px(theme::font_hint()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if !prompt_preview_mode.get() {
+                                                        theme::foreground()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(dynamic(move || {
+                    if prompt_preview_mode.get() {
+                        view()
+                            .test_id("management-prompt-preview-markdown")
+                            .w_full()
+                            .min_h(px(136.0))
+                            .p(px(theme::SPACING_MD))
+                            .rounded(px(theme::RADIUS_BUTTON))
+                            .bg(theme::fill)
+                            .child(when(
+                                move || prompt_body.with(|b| b.trim().is_empty()),
+                                move || {
+                                    text(copy::text(
+                                        "Nothing to preview yet.",
+                                        "暂无可预览内容。",
+                                        "暫無可預覽內容。",
+                                    ))
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_muted)
+                                },
+                            ))
+                            .child(when(
+                                move || prompt_body.with(|b| !b.trim().is_empty()),
+                                move || {
+                                    markdown::reactive_block(
+                                        move || prompt_body.get(),
+                                        theme::font_detail(),
+                                        theme::foreground,
+                                    )
+                                },
+                            ))
+                            .into_element()
+                    } else {
+                        input()
+                            .test_id("management-prompt-editor-input")
+                            .multiline(true)
+                            .value(move || prompt_body.get())
+                            .on_change(move |value: &str| prompt_body.set(value.to_owned()))
+                            .placeholder(copy::text(
+                                "Write reusable prompt instructions in Markdown…",
+                                "输入常用提示词内容（支持 Markdown）…",
+                                "輸入常用提示詞內容（支援 Markdown）…",
+                            ))
+                            .placeholder_color(theme::muted_foreground)
+                            .caret_color(theme::primary)
+                            .w_full()
+                            .min_h(px(136.0))
+                            .max_h(px(220.0))
+                            .px(px(theme::SPACING_MD))
+                            .py(px(theme::SPACING_SM))
+                            .rounded(px(theme::RADIUS_BUTTON))
+                            .bg(theme::fill)
+                            .text_size(px(theme::font_detail()))
+                            .text_color(theme::foreground)
+                            .into_element()
+                    }
+                })),
         )
         .child(
             tonal_card().child(
@@ -3242,4 +3462,106 @@ fn provider_brand_icon(
         .size(px(size))
         .flex_shrink_0()
         .text_color(theme::foreground)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[component]
+    fn ManagementMarkdownRoot() -> impl IntoElement {
+        let mut long_skill = String::from(
+            "---\nname: rust-audit\ndescription: Skill frontmatter\n---\n\n# Audit Checklist\n\n",
+        );
+        for idx in 1..=16 {
+            long_skill.push_str(&format!("- Verify **step {idx}** with `cargo clippy`\n"));
+        }
+        long_skill.push_str("\nSkill tail sentinel line");
+
+        let host = ManagementHost::empty();
+        host.open.set(true);
+        host.active_tab.set(ManagementTabView::Skills);
+        host.skills.set(vec![SkillItemView {
+            id: "skill-audit".to_owned(),
+            display_name: "Rust Audit".to_owned(),
+            icon_uri: None,
+            icon_svg: None,
+            source_label: "Local".to_owned(),
+            scope_label: "User".to_owned(),
+            description: Some("Check **lints** and `clippy`.".to_owned()),
+            content_preview: Some(long_skill),
+            enabled: true,
+            enabled_agent_count: 1,
+            agent_matrix: Vec::new(),
+        }]);
+        host.prompts.set(vec![PromptItemView {
+            id: "prompt-review".to_owned(),
+            display_name: "Code Review".to_owned(),
+            body: "## Review Steps\n\n- Check **safety** and `unwrap()` usage.".to_owned(),
+            preview: "Review Steps".to_owned(),
+            enabled: true,
+            scope_label: "User".to_owned(),
+        }]);
+        let tab_sig = host.active_tab;
+        let host = ManagementHost {
+            on_select_tab: Rc::new(move |tab| tab_sig.set(tab)),
+            ..host
+        };
+
+        view().size_full().child(management_page(host))
+    }
+
+    #[test]
+    fn skill_detail_and_prompt_sheet_render_markdown_natively() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        let prev = copy::preference();
+        copy::set_preference(copy::LanguagePreference::English);
+
+        let mut config = EngineConfig::new(Root::of::<ManagementMarkdownRoot>());
+        config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1200.0));
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("id:management-page").unwrap();
+        app.press("id:management-skill-row-skill-audit").unwrap();
+        app.wait_for("id:management-skill-content-markdown")
+            .unwrap();
+        // Markdown headings, emphasis, and inline code render cleanly without raw delimiters,
+        // and YAML frontmatter is stripped when a Markdown body follows.
+        app.wait_for("Check lints and clippy.").unwrap();
+        app.wait_for("Audit Checklist").unwrap();
+        app.wait_for("Verify step 1 with cargo clippy").unwrap();
+        assert!(
+            !app.screen().matches("Skill frontmatter").unwrap(),
+            "leading YAML frontmatter should be stripped before rendering SKILL.md"
+        );
+        assert!(
+            !app.screen().matches("Skill tail sentinel line").unwrap(),
+            "long SKILL.md should start collapsed"
+        );
+
+        app.press("id:management-skill-content-expand").unwrap();
+        app.wait_for("Skill tail sentinel line").unwrap();
+
+        // Switch to Prompts tab and open an existing Prompt: defaults to Markdown Preview
+        // with one-tap toggle to Edit mode.
+        app.press("role:button[Close]").unwrap();
+        app.wait_for_gone(
+            "id:management-skill-content-markdown",
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
+        app.press("id:management-tab-prompts").unwrap();
+        app.press("id:management-prompt-row-prompt-review").unwrap();
+        app.wait_for("id:management-prompt-preview-markdown")
+            .unwrap();
+        app.wait_for("Review Steps").unwrap();
+        app.wait_for("Check safety and unwrap() usage.").unwrap();
+
+        app.press("id:management-prompt-mode-edit").unwrap();
+        app.wait_for("id:management-prompt-editor-input").unwrap();
+
+        copy::set_preference(prev);
+    }
 }

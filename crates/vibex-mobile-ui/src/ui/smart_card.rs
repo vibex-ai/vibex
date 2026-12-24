@@ -1803,11 +1803,15 @@ fn smart_card_body(
             on_action.clone(),
             on_open_file,
         )
+    } else if model.fallback_markdown.trim().is_empty() {
+        view().into_element()
     } else {
-        text(model.fallback_markdown.clone())
-            .text_size(px(theme::font_caption()))
-            .text_color(theme::text_secondary)
-            .into_element()
+        markdown::static_block(
+            model.fallback_markdown.clone(),
+            theme::font_caption(),
+            theme::text_secondary,
+        )
+        .into_element()
     };
 
     let needs_default_footer = interactive && !collector.borrow().has_submit_button;
@@ -3700,5 +3704,48 @@ mod tests {
             tone_color(SmartCardTone::Neutral),
             theme::foreground as fn() -> Hsla,
         ));
+    }
+
+    #[component]
+    fn SmartCardFallbackMarkdownRoot() -> impl IntoElement {
+        let model = SmartCardModel {
+            surface_id: "surf-md-fallback".to_owned(),
+            revision: 1,
+            title: "Build Summary".to_owned(),
+            status: SmartCardStatus::Active,
+            blocking: false,
+            is_html: false,
+            is_mcp_app: false,
+            pinned: false,
+            origin_label: "Agent UI".to_owned(),
+            summary: String::new(),
+            fallback_markdown: "All **checks** passed with `clippy`.".to_owned(),
+            root: None,
+            submitted_values: BTreeMap::new(),
+            has_wide_table: false,
+            input_field_count: 0,
+            preferred_height_px: None,
+            inline_html: None,
+        };
+        view().size_full().child(timeline_smart_card(
+            model,
+            signal(false),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        ))
+    }
+
+    #[test]
+    fn smart_card_fallback_body_renders_markdown_natively() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig::new(Root::of::<SmartCardFallbackMarkdownRoot>());
+        config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("Build Summary").unwrap();
+        app.wait_for("All checks passed with clippy.").unwrap();
     }
 }

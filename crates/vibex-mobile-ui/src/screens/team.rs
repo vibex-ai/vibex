@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use crate::{
     copy, theme,
     ui::{
-        action,
+        action, markdown,
         sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header},
         surface,
     },
@@ -179,12 +179,13 @@ fn task_row(
                 )),
         )
         .child(when(
-            move || task.with(|task| !task.detail.is_empty()),
+            move || task.with(|task| !task.detail.trim().is_empty()),
             move || {
-                text(move || task.with(|task| task.detail.clone()))
-                    .text_size(px(theme::font_caption()))
-                    .line_height(theme::line_height_for(theme::font_caption()))
-                    .text_color(theme::text_secondary)
+                markdown::reactive_block(
+                    move || task.with(|task| task.detail.clone()),
+                    theme::font_caption(),
+                    theme::text_secondary,
+                )
             },
         ))
         .child(
@@ -226,4 +227,47 @@ fn task_row(
                     }
                 })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[component]
+    fn TeamMarkdownRoot() -> impl IntoElement {
+        let host = TeamHost {
+            open: signal(true),
+            tasks: signal(vec![TeamTaskView {
+                id: "task-1".to_owned(),
+                title: "Audit mobile UI".to_owned(),
+                phase: "Completed".to_owned(),
+                detail: "Verified **Skill detail** and `cargo clippy`.".to_owned(),
+                can_accept: false,
+                can_cancel: false,
+                can_interrupt: false,
+            }]),
+            busy: signal(false),
+            error: signal(None),
+            on_refresh: Rc::new(|| {}),
+            on_accept: Rc::new(|_| {}),
+            on_cancel: Rc::new(|_| {}),
+            on_interrupt: Rc::new(|_| {}),
+            on_close: Rc::new(|| {}),
+        };
+        view().size_full().child(team(host))
+    }
+
+    #[test]
+    fn team_task_detail_renders_markdown_natively() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig::new(Root::of::<TeamMarkdownRoot>());
+        config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("Audit mobile UI").unwrap();
+        app.wait_for("Verified Skill detail and cargo clippy.")
+            .unwrap();
+    }
 }

@@ -30,13 +30,72 @@ pub struct MarkdownExcerpt {
 }
 
 /// Normalizes autolinks and CJK emphasis delimiters before handing Markdown to
-/// `nsh_base::text_view`.
-pub fn prepare_markdown(raw: &str) -> String {
-    let normalized = vibex_ui::markdown::normalize_emphasized_autolinks(raw, false);
+/// `nsh_base::text_view` or `MarkdownStream`.
+pub fn prepare_markdown_streaming(raw: &str, streaming: bool) -> String {
+    let normalized = vibex_ui::markdown::normalize_emphasized_autolinks(raw, streaming);
     match vibex_ui::markdown::prepare_cjk_emphasis(&normalized).text {
         Cow::Borrowed(_) => normalized,
         Cow::Owned(rewritten) => rewritten,
     }
+}
+
+/// Normalizes autolinks and CJK emphasis delimiters before handing settled
+/// Markdown to `nsh_base::text_view`.
+pub fn prepare_markdown(raw: &str) -> String {
+    prepare_markdown_streaming(raw, false)
+}
+
+/// Strips a leading YAML frontmatter block (`---\nkey: value\n---`) when a
+/// non-empty Markdown body follows it, so documents like `SKILL.md` do not
+/// render frontmatter metadata as a CommonMark Setext heading.
+pub fn strip_yaml_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed_leading = trimmed.trim_start_matches(['\r', '\n']);
+    let Some(first_line_end) = trimmed_leading.find('\n') else {
+        return raw;
+    };
+    let first_line = trimmed_leading[..first_line_end]
+        .trim_end_matches('\r')
+        .trim_end_matches([' ', '\t']);
+    if first_line != "---" {
+        return raw;
+    }
+
+    let rest = &trimmed_leading[first_line_end + 1..];
+    let mut offset = 0usize;
+    let mut saw_yaml_key = false;
+    let mut first_inner = true;
+
+    for segment in rest.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let line_trimmed = line.trim_end_matches([' ', '\t']);
+        if first_inner {
+            first_inner = false;
+            // Require a YAML mapping line immediately after `---` so a leading
+            // thematic break (`---\n\n# Heading\n---`) is never treated as
+            // frontmatter.
+            if line_trimmed.is_empty()
+                || line.starts_with([' ', '\t', '#'])
+                || !line_trimmed.contains(':')
+            {
+                return raw;
+            }
+            saw_yaml_key = true;
+            offset += segment.len();
+            continue;
+        }
+
+        if line_trimmed == "---" || line_trimmed == "..." {
+            if !saw_yaml_key {
+                return raw;
+            }
+            let after = rest[offset + segment.len()..].trim_start_matches(['\r', '\n']);
+            return if after.trim().is_empty() { raw } else { after };
+        }
+        offset += segment.len();
+    }
+
+    raw
 }
 
 /// Builds a Markdown-safe preview excerpt while preserving blank lines and
@@ -329,5 +388,23 @@ mod tests {
         let prepared = prepare_markdown("**https://vibex.dev** 和 **重要**：测试");
         assert!(prepared.contains("https://vibex.dev"));
         assert!(prepared.contains("重要"));
+    }
+
+    #[test]
+    fn strip_yaml_frontmatter_removes_skill_header_when_body_follows() {
+        let doc = "---\nname: gpui-kit\ndescription: Desktop UI guide\n---\n\n# Usage\n\n- Run `cargo clippy`";
+        assert_eq!(
+            strip_yaml_frontmatter(doc),
+            "# Usage\n\n- Run `cargo clippy`"
+        );
+    }
+
+    #[test]
+    fn strip_yaml_frontmatter_keeps_thematic_break_and_frontmatter_only_docs() {
+        let thematic_break = "---\n\n# Section\n\n---";
+        assert_eq!(strip_yaml_frontmatter(thematic_break), thematic_break);
+
+        let only_frontmatter = "---\nname: solo\n---\n";
+        assert_eq!(strip_yaml_frontmatter(only_frontmatter), only_frontmatter);
     }
 }

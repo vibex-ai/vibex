@@ -2,10 +2,7 @@
 
 use std::{rc::Rc, time::Duration};
 
-use nsh_base::{
-    button,
-    text_view::{MarkdownOptions, TextViewSelectionEvent, text_view},
-};
+use nsh_base::button;
 use nsh_core::{
     element::{ImageSrc, Position, TextSelectionEvent},
     prelude::*,
@@ -16,7 +13,7 @@ use crate::{
     copy,
     screens::session,
     theme,
-    ui::{field, surface},
+    ui::{field, markdown, surface},
 };
 
 /// A row of the tree.
@@ -1100,33 +1097,20 @@ fn file_viewer(
             };
             let force_source = find.get() || jump.get() || preview.line.is_some();
             let body = match preview.kind {
-                FilePreviewKindView::Markdown if !force_source => {
-                    let selection = session::track_text_selection();
-                    let prepared_body =
-                        match vibex_ui::markdown::prepare_cjk_emphasis(&preview.body).text {
-                            std::borrow::Cow::Borrowed(_) => preview.body,
-                            std::borrow::Cow::Owned(rewritten) => rewritten,
-                        };
-                    scroll()
-                        .flex_1()
-                        .child(
-                            view()
-                                .px(px(theme::SPACING_LG))
-                                .py(px(theme::SPACING_SM))
-                                .child(
-                                    text_view()
-                                        .markdown(Some(SharedString::from(prepared_body)))
-                                        .options(MarkdownOptions::default)
-                                        .selectable(true)
-                                        .on_selection_change(
-                                            move |event: &TextViewSelectionEvent| {
-                                                selection.set_active(!event.text.is_empty());
-                                            },
-                                        ),
-                                ),
-                        )
-                        .into_element()
-                }
+                FilePreviewKindView::Markdown if !force_source => scroll()
+                    .flex_1()
+                    .child(
+                        view()
+                            .w_full()
+                            .px(px(theme::SPACING_LG))
+                            .py(px(theme::SPACING_SM))
+                            .child(markdown::static_block(
+                                preview.body,
+                                theme::font_body(),
+                                theme::foreground,
+                            )),
+                    )
+                    .into_element(),
                 FilePreviewKindView::Image => view()
                     .flex_1()
                     .min_h(px(0.0))

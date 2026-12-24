@@ -1903,11 +1903,8 @@ impl ManagementController {
                             .and_then(skill_market_icon_url_for_source_uri)
                             .and_then(|url| cache.market_icons.get(&url).and_then(Option::as_ref))
                     });
-                let content_preview = s
-                    .body
-                    .as_deref()
-                    .or(s.content_preview.as_deref())
-                    .map(|raw| truncate_chars(raw.trim(), 2_000));
+                let content_preview =
+                    resolve_skill_markdown_content(s.body.as_deref(), s.content_preview.as_deref());
                 SkillItemView {
                     id: s.id.as_str().to_string(),
                     display_name: s.display_name.clone(),
@@ -2172,6 +2169,16 @@ fn sniff_raster_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
+fn resolve_skill_markdown_content(
+    body: Option<&str>,
+    content_preview: Option<&str>,
+) -> Option<String> {
+    body.map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .or_else(|| content_preview.map(str::trim).filter(|raw| !raw.is_empty()))
+        .map(ToOwned::to_owned)
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -2246,5 +2253,20 @@ mod tests {
                 .is_some_and(|u| u.starts_with("data:image/png;base64,"))
         );
         assert!(png.svg_markup.is_none());
+    }
+
+    #[test]
+    fn skill_markdown_content_preserves_full_body_and_falls_back_when_blank() {
+        let long_body = format!("# Full Skill\n\n{}", "- Step line\n".repeat(300));
+        let resolved = resolve_skill_markdown_content(Some(&long_body), Some("short preview"))
+            .expect("full skill body");
+        assert_eq!(resolved, long_body.trim());
+        assert!(resolved.chars().count() > 2_000);
+
+        let fallback = resolve_skill_markdown_content(Some("   \n  "), Some("  ## Fallback  "))
+            .expect("content preview fallback");
+        assert_eq!(fallback, "## Fallback");
+
+        assert_eq!(resolve_skill_markdown_content(Some("  "), Some("")), None);
     }
 }

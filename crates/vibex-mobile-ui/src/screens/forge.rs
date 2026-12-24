@@ -12,10 +12,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{
-    button,
-    text_view::{MarkdownOptions, TextViewLinks, TextViewSelectionEvent, text_view},
-};
+use nsh_base::button;
 use nsh_core::{element::TextSelectionEvent, prelude::*};
 
 use crate::{
@@ -23,7 +20,7 @@ use crate::{
     screens::{git_diff, session},
     theme,
     ui::{
-        action, field,
+        action, field, markdown,
         sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header},
         surface,
     },
@@ -4280,8 +4277,9 @@ fn label_chip_row(labels: Vec<String>) -> impl IntoElement {
         }))
 }
 
-/// Renders Markdown natively with CJK emphasis preprocessing, link opening,
-/// and text-selection protection so dragging handles does not fight pager swipes.
+/// Renders Markdown natively with autolink + CJK emphasis preprocessing, link
+/// opening, and text-selection protection so dragging handles does not fight
+/// pager swipes.
 fn markdown_block(content: String, empty_fallback: Option<&'static str>) -> AnyElement {
     if content.trim().is_empty() {
         return match empty_fallback {
@@ -4293,21 +4291,7 @@ fn markdown_block(content: String, empty_fallback: Option<&'static str>) -> AnyE
         };
     }
 
-    let selection = session::track_text_selection();
-    let prepared = match vibex_ui::markdown::prepare_cjk_emphasis(&content).text {
-        std::borrow::Cow::Borrowed(_) => content,
-        std::borrow::Cow::Owned(rewritten) => rewritten,
-    };
-    text_view()
-        .w_full()
-        .markdown(Some(SharedString::from(prepared)))
-        .options(MarkdownOptions::default)
-        .links(TextViewLinks::Open)
-        .selectable(true)
-        .on_selection_change(move |event: &TextViewSelectionEvent| {
-            selection.set_active(!event.text.is_empty());
-        })
-        .into_element()
+    markdown::static_block(content, theme::font_detail(), theme::foreground).into_element()
 }
 
 fn open_external_url(url: String) {

@@ -32,7 +32,7 @@ use crate::{
     screens::connecting::{self as connecting_screen, ConnectionState},
     theme,
     ui::{
-        action, compose, field,
+        action, compose, field, markdown,
         menu::{self, Menu, MenuEntry, MenuSide},
         surface,
     },
@@ -5700,7 +5700,10 @@ fn entry_element(
             move || {
                 kind.with(|kind| matches!(kind, Some(EntryKind::Permission | EntryKind::Question)))
             },
-            move || decision_card(title, body, meta, find.query, find_active),
+            move || {
+                let is_question = computed(move || kind.with(|k| *k == Some(EntryKind::Question)));
+                decision_card(title, body, meta, is_question, find.query, find_active)
+            },
         ))
         .child(when(
             move || kind.with(|kind| *kind == Some(EntryKind::UiSurface)),
@@ -5726,7 +5729,16 @@ fn entry_element(
                             )
                             .into_element()
                         } else {
-                            decision_card(title, body, meta, find.query, find_active).into_element()
+                            let render_markdown = computed(|| true);
+                            decision_card(
+                                title,
+                                body,
+                                meta,
+                                render_markdown,
+                                find.query,
+                                find_active,
+                            )
+                            .into_element()
                         }
                     })
                 }
@@ -6962,9 +6974,11 @@ fn decision_card(
     title: Memo<String>,
     body: Memo<String>,
     meta: Memo<String>,
+    is_question: Memo<bool>,
     query: Signal<String>,
     active: Memo<bool>,
 ) -> impl IntoElement {
+    let settled = computed(|| false);
     view().w_full().py(px(6.0)).child(
         surface::card()
             .px(px(surface::ROW_INSET))
@@ -6995,12 +7009,27 @@ fn decision_card(
                     )),
             )
             .child(when(
-                move || !body.with(String::is_empty),
+                move || !body.with(|value| value.trim().is_empty()),
                 move || {
-                    find::marked_line(body, query, active, |line| {
-                        line.text_size(px(theme::font_caption()))
-                            .line_height(theme::line_height_for(theme::font_caption()))
-                            .text_color(theme::text_secondary)
+                    dynamic(move || {
+                        if is_question.get() {
+                            find::marked_markdown_view(body, query, active, settled, |view| {
+                                view.w_full()
+                                    .min_w(px(0.0))
+                                    .selectable(true)
+                                    .text_size(px(theme::font_caption()))
+                                    .line_height(theme::line_height_for(theme::font_caption()))
+                                    .text_color(theme::text_secondary)
+                            })
+                            .into_element()
+                        } else {
+                            find::marked_line(body, query, active, |line| {
+                                line.text_size(px(theme::font_caption()))
+                                    .line_height(theme::line_height_for(theme::font_caption()))
+                                    .text_color(theme::text_secondary)
+                            })
+                            .into_element()
+                        }
                     })
                 },
             )),
@@ -7562,12 +7591,12 @@ fn question_card(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::foreground),
         );
-        if let Some(description) = description {
-            column = column.child(
-                text(description)
-                    .text_size(px(theme::font_caption()))
-                    .text_color(theme::text_muted),
-            );
+        if let Some(description) = description.filter(|d| !d.trim().is_empty()) {
+            column = column.child(markdown::static_block(
+                description,
+                theme::font_caption(),
+                theme::text_muted,
+            ));
         }
         match kind {
             QuestionFieldKind::Text { default } => {
@@ -7704,12 +7733,13 @@ fn question_card(
         .pb(px(theme::SPACING_XS))
         .child(
             waiting_card(request.title)
-                .child(
-                    text(request.message)
-                        .text_size(px(theme::font_caption()))
-                        .line_height(theme::line_height_for(theme::font_caption()))
-                        .text_color(theme::text_secondary),
-                )
+                .children((!request.message.trim().is_empty()).then(|| {
+                    markdown::static_block(
+                        request.message,
+                        theme::font_caption(),
+                        theme::text_secondary,
+                    )
+                }))
                 // A question can carry more fields than a phone's card can
                 // show at once; the fields scroll while the title and the
                 // submit stay put.
