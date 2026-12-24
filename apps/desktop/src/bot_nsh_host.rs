@@ -6819,11 +6819,17 @@ impl VibexWorkbench {
             crate::bot_live_overlay::ensure_hyprland_layer_rules();
         }
 
+        let appearance_state = self.ui_state.appearance.clone();
+        let backdrop = self.backdrop();
+        let theme_palette = build_bot_theme_palette(cx);
+        let bot_appearance = self.build_bot_space_appearance(cx);
+        let ui_scale = bot_appearance.ui_scale().clamp(0.5, 3.0);
+
         // On Linux Wayland LayerShell, use a full-display transparent overlay
         // canvas (`size(0, 0)` per `zwlr_layer_shell_v1` so the compositor
         // matches landscape/portrait/HiDPI monitor geometry accurately) shaped
         // via `wl_surface::set_input_region`. On Windows, keep a fixed
-        // `352 × 486` frameless `WS_POPUP` shaped via `SetWindowRgn`.
+        // frameless `WS_POPUP` scaled by `ui_scale` and shaped via `SetWindowRgn`.
         let initial_bounds = if canvas_overlay_mode {
             gpui::Bounds::new(
                 gpui::point(gpui::px(0.0), gpui::px(0.0)),
@@ -6832,13 +6838,13 @@ impl VibexWorkbench {
         } else {
             let initial_size = if fixed_region_mode || initial_error.is_some() {
                 gpui::size(
-                    gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
-                    gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
+                    gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX * ui_scale),
+                    gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX * ui_scale),
                 )
             } else {
                 gpui::size(
-                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
-                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
+                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX * ui_scale),
+                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX * ui_scale),
                 )
             };
             cx.primary_display()
@@ -6884,18 +6890,14 @@ impl VibexWorkbench {
             is_resizable: false,
             is_minimizable: false,
             window_min_size: Some(gpui::size(
-                gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
-                gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
+                gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX * ui_scale),
+                gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX * ui_scale),
             )),
             app_id: super::release_application_id().ok().map(str::to_string),
             icon: super::window_icon().ok(),
             ..Default::default()
         };
 
-        let appearance_state = self.ui_state.appearance.clone();
-        let backdrop = self.backdrop();
-        let theme_palette = build_bot_theme_palette(cx);
-        let bot_appearance = self.build_bot_space_appearance(cx);
         let initial_show_subtitles = self
             .ui_state
             .bot_live_config_for(&bot.id, bot.autonomy_preset)

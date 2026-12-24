@@ -24,7 +24,7 @@ use vibex_bot_ui::{
     PILL_COLLAPSED_WIDTH_PX, PILL_DRAG_THRESHOLD_PX, PILL_EDGE_SNAP_THRESHOLD_PX,
     PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX, PILL_HOVER_WIDTH_PX,
     PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX, PILL_SUBTITLE_COLLAPSED_HEIGHT_PX,
-    PILL_SUBTITLE_HOVER_HEIGHT_PX, compute_mascot_drag_rect, compute_pill_active_region,
+    PILL_SUBTITLE_HOVER_HEIGHT_PX, compute_mascot_drag_rect, compute_pill_active_region_in,
     is_in_pill_drag_zone, recent_floating_subtitles, resolve_dock_edge_snap,
 };
 use vibex_core::{
@@ -72,12 +72,27 @@ pub struct BotLiveFlightAnchor {
 }
 
 impl BotLiveFlightAnchor {
-    /// Resolves the `352 × 486` Companion Pill container's top-left origin in
-    /// display/surface logical coordinates so its 68 px Bot mascot aligns
-    /// directly over the Bot chat's top-center avatar slot.
+    /// Resolves the Companion Pill container's top-left origin in
+    /// display/surface logical coordinates at `ui_scale = 1.0` so its 68 px
+    /// Bot mascot aligns directly over the Bot chat's top-center avatar slot.
     pub fn resolve_canvas_origin(&self, display_size: (f32, f32)) -> (f32, f32) {
-        let disp_w = display_size.0.max(PILL_EXPANDED_WIDTH_PX);
-        let disp_h = display_size.1.max(PILL_COLLAPSED_HEIGHT_PX);
+        self.resolve_canvas_origin_scaled(display_size, 1.0)
+    }
+
+    /// Resolves the Companion Pill container's top-left origin scaled by
+    /// `ui_scale` (`window_scale_percent / 100.0`).
+    pub fn resolve_canvas_origin_scaled(
+        &self,
+        display_size: (f32, f32),
+        ui_scale: f32,
+    ) -> (f32, f32) {
+        let ui_scale = ui_scale.clamp(0.5, 3.0);
+        let box_w = PILL_EXPANDED_WIDTH_PX * ui_scale;
+        let collapsed_h = PILL_COLLAPSED_HEIGHT_PX * ui_scale;
+        let mascot_w = PILL_MASCOT_DRAG_WIDTH_PX * ui_scale;
+        let mascot_top_pad = PILL_MASCOT_TOP_PAD_PX * ui_scale;
+        let disp_w = display_size.0.max(box_w);
+        let disp_h = display_size.1.max(collapsed_h);
         let (win_x, win_y) = self
             .hyprland_placement
             .map(|p| p.resolve_in_layer_surface((disp_w, disp_h)))
@@ -90,21 +105,28 @@ impl BotLiveFlightAnchor {
             });
         let mascot_center_x = win_x + self.stage_center_x;
         let mascot_top_y = win_y + self.stage_avatar_top_y;
-        let mascot_half_pad = (PILL_EXPANDED_WIDTH_PX - PILL_MASCOT_DRAG_WIDTH_PX) * 0.5;
+        let mascot_half_pad = (box_w - mascot_w) * 0.5;
         let min_x = -mascot_half_pad;
-        let max_x = (disp_w - PILL_EXPANDED_WIDTH_PX + mascot_half_pad).max(min_x);
-        let max_y = (disp_h - PILL_COLLAPSED_HEIGHT_PX).max(0.0);
+        let max_x = (disp_w - box_w + mascot_half_pad).max(min_x);
+        let max_y = (disp_h - collapsed_h).max(0.0);
         (
-            (mascot_center_x - PILL_EXPANDED_WIDTH_PX * 0.5).clamp(min_x, max_x),
-            (mascot_top_y - PILL_MASCOT_TOP_PAD_PX).clamp(0.0, max_y),
+            (mascot_center_x - box_w * 0.5).clamp(min_x, max_x),
+            (mascot_top_y - mascot_top_pad).clamp(0.0, max_y),
         )
     }
 
     /// Default screen-top resting origin for the Companion Pill on a display of
-    /// logical size `display_size`.
+    /// logical size `display_size` at `ui_scale = 1.0`.
     pub fn default_resting_origin(display_size: (f32, f32)) -> (f32, f32) {
-        let disp_w = display_size.0.max(PILL_EXPANDED_WIDTH_PX);
-        (((disp_w - PILL_EXPANDED_WIDTH_PX) * 0.5).max(0.0), 12.0)
+        Self::default_resting_origin_scaled(display_size, 1.0)
+    }
+
+    /// Default screen-top resting origin for the Companion Pill scaled by
+    /// `ui_scale`.
+    pub fn default_resting_origin_scaled(display_size: (f32, f32), ui_scale: f32) -> (f32, f32) {
+        let box_w = PILL_EXPANDED_WIDTH_PX * ui_scale.clamp(0.5, 3.0);
+        let disp_w = display_size.0.max(box_w);
+        (((disp_w - box_w) * 0.5).max(0.0), 12.0)
     }
 }
 
@@ -256,21 +278,63 @@ fn sample_flight(
 /// Adjusts the starting companion-box origin when returning from a side-docked
 /// edge tab so the full 68 px mascot emerges directly from that edge without
 /// jumping horizontally first.
+#[cfg_attr(not(test), allow(dead_code))]
 fn undocked_return_start_origin(
     cur_origin: (f32, f32),
     docked_edge: BotLiveDockEdge,
 ) -> (f32, f32) {
+    undocked_return_start_origin_scaled(cur_origin, docked_edge, 1.0)
+}
+
+fn undocked_return_start_origin_scaled(
+    cur_origin: (f32, f32),
+    docked_edge: BotLiveDockEdge,
+    ui_scale: f32,
+) -> (f32, f32) {
+    let s = ui_scale.clamp(0.5, 3.0);
+    let box_w = PILL_EXPANDED_WIDTH_PX * s;
     match docked_edge {
-        BotLiveDockEdge::Left => (
-            cur_origin.0 + 32.0 - PILL_EXPANDED_WIDTH_PX * 0.5,
-            cur_origin.1,
-        ),
-        BotLiveDockEdge::Right => (
-            cur_origin.0 + PILL_EXPANDED_WIDTH_PX - 32.0 - PILL_EXPANDED_WIDTH_PX * 0.5,
-            cur_origin.1,
-        ),
+        BotLiveDockEdge::Left => (cur_origin.0 + 32.0 * s - box_w * 0.5, cur_origin.1),
+        BotLiveDockEdge::Right => (cur_origin.0 + box_w - 32.0 * s - box_w * 0.5, cur_origin.1),
         BotLiveDockEdge::Top | BotLiveDockEdge::None => cur_origin,
     }
+}
+
+/// Computes the Windows `SetWindowRgn` active clip/input rectangle in GPUI
+/// logical coordinates for a fixed-size frameless companion window of width
+/// `container_w_logical` rendered at `ui_scale`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_fixed_window_active_region(
+    container_w_logical: f32,
+    ui_scale: f32,
+    docked_edge: BotLiveDockEdge,
+    hovered: bool,
+    expanded: bool,
+    dragging: bool,
+    in_flight: bool,
+    subtitles_visible: bool,
+) -> Option<(f32, f32, f32, f32)> {
+    let ui_scale = ui_scale.clamp(0.5, 3.0);
+    let container_w_logical = container_w_logical.max(1.0);
+    if subtitles_visible && !expanded && !in_flight {
+        // On Windows, `SetWindowRgn` clips painting as well as input, so expand
+        // the region across the actual container width to keep floating
+        // subtitles completely visible beneath the Bot companion.
+        let sub_h = if hovered && !dragging {
+            PILL_SUBTITLE_HOVER_HEIGHT_PX
+        } else {
+            PILL_SUBTITLE_COLLAPSED_HEIGHT_PX
+        };
+        return Some((0.0, 0.0, container_w_logical, sub_h * ui_scale));
+    }
+    compute_pill_active_region_in(
+        container_w_logical / ui_scale,
+        docked_edge,
+        hovered && !in_flight,
+        expanded && !in_flight,
+        dragging,
+    )
+    .map(|(x, y, w, h)| (x * ui_scale, y * ui_scale, w * ui_scale, h * ui_scale))
 }
 
 /// Events emitted by [`BotLivePillSurface`] back to [`crate::app::VibexWorkbench`].
@@ -310,12 +374,14 @@ struct PillDragState {
 struct PillRegionKey {
     origin_x: i32,
     origin_y: i32,
+    viewport_w: i32,
     stage: u8,
     dock_tag: u8,
     dragging: bool,
     in_flight: bool,
     subtitles_visible: bool,
     scale_bits: u32,
+    ui_scale_bits: u32,
 }
 
 /// GPUI floating window view hosting the embedded NSH [`BotLivePillRoot`].
@@ -485,6 +551,16 @@ impl BotLivePillSurface {
             pump_handle.abort();
         });
 
+        let initial_window_size = if fixed_region_mode && !canvas_overlay_mode {
+            let ui_scale = nsh_env.last_ui_scale.clamp(0.5, 3.0);
+            Some((
+                (PILL_EXPANDED_WIDTH_PX * ui_scale).round() as u32,
+                (PILL_EXPANDED_HEIGHT_PX * ui_scale).round() as u32,
+            ))
+        } else {
+            None
+        };
+
         let mut surface = Self {
             backend,
             tokio,
@@ -501,7 +577,7 @@ impl BotLivePillSurface {
             canvas_origin: None,
             drag_state: None,
             applied_region_key: None,
-            applied_window_size: None,
+            applied_window_size: initial_window_size,
             pending_takeoff_anchor,
             flight: None,
             return_fallback_task: None,
@@ -513,8 +589,12 @@ impl BotLivePillSurface {
             _event_task: event_task,
             action_task: None,
         };
-        surface.sync_window_size(window);
+        surface.sync_window_size(window, cx);
         surface
+    }
+
+    fn ui_scale(&self) -> f32 {
+        self.nsh_env.last_ui_scale.clamp(0.5, 3.0)
     }
 
     pub fn bot_id(&self) -> &BotId {
@@ -529,7 +609,7 @@ impl BotLivePillSurface {
             return;
         }
         self.snapshot.show_subtitles = show;
-        self.sync_window_size(window);
+        self.sync_window_size(window, cx);
         self.push_snapshot(cx);
     }
 
@@ -601,7 +681,7 @@ impl BotLivePillSurface {
         self.snapshot.flight_scale = 1.0;
         self.snapshot.flight_opacity = 1.0;
         self.snapshot.flight_offset_y = 0.0;
-        self.sync_window_size(window);
+        self.sync_window_size(window, cx);
         self.push_snapshot(cx);
 
         // Defensive timeout in case the OS compositor pauses frame callbacks
@@ -627,6 +707,7 @@ impl BotLivePillSurface {
         window: &Window,
         cx: &gpui::App,
     ) -> BotLiveFlightState {
+        let ui_scale = self.ui_scale();
         if self.canvas_overlay_mode {
             let vp_w: f32 = window.viewport_size().width.into();
             let vp_h: f32 = window.viewport_size().height.into();
@@ -634,11 +715,11 @@ impl BotLivePillSurface {
                 if vp_w > 1.0 { vp_w } else { 1920.0 },
                 if vp_h > 1.0 { vp_h } else { 1080.0 },
             );
-            let cur_origin = self
-                .canvas_origin
-                .unwrap_or_else(|| BotLiveFlightAnchor::default_resting_origin(disp));
-            let start = undocked_return_start_origin(cur_origin, prev_dock);
-            let end = anchor.resolve_canvas_origin(disp);
+            let cur_origin = self.canvas_origin.unwrap_or_else(|| {
+                BotLiveFlightAnchor::default_resting_origin_scaled(disp, ui_scale)
+            });
+            let start = undocked_return_start_origin_scaled(cur_origin, prev_dock, ui_scale);
+            let end = anchor.resolve_canvas_origin_scaled(disp, ui_scale);
             return BotLiveFlightState {
                 kind: BotLiveFlightKind::Return,
                 start_origin: start,
@@ -663,9 +744,11 @@ impl BotLivePillSurface {
                 .unwrap_or((1920.0, 1080.0));
             let cur_origin = crate::bot_live_overlay::windows_window_pos(window)
                 .map(|(wx, wy)| (wx as f32 / scale, wy as f32 / scale))
-                .unwrap_or_else(|| BotLiveFlightAnchor::default_resting_origin(disp));
-            let start = undocked_return_start_origin(cur_origin, prev_dock);
-            let end = anchor.resolve_canvas_origin(disp);
+                .unwrap_or_else(|| {
+                    BotLiveFlightAnchor::default_resting_origin_scaled(disp, ui_scale)
+                });
+            let start = undocked_return_start_origin_scaled(cur_origin, prev_dock, ui_scale);
+            let end = anchor.resolve_canvas_origin_scaled(disp, ui_scale);
             BotLiveFlightState {
                 kind: BotLiveFlightKind::Return,
                 start_origin: start,
@@ -678,7 +761,7 @@ impl BotLivePillSurface {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (anchor, prev_dock, window, cx);
+            let _ = (anchor, prev_dock, window, cx, ui_scale);
             BotLiveFlightState {
                 kind: BotLiveFlightKind::Return,
                 start_origin: (0.0, 0.0),
@@ -694,6 +777,7 @@ impl BotLivePillSurface {
         let Some(mut anchor) = self.pending_takeoff_anchor else {
             return;
         };
+        let ui_scale = self.ui_scale();
 
         if self.canvas_overlay_mode {
             let vp_w: f32 = window.viewport_size().width.into();
@@ -715,8 +799,8 @@ impl BotLivePillSurface {
                 anchor.hyprland_placement = Some(live_placement);
             }
             let disp = (vp_w, vp_h);
-            let start = anchor.resolve_canvas_origin(disp);
-            let end = BotLiveFlightAnchor::default_resting_origin(disp);
+            let start = anchor.resolve_canvas_origin_scaled(disp, ui_scale);
+            let end = BotLiveFlightAnchor::default_resting_origin_scaled(disp, ui_scale);
             self.canvas_origin = Some(start);
             self.flight = Some(BotLiveFlightState {
                 kind: BotLiveFlightKind::Takeoff,
@@ -745,10 +829,12 @@ impl BotLivePillSurface {
                     )
                 })
                 .unwrap_or((1920.0, 1080.0));
-            let start = anchor.resolve_canvas_origin(disp);
+            let start = anchor.resolve_canvas_origin_scaled(disp, ui_scale);
             let end = crate::bot_live_overlay::windows_window_pos(window)
                 .map(|(wx, wy)| (wx as f32 / scale, wy as f32 / scale))
-                .unwrap_or_else(|| BotLiveFlightAnchor::default_resting_origin(disp));
+                .unwrap_or_else(|| {
+                    BotLiveFlightAnchor::default_resting_origin_scaled(disp, ui_scale)
+                });
             crate::bot_live_overlay::windows_move_window(
                 window,
                 (start.0 * scale).round() as i32,
@@ -922,9 +1008,12 @@ impl BotLivePillSurface {
             return (0.0, 12.0);
         }
 
+        let ui_scale = self.ui_scale();
+        let box_w = PILL_EXPANDED_WIDTH_PX * ui_scale;
+        let box_h = PILL_EXPANDED_HEIGHT_PX * ui_scale;
         let (raw_x, raw_y) = *self
             .canvas_origin
-            .get_or_insert_with(|| (((vp_w - PILL_EXPANDED_WIDTH_PX) * 0.5).max(0.0), 12.0));
+            .get_or_insert_with(|| (((vp_w - box_w) * 0.5).max(0.0), 12.0));
 
         if self.flight.is_some() {
             return (raw_x, raw_y);
@@ -934,39 +1023,63 @@ impl BotLivePillSurface {
         // of the display, keep the companion content comfortably inside the viewport.
         let subtitles_visible = self.has_visible_subtitles();
         let eff_x = if self.snapshot.expanded {
-            raw_x.clamp(0.0, (vp_w - PILL_EXPANDED_WIDTH_PX).max(0.0))
+            raw_x.clamp(0.0, (vp_w - box_w).max(0.0))
         } else {
             raw_x
         };
         let eff_y = if self.snapshot.expanded {
-            raw_y.clamp(0.0, (vp_h - PILL_EXPANDED_HEIGHT_PX).max(0.0))
+            raw_y.clamp(0.0, (vp_h - box_h).max(0.0))
         } else if self.snapshot.dragging {
-            raw_y.clamp(0.0, (vp_h - PILL_COLLAPSED_HEIGHT_PX).max(0.0))
+            raw_y.clamp(0.0, (vp_h - PILL_COLLAPSED_HEIGHT_PX * ui_scale).max(0.0))
         } else if self.snapshot.hovered {
             let min_h = if subtitles_visible {
-                PILL_SUBTITLE_HOVER_HEIGHT_PX
+                PILL_SUBTITLE_HOVER_HEIGHT_PX * ui_scale
             } else {
-                PILL_HOVER_HEIGHT_PX
+                PILL_HOVER_HEIGHT_PX * ui_scale
             };
             raw_y.clamp(0.0, (vp_h - min_h).max(0.0))
         } else {
             let min_h = if subtitles_visible {
-                PILL_SUBTITLE_COLLAPSED_HEIGHT_PX
+                PILL_SUBTITLE_COLLAPSED_HEIGHT_PX * ui_scale
             } else {
-                PILL_COLLAPSED_HEIGHT_PX
+                PILL_COLLAPSED_HEIGHT_PX * ui_scale
             };
             raw_y.clamp(0.0, (vp_h - min_h).max(0.0))
         };
         (eff_x, eff_y)
     }
 
-    fn sync_window_size(&mut self, window: &mut Window) {
+    fn sync_window_size(&mut self, window: &mut Window, cx: &gpui::App) {
         let subtitles_visible = self.has_visible_subtitles();
+        let ui_scale = self.ui_scale();
         if self.fixed_region_mode {
             // Keep the surface fixed (full-screen LayerShell canvas on Linux
-            // Wayland, `352 × 486` popup on Windows) and shape only its active
-            // input/clip region so hovering, dragging, docking, or expanding
-            // never triggers surface resize / swapchain flashes.
+            // Wayland, scaled expanded popup on Windows) and shape only its
+            // active input/clip region so hovering, dragging, docking, or
+            // expanding never triggers surface resize / swapchain flashes.
+            if !self.canvas_overlay_mode {
+                let target_w = PILL_EXPANDED_WIDTH_PX * ui_scale;
+                let target_h = PILL_EXPANDED_HEIGHT_PX * ui_scale;
+                let size_key = (target_w.round() as u32, target_h.round() as u32);
+                if self.applied_window_size != Some(size_key) {
+                    self.applied_window_size = Some(size_key);
+                    #[cfg(target_os = "windows")]
+                    {
+                        let scale = window.scale_factor().max(1.0);
+                        crate::bot_live_overlay::windows_resize_frameless_window_async(
+                            window,
+                            (target_w * scale).round() as i32,
+                            (target_h * scale).round() as i32,
+                            cx,
+                        );
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = cx;
+                    }
+                }
+            }
+
             let stage: u8 = if self.snapshot.expanded {
                 2
             } else if self.snapshot.hovered {
@@ -986,27 +1099,41 @@ impl BotLivePillSurface {
             } else {
                 (0.0, 0.0)
             };
+            let container_w_logical = if self.canvas_overlay_mode {
+                PILL_EXPANDED_WIDTH_PX * ui_scale
+            } else {
+                let vp_w: f32 = window.viewport_size().width.into();
+                if vp_w > 1.0 {
+                    vp_w
+                } else {
+                    PILL_EXPANDED_WIDTH_PX * ui_scale
+                }
+            };
             let key = if self.canvas_overlay_mode && in_flight {
                 PillRegionKey {
                     origin_x: 0,
                     origin_y: 0,
+                    viewport_w: 0,
                     stage: 0,
                     dock_tag: 0,
                     dragging: false,
                     in_flight: true,
                     subtitles_visible: false,
                     scale_bits: window.scale_factor().to_bits(),
+                    ui_scale_bits: ui_scale.to_bits(),
                 }
             } else {
                 PillRegionKey {
                     origin_x: ox.round() as i32,
                     origin_y: oy.round() as i32,
+                    viewport_w: container_w_logical.round() as i32,
                     stage,
                     dock_tag,
                     dragging: self.snapshot.dragging,
                     in_flight,
                     subtitles_visible,
                     scale_bits: window.scale_factor().to_bits(),
+                    ui_scale_bits: ui_scale.to_bits(),
                 }
             };
             if self.applied_region_key == Some(key) {
@@ -1023,44 +1150,43 @@ impl BotLivePillSurface {
                 // Capture the full display while dragging on Wayland so fast
                 // cursor movement never leaves the surface input region.
                 None
-            } else {
-                let local = compute_pill_active_region(
+            } else if self.canvas_overlay_mode {
+                // On Wayland, `wl_surface::set_input_region` only gates pointer
+                // input (never painting), so keeping the active region tightly
+                // fitted to the mascot/quick-bar leaves the floating subtitles
+                // fully visible and click-through.
+                let local = compute_pill_active_region_in(
+                    PILL_EXPANDED_WIDTH_PX,
                     self.snapshot.docked_edge,
                     self.snapshot.hovered && !in_flight,
                     self.snapshot.expanded && !in_flight,
                     self.snapshot.dragging,
                 );
-                if self.canvas_overlay_mode {
-                    // On Wayland, `wl_surface::set_input_region` only gates
-                    // pointer input (never painting), so keeping the active
-                    // region tightly fitted to the mascot/quick-bar leaves the
-                    // floating subtitles fully visible and click-through.
-                    let (lx, ly, lw, lh) = local.unwrap_or((
-                        0.0,
-                        0.0,
-                        PILL_EXPANDED_WIDTH_PX,
-                        PILL_EXPANDED_HEIGHT_PX,
-                    ));
-                    Some((ox + lx, oy + ly, lw, lh))
-                } else if subtitles_visible && !self.snapshot.expanded && !in_flight {
-                    // On Windows, `SetWindowRgn` clips painting as well as
-                    // input, so expand the region to keep floating subtitles
-                    // completely visible beneath the Bot companion.
-                    let sub_h = if self.snapshot.hovered && !self.snapshot.dragging {
-                        PILL_SUBTITLE_HOVER_HEIGHT_PX
-                    } else {
-                        PILL_SUBTITLE_COLLAPSED_HEIGHT_PX
-                    };
-                    Some((0.0, 0.0, PILL_EXPANDED_WIDTH_PX, sub_h))
-                } else {
-                    local
-                }
+                let (lx, ly, lw, lh) =
+                    local.unwrap_or((0.0, 0.0, PILL_EXPANDED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX));
+                Some((
+                    ox + lx * ui_scale,
+                    oy + ly * ui_scale,
+                    lw * ui_scale,
+                    lh * ui_scale,
+                ))
+            } else {
+                resolve_fixed_window_active_region(
+                    container_w_logical,
+                    ui_scale,
+                    self.snapshot.docked_edge,
+                    self.snapshot.hovered,
+                    self.snapshot.expanded,
+                    self.snapshot.dragging,
+                    in_flight,
+                    subtitles_visible,
+                )
             };
             crate::bot_live_overlay::set_floating_window_active_region(window, region);
             return;
         }
 
-        let (target_w, target_h) = if self.snapshot.expanded {
+        let (base_w, base_h) = if self.snapshot.expanded {
             (PILL_EXPANDED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX)
         } else if self.snapshot.hovered {
             if subtitles_visible {
@@ -1073,6 +1199,8 @@ impl BotLivePillSurface {
         } else {
             (PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX)
         };
+        let target_w = base_w * ui_scale;
+        let target_h = base_h * ui_scale;
         let size_key = (target_w.round() as u32, target_h.round() as u32);
         if self.applied_window_size == Some(size_key) {
             return;
@@ -1082,15 +1210,16 @@ impl BotLivePillSurface {
     }
 
     fn companion_layout_metrics(&mut self, window: &Window) -> (f32, f32, f32) {
+        let ui_scale = self.ui_scale();
         if self.canvas_overlay_mode {
             let (ox, oy) = self.effective_canvas_origin(window);
-            (ox, oy, PILL_EXPANDED_WIDTH_PX)
+            (ox, oy, PILL_EXPANDED_WIDTH_PX * ui_scale)
         } else {
             let viewport_w: f32 = window.viewport_size().width.into();
             let fallback_w = if self.fixed_region_mode || self.snapshot.expanded {
-                PILL_EXPANDED_WIDTH_PX
+                PILL_EXPANDED_WIDTH_PX * ui_scale
             } else {
-                PILL_COLLAPSED_WIDTH_PX
+                PILL_COLLAPSED_WIDTH_PX * ui_scale
             };
             let w = if viewport_w > 1.0 {
                 viewport_w
@@ -1105,13 +1234,14 @@ impl BotLivePillSurface {
         if !self.custom_drag_enabled() || self.is_in_flight() {
             return false;
         }
+        let ui_scale = self.ui_scale();
         let (origin_x, origin_y, container_w) = self.companion_layout_metrics(window);
-        let local_x = f32::from(event.position.x) - origin_x;
-        let local_y = f32::from(event.position.y) - origin_y;
+        let local_x = (f32::from(event.position.x) - origin_x) / ui_scale;
+        let local_y = (f32::from(event.position.y) - origin_y) / ui_scale;
         if !is_in_pill_drag_zone(
             local_x,
             local_y,
-            container_w,
+            container_w / ui_scale,
             self.snapshot.docked_edge,
             self.snapshot.hovered,
             self.snapshot.expanded,
@@ -1178,6 +1308,7 @@ impl BotLivePillSurface {
             return;
         };
 
+        let ui_scale = self.ui_scale();
         if self.canvas_overlay_mode {
             let cur_x = f32::from(event.position.x);
             let cur_y = f32::from(event.position.y);
@@ -1192,6 +1323,10 @@ impl BotLivePillSurface {
             let vp_h: f32 = window.viewport_size().height.into();
             let w = if vp_w > 1.0 { vp_w } else { 1920.0 };
             let h = if vp_h > 1.0 { vp_h } else { 1080.0 };
+            let box_w = PILL_EXPANDED_WIDTH_PX * ui_scale;
+            let mascot_w = PILL_MASCOT_DRAG_WIDTH_PX * ui_scale;
+            let mascot_top_pad = PILL_MASCOT_TOP_PAD_PX * ui_scale;
+            let collapsed_h = PILL_COLLAPSED_HEIGHT_PX * ui_scale;
 
             if !drag.moved {
                 drag.moved = true;
@@ -1204,22 +1339,22 @@ impl BotLivePillSurface {
                     self.snapshot.docked_edge = BotLiveDockEdge::None;
                     drag.start_cursor = (cur_x, cur_y);
                     drag.start_origin = (
-                        cur_x - PILL_EXPANDED_WIDTH_PX * 0.5,
-                        (cur_y - PILL_MASCOT_TOP_PAD_PX - 34.0).max(0.0),
+                        cur_x - box_w * 0.5,
+                        (cur_y - mascot_top_pad - 34.0 * ui_scale).max(0.0),
                     );
                 }
             }
 
-            let mascot_half_pad = (PILL_EXPANDED_WIDTH_PX - PILL_MASCOT_DRAG_WIDTH_PX) * 0.5;
+            let mascot_half_pad = (box_w - mascot_w) * 0.5;
             let min_x = -mascot_half_pad;
-            let max_x = (w - PILL_EXPANDED_WIDTH_PX + mascot_half_pad).max(min_x);
-            let max_y = (h - PILL_COLLAPSED_HEIGHT_PX).max(0.0);
+            let max_x = (w - box_w + mascot_half_pad).max(min_x);
+            let max_y = (h - collapsed_h).max(0.0);
             let next_x = (drag.start_origin.0 + (cur_x - drag.start_cursor.0)).clamp(min_x, max_x);
             let next_y = (drag.start_origin.1 + (cur_y - drag.start_cursor.1)).clamp(0.0, max_y);
 
             self.canvas_origin = Some((next_x, next_y));
             self.drag_state = Some(drag);
-            self.sync_window_size(window);
+            self.sync_window_size(window, cx);
             self.push_snapshot(cx);
         } else {
             #[cfg(target_os = "windows")]
@@ -1254,11 +1389,11 @@ impl BotLivePillSurface {
                             self.snapshot.docked_edge = BotLiveDockEdge::None;
                             drag.start_cursor = (cur_x, cur_y);
                             drag.start_origin = (
-                                cur_x - PILL_EXPANDED_WIDTH_PX * 0.5 * scale,
-                                cur_y - (PILL_MASCOT_TOP_PAD_PX + 34.0) * scale,
+                                cur_x - PILL_EXPANDED_WIDTH_PX * ui_scale * 0.5 * scale,
+                                cur_y - (PILL_MASCOT_TOP_PAD_PX + 34.0) * ui_scale * scale,
                             );
                         }
-                        self.sync_window_size(window);
+                        self.sync_window_size(window, cx);
                         self.push_snapshot(cx);
                     }
 
@@ -1269,6 +1404,10 @@ impl BotLivePillSurface {
                     crate::bot_live_overlay::windows_move_window(window, next_x, next_y);
                     self.drag_state = Some(drag);
                 }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = ui_scale;
             }
         }
     }
@@ -1299,19 +1438,25 @@ impl BotLivePillSurface {
         self.content_hovered = false;
         self.snapshot.hovered = false;
         self.snapshot.expanded = false;
+        let ui_scale = self.ui_scale();
 
         if self.canvas_overlay_mode {
             let vp_w: f32 = window.viewport_size().width.into();
             let vp_h: f32 = window.viewport_size().height.into();
             let w = if vp_w > 1.0 { vp_w } else { 1920.0 };
             let h = if vp_h > 1.0 { vp_h } else { 1080.0 };
+            let box_w = PILL_EXPANDED_WIDTH_PX * ui_scale;
+            let collapsed_w = PILL_COLLAPSED_WIDTH_PX * ui_scale;
+            let collapsed_h = PILL_COLLAPSED_HEIGHT_PX * ui_scale;
+            let mascot_w = PILL_MASCOT_DRAG_WIDTH_PX * ui_scale;
+            let mascot_top_pad = PILL_MASCOT_TOP_PAD_PX * ui_scale;
             let (ox, oy) = self.effective_canvas_origin(window);
-            let mascot_left = ox + (PILL_EXPANDED_WIDTH_PX - PILL_MASCOT_DRAG_WIDTH_PX) * 0.5;
-            let mascot_top = oy + PILL_MASCOT_TOP_PAD_PX;
+            let mascot_left = ox + (box_w - mascot_w) * 0.5;
+            let mascot_top = oy + mascot_top_pad;
             let snapped = resolve_dock_edge_snap(
                 mascot_left,
                 mascot_top,
-                PILL_MASCOT_DRAG_WIDTH_PX,
+                mascot_w,
                 0.0,
                 0.0,
                 w,
@@ -1319,20 +1464,18 @@ impl BotLivePillSurface {
             );
             self.snapshot.docked_edge = snapped;
             let final_origin = match snapped {
-                BotLiveDockEdge::Left => (0.0, oy.clamp(0.0, (h - 68.0).max(0.0))),
+                BotLiveDockEdge::Left => (0.0, oy.clamp(0.0, (h - 68.0 * ui_scale).max(0.0))),
                 BotLiveDockEdge::Right => (
-                    (w - PILL_EXPANDED_WIDTH_PX).max(0.0),
-                    oy.clamp(0.0, (h - 68.0).max(0.0)),
+                    (w - box_w).max(0.0),
+                    oy.clamp(0.0, (h - 68.0 * ui_scale).max(0.0)),
                 ),
-                BotLiveDockEdge::Top => (ox.clamp(0.0, (w - PILL_EXPANDED_WIDTH_PX).max(0.0)), 0.0),
+                BotLiveDockEdge::Top => (ox.clamp(0.0, (w - box_w).max(0.0)), 0.0),
                 BotLiveDockEdge::None => (
                     ox.clamp(
-                        -((PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5),
-                        (w - PILL_EXPANDED_WIDTH_PX
-                            + (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5)
-                            .max(0.0),
+                        -((box_w - collapsed_w) * 0.5),
+                        (w - box_w + (box_w - collapsed_w) * 0.5).max(0.0),
                     ),
-                    oy.clamp(0.0, (h - PILL_COLLAPSED_HEIGHT_PX).max(0.0)),
+                    oy.clamp(0.0, (h - collapsed_h).max(0.0)),
                 ),
             };
             self.canvas_origin = Some(final_origin);
@@ -1346,10 +1489,10 @@ impl BotLivePillSurface {
                 let work_r = area.work_right;
                 let work_b = area.work_bottom;
                 let scale = window.scale_factor().max(1.0);
-                let win_w = PILL_EXPANDED_WIDTH_PX * scale;
-                let mascot_w = PILL_MASCOT_DRAG_WIDTH_PX * scale;
+                let win_w = area.win_width as f32;
+                let mascot_w = PILL_MASCOT_DRAG_WIDTH_PX * ui_scale * scale;
                 let mascot_left = wx as f32 + (win_w - mascot_w) * 0.5;
-                let mascot_top = wy as f32 + PILL_MASCOT_TOP_PAD_PX * scale;
+                let mascot_top = wy as f32 + PILL_MASCOT_TOP_PAD_PX * ui_scale * scale;
                 let snapped = resolve_dock_edge_snap(
                     mascot_left,
                     mascot_top,
@@ -1360,9 +1503,9 @@ impl BotLivePillSurface {
                     PILL_EDGE_SNAP_THRESHOLD_PX * scale,
                 );
                 self.snapshot.docked_edge = snapped;
-                let max_y_dock = ((work_b as f32) - 68.0 * scale).max(work_t as f32);
-                let max_y_float =
-                    ((work_b as f32) - PILL_COLLAPSED_HEIGHT_PX * scale).max(work_t as f32);
+                let max_y_dock = ((work_b as f32) - 68.0 * ui_scale * scale).max(work_t as f32);
+                let max_y_float = ((work_b as f32) - PILL_COLLAPSED_HEIGHT_PX * ui_scale * scale)
+                    .max(work_t as f32);
                 let (final_x, final_y) = match snapped {
                     BotLiveDockEdge::Left => {
                         (work_l, (wy as f32).clamp(work_t as f32, max_y_dock) as i32)
@@ -1378,7 +1521,8 @@ impl BotLivePillSurface {
                         (clamped_x, work_t)
                     }
                     BotLiveDockEdge::None => {
-                        let wing = (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5 * scale;
+                        let wing =
+                            (win_w - PILL_COLLAPSED_WIDTH_PX * ui_scale * scale).max(0.0) * 0.5;
                         let min_x = work_l as f32 - wing;
                         let max_x = ((work_r as f32) - win_w + wing).max(min_x);
                         (
@@ -1389,8 +1533,12 @@ impl BotLivePillSurface {
                 };
                 crate::bot_live_overlay::windows_move_window(window, final_x, final_y);
             }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = ui_scale;
+            }
         }
-        self.sync_window_size(window);
+        self.sync_window_size(window, cx);
         self.push_snapshot(cx);
     }
 
@@ -1402,7 +1550,7 @@ impl BotLivePillSurface {
         } else if !self.mascot_hovered && !self.content_hovered {
             self.snapshot.hovered = false;
         }
-        self.sync_window_size(window);
+        self.sync_window_size(window, cx);
         self.push_snapshot(cx);
     }
 
@@ -1415,7 +1563,7 @@ impl BotLivePillSurface {
             self.hover_leave_task = None;
             if !self.snapshot.hovered {
                 self.snapshot.hovered = true;
-                self.sync_window_size(window);
+                self.sync_window_size(window, cx);
                 self.push_snapshot(cx);
             }
             return;
@@ -1443,7 +1591,7 @@ impl BotLivePillSurface {
                     && this.snapshot.hovered
                 {
                     this.snapshot.hovered = false;
-                    this.sync_window_size(window);
+                    this.sync_window_size(window, cx);
                     this.push_snapshot(cx);
                 }
             });
@@ -1465,7 +1613,7 @@ impl BotLivePillSurface {
             return;
         }
         self.snapshot.hovered = !self.snapshot.hovered;
-        self.sync_window_size(window);
+        self.sync_window_size(window, cx);
         self.push_snapshot(cx);
     }
 
@@ -1874,7 +2022,7 @@ impl BotLivePillSurface {
             } else if self.snapshot.hovered {
                 self.hover_leave_task = None;
                 self.snapshot.hovered = false;
-                self.sync_window_size(window);
+                self.sync_window_size(window, cx);
                 self.push_snapshot(cx);
             }
             return;
@@ -1896,14 +2044,14 @@ impl BotLivePillSurface {
 
 impl Render for BotLivePillSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_flight = self.step_flight(window, cx);
-        self.sync_window_size(window);
-
         let reduced_motion = crate::motion::reduced_motion(cx);
         if self.nsh_env.sync(&self.nsh_view, reduced_motion, cx) {
             self.snapshot.appearance.reduced_motion = reduced_motion;
             self.push_snapshot(cx);
         }
+
+        let active_flight = self.step_flight(window, cx);
+        self.sync_window_size(window, cx);
 
         // Wait until LayerShell configure delivers real viewport dimensions
         // before showing the flying mascot so it never flashes at `(0, 12)`.
@@ -1915,15 +2063,20 @@ impl Render for BotLivePillSurface {
                 .track_focus(&self.focus_handle);
         }
 
+        let ui_scale = self.ui_scale();
         let (origin_x, origin_y, container_w) = self.companion_layout_metrics(window);
 
-        let (handle_x, handle_y, handle_w, handle_h) = compute_mascot_drag_rect(
-            container_w,
+        let (handle_x_nsh, handle_y_nsh, handle_w_nsh, handle_h_nsh) = compute_mascot_drag_rect(
+            container_w / ui_scale,
             self.snapshot.docked_edge,
             self.snapshot.hovered,
             self.snapshot.expanded,
             self.snapshot.dragging,
         );
+        let handle_x = handle_x_nsh * ui_scale;
+        let handle_y = handle_y_nsh * ui_scale;
+        let handle_w = handle_w_nsh * ui_scale;
+        let handle_h = handle_h_nsh * ui_scale;
         let use_custom_drag = self.custom_drag_enabled();
 
         let trail_accent = cx.theme().primary;
@@ -1941,8 +2094,8 @@ impl Render for BotLivePillSurface {
                             flight.end_origin,
                         );
                         let env = (std::f32::consts::PI * progress).sin().clamp(0.0, 1.0);
-                        let mascot_cx_offset = PILL_EXPANDED_WIDTH_PX * 0.5;
-                        let mascot_cy_offset = PILL_MASCOT_TOP_PAD_PX + 34.0;
+                        let mascot_cx_offset = PILL_EXPANDED_WIDTH_PX * ui_scale * 0.5;
+                        let mascot_cy_offset = (PILL_MASCOT_TOP_PAD_PX + 34.0) * ui_scale;
 
                         // 1. Subtle trailing glow halos along the Bézier wake.
                         const TRAIL_STEPS: [(f32, f32, f32); 3] = [
@@ -2033,8 +2186,8 @@ impl Render for BotLivePillSurface {
                 .absolute()
                 .left(px(origin_x))
                 .top(px(origin_y))
-                .w(px(PILL_EXPANDED_WIDTH_PX))
-                .h(px(PILL_EXPANDED_HEIGHT_PX))
+                .w(px(PILL_EXPANDED_WIDTH_PX * ui_scale))
+                .h(px(PILL_EXPANDED_HEIGHT_PX * ui_scale))
                 .child(self.nsh_view.clone())
         } else {
             div().size_full().child(self.nsh_view.clone())
@@ -2263,5 +2416,98 @@ mod tests {
                 .abs()
                 < 0.01
         );
+    }
+
+    #[test]
+    fn fixed_window_active_region_scales_with_ui_scale_and_never_clips_right_edge() {
+        for ui_scale in [1.0_f32, 1.25, 1.5] {
+            let expected_w = PILL_EXPANDED_WIDTH_PX * ui_scale;
+            // Slightly wider container simulates fractional DPI rounding or frame delta.
+            for container_w in [expected_w, expected_w + 6.0] {
+                for edge in [
+                    BotLiveDockEdge::None,
+                    BotLiveDockEdge::Left,
+                    BotLiveDockEdge::Right,
+                    BotLiveDockEdge::Top,
+                ] {
+                    for hovered in [false, true] {
+                        let region = resolve_fixed_window_active_region(
+                            container_w,
+                            ui_scale,
+                            edge,
+                            hovered,
+                            false,
+                            false,
+                            false,
+                            false,
+                        )
+                        .expect("non-expanded fixed region");
+                        let (hx, hy, hw, hh) = compute_mascot_drag_rect(
+                            container_w / ui_scale,
+                            edge,
+                            hovered,
+                            false,
+                            false,
+                        );
+                        assert!(hx * ui_scale >= region.0 - 0.01);
+                        assert!((hx + hw) * ui_scale <= region.0 + region.2 + 0.01);
+                        assert!(hy * ui_scale >= region.1 - 0.01);
+                        assert!((hy + hh) * ui_scale <= region.1 + region.3 + 0.01);
+                        if edge == BotLiveDockEdge::Right {
+                            assert!(
+                                ((region.0 + region.2) - container_w).abs() < 0.01,
+                                "right-docked region must flush to container right edge"
+                            );
+                        }
+                    }
+                }
+
+                // Floating subtitles expand to full actual container width & scaled height.
+                let sub_region = resolve_fixed_window_active_region(
+                    container_w,
+                    ui_scale,
+                    BotLiveDockEdge::None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                )
+                .expect("subtitles region");
+                assert_eq!(sub_region.0, 0.0);
+                assert!((sub_region.2 - container_w).abs() < 0.01);
+                assert!((sub_region.3 - PILL_SUBTITLE_COLLAPSED_HEIGHT_PX * ui_scale).abs() < 0.01);
+
+                // Expanded drawer removes region clipping entirely.
+                assert!(
+                    resolve_fixed_window_active_region(
+                        container_w,
+                        ui_scale,
+                        BotLiveDockEdge::None,
+                        true,
+                        true,
+                        false,
+                        false,
+                        true,
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_flight_anchor_aligns_scaled_mascot_over_chat_stage_center() {
+        let anchor = BotLiveFlightAnchor {
+            stage_center_x: 720.0,
+            stage_avatar_top_y: 56.0,
+            main_window_origin: Some((100.0, 40.0)),
+            hyprland_placement: None,
+            main_window_size: (1200.0, 800.0),
+        };
+        let ui_scale = 1.25;
+        let (ox, oy) = anchor.resolve_canvas_origin_scaled((1920.0, 1080.0), ui_scale);
+        assert!(((ox + PILL_EXPANDED_WIDTH_PX * ui_scale * 0.5) - 820.0).abs() < 0.01);
+        assert!(((oy + PILL_MASCOT_TOP_PAD_PX * ui_scale) - 96.0).abs() < 0.01);
     }
 }

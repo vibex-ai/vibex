@@ -472,29 +472,35 @@ pub fn exclude_window_from_capture(window: &Window) {
 /// rectangular drop shadows from transparent floating HUD surfaces.
 ///
 /// On Windows 10 (build < 22000) and Windows 11, `gpui-fast-windows` creates
-/// `WindowKind::PopUp` with `WS_CAPTION | WS_EX_WINDOWEDGE` and sets
+/// `WindowKind::PopUp` with `WS_CAPTION | WS_EX_WINDOWEDGE` (adding
+/// `SM_CXFIXEDFRAME` borders on left/right/bottom) and sets
 /// `ACCENT_ENABLE_TRANSPARENTGRADIENT` for `Transparent` windows, which leaves
 /// a faint 1 px rectangular outline and rectangular DWM shadow around floating
 /// mascots and rounded capsules. Converting the HWND to pure `WS_POPUP`,
-/// disabling DWM non-client rendering (`DWMNCRP_DISABLED`), and clearing the
-/// accent policy when DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) is active
-/// yields clean per-pixel alpha transparency with zero rectangular box.
+/// resizing/repositioning the outer HWND to match the exact pre-strip client
+/// rect (so the client area does not silently expand by `2 * SM_CXFIXEDFRAME`
+/// beyond the fixed `SetWindowRgn` / layout bounds), disabling DWM non-client
+/// rendering (`DWMNCRP_DISABLED`), and clearing the accent policy when
+/// DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) is active yields clean
+/// per-pixel alpha transparency with zero rectangular box or right-edge clip.
 pub fn configure_frameless_transparent_window(window: &Window) {
     #[cfg(target_os = "windows")]
     {
         use std::ffi::{c_char, c_void};
 
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
         use windows::Win32::Graphics::Dwm::{
             DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
             DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         };
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER,
-            WS_CAPTION, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
-            WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_POPUP, WS_THICKFRAME,
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+            WS_BORDER, WS_CAPTION, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_CLIENTEDGE,
+            WS_EX_DLGMODALFRAME, WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE,
+            WS_POPUP, WS_THICKFRAME,
         };
 
         #[repr(C)]
@@ -524,6 +530,17 @@ pub fn configure_frameless_transparent_window(window: &Window) {
             let hwnd = HWND(win32.hwnd.get() as *mut c_void);
             // SAFETY: valid HWND borrowed from the active GPUI window.
             unsafe {
+                // Capture the exact pre-strip client area & screen origin so
+                // stripping `WS_CAPTION | WS_EX_WINDOWEDGE` does not grow the
+                // client area by `2 * SM_CXFIXEDFRAME` horizontally and
+                // `SM_CYFIXEDFRAME` vertically.
+                let mut client_rect = RECT::default();
+                let mut client_origin = POINT::default();
+                let preserved_client_bounds = GetClientRect(hwnd, &mut client_rect).is_ok()
+                    && ClientToScreen(hwnd, &mut client_origin).as_bool()
+                    && (client_rect.right - client_rect.left) > 0
+                    && (client_rect.bottom - client_rect.top) > 0;
+
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                 let frame_bits =
                     (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0) as isize;
@@ -589,15 +606,29 @@ pub fn configure_frameless_transparent_window(window: &Window) {
                     }
                 }
 
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
+                if preserved_client_bounds {
+                    let width = client_rect.right - client_rect.left;
+                    let height = client_rect.bottom - client_rect.top;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        client_origin.x,
+                        client_origin.y,
+                        width,
+                        height,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                } else {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
             }
         }
     }
@@ -641,10 +672,10 @@ pub fn set_floating_window_active_region(
             unsafe {
                 match logical_rect {
                     Some((x, y, w, h)) => {
-                        let x1 = (x * scale).floor() as i32;
-                        let y1 = (y * scale).floor() as i32;
-                        let x2 = ((x + w) * scale).ceil() as i32;
-                        let y2 = ((y + h) * scale).ceil() as i32;
+                        let x1 = (x * scale).floor().max(0.0) as i32;
+                        let y1 = (y * scale).floor().max(0.0) as i32;
+                        let x2 = (((x + w) * scale).ceil() as i32).max(x1);
+                        let y2 = (((y + h) * scale).ceil() as i32).max(y1);
                         let region = CreateRectRgn(x1, y1, x2, y2);
                         if SetWindowRgn(hwnd, Some(region), false) == 0 {
                             let _ = DeleteObject(region.into());
@@ -691,12 +722,13 @@ pub fn windows_cursor_screen_pos() -> Option<(i32, i32)> {
     Some((pt.x, pt.y))
 }
 
-/// Physical-pixel window origin and containing monitor work area on Windows.
+/// Physical-pixel window origin, size, and containing monitor work area on Windows.
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, Copy)]
 pub struct WindowsWindowWorkArea {
     pub win_left: i32,
     pub win_top: i32,
+    pub win_width: i32,
     pub work_left: i32,
     pub work_top: i32,
     pub work_right: i32,
@@ -755,6 +787,7 @@ pub fn windows_window_pos_and_work_area(window: &Window) -> Option<WindowsWindow
             return Some(WindowsWindowWorkArea {
                 win_left: rect.left,
                 win_top: rect.top,
+                win_width: (rect.right - rect.left).max(1),
                 work_left: w.left,
                 work_top: w.top,
                 work_right: w.right,
@@ -766,11 +799,64 @@ pub fn windows_window_pos_and_work_area(window: &Window) -> Option<WindowsWindow
         Some(WindowsWindowWorkArea {
             win_left: rect.left,
             win_top: rect.top,
+            win_width: (rect.right - rect.left).max(1),
             work_left: 0,
             work_top: 0,
             work_right: sw,
             work_bottom: sh,
         })
+    }
+}
+
+/// Resizes a frameless `WS_POPUP` HWND on Windows directly to exact physical
+/// dimensions `(width_px, height_px)` on the UI foreground executor (outside
+/// any active GPUI `App` borrow) without re-adding `gpui-fast-windows`'s
+/// cached pre-strip `WindowBorderOffset`.
+#[cfg(target_os = "windows")]
+pub fn windows_resize_frameless_window_async(
+    window: &Window,
+    width_px: i32,
+    height_px: i32,
+    cx: &gpui::App,
+) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    if width_px <= 0 || height_px <= 0 {
+        return;
+    }
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd_raw = win32.hwnd.get() as usize;
+        cx.foreground_executor()
+            .spawn(async move {
+                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                // SAFETY: runs on the Win32 UI thread; `IsWindow` guards
+                // against the window closing before this task runs.
+                unsafe {
+                    if !IsWindow(Some(hwnd)).as_bool() {
+                        return;
+                    }
+                    if let Err(err) = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        width_px,
+                        height_px,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    ) {
+                        tracing::warn!(
+                            "SetWindowPos resize failed on live companion window: {err}"
+                        );
+                    }
+                }
+            })
+            .detach();
     }
 }
 

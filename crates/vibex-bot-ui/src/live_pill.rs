@@ -34,19 +34,24 @@ use crate::icons;
 use crate::theme::{SpaceTheme, bot_palette, contrast_fg, mix_hsla, with_alpha};
 
 /// Stage 1 (idle floating Bot mascot + dynamic status nameplate) geometry.
-/// Shares width with Stage 2 so revealing the hover action bar causes zero
-/// horizontal displacement or hover-leave flicker.
-pub const PILL_COLLAPSED_WIDTH_PX: f32 = 248.0;
+/// Includes shadow headroom on Windows where `SetWindowRgn` clips painting as
+/// well as pointer hit-testing.
+pub const PILL_COLLAPSED_WIDTH_PX: f32 = 260.0;
 pub const PILL_COLLAPSED_HEIGHT_PX: f32 = 122.0;
-/// Stage 2 (mascot + nameplate + hover quick-action bar) geometry (logical px).
-pub const PILL_HOVER_WIDTH_PX: f32 = 304.0;
+/// Stage 2 (mascot + nameplate + 4-action hover quick bar) geometry (logical px).
+/// Sized generously for localized / Downloading labels plus `shadow_lg()` so
+/// Windows `SetWindowRgn` never clips the right side of the action capsule.
+pub const PILL_HOVER_WIDTH_PX: f32 = 352.0;
 pub const PILL_HOVER_HEIGHT_PX: f32 = 178.0;
+/// Side-docked Stage 2 hover column inset & inner width (logical px).
+pub const PILL_SIDE_HOVER_INSET_PX: f32 = 10.0;
+pub const PILL_SIDE_HOVER_INNER_WIDTH_PX: f32 = 324.0;
 /// Stage 1 + floating real-time subtitles (up to 3 translucent lines) height (logical px).
 pub const PILL_SUBTITLE_COLLAPSED_HEIGHT_PX: f32 = 312.0;
 /// Stage 2 + floating real-time subtitles height (logical px).
 pub const PILL_SUBTITLE_HOVER_HEIGHT_PX: f32 = 368.0;
 /// Stage 3 (expanded "More" drawer) geometry (logical px).
-pub const PILL_EXPANDED_WIDTH_PX: f32 = 352.0;
+pub const PILL_EXPANDED_WIDTH_PX: f32 = 368.0;
 pub const PILL_EXPANDED_HEIGHT_PX: f32 = 486.0;
 /// Top transparent breathing room & drag hitbox aligned to the 68 px 3D Bot mascot.
 pub const PILL_MASCOT_TOP_PAD_PX: f32 = 8.0;
@@ -93,43 +98,69 @@ pub fn compute_pill_active_region(
     expanded: bool,
     dragging: bool,
 ) -> Option<(f32, f32, f32, f32)> {
+    compute_pill_active_region_in(
+        PILL_EXPANDED_WIDTH_PX,
+        docked_edge,
+        hovered,
+        expanded,
+        dragging,
+    )
+}
+
+/// Computes the active interactive/hit-test rectangle `(x, y, width, height)` in
+/// local companion-box coordinates for a container of width `container_w` (NSH
+/// points), or `None` when the full expanded surface should receive input.
+pub fn compute_pill_active_region_in(
+    container_w: f32,
+    docked_edge: BotLiveDockEdge,
+    hovered: bool,
+    expanded: bool,
+    dragging: bool,
+) -> Option<(f32, f32, f32, f32)> {
     if expanded {
         return None;
     }
+    let box_w = container_w.max(1.0);
     if dragging {
-        let left = (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5;
-        return Some((left, 0.0, PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX));
+        let w = PILL_COLLAPSED_WIDTH_PX.min(box_w);
+        let left = ((box_w - w) * 0.5).max(0.0);
+        return Some((left, 0.0, w, PILL_COLLAPSED_HEIGHT_PX));
     }
     match (docked_edge, hovered) {
-        (BotLiveDockEdge::Left, false) => {
-            Some((0.0, 0.0, PILL_DOCK_SIDE_WIDTH_PX, PILL_DOCK_SIDE_HEIGHT_PX))
-        }
-        (BotLiveDockEdge::Right, false) => Some((
-            PILL_EXPANDED_WIDTH_PX - PILL_DOCK_SIDE_WIDTH_PX,
+        (BotLiveDockEdge::Left, false) => Some((
             0.0,
-            PILL_DOCK_SIDE_WIDTH_PX,
+            0.0,
+            PILL_DOCK_SIDE_WIDTH_PX.min(box_w),
             PILL_DOCK_SIDE_HEIGHT_PX,
         )),
+        (BotLiveDockEdge::Right, false) => {
+            let w = PILL_DOCK_SIDE_WIDTH_PX.min(box_w);
+            Some(((box_w - w).max(0.0), 0.0, w, PILL_DOCK_SIDE_HEIGHT_PX))
+        }
         (BotLiveDockEdge::Top, false) => {
-            let left = (PILL_EXPANDED_WIDTH_PX - PILL_DOCK_TOP_WIDTH_PX) * 0.5;
-            Some((left, 0.0, PILL_DOCK_TOP_WIDTH_PX, PILL_DOCK_TOP_HEIGHT_PX))
+            let w = PILL_DOCK_TOP_WIDTH_PX.min(box_w);
+            let left = ((box_w - w) * 0.5).max(0.0);
+            Some((left, 0.0, w, PILL_DOCK_TOP_HEIGHT_PX))
         }
-        (BotLiveDockEdge::Left, true) => {
-            Some((0.0, 0.0, PILL_HOVER_WIDTH_PX, PILL_HOVER_HEIGHT_PX))
-        }
-        (BotLiveDockEdge::Right, true) => Some((
-            PILL_EXPANDED_WIDTH_PX - PILL_HOVER_WIDTH_PX,
+        (BotLiveDockEdge::Left, true) => Some((
             0.0,
-            PILL_HOVER_WIDTH_PX,
+            0.0,
+            PILL_HOVER_WIDTH_PX.min(box_w),
             PILL_HOVER_HEIGHT_PX,
         )),
+        (BotLiveDockEdge::Right, true) => {
+            let w = PILL_HOVER_WIDTH_PX.min(box_w);
+            Some(((box_w - w).max(0.0), 0.0, w, PILL_HOVER_HEIGHT_PX))
+        }
         (BotLiveDockEdge::None | BotLiveDockEdge::Top, true) => {
-            let left = (PILL_EXPANDED_WIDTH_PX - PILL_HOVER_WIDTH_PX) * 0.5;
-            Some((left, 0.0, PILL_HOVER_WIDTH_PX, PILL_HOVER_HEIGHT_PX))
+            let w = PILL_HOVER_WIDTH_PX.min(box_w);
+            let left = ((box_w - w) * 0.5).max(0.0);
+            Some((left, 0.0, w, PILL_HOVER_HEIGHT_PX))
         }
         (BotLiveDockEdge::None, false) => {
-            let left = (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5;
-            Some((left, 0.0, PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX))
+            let w = PILL_COLLAPSED_WIDTH_PX.min(box_w);
+            let left = ((box_w - w) * 0.5).max(0.0);
+            Some((left, 0.0, w, PILL_COLLAPSED_HEIGHT_PX))
         }
     }
 }
@@ -163,11 +194,12 @@ pub fn compute_mascot_drag_rect(
         }
     }
 
-    // Side-docked hover unfolds into a 284 px column inset 10 px from the docked edge.
+    // Side-docked hover unfolds into a `PILL_SIDE_HOVER_INNER_WIDTH_PX` column
+    // inset `PILL_SIDE_HOVER_INSET_PX` from the docked edge.
     if hovered && !expanded && !dragging {
         match docked_edge {
             BotLiveDockEdge::Left => {
-                let center_x = 10.0 + 284.0 * 0.5;
+                let center_x = PILL_SIDE_HOVER_INSET_PX + PILL_SIDE_HOVER_INNER_WIDTH_PX * 0.5;
                 return (
                     center_x - PILL_MASCOT_DRAG_WIDTH_PX * 0.5,
                     PILL_MASCOT_TOP_PAD_PX,
@@ -176,7 +208,8 @@ pub fn compute_mascot_drag_rect(
                 );
             }
             BotLiveDockEdge::Right => {
-                let center_x = container_w - 10.0 - 284.0 * 0.5;
+                let center_x =
+                    container_w - PILL_SIDE_HOVER_INSET_PX - PILL_SIDE_HOVER_INNER_WIDTH_PX * 0.5;
                 return (
                     (center_x - PILL_MASCOT_DRAG_WIDTH_PX * 0.5).max(0.0),
                     PILL_MASCOT_TOP_PAD_PX,
@@ -1959,7 +1992,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                     let b_side_enter = bridge.clone();
                     let b_side_leave = bridge.clone();
                     let mut side_inner = view()
-                        .w(px(284.0))
+                        .w(px(PILL_SIDE_HOVER_INNER_WIDTH_PX))
                         .flex_col()
                         .items_center()
                         .child(mascot)
@@ -1973,14 +2006,14 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                             pal.accent,
                             theme,
                             snap.appearance.reduced_motion,
-                            284.0,
+                            PILL_SIDE_HOVER_INNER_WIDTH_PX,
                             avatar_clock,
                         )
                     {
                         side_inner = side_inner.child(subtitles);
                     }
                     let mut side_zone = view()
-                        .w(px(294.0))
+                        .w(px(PILL_SIDE_HOVER_INNER_WIDTH_PX + PILL_SIDE_HOVER_INSET_PX))
                         .flex_col()
                         .on_mouse_enter(move |_ev: &MouseEvent| {
                             b_side_enter.send(BotLivePillCommand::SetHovered(true));
@@ -1989,9 +2022,9 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                             b_side_leave.send(BotLivePillCommand::SetHovered(false));
                         });
                     side_zone = if snap.docked_edge == BotLiveDockEdge::Left {
-                        side_zone.pl(px(10.0)).items_start()
+                        side_zone.pl(px(PILL_SIDE_HOVER_INSET_PX)).items_start()
                     } else {
-                        side_zone.pr(px(10.0)).items_end()
+                        side_zone.pr(px(PILL_SIDE_HOVER_INSET_PX)).items_end()
                     };
                     side_zone = side_zone.child(side_inner);
                     return root_col.child(side_zone).into_element();
@@ -2000,7 +2033,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                     let b_top_enter = bridge.clone();
                     let b_top_leave = bridge.clone();
                     let top_zone = view()
-                        .w(px(296.0))
+                        .w(px(PILL_HOVER_WIDTH_PX - 16.0))
                         .flex_col()
                         .items_center()
                         .on_mouse_enter(move |_ev: &MouseEvent| {
@@ -2160,16 +2193,21 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     text(confirm.target_app.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .text_size(px(11.0))
-                                        .text_color(theme.fg_muted),
+                                        .text_color(theme.fg_muted)
+                                        .truncate(),
                                 )
                                 .child(
                                     view()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
+                                        .flex_shrink_0()
                                         .child(
                                             button()
                                                 .on_press(move || {
@@ -2501,6 +2539,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.0))
                         .child(
                             text(locale.tr_fmt(
                                 "{count} linked worker",
@@ -2508,9 +2547,12 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 "已關聯 {count} 個背景 Worker",
                                 &[("count", worker_count.to_string())],
                             ))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.accent),
+                            .text_color(pal.accent)
+                            .truncate(),
                         )
                         .child(
                             button()
@@ -2523,6 +2565,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 .px(px(8.0))
                                 .rounded(px(6.0))
                                 .bg(pal.accent)
+                                .flex_shrink_0()
                                 .items_center()
                                 .justify_center()
                                 .child(
@@ -2590,6 +2633,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         } else {
                             theme.surface_subtle
                         })
+                        .flex_shrink_0()
                         .items_center()
                         .justify_center()
                         .child(
@@ -2620,6 +2664,9 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .gap(px(6.0))
                 .child(
                     view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
@@ -2633,6 +2680,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 .py(px(2.0))
                                 .rounded(px(6.0))
                                 .bg(theme.surface_subtle)
+                                .flex_shrink_0()
                                 .hover(move |s| s.bg(theme.surface_hover))
                                 .child(
                                     text(capture_scope_label(capture_scope, locale))
@@ -2653,6 +2701,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(3.0))
+                                .flex_shrink_0()
                                 .bg(if snap.show_subtitles {
                                     pal.soft_tint
                                 } else {
@@ -2690,8 +2739,10 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         )
                         .child(
                             text(locale.tr("Esc×2 stop", "Esc×2 急停", "Esc×2 急停"))
+                                .min_w(px(0.0))
                                 .text_size(px(10.5))
-                                .text_color(theme.fg_muted),
+                                .text_color(theme.fg_muted)
+                                .truncate(),
                         ),
                 )
                 .child(
@@ -2703,6 +2754,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .px(px(9.0))
                         .rounded(px(6.0))
                         .bg(with_alpha(theme.danger, 0.10))
+                        .flex_shrink_0()
                         .hover(move |s| s.bg(with_alpha(theme.danger, 0.18)))
                         .items_center()
                         .justify_center()
@@ -3030,8 +3082,9 @@ mod tests {
         }
 
         // Mascot & tucked nameplate are both draggable; hover quick bar (y=120) is not.
+        let center_x = PILL_EXPANDED_WIDTH_PX * 0.5;
         assert!(is_in_pill_drag_zone(
-            176.0,
+            center_x,
             40.0,
             PILL_EXPANDED_WIDTH_PX,
             BotLiveDockEdge::None,
@@ -3040,7 +3093,7 @@ mod tests {
             false
         ));
         assert!(is_in_pill_drag_zone(
-            176.0,
+            center_x,
             84.0,
             PILL_EXPANDED_WIDTH_PX,
             BotLiveDockEdge::None,
@@ -3049,7 +3102,7 @@ mod tests {
             false
         ));
         assert!(!is_in_pill_drag_zone(
-            176.0,
+            center_x,
             122.0,
             PILL_EXPANDED_WIDTH_PX,
             BotLiveDockEdge::None,
@@ -3057,6 +3110,48 @@ mod tests {
             false,
             false
         ));
+
+        // Side-docked hover column fits completely inside the hover active region.
+        const {
+            assert!(
+                PILL_SIDE_HOVER_INSET_PX + PILL_SIDE_HOVER_INNER_WIDTH_PX <= PILL_HOVER_WIDTH_PX
+            );
+            assert!(PILL_HOVER_WIDTH_PX <= PILL_EXPANDED_WIDTH_PX);
+        }
+
+        // Active regions align flush to custom container widths (preventing right-edge clipping
+        // if an OS viewport is slightly wider than `PILL_EXPANDED_WIDTH_PX`).
+        let wide_container = PILL_EXPANDED_WIDTH_PX + 8.0;
+        let right_tucked = compute_pill_active_region_in(
+            wide_container,
+            BotLiveDockEdge::Right,
+            false,
+            false,
+            false,
+        )
+        .expect("right docked region");
+        assert!(((right_tucked.0 + right_tucked.2) - wide_container).abs() < 0.01);
+
+        let right_hovered = compute_pill_active_region_in(
+            wide_container,
+            BotLiveDockEdge::Right,
+            true,
+            false,
+            false,
+        )
+        .expect("right hovered region");
+        assert!(((right_hovered.0 + right_hovered.2) - wide_container).abs() < 0.01);
+
+        let centered_hover = compute_pill_active_region_in(
+            wide_container,
+            BotLiveDockEdge::None,
+            true,
+            false,
+            false,
+        )
+        .expect("centered hover region");
+        let region_center = centered_hover.0 + centered_hover.2 * 0.5;
+        assert!((region_center - wide_container * 0.5).abs() < 0.01);
     }
 
     #[test]
