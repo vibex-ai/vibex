@@ -46,6 +46,7 @@ use vibex_ui::{AgentProviderBindingEditorState, ProjectionCredentialSurface};
 
 mod auth_terminal_modal;
 mod controller_agents;
+mod controller_plugins;
 mod controller_providers;
 mod controller_resources;
 mod nsh_bridge;
@@ -874,6 +875,7 @@ pub struct ManagementCenter {
     /// starting a new Prompt, and deleting the open one are one transition
     /// instead of three states that can disagree.
     selected_prompt_id: Option<String>,
+    plugins: controller_plugins::PluginCenterHostState,
     nsh: nsh_bridge::ManagementNshState,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -1240,6 +1242,7 @@ impl ManagementCenter {
             prompt_name,
             prompt_body,
             selected_prompt_id: None,
+            plugins: controller_plugins::PluginCenterHostState::default(),
             nsh: nsh_bridge::ManagementNshState::default(),
             _subscriptions: subscriptions,
         }
@@ -1277,6 +1280,7 @@ impl ManagementCenter {
         self.nsh.agent_detail_open = false;
         self.nsh.agent_provider_modal.open = false;
         self.nsh.native_import_modal_open = false;
+        self.plugins.reset();
         self.profile_secret_task = None;
         self.provider_create_page_open = false;
         self.route_group_page_open = false;
@@ -3602,10 +3606,14 @@ impl ManagementCenter {
             self.collapse_dismissed_route_group_recommendations(cx);
         }
         if section != previous {
+            if previous == ManagementSection::Plugins && self.plugins.theme_preview.is_some() {
+                self.revert_plugin_theme_preview(cx);
+            }
             match section {
                 ManagementSection::Mcp => self.open_mcp_market(cx),
                 ManagementSection::Skills => self.open_skill_market(cx),
                 ManagementSection::PromptsHooks => self.nsh.bump_prompt_editor(),
+                ManagementSection::Plugins => self.open_plugins_section(cx),
                 _ => {}
             }
         }
@@ -14111,6 +14119,7 @@ fn save(cx: &mut Context<Self>) {
         assert!(nav_ui.contains("ManagementSection::Mcp"));
         assert!(nav_ui.contains("ManagementSection::Skills"));
         assert!(nav_ui.contains("ManagementSection::PromptsHooks"));
+        assert!(nav_ui.contains("ManagementSection::Plugins"));
         assert!(!nav_ui.contains("ManagementSection::Advanced"));
         assert!(!nav_ui.contains("ManagementSection::Scheduled"));
         assert!(!nav_ui.contains("ManagementSection::Automation"));

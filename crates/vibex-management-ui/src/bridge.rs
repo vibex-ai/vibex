@@ -7,12 +7,15 @@ use std::sync::Arc;
 use vibex_core::{
     AgentAuthMethodKind, AgentAutoUpdateMode, AgentBuiltinTool, AgentInstallStatus,
     AgentManagedInstallProgress, AgentManagedInstallStatus, AgentPerAgentUpdatePolicy,
-    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, MarketEnvRequirement,
-    McpMarketEntry, McpMarketTransportFilter, McpServer, McpServerDiscoveryResponse,
-    McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind, McpServerTransportKind,
-    ModelCatalogAvailability, Prompt, PromptStatus, ProviderKind, ProviderModelWireApi,
-    ProviderReasoningEffortLevel, RouteStrategy, Skill, SkillDiscoveryResponse,
-    SkillMarketDocument, SkillMarketEntry, SkillMarketSort,
+    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, InstalledPlugin,
+    MarketEnvRequirement, McpMarketEntry, McpMarketTransportFilter, McpServer,
+    McpServerDiscoveryResponse, McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind,
+    McpServerTransportKind, ModelCatalogAvailability, PluginAdvisory, PluginAutoUpdatePolicy,
+    PluginCategory, PluginCheckReport, PluginDetailResponse, PluginId, PluginLifecycleState,
+    PluginMarketDetail, PluginMarketEntry, PluginUpdateCandidate, Prompt, PromptStatus,
+    ProviderKind, ProviderModelWireApi, ProviderReasoningEffortLevel, PublishedPluginsResponse,
+    RouteStrategy, Skill, SkillDiscoveryResponse, SkillMarketDocument, SkillMarketEntry,
+    SkillMarketSort,
 };
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance, format_bytes};
@@ -35,6 +38,8 @@ pub struct NavSummarySlice {
     pub mcp_count: usize,
     pub skills_count: usize,
     pub prompts_count: usize,
+    pub plugins_count: usize,
+    pub plugins_attention: bool,
     pub gateway_running: bool,
     pub gateway_port: Option<u16>,
     pub remote_label: Option<String>,
@@ -239,6 +244,93 @@ pub struct PromptsSlice {
     pub selected_id: Option<String>,
     pub editor_nonce: u64,
     pub editor_init: PromptEditorDraftInit,
+}
+
+// ── Plugins Section Projections ──────────────────────────────────────────────
+
+/// Active sub-view inside the Config Center `Plugins` tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginsSubView {
+    #[default]
+    Discover,
+    Installed,
+    Published,
+}
+
+/// Active tab inside the sticky-breadcrumb 5-Tab Plugin Detail Workbench.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginDetailTab {
+    #[default]
+    Overview,
+    Settings,
+    Permissions,
+    Versions,
+    Diagnostics,
+}
+
+/// Marketplace sorting order for Discover results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginMarketSort {
+    #[default]
+    Popular,
+    RecentlyUpdated,
+    Newest,
+}
+
+/// Risk tier grouping used on the Permissions detail tab and upgrade review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginPermissionRiskTier {
+    Read,
+    Modify,
+    Operate,
+}
+
+/// Active transient theme live try-on state docked as a floating strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginThemePreviewBannerView {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub theme_id: String,
+    pub theme_name: String,
+    pub installed: bool,
+}
+
+/// Sharded Plugins & Marketplace state pushed from the desktop runtime host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginsSlice {
+    pub sub_view: PluginsSubView,
+    pub loading: bool,
+    pub busy_action: Option<String>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub installed: Vec<InstalledPlugin>,
+    pub advisories: Vec<PluginAdvisory>,
+    pub idle_plugin_ids: Vec<PluginId>,
+    pub update_candidates: Vec<PluginUpdateCandidate>,
+    pub market_entries: Vec<PluginMarketEntry>,
+    pub market_total: usize,
+    pub market_has_more: bool,
+    pub market_next_cursor: Option<String>,
+    pub market_stale: bool,
+    pub market_loading: bool,
+    pub market_loading_more: bool,
+    pub market_error: Option<String>,
+    pub market_query_nonce: u64,
+    pub market_query_seed: String,
+    pub market_category: Option<PluginCategory>,
+    pub market_official_only: bool,
+    pub market_sort: PluginMarketSort,
+    pub selected_detail_id: Option<String>,
+    pub installed_detail: Option<PluginDetailResponse>,
+    pub market_detail: Option<PluginMarketDetail>,
+    pub detail_loading: bool,
+    pub pending_update_review: Option<PluginUpdateCandidate>,
+    pub import_modal_open: bool,
+    pub import_path_nonce: u64,
+    pub import_path_seed: String,
+    pub import_report: Option<PluginCheckReport>,
+    pub published: Option<PublishedPluginsResponse>,
+    pub theme_preview: Option<PluginThemePreviewBannerView>,
 }
 
 // ── Agents Section Projections (Phase 2) ─────────────────────────────────────
@@ -1495,6 +1587,7 @@ pub struct ManagementSnapshot {
     pub mcp: Arc<McpSlice>,
     pub skills: Arc<SkillsSlice>,
     pub prompts: Arc<PromptsSlice>,
+    pub plugins: Arc<PluginsSlice>,
 }
 
 impl Default for ManagementSnapshot {
@@ -1520,6 +1613,7 @@ impl Default for ManagementSnapshot {
             mcp: Arc::new(McpSlice::default()),
             skills: Arc::new(SkillsSlice::default()),
             prompts: Arc::new(PromptsSlice::default()),
+            plugins: Arc::new(PluginsSlice::default()),
         }
     }
 }
@@ -2216,6 +2310,164 @@ pub enum ManagementCommand {
     ConfirmNativeImport {
         item_ids: Vec<String>,
     },
+
+    // ── Plugins & Marketplace ────────────────────────────────────────────
+    SetPluginsSubView {
+        sub_view: PluginsSubView,
+    },
+    RefreshPluginsInstalled,
+    SearchPluginMarket {
+        query: String,
+        category: Option<PluginCategory>,
+        official_only: bool,
+        sort: PluginMarketSort,
+    },
+    LoadMorePluginMarket,
+    OpenPluginDetail {
+        plugin_id: String,
+        from_market: bool,
+    },
+    ClosePluginDetail,
+    InstallPlugin {
+        plugin_id: Option<String>,
+        version: Option<String>,
+        source_uri: Option<String>,
+        approved_permissions: Vec<String>,
+    },
+    CheckLocalPlugin {
+        directory: String,
+    },
+    AttachLocalPlugin {
+        directory: String,
+    },
+    SetPluginEnabled {
+        plugin_id: String,
+        enabled: bool,
+    },
+    SetPluginToolsExposed {
+        plugin_id: String,
+        expose: bool,
+    },
+    SetPluginAutoUpdate {
+        plugin_id: String,
+        policy: PluginAutoUpdatePolicy,
+    },
+    SavePluginSettings {
+        plugin_id: String,
+        values: BTreeMap<String, serde_json::Value>,
+    },
+    SavePluginSecret {
+        plugin_id: String,
+        setting_key: String,
+        plaintext_value: Option<String>,
+    },
+    SetPluginPermissions {
+        plugin_id: String,
+        grants: BTreeMap<String, bool>,
+    },
+    CheckPluginUpdates,
+    OpenPluginUpdateReview {
+        plugin_id: String,
+    },
+    ClosePluginUpdateReview,
+    ApplyPluginUpdate {
+        plugin_id: String,
+        target_version: Option<String>,
+        approved_new_permissions: bool,
+    },
+    SwitchPluginVersion {
+        plugin_id: String,
+        target_version: String,
+        approved_new_permissions: bool,
+    },
+    PinPluginVersion {
+        plugin_id: String,
+        pinned_version: Option<String>,
+    },
+    UninstallPlugin {
+        plugin_id: String,
+        purge_settings: bool,
+    },
+    MarkPluginsKept {
+        plugin_ids: Vec<String>,
+    },
+    BatchDisablePlugins {
+        plugin_ids: Vec<String>,
+    },
+    BatchUninstallPlugins {
+        plugin_ids: Vec<String>,
+    },
+    TryPluginTheme {
+        plugin_id: String,
+        theme_slug: String,
+    },
+    RevertPluginThemePreview,
+    OpenPluginImportModal,
+    ClosePluginImportModal,
+    PickLocalPluginFolder,
+    PickLocalPluginArchive,
+    StartCreatePluginWithAi,
+}
+
+// ── Plugin Pure Domain Helpers ───────────────────────────────────────────────
+
+/// Splits filtered installed plugins into two tiers:
+/// - Active / attention-required rows (Enabled, PendingApproval, Error, DisabledByAdvisory, Incompatible)
+/// - Turned-off rows (`Disabled`), folded into a collapsible drawer unless every
+///   filtered result is turned off (so searching for a disabled plugin still shows it directly).
+pub fn group_installed_plugins<'a>(
+    plugins: &'a [&'a InstalledPlugin],
+) -> (Vec<&'a InstalledPlugin>, Vec<&'a InstalledPlugin>) {
+    let mut active = Vec::new();
+    let mut turned_off = Vec::new();
+    for plugin in plugins {
+        if plugin.lifecycle_state == PluginLifecycleState::Disabled {
+            turned_off.push(*plugin);
+        } else {
+            active.push(*plugin);
+        }
+    }
+    if active.is_empty() && !turned_off.is_empty() {
+        return (turned_off, Vec::new());
+    }
+    (active, turned_off)
+}
+
+/// Classifies a canonical plugin capability key into one of three risk tiers.
+pub fn classify_plugin_permission_tier(capability_key: &str) -> PluginPermissionRiskTier {
+    if capability_key.ends_with(".read")
+        || capability_key == "storage"
+        || capability_key == "notifications"
+        || capability_key == "theme.provide"
+        || capability_key == "ui.commands"
+    {
+        PluginPermissionRiskTier::Read
+    } else if capability_key.ends_with(".write")
+        || capability_key == "clipboard"
+        || capability_key == "theme.control"
+        || capability_key == "agent.send"
+    {
+        PluginPermissionRiskTier::Modify
+    } else {
+        PluginPermissionRiskTier::Operate
+    }
+}
+
+/// Extracts a display-safe host label from an outbound URL for the external
+/// link confirmation dialog. Returns `None` if the URL has embedded credentials
+/// (`user:pass@`) or is not a valid `https://` URL.
+pub fn parse_safe_external_link_host(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed.strip_prefix("https://")?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or_default().trim();
+    if host.is_empty() || host.chars().any(char::is_control) {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
 }
 
 // ── Pure Domain Helpers (Shared by NSH Views & Host Controller) ──────────────

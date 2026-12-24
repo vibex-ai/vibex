@@ -8563,25 +8563,32 @@ impl crate::ForgeBackend for NativeBackend {
     }
 }
 
-async fn run_plugin_db_blocking<T, F>(db_path: std::path::PathBuf, operation: F) -> BackendResult<T>
+async fn run_plugin_service_blocking<T, F>(
+    home_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    operation: F,
+) -> BackendResult<T>
 where
     T: Send + 'static,
-    F: FnOnce(&mut vibex_db::DbConnection) -> vibex_core::VibexResult<T> + Send + 'static,
+    F: FnOnce(vibex_config_switch::PluginConfigService) -> vibex_core::VibexResult<T>
+        + Send
+        + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let mut conn = vibex_db::open_database(&db_path)?;
-        operation(&mut conn)
+        let service = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+        operation(service)
     })
     .await
     .map_err(|error| {
         BackendError::failed(
-            "plugin_db_task_failed",
-            format!("the plugin database task did not complete: {error}"),
+            "plugin_service_task_failed",
+            format!("the plugin service task did not complete: {error}"),
         )
     })?
     .map_err(Into::into)
 }
 
+#[cfg(test)]
 fn plugin_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -8601,28 +8608,11 @@ fn plugin_phase_unsupported<T>(message: &'static str) -> BackendFuture<'static, 
 
 impl crate::PluginBackend for NativeBackend {
     fn list_installed_plugins(&self) -> BackendFuture<'_, vibex_core::PluginInstalledListResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
-            run_plugin_db_blocking(db_path, |conn| {
-                let now_ms = plugin_now_ms();
-                let plugins = vibex_db::PluginRepository::list_plugins(conn)?;
-                let advisories = vibex_db::PluginRepository::list_advisories(conn)?;
-                let idle_plugin_ids = plugins
-                    .iter()
-                    .filter(|plugin| {
-                        plugin.lifecycle_state == vibex_core::PluginLifecycleState::Enabled
-                            && !plugin.idle_keep_forever
-                            && now_ms.saturating_sub(
-                                plugin.last_used_at_ms.unwrap_or(plugin.installed_at_ms),
-                            ) >= vibex_core::PLUGIN_IDLE_SUGGESTION_MS
-                    })
-                    .map(|plugin| plugin.plugin_id.clone())
-                    .collect();
-                Ok(vibex_core::PluginInstalledListResponse {
-                    plugins,
-                    advisories,
-                    idle_plugin_ids,
-                })
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.list_installed_plugins()
             })
             .await
         })
@@ -8632,35 +8622,11 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: vibex_core::PluginDetailRequest,
     ) -> BackendFuture<'_, vibex_core::PluginDetailResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
-            run_plugin_db_blocking(db_path, move |conn| {
-                let plugin = vibex_db::PluginRepository::get_plugin(conn, &request.plugin_id)?
-                    .ok_or_else(|| {
-                        vibex_core::VibexError::validation(
-                            "plugin_not_found",
-                            format!("plugin `{}` is not installed", request.plugin_id),
-                        )
-                    })?;
-                let versions = vibex_db::PluginRepository::list_versions(conn, &request.plugin_id)?;
-                let permissions =
-                    vibex_db::PluginRepository::list_permissions(conn, &request.plugin_id)?;
-                let settings = vibex_db::PluginRepository::list_settings(conn, &request.plugin_id)?;
-                let secrets =
-                    vibex_db::PluginRepository::list_secret_refs(conn, &request.plugin_id)?;
-                let advisories = vibex_db::PluginRepository::list_advisories_for_plugin(
-                    conn,
-                    &request.plugin_id,
-                )?;
-                Ok(vibex_core::PluginDetailResponse {
-                    plugin,
-                    versions,
-                    permissions,
-                    settings,
-                    secrets,
-                    advisories,
-                    readme_markdown: None,
-                })
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.get_plugin_detail(&request.plugin_id)
             })
             .await
         })
@@ -8670,49 +8636,13 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginSetEnabledRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_db_blocking(db_path, move |conn| {
-                let current = vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?
-                    .ok_or_else(|| {
-                        vibex_core::VibexError::validation(
-                            "plugin_not_found",
-                            format!("plugin `{}` is not installed", payload.plugin_id),
-                        )
-                    })?;
-                if payload.enabled
-                    && current.lifecycle_state
-                        == vibex_core::PluginLifecycleState::DisabledByAdvisory
-                {
-                    return Err(vibex_core::VibexError::permission(
-                        "plugin_blocked_by_advisory",
-                        format!(
-                            "plugin `{}` is disabled by an active security advisory and cannot be enabled",
-                            payload.plugin_id
-                        ),
-                    ));
-                }
-                let next_state = if payload.enabled {
-                    vibex_core::PluginLifecycleState::Enabled
-                } else {
-                    vibex_core::PluginLifecycleState::Disabled
-                };
-                vibex_db::PluginRepository::set_lifecycle_state(
-                    conn,
-                    &payload.plugin_id,
-                    next_state,
-                    None,
-                    None,
-                    plugin_now_ms(),
-                )?;
-                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
-                    vibex_core::VibexError::storage(
-                        "plugin_reload_failed",
-                        "updated plugin could not be reloaded",
-                    )
-                })
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_enabled(payload)
             })
             .await
         })
@@ -8722,29 +8652,13 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginSettingsUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_db_blocking(db_path, move |conn| {
-                if vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.is_none() {
-                    return Err(vibex_core::VibexError::validation(
-                        "plugin_not_found",
-                        format!("plugin `{}` is not installed", payload.plugin_id),
-                    ));
-                }
-                vibex_db::PluginRepository::upsert_settings(
-                    conn,
-                    &payload.plugin_id,
-                    &payload.values,
-                    plugin_now_ms(),
-                )?;
-                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
-                    vibex_core::VibexError::storage(
-                        "plugin_reload_failed",
-                        "plugin could not be reloaded after settings update",
-                    )
-                })
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_settings(payload)
             })
             .await
         })
@@ -8752,40 +8666,31 @@ impl crate::PluginBackend for NativeBackend {
 
     fn set_plugin_secret(
         &self,
-        _request: MutationRequest<vibex_core::PluginSecretSetRequest>,
+        request: MutationRequest<vibex_core::PluginSecretSetRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginSecretStatus> {
-        plugin_phase_unsupported("OS keychain plugin secret persistence is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_secret(payload)
+            })
+            .await
+        })
     }
 
     fn set_plugin_permissions(
         &self,
         request: MutationRequest<vibex_core::PluginPermissionsUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_db_blocking(db_path, move |conn| {
-                let plugin = vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?
-                    .ok_or_else(|| {
-                        vibex_core::VibexError::validation(
-                            "plugin_not_found",
-                            format!("plugin `{}` is not installed", payload.plugin_id),
-                        )
-                    })?;
-                vibex_db::PluginRepository::set_permissions(
-                    conn,
-                    &payload.plugin_id,
-                    &payload.grants,
-                    &plugin.installed_version,
-                    plugin_now_ms(),
-                )?;
-                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
-                    vibex_core::VibexError::storage(
-                        "plugin_reload_failed",
-                        "plugin could not be reloaded after permission update",
-                    )
-                })
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_permissions(payload)
             })
             .await
         })
@@ -8795,29 +8700,13 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginAutoUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_db_blocking(db_path, move |conn| {
-                let updated = vibex_db::PluginRepository::set_auto_update_policy(
-                    conn,
-                    &payload.plugin_id,
-                    payload.policy,
-                    plugin_now_ms(),
-                )?;
-                if !updated {
-                    return Err(vibex_core::VibexError::validation(
-                        "plugin_not_found",
-                        format!("plugin `{}` is not installed", payload.plugin_id),
-                    ));
-                }
-                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
-                    vibex_core::VibexError::storage(
-                        "plugin_reload_failed",
-                        "plugin could not be reloaded after auto-update update",
-                    )
-                })
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_auto_update(payload)
             })
             .await
         })
@@ -8827,29 +8716,13 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginToolsExposedRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_db_blocking(db_path, move |conn| {
-                let updated = vibex_db::PluginRepository::set_expose_tools_to_agents(
-                    conn,
-                    &payload.plugin_id,
-                    payload.expose_to_agents,
-                    plugin_now_ms(),
-                )?;
-                if !updated {
-                    return Err(vibex_core::VibexError::validation(
-                        "plugin_not_found",
-                        format!("plugin `{}` is not installed", payload.plugin_id),
-                    ));
-                }
-                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
-                    vibex_core::VibexError::storage(
-                        "plugin_reload_failed",
-                        "plugin could not be reloaded after tool exposure update",
-                    )
-                })
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_tools_exposed(payload)
             })
             .await
         })
@@ -8859,17 +8732,13 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, ()> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
-            let plugin_ids = request.payload.plugin_ids;
-            run_plugin_db_blocking(db_path, move |conn| {
-                vibex_db::PluginRepository::mark_idle_keep_forever(
-                    conn,
-                    &plugin_ids,
-                    plugin_now_ms(),
-                )?;
-                Ok(())
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.mark_plugins_kept(payload)
             })
             .await
         })
@@ -8879,31 +8748,13 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
-            let plugin_ids = request.payload.plugin_ids;
-            run_plugin_db_blocking(db_path, move |conn| {
-                let now_ms = plugin_now_ms();
-                let mut result = vibex_core::PluginBatchResult::default();
-                for plugin_id in plugin_ids {
-                    let updated = vibex_db::PluginRepository::set_lifecycle_state(
-                        conn,
-                        &plugin_id,
-                        vibex_core::PluginLifecycleState::Disabled,
-                        None,
-                        None,
-                        now_ms,
-                    )?;
-                    if updated {
-                        result.succeeded.push(plugin_id);
-                    } else {
-                        result
-                            .failed
-                            .insert(plugin_id.to_string(), "plugin_not_found".to_owned());
-                    }
-                }
-                Ok(result)
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.batch_disable_plugins(payload)
             })
             .await
         })
@@ -8913,26 +8764,13 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
-            let plugin_ids = request.payload.plugin_ids;
-            run_plugin_db_blocking(db_path, move |conn| {
-                let now_ms = plugin_now_ms();
-                let mut result = vibex_core::PluginBatchResult::default();
-                for plugin_id in plugin_ids {
-                    let removed =
-                        vibex_db::PluginRepository::soft_delete_plugin(conn, &plugin_id, now_ms)?;
-                    if removed {
-                        vibex_db::PluginRepository::delete_settings(conn, &plugin_id)?;
-                        result.succeeded.push(plugin_id);
-                    } else {
-                        result
-                            .failed
-                            .insert(plugin_id.to_string(), "plugin_not_found".to_owned());
-                    }
-                }
-                Ok(result)
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.batch_uninstall_plugins(payload)
             })
             .await
         })
@@ -8940,92 +8778,131 @@ impl crate::PluginBackend for NativeBackend {
 
     fn search_plugin_market(
         &self,
-        _request: vibex_core::PluginMarketSearchRequest,
+        request: vibex_core::PluginMarketSearchRequest,
     ) -> BackendFuture<'_, vibex_core::PluginMarketSearchResponse> {
-        plugin_phase_unsupported("Plugin marketplace catalog search is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.search_plugin_market(request)
+            })
+            .await
+        })
     }
 
     fn get_plugin_market_detail(
         &self,
-        _request: vibex_core::PluginMarketDetailRequest,
+        request: vibex_core::PluginMarketDetailRequest,
     ) -> BackendFuture<'_, vibex_core::PluginMarketDetail> {
-        plugin_phase_unsupported("Plugin marketplace detail lookup is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.get_plugin_market_detail(request)
+            })
+            .await
+        })
     }
 
     fn get_plugin_market_icon(
         &self,
-        _plugin_id: vibex_core::PluginId,
+        plugin_id: vibex_core::PluginId,
     ) -> BackendFuture<'_, MarketIcon> {
-        plugin_phase_unsupported("Plugin marketplace icon proxy is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.get_plugin_market_icon(&plugin_id)
+            })
+            .await
+        })
     }
 
     fn inspect_plugin_install(
         &self,
-        _request: vibex_core::PluginInstallInspectRequest,
+        request: vibex_core::PluginInstallInspectRequest,
     ) -> BackendFuture<'_, vibex_core::PluginInstallPlan> {
-        plugin_phase_unsupported("Plugin install inspection is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.inspect_plugin_install(request)
+            })
+            .await
+        })
     }
 
     fn install_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginInstallRequest>,
+        request: MutationRequest<vibex_core::PluginInstallRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        plugin_phase_unsupported("Plugin archive installation is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let idempotency_key = request.idempotency_key;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.install_plugin(payload, idempotency_key.as_deref())
+            })
+            .await
+        })
     }
 
     fn check_plugin_updates(&self) -> BackendFuture<'_, vibex_core::PluginUpdateCheckResponse> {
-        plugin_phase_unsupported("Plugin marketplace update checks are scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| service.check_plugin_updates())
+                .await
+        })
     }
 
     fn update_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginUpdateRequest>,
+        request: MutationRequest<vibex_core::PluginUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        plugin_phase_unsupported("Plugin version upgrades are scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let idempotency_key = request.idempotency_key;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.update_plugin(payload, idempotency_key.as_deref())
+            })
+            .await
+        })
     }
 
     fn switch_plugin_version(
         &self,
-        _request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
+        request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        plugin_phase_unsupported("Plugin version switching is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let idempotency_key = request.idempotency_key;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.switch_plugin_version(payload, idempotency_key.as_deref())
+            })
+            .await
+        })
     }
 
     fn pin_plugin_version(
         &self,
         request: MutationRequest<vibex_core::PluginPinVersionRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            if let Some(version) = payload.pinned_version.as_deref()
-                && !vibex_core::is_valid_plugin_semver(version)
-            {
-                return Err(BackendError::failed(
-                    "plugin_manifest_version_invalid",
-                    format!("pinned version `{version}` is not valid SemVer"),
-                ));
-            }
-            run_plugin_db_blocking(db_path, move |conn| {
-                let updated = vibex_db::PluginRepository::set_pinned_version(
-                    conn,
-                    &payload.plugin_id,
-                    payload.pinned_version.as_deref(),
-                    plugin_now_ms(),
-                )?;
-                if !updated {
-                    return Err(vibex_core::VibexError::validation(
-                        "plugin_not_found",
-                        format!("plugin `{}` is not installed", payload.plugin_id),
-                    ));
-                }
-                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
-                    vibex_core::VibexError::storage(
-                        "plugin_reload_failed",
-                        "plugin could not be reloaded after version pin update",
-                    )
-                })
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.pin_plugin_version(payload)
             })
             .await
         })
@@ -9035,26 +8912,13 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginUninstallRequest>,
     ) -> BackendFuture<'_, ()> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_db_blocking(db_path, move |conn| {
-                let removed = vibex_db::PluginRepository::soft_delete_plugin(
-                    conn,
-                    &payload.plugin_id,
-                    plugin_now_ms(),
-                )?;
-                if !removed {
-                    return Err(vibex_core::VibexError::validation(
-                        "plugin_not_found",
-                        format!("plugin `{}` is not installed", payload.plugin_id),
-                    ));
-                }
-                if payload.purge_settings {
-                    vibex_db::PluginRepository::delete_settings(conn, &payload.plugin_id)?;
-                }
-                Ok(())
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.uninstall_plugin(payload)
             })
             .await
         })
@@ -9062,23 +8926,46 @@ impl crate::PluginBackend for NativeBackend {
 
     fn check_local_plugin(
         &self,
-        _request: vibex_core::PluginLocalCheckRequest,
+        request: vibex_core::PluginLocalCheckRequest,
     ) -> BackendFuture<'_, vibex_core::PluginCheckReport> {
-        plugin_phase_unsupported("Local plugin directory verification is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.check_local_plugin(std::path::Path::new(&request.directory))
+            })
+            .await
+        })
     }
 
     fn attach_local_plugin(
         &self,
-        _request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
+        request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        plugin_phase_unsupported("Local development plugin attachment is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.attach_local_plugin(payload)
+            })
+            .await
+        })
     }
 
     fn preview_plugin_theme(
         &self,
-        _request: vibex_core::PluginThemePreviewRequest,
+        request: vibex_core::PluginThemePreviewRequest,
     ) -> BackendFuture<'_, vibex_core::PluginThemePreviewPayload> {
-        plugin_phase_unsupported("Marketplace theme preview fetch is scheduled for Phase 1")
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.preview_plugin_theme(request)
+            })
+            .await
+        })
     }
 
     fn get_publisher_account(
@@ -9105,15 +8992,11 @@ impl crate::PluginBackend for NativeBackend {
     }
 
     fn list_my_published_plugins(&self) -> BackendFuture<'_, vibex_core::PublishedPluginsResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
         let db_path = self.runtime.config().database_path.clone();
         Box::pin(async move {
-            run_plugin_db_blocking(db_path, |conn| {
-                let drafts = vibex_db::PluginRepository::list_published_drafts(conn)?;
-                Ok(vibex_core::PublishedPluginsResponse {
-                    account: None,
-                    plugins: Vec::new(),
-                    drafts,
-                })
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.list_my_published_plugins()
             })
             .await
         })

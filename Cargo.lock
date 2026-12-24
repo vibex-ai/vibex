@@ -11014,7 +11014,9 @@ dependencies = [
 name = "vibex-config-switch"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs 6.0.0",
+ "ed25519-dalek",
  "flate2",
  "keyring",
  "reqwest 0.13.4",
@@ -11027,6 +11029,7 @@ dependencies = [
  "tar",
  "tempfile",
  "toml 0.8.23",
+ "url",
  "vibex-core",
  "vibex-db",
  "zip",

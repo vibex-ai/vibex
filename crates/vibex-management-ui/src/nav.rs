@@ -27,6 +27,7 @@ struct NavEntry {
     icon: ImageSrc,
     count: usize,
     gateway_running: bool,
+    attention_dot: bool,
 }
 
 fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
@@ -38,6 +39,7 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             icon: icons::bot(),
             count: snap.nav.agents_count,
             gateway_running: false,
+            attention_dot: false,
         },
         NavEntry {
             section: ManagementSection::Providers,
@@ -45,6 +47,7 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             icon: icons::server(),
             count: snap.nav.providers_count,
             gateway_running: snap.nav.gateway_running,
+            attention_dot: false,
         },
         NavEntry {
             section: ManagementSection::Mcp,
@@ -52,6 +55,7 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             icon: icons::plug(),
             count: snap.nav.mcp_count,
             gateway_running: false,
+            attention_dot: false,
         },
         NavEntry {
             section: ManagementSection::Skills,
@@ -59,6 +63,7 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             icon: icons::sparkles(),
             count: snap.nav.skills_count,
             gateway_running: false,
+            attention_dot: false,
         },
         NavEntry {
             section: ManagementSection::PromptsHooks,
@@ -66,6 +71,15 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             icon: icons::file_text(),
             count: snap.nav.prompts_count,
             gateway_running: false,
+            attention_dot: false,
+        },
+        NavEntry {
+            section: ManagementSection::Plugins,
+            label: i18n::nav_plugins_label(locale),
+            icon: icons::package(),
+            count: snap.nav.plugins_count,
+            gateway_running: false,
+            attention_dot: snap.nav.plugins_attention,
         },
     ]
 }
@@ -189,6 +203,14 @@ pub fn render_top_nav_bar(
                     .rounded_full()
                     .flex_shrink_0()
                     .bg(theme.success),
+            );
+        } else if entry.attention_dot {
+            item = item.child(
+                view()
+                    .size(px(5.5))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(theme.warning),
             );
         }
 
@@ -381,6 +403,7 @@ pub fn section_title(section: ManagementSection, locale: NshLocale) -> &'static 
         ManagementSection::Mcp => i18n::nav_mcp_label(locale),
         ManagementSection::Skills => i18n::nav_skills_label(locale),
         ManagementSection::PromptsHooks => i18n::nav_prompts_label(locale),
+        ManagementSection::Plugins => i18n::nav_plugins_label(locale),
         _ => i18n::config_center_title(locale),
     }
 }

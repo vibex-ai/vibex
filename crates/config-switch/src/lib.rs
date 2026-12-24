@@ -87,9 +87,14 @@ mod model_source;
 mod native_export;
 mod native_import;
 mod native_surface;
+pub mod plugin;
+mod plugin_market;
 pub mod program_resolution;
 mod provider_projection;
 pub use model_gateway::*;
+pub use plugin::{
+    EnabledPluginThemeSource, OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64, PluginConfigService,
+};
 pub use program_resolution::{
     ResolvedAgentProgram, apply_user_cli_compatibility_policy,
     check_user_cli_version_compatibility, classify_cli_install_method, host_shell_env_var,

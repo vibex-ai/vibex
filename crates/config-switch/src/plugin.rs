@@ -1,0 +1,1973 @@
+//! Authoritative runtime service for plugin validation, safe archive staging,
+//! local directory attachment, Layer 1 resource projection (MCP/Skills/Prompts),
+//! OS keychain secret references, theme plugin collection, and zero-server
+//! signed marketplace catalog/advisory governance.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+
+use flate2::read::GzDecoder;
+use semver::{Version, VersionReq};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tar::Archive;
+use vibex_core::{
+    InstalledPlugin, McpServer, McpServerId, McpServerScopeKind, McpServerStatus,
+    McpServerTransportKind, PLUGIN_IDLE_SUGGESTION_MS, PLUGIN_MAX_EXTRACTED_BYTES,
+    PLUGIN_MAX_FILES, PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
+    PluginActionKind, PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy,
+    PluginAutoUpdateRequest, PluginBatchIdsRequest, PluginBatchResult, PluginCategory,
+    PluginCheckFinding, PluginCheckReport, PluginCheckSeverity, PluginDetailResponse, PluginId,
+    PluginInstalledListResponse, PluginLifecycleState, PluginLocalAttachRequest, PluginManifest,
+    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginSecretSetRequest,
+    PluginSecretStatus, PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSourceKind,
+    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginToolsExposedRequest,
+    PluginTrustTier, PluginUninstallRequest, PluginVersionRecord, Prompt, PromptId, PromptKind,
+    PromptScopeKind, PromptStatus, PublishedPluginsResponse, Skill, SkillId, SkillScopeKind,
+    SkillSourceKind, SkillStatus, VibexError, VibexResult, is_plugin_segment,
+    is_safe_plugin_relative_path, is_valid_plugin_semver, unix_timestamp_ms,
+};
+use vibex_db::{
+    DbConnection, McpServerRepository, PluginActionClaim, PluginRepository, PromptRepository,
+    SkillRepository, apply_migrations, database_is_current, open_database,
+};
+
+use crate::secrets::{
+    delete_provider_secret, provider_secret_write_backend, store_provider_secret,
+};
+
+/// Active Ed25519 public key (raw 32 bytes, standard Base64) for verifying
+/// `catalog.v1.json.sig` and `advisories.v1.json.sig` from `vibex-ai/vibex-plugins`.
+pub const OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64: &str =
+    "dR7/K/FpJ1bx8R4yNQ+N9al4CiceN4oBWbsjgwVuycc=";
+
+/// Current Vibex runtime version used for `minVibexVersion` compatibility checks.
+pub const CURRENT_VIBEX_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Default ordered static endpoints for the zero-server catalog & advisory feeds.
+pub const DEFAULT_PLUGIN_CATALOG_ENDPOINTS: &[&str] = &[
+    "https://plugins.vibex.ai/v1",
+    "https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist",
+    "https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist",
+];
+
+const THEME_FILE_SCHEMA_VERSION: &str = "vibex-theme-file.v1";
+const MAX_README_BYTES: usize = 256 * 1024;
+
+/// A compiled-ready theme file contributed by an enabled plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnabledPluginThemeSource {
+    pub plugin_id: PluginId,
+    pub plugin_slug: String,
+    pub version: String,
+    pub theme_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginConfigService {
+    pub(crate) home_dir: PathBuf,
+    pub(crate) db_path: PathBuf,
+    pub(crate) catalog_endpoints: Vec<String>,
+    pub(crate) catalog_public_key_b64: String,
+    #[cfg(test)]
+    pub(crate) allow_insecure_local_test_urls: bool,
+}
+
+impl PluginConfigService {
+    pub fn new(home_dir: impl Into<PathBuf>, db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            home_dir: home_dir.into(),
+            db_path: db_path.into(),
+            catalog_endpoints: DEFAULT_PLUGIN_CATALOG_ENDPOINTS
+                .iter()
+                .map(|url| (*url).to_owned())
+                .collect(),
+            catalog_public_key_b64: OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64.to_owned(),
+            #[cfg(test)]
+            allow_insecure_local_test_urls: false,
+        }
+    }
+
+    pub fn plugins_root(&self) -> PathBuf {
+        self.home_dir.join("plugins")
+    }
+
+    pub fn store_root(&self) -> PathBuf {
+        self.plugins_root().join("store")
+    }
+
+    pub fn staging_root(&self) -> PathBuf {
+        self.plugins_root().join("tmp")
+    }
+
+    pub fn cache_root(&self) -> PathBuf {
+        self.plugins_root().join("cache")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_catalog_endpoints(
+        mut self,
+        endpoints: Vec<String>,
+        public_key_b64: String,
+    ) -> Self {
+        self.catalog_endpoints = endpoints;
+        self.catalog_public_key_b64 = public_key_b64;
+        self.allow_insecure_local_test_urls = true;
+        self
+    }
+
+    pub(crate) fn open_migrated_db(&self) -> VibexResult<DbConnection> {
+        let mut conn = open_database(&self.db_path)?;
+        if !database_is_current(&conn)? {
+            apply_migrations(&mut conn)?;
+        }
+        Ok(conn)
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic `plugin_check`
+    // -----------------------------------------------------------------------
+
+    /// Runs the authoritative metadata, filesystem safety, declared asset, and
+    /// theme-file validation suite against a local plugin directory.
+    pub fn check_local_plugin(&self, directory: &Path) -> VibexResult<PluginCheckReport> {
+        if !directory.exists() || !directory.is_dir() {
+            return Err(VibexError::validation(
+                "plugin_directory_not_found",
+                format!("plugin directory `{}` does not exist", directory.display()),
+            ));
+        }
+        let manifest_path = directory.join("vibex-plugin.json");
+        if !manifest_path.is_file() {
+            return Ok(PluginCheckReport {
+                valid: false,
+                manifest: None,
+                file_count: 0,
+                total_bytes: 0,
+                findings: vec![PluginCheckFinding::error(
+                    "plugin_manifest_missing",
+                    Some("vibex-plugin.json"),
+                    "directory does not contain a vibex-plugin.json manifest",
+                )],
+            });
+        }
+        let manifest_raw = fs::read_to_string(&manifest_path).map_err(|err| {
+            VibexError::validation(
+                "plugin_manifest_unreadable",
+                format!("failed to read vibex-plugin.json: {err}"),
+            )
+        })?;
+        let manifest: PluginManifest = match serde_json::from_str(&manifest_raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Ok(PluginCheckReport {
+                    valid: false,
+                    manifest: None,
+                    file_count: 1,
+                    total_bytes: manifest_raw.len() as u64,
+                    findings: vec![PluginCheckFinding::error(
+                        "plugin_manifest_invalid",
+                        Some("vibex-plugin.json"),
+                        format!("invalid manifest JSON: {err}"),
+                    )],
+                });
+            }
+        };
+
+        let mut findings = manifest.validate();
+        let max_total_bytes = if manifest.category == PluginCategory::Theme {
+            PLUGIN_MAX_THEME_EXTRACTED_BYTES
+        } else {
+            PLUGIN_MAX_EXTRACTED_BYTES
+        };
+
+        let mut file_count = 0usize;
+        let mut total_bytes = 0u64;
+        walk_and_validate_directory(
+            directory,
+            directory,
+            max_total_bytes,
+            &mut file_count,
+            &mut total_bytes,
+            &mut findings,
+        )?;
+
+        // Verify declared asset paths exist inside the directory.
+        let mut required_paths: Vec<(&str, &str)> = Vec::new();
+        if let Some(icon) = manifest.icon.as_deref() {
+            required_paths.push(("icon", icon));
+        }
+        for theme in &manifest.contributes.themes {
+            required_paths.push(("contributes.themes", theme.path.as_str()));
+            if let Some(wallpaper) = &theme.wallpaper {
+                if let Some(light) = wallpaper.light.as_deref() {
+                    required_paths.push(("contributes.themes.wallpaper.light", light));
+                }
+                if let Some(dark) = wallpaper.dark.as_deref() {
+                    required_paths.push(("contributes.themes.wallpaper.dark", dark));
+                }
+            }
+        }
+        for view in &manifest.contributes.views {
+            required_paths.push(("contributes.views", view.entry.as_str()));
+        }
+        for skill in &manifest.contributes.skills {
+            required_paths.push(("contributes.skills", skill.as_str()));
+        }
+        for prompt in &manifest.contributes.prompts {
+            required_paths.push(("contributes.prompts", prompt.as_str()));
+        }
+        for hook in &manifest.contributes.hooks {
+            required_paths.push(("contributes.hooks", hook.as_str()));
+        }
+
+        for (field, rel) in required_paths {
+            if !is_safe_plugin_relative_path(rel) {
+                continue;
+            }
+            let target = directory.join(rel);
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_archive_unsafe",
+                        Some(rel),
+                        format!("declared asset `{rel}` must not be a symbolic link"),
+                    ));
+                }
+                Ok(meta) if meta.is_file() => {}
+                _ => {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_asset_missing",
+                        Some(field),
+                        format!("declared package file `{rel}` was not found"),
+                    ));
+                }
+            }
+        }
+
+        // Validate every declared theme JSON file (schema, mode, colors, contrast).
+        for theme in &manifest.contributes.themes {
+            if !is_safe_plugin_relative_path(&theme.path) {
+                continue;
+            }
+            let theme_path = directory.join(&theme.path);
+            if let Ok(raw) = fs::read_to_string(&theme_path) {
+                validate_plugin_theme_json(&raw, &theme.path, &mut findings);
+            }
+        }
+
+        let valid = !findings
+            .iter()
+            .any(|finding| finding.severity == PluginCheckSeverity::Error);
+
+        Ok(PluginCheckReport {
+            valid,
+            manifest: Some(manifest),
+            file_count,
+            total_bytes,
+            findings,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Installed Listing, Details & Local Attachment
+    // -----------------------------------------------------------------------
+
+    pub fn list_installed_plugins(&self) -> VibexResult<PluginInstalledListResponse> {
+        let conn = self.open_migrated_db()?;
+        let now_ms = unix_timestamp_ms();
+        let plugins = PluginRepository::list_plugins(&conn)?;
+        let advisories = PluginRepository::list_advisories(&conn)?;
+        let idle_plugin_ids = plugins
+            .iter()
+            .filter(|plugin| {
+                plugin.lifecycle_state == PluginLifecycleState::Enabled
+                    && !plugin.idle_keep_forever
+                    && now_ms
+                        .saturating_sub(plugin.last_used_at_ms.unwrap_or(plugin.installed_at_ms))
+                        >= PLUGIN_IDLE_SUGGESTION_MS
+            })
+            .map(|plugin| plugin.plugin_id.clone())
+            .collect();
+        Ok(PluginInstalledListResponse {
+            plugins,
+            advisories,
+            idle_plugin_ids,
+        })
+    }
+
+    pub fn get_plugin_detail(&self, plugin_id: &PluginId) -> VibexResult<PluginDetailResponse> {
+        let conn = self.open_migrated_db()?;
+        let plugin = PluginRepository::get_plugin(&conn, plugin_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{plugin_id}` is not installed"),
+            )
+        })?;
+        let versions = PluginRepository::list_versions(&conn, plugin_id)?;
+        let permissions = PluginRepository::list_permissions(&conn, plugin_id)?;
+        let settings = PluginRepository::list_settings(&conn, plugin_id)?;
+        let secrets = PluginRepository::list_secret_refs(&conn, plugin_id)?;
+        let advisories = PluginRepository::list_advisories_for_plugin(&conn, plugin_id)?;
+
+        let active_dir = active_install_dir_for_plugin(&plugin, &versions);
+        let readme_markdown = active_dir.and_then(|dir| read_bounded_readme(&dir));
+
+        Ok(PluginDetailResponse {
+            plugin,
+            versions,
+            permissions,
+            settings,
+            secrets,
+            advisories,
+            readme_markdown,
+        })
+    }
+
+    pub fn attach_local_plugin(
+        &self,
+        req: PluginLocalAttachRequest,
+    ) -> VibexResult<InstalledPlugin> {
+        let dir = PathBuf::from(&req.directory);
+        let canonical_dir = fs::canonicalize(&dir).map_err(|err| {
+            VibexError::validation(
+                "plugin_directory_not_found",
+                format!("failed to resolve local plugin directory: {err}"),
+            )
+        })?;
+        let report = self.check_local_plugin(&canonical_dir)?;
+        if !report.valid {
+            let first = report
+                .findings
+                .iter()
+                .find(|f| f.severity == PluginCheckSeverity::Error);
+            let (code, msg) = first.map_or_else(
+                || {
+                    (
+                        "plugin_manifest_invalid".to_owned(),
+                        "plugin failed validation".to_owned(),
+                    )
+                },
+                |f| (f.code.clone(), f.message.clone()),
+            );
+            return Err(VibexError::validation(code, msg));
+        }
+        let manifest = report.manifest.ok_or_else(|| {
+            VibexError::validation("plugin_manifest_missing", "plugin manifest missing")
+        })?;
+        ensure_vibex_compatible(&manifest)?;
+
+        let mut conn = self.open_migrated_db()?;
+        assert_not_blocked_by_advisory(&conn, &manifest.id, &manifest.version)?;
+
+        let content_sha256 = hash_directory_deterministic(&canonical_dir)?;
+        let now_ms = unix_timestamp_ms();
+        let source_kind = if req.created_by_session_id.is_some() {
+            PluginSourceKind::AiAuthored
+        } else {
+            PluginSourceKind::LocalDirectory
+        };
+        let expose_by_default = default_expose_tools(&manifest);
+
+        let installed = InstalledPlugin {
+            plugin_id: manifest.id.clone(),
+            slug: manifest.slug.clone(),
+            display_name: manifest.name.clone(),
+            source_kind,
+            trust_tier: PluginTrustTier::LocalDev,
+            category: manifest.category,
+            lifecycle_state: PluginLifecycleState::Enabled,
+            installed_version: manifest.version.clone(),
+            pinned_version: None,
+            auto_update_policy: PluginAutoUpdatePolicy::Manual,
+            expose_tools_to_agents: expose_by_default,
+            idle_keep_forever: false,
+            source_uri: Some(canonical_dir.to_string_lossy().into_owned()),
+            created_by_session_id: req.created_by_session_id,
+            active_content_sha256: content_sha256.clone(),
+            manifest: manifest.clone(),
+            last_used_at_ms: Some(now_ms),
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let version_rec = PluginVersionRecord {
+            plugin_id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            content_sha256,
+            install_dir: canonical_dir.to_string_lossy().into_owned(),
+            signature_verified: false,
+            manifest: manifest.clone(),
+            installed_at_ms: now_ms,
+        };
+
+        PluginRepository::upsert_plugin(&conn, &installed)?;
+        PluginRepository::upsert_version(&conn, &version_rec)?;
+        let grants = build_permission_grants(&manifest, &req.approved_permissions);
+        if !grants.is_empty() {
+            PluginRepository::set_permissions(
+                &mut conn,
+                &manifest.id,
+                &grants,
+                &manifest.version,
+                now_ms,
+            )?;
+        }
+        sync_plugin_layer1_resources(&conn, &installed, Some(&canonical_dir))?;
+        Ok(installed)
+    }
+
+    // -----------------------------------------------------------------------
+    // Lifecycle Mutations & OS Keychain Secret Persistence
+    // -----------------------------------------------------------------------
+
+    pub fn set_plugin_enabled(&self, req: PluginSetEnabledRequest) -> VibexResult<InstalledPlugin> {
+        let conn = self.open_migrated_db()?;
+        let current = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            )
+        })?;
+        if req.enabled && current.lifecycle_state == PluginLifecycleState::DisabledByAdvisory {
+            return Err(VibexError::permission(
+                "plugin_blocked_by_advisory",
+                format!(
+                    "plugin `{}` is disabled by an active security advisory and cannot be enabled",
+                    req.plugin_id
+                ),
+            ));
+        }
+        if req.enabled {
+            assert_not_blocked_by_advisory(&conn, &current.plugin_id, &current.installed_version)?;
+        }
+        let next_state = if req.enabled {
+            PluginLifecycleState::Enabled
+        } else {
+            PluginLifecycleState::Disabled
+        };
+        PluginRepository::set_lifecycle_state(
+            &conn,
+            &req.plugin_id,
+            next_state,
+            None,
+            None,
+            unix_timestamp_ms(),
+        )?;
+        let updated = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_reload_failed",
+                "updated plugin could not be reloaded",
+            )
+        })?;
+        let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
+        let active_dir = active_install_dir_for_plugin(&updated, &versions);
+        sync_plugin_layer1_resources(&conn, &updated, active_dir.as_deref())?;
+        Ok(updated)
+    }
+
+    pub fn set_plugin_settings(
+        &self,
+        req: PluginSettingsUpdateRequest,
+    ) -> VibexResult<InstalledPlugin> {
+        let mut conn = self.open_migrated_db()?;
+        if PluginRepository::get_plugin(&conn, &req.plugin_id)?.is_none() {
+            return Err(VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            ));
+        }
+        PluginRepository::upsert_settings(
+            &mut conn,
+            &req.plugin_id,
+            &req.values,
+            unix_timestamp_ms(),
+        )?;
+        PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_reload_failed",
+                "plugin could not be reloaded after settings update",
+            )
+        })
+    }
+
+    pub fn set_plugin_secret(
+        &self,
+        req: PluginSecretSetRequest,
+    ) -> VibexResult<PluginSecretStatus> {
+        let conn = self.open_migrated_db()?;
+        if PluginRepository::get_plugin(&conn, &req.plugin_id)?.is_none() {
+            return Err(VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            ));
+        }
+        let key = req.setting_key.trim();
+        if key.is_empty()
+            || key.len() > 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        {
+            return Err(VibexError::validation(
+                "plugin_secret_key_invalid",
+                format!("plugin secret setting key `{}` is invalid", req.setting_key),
+            ));
+        }
+        let lookup_key = format!("vibex.plugin.{}.{}", req.plugin_id.as_str(), key);
+        let secret_ref_id = format!("psec:{}:{}", req.plugin_id.as_str(), key);
+        let now_ms = unix_timestamp_ms();
+        let backend_label = match provider_secret_write_backend() {
+            vibex_core::ProviderSecretBackend::HostFile => "host_file",
+            _ => "os_keychain",
+        };
+
+        let status = match req.plaintext_value.as_deref().map(str::trim) {
+            Some(plaintext) if !plaintext.is_empty() => {
+                store_provider_secret(&lookup_key, plaintext)?;
+                PluginSecretStatus {
+                    secret_ref_id,
+                    plugin_id: req.plugin_id.clone(),
+                    setting_key: key.to_owned(),
+                    backend: backend_label.to_owned(),
+                    setup_state: "configured".to_owned(),
+                    lookup_key,
+                    redacted_hint: redact_secret_hint(plaintext),
+                    updated_at_ms: now_ms,
+                }
+            }
+            _ => {
+                let _ = delete_provider_secret(&lookup_key);
+                PluginRepository::delete_secret_ref(&conn, &req.plugin_id, key)?;
+                return Ok(PluginSecretStatus {
+                    secret_ref_id,
+                    plugin_id: req.plugin_id,
+                    setting_key: key.to_owned(),
+                    backend: backend_label.to_owned(),
+                    setup_state: "missing".to_owned(),
+                    lookup_key,
+                    redacted_hint: String::new(),
+                    updated_at_ms: now_ms,
+                });
+            }
+        };
+
+        PluginRepository::upsert_secret_ref(&conn, &status)?;
+        Ok(status)
+    }
+
+    pub fn set_plugin_permissions(
+        &self,
+        req: PluginPermissionsUpdateRequest,
+    ) -> VibexResult<InstalledPlugin> {
+        let mut conn = self.open_migrated_db()?;
+        let plugin = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            )
+        })?;
+        PluginRepository::set_permissions(
+            &mut conn,
+            &req.plugin_id,
+            &req.grants,
+            &plugin.installed_version,
+            unix_timestamp_ms(),
+        )?;
+        PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_reload_failed",
+                "plugin could not be reloaded after permission update",
+            )
+        })
+    }
+
+    pub fn set_plugin_auto_update(
+        &self,
+        req: PluginAutoUpdateRequest,
+    ) -> VibexResult<InstalledPlugin> {
+        let conn = self.open_migrated_db()?;
+        let updated = PluginRepository::set_auto_update_policy(
+            &conn,
+            &req.plugin_id,
+            req.policy,
+            unix_timestamp_ms(),
+        )?;
+        if !updated {
+            return Err(VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            ));
+        }
+        PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_reload_failed",
+                "plugin could not be reloaded after auto-update update",
+            )
+        })
+    }
+
+    pub fn set_plugin_tools_exposed(
+        &self,
+        req: PluginToolsExposedRequest,
+    ) -> VibexResult<InstalledPlugin> {
+        let conn = self.open_migrated_db()?;
+        let updated = PluginRepository::set_expose_tools_to_agents(
+            &conn,
+            &req.plugin_id,
+            req.expose_to_agents,
+            unix_timestamp_ms(),
+        )?;
+        if !updated {
+            return Err(VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            ));
+        }
+        let reloaded = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_reload_failed",
+                "plugin could not be reloaded after tool exposure update",
+            )
+        })?;
+        let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
+        let active_dir = active_install_dir_for_plugin(&reloaded, &versions);
+        sync_plugin_layer1_resources(&conn, &reloaded, active_dir.as_deref())?;
+        Ok(reloaded)
+    }
+
+    pub fn mark_plugins_kept(&self, req: PluginBatchIdsRequest) -> VibexResult<()> {
+        let conn = self.open_migrated_db()?;
+        PluginRepository::mark_idle_keep_forever(&conn, &req.plugin_ids, unix_timestamp_ms())?;
+        Ok(())
+    }
+
+    pub fn batch_disable_plugins(
+        &self,
+        req: PluginBatchIdsRequest,
+    ) -> VibexResult<PluginBatchResult> {
+        let mut result = PluginBatchResult::default();
+        for plugin_id in req.plugin_ids {
+            match self.set_plugin_enabled(PluginSetEnabledRequest {
+                plugin_id: plugin_id.clone(),
+                enabled: false,
+            }) {
+                Ok(_) => result.succeeded.push(plugin_id),
+                Err(err) => {
+                    result.failed.insert(plugin_id.to_string(), err.code);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn batch_uninstall_plugins(
+        &self,
+        req: PluginBatchIdsRequest,
+    ) -> VibexResult<PluginBatchResult> {
+        let mut result = PluginBatchResult::default();
+        for plugin_id in req.plugin_ids {
+            match self.uninstall_plugin(PluginUninstallRequest {
+                plugin_id: plugin_id.clone(),
+                purge_settings: true,
+            }) {
+                Ok(()) => result.succeeded.push(plugin_id),
+                Err(err) => {
+                    result.failed.insert(plugin_id.to_string(), err.code);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn pin_plugin_version(&self, req: PluginPinVersionRequest) -> VibexResult<InstalledPlugin> {
+        if let Some(version) = req.pinned_version.as_deref()
+            && !is_valid_plugin_semver(version)
+        {
+            return Err(VibexError::validation(
+                "plugin_manifest_version_invalid",
+                format!("pinned version `{version}` is not valid SemVer"),
+            ));
+        }
+        let conn = self.open_migrated_db()?;
+        let updated = PluginRepository::set_pinned_version(
+            &conn,
+            &req.plugin_id,
+            req.pinned_version.as_deref(),
+            unix_timestamp_ms(),
+        )?;
+        if !updated {
+            return Err(VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            ));
+        }
+        PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_reload_failed",
+                "plugin could not be reloaded after version pin update",
+            )
+        })
+    }
+
+    pub fn uninstall_plugin(&self, req: PluginUninstallRequest) -> VibexResult<()> {
+        let conn = self.open_migrated_db()?;
+        let existing = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            )
+        })?;
+        let now_ms = unix_timestamp_ms();
+        PluginRepository::soft_delete_plugin(&conn, &req.plugin_id, now_ms)?;
+        remove_plugin_layer1_resources(&conn, &req.plugin_id)?;
+        if req.purge_settings {
+            PluginRepository::delete_settings(&conn, &req.plugin_id)?;
+            for secret in PluginRepository::list_secret_refs(&conn, &req.plugin_id)? {
+                let _ = delete_provider_secret(&secret.lookup_key);
+                PluginRepository::delete_secret_ref(&conn, &req.plugin_id, &secret.setting_key)?;
+            }
+        }
+        // Only remove Vibex-owned store files (never delete user local dev folders).
+        if !matches!(
+            existing.source_kind,
+            PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
+        ) {
+            let store_dir = self.store_root().join(req.plugin_id.as_str());
+            if store_dir.exists() {
+                let _ = fs::remove_dir_all(&store_dir);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_my_published_plugins(&self) -> VibexResult<PublishedPluginsResponse> {
+        let conn = self.open_migrated_db()?;
+        let drafts = PluginRepository::list_published_drafts(&conn)?;
+        Ok(PublishedPluginsResponse {
+            account: None,
+            plugins: Vec::new(),
+            drafts,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Theme Plugin Collection & Live Try-On Preview
+    // -----------------------------------------------------------------------
+
+    /// Collects all validated theme files contributed by currently enabled
+    /// plugins so the desktop shell can atomically reload `ThemeCatalogSnapshot`.
+    pub fn collect_enabled_plugin_themes(&self) -> VibexResult<Vec<EnabledPluginThemeSource>> {
+        let conn = self.open_migrated_db()?;
+        let plugins = PluginRepository::list_plugins(&conn)?;
+        let mut results = Vec::new();
+        for plugin in plugins {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled
+                || plugin.manifest.contributes.themes.is_empty()
+            {
+                continue;
+            }
+            let versions = PluginRepository::list_versions(&conn, &plugin.plugin_id)?;
+            let Some(active_dir) = active_install_dir_for_plugin(&plugin, &versions) else {
+                continue;
+            };
+            for contribution in &plugin.manifest.contributes.themes {
+                if !is_safe_plugin_relative_path(&contribution.path) {
+                    continue;
+                }
+                let path = active_dir.join(&contribution.path);
+                let Ok(theme_json) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                results.push(EnabledPluginThemeSource {
+                    plugin_id: plugin.plugin_id.clone(),
+                    plugin_slug: plugin.slug.clone(),
+                    version: plugin.installed_version.clone(),
+                    theme_json,
+                });
+            }
+        }
+        Ok(results)
+    }
+
+    /// Loads a validated theme JSON payload for transient live try-on without
+    /// modifying persisted selection or installing the plugin.
+    pub fn preview_plugin_theme(
+        &self,
+        req: PluginThemePreviewRequest,
+    ) -> VibexResult<PluginThemePreviewPayload> {
+        if !is_plugin_segment(&req.theme_slug, 48) {
+            return Err(VibexError::validation(
+                "plugin_theme_invalid",
+                format!(
+                    "theme slug `{}` must be lowercase kebab-case",
+                    req.theme_slug
+                ),
+            ));
+        }
+
+        // First check already-installed local or store versions.
+        let conn = self.open_migrated_db()?;
+        if let Some(installed) = PluginRepository::get_plugin(&conn, &req.plugin_id)? {
+            let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
+            let target_dir = req
+                .version
+                .as_deref()
+                .and_then(|v| versions.iter().find(|rec| rec.version == v))
+                .map(|rec| PathBuf::from(&rec.install_dir))
+                .or_else(|| active_install_dir_for_plugin(&installed, &versions));
+            if let Some(dir) = target_dir {
+                for contribution in &installed.manifest.contributes.themes {
+                    if !is_safe_plugin_relative_path(&contribution.path) {
+                        continue;
+                    }
+                    if let Ok(raw) = fs::read_to_string(dir.join(&contribution.path))
+                        && theme_json_contains_slug(&raw, &req.theme_slug)
+                    {
+                        let mut findings = Vec::new();
+                        validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
+                        if findings
+                            .iter()
+                            .any(|f| f.severity == PluginCheckSeverity::Error)
+                        {
+                            return Err(VibexError::validation(
+                                "plugin_theme_invalid",
+                                "theme preview JSON failed validation",
+                            ));
+                        }
+                        return Ok(PluginThemePreviewPayload {
+                            plugin_id: req.plugin_id,
+                            theme_id: format!("{}--{}", installed.slug, req.theme_slug),
+                            theme_json: raw,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Fall back to marketplace raw theme preview fetch.
+        self.preview_marketplace_theme(req)
+    }
+
+    // -----------------------------------------------------------------------
+    // Safe `.vbxpkg` Archive Staging (ZIP & tar.gz)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn stage_archive_bytes(
+        &self,
+        archive_bytes: &[u8],
+        expected_sha256: Option<&str>,
+    ) -> VibexResult<StagedPluginArchive> {
+        let actual_sha256 = sha256_hex(archive_bytes);
+        if let Some(expected) = expected_sha256
+            && !expected.eq_ignore_ascii_case(&actual_sha256)
+        {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!(
+                    "plugin archive SHA-256 mismatch: expected {expected}, computed {actual_sha256}"
+                ),
+            ));
+        }
+
+        fs::create_dir_all(self.staging_root()).map_err(|err| {
+            VibexError::storage(
+                "plugin_staging_dir_failed",
+                format!("failed to create plugin staging directory: {err}"),
+            )
+        })?;
+        let stage_dir = self
+            .staging_root()
+            .join(format!("stage-{}", vibex_core::RequestId::new()));
+        fs::create_dir_all(&stage_dir).map_err(|err| {
+            VibexError::storage(
+                "plugin_staging_dir_failed",
+                format!("failed to create temporary stage directory: {err}"),
+            )
+        })?;
+
+        let extract_result = extract_archive_safely(archive_bytes, &stage_dir);
+        if let Err(err) = extract_result {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+
+        let package_root = locate_unpacked_package_root(&stage_dir).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&stage_dir);
+        })?;
+        let report = self.check_local_plugin(&package_root).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&stage_dir);
+        })?;
+        if !report.valid {
+            let _ = fs::remove_dir_all(&stage_dir);
+            let first = report
+                .findings
+                .iter()
+                .find(|f| f.severity == PluginCheckSeverity::Error);
+            let (code, message) = first.map_or_else(
+                || {
+                    (
+                        "plugin_manifest_invalid".to_owned(),
+                        "staged plugin archive failed validation".to_owned(),
+                    )
+                },
+                |f| (f.code.clone(), f.message.clone()),
+            );
+            return Err(VibexError::validation(code, message));
+        }
+        let manifest = report.manifest.ok_or_else(|| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            VibexError::validation("plugin_manifest_missing", "plugin manifest missing")
+        })?;
+
+        Ok(StagedPluginArchive {
+            stage_root: stage_dir,
+            package_root,
+            manifest,
+            archive_sha256: actual_sha256,
+        })
+    }
+
+    pub(crate) fn commit_staged_to_store(
+        &self,
+        staged: StagedPluginArchive,
+    ) -> VibexResult<(PluginManifest, String, PathBuf)> {
+        let dest_dir = self
+            .store_root()
+            .join(staged.manifest.id.as_str())
+            .join(&staged.manifest.version);
+        if let Some(parent) = dest_dir.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                VibexError::storage(
+                    "plugin_store_dir_failed",
+                    format!("failed to prepare plugin store directory: {err}"),
+                )
+            })?;
+        }
+        if dest_dir.exists() {
+            fs::remove_dir_all(&dest_dir).map_err(|err| {
+                VibexError::storage(
+                    "plugin_store_replace_failed",
+                    format!("failed to replace existing plugin version directory: {err}"),
+                )
+            })?;
+        }
+        if fs::rename(&staged.package_root, &dest_dir).is_err() {
+            copy_dir_recursive(&staged.package_root, &dest_dir)?;
+        }
+        let _ = fs::remove_dir_all(&staged.stage_root);
+        Ok((
+            staged.manifest.clone(),
+            staged.archive_sha256.clone(),
+            dest_dir,
+        ))
+    }
+
+    pub(crate) fn claim_ledger_action(
+        conn: &mut DbConnection,
+        idempotency_key: Option<&str>,
+        plugin_id: &PluginId,
+        action_kind: PluginActionKind,
+    ) -> VibexResult<()> {
+        let Some(key) = idempotency_key else {
+            return Ok(());
+        };
+        match PluginRepository::claim_action(
+            conn,
+            key,
+            plugin_id,
+            action_kind,
+            unix_timestamp_ms(),
+        )? {
+            PluginActionClaim::Claimed => Ok(()),
+            PluginActionClaim::AlreadyInFlight(_) => Err(VibexError::conflict(
+                "plugin_action_in_flight",
+                format!("plugin action `{key}` is already in progress"),
+            )),
+            PluginActionClaim::AlreadySettled(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn settle_ledger_action(
+        conn: &DbConnection,
+        idempotency_key: Option<&str>,
+        status: PluginActionStatus,
+        error_code: Option<&str>,
+    ) {
+        if let Some(key) = idempotency_key {
+            let _ =
+                PluginRepository::settle_action(conn, key, status, error_code, unix_timestamp_ms());
+        }
+    }
+}
+
+pub(crate) struct StagedPluginArchive {
+    pub(crate) stage_root: PathBuf,
+    pub(crate) package_root: PathBuf,
+    pub(crate) manifest: PluginManifest,
+    pub(crate) archive_sha256: String,
+}
+
+impl Drop for StagedPluginArchive {
+    fn drop(&mut self) {
+        if self.stage_root.exists() {
+            let _ = fs::remove_dir_all(&self.stage_root);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: Compatibility, Advisories, Layer 1 Projection, Theme & Archive Safety
+// ---------------------------------------------------------------------------
+
+pub(crate) fn ensure_vibex_compatible(manifest: &PluginManifest) -> VibexResult<()> {
+    if !is_manifest_compatible_with_vibex(manifest) {
+        return Err(VibexError::capability(
+            "plugin_incompatible",
+            format!(
+                "plugin `{}` requires Vibex >= {} (current host is {})",
+                manifest.id, manifest.min_vibex_version, CURRENT_VIBEX_VERSION
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_manifest_compatible_with_vibex(manifest: &PluginManifest) -> bool {
+    is_version_compatible_with_vibex(&manifest.min_vibex_version)
+}
+
+pub(crate) fn is_version_compatible_with_vibex(min_vibex_version: &str) -> bool {
+    let Ok(required) = Version::parse(min_vibex_version) else {
+        return false;
+    };
+    let Ok(current) = Version::parse(CURRENT_VIBEX_VERSION) else {
+        return true;
+    };
+    current >= required
+}
+
+pub(crate) fn advisory_matches_version(advisory: &PluginAdvisory, version: &str) -> bool {
+    let Ok(ver) = Version::parse(version) else {
+        return false;
+    };
+    let range = advisory.affected_version_range.trim();
+    if range == "*" {
+        return true;
+    }
+    VersionReq::parse(range).is_ok_and(|req| req.matches(&ver))
+}
+
+pub(crate) fn assert_not_blocked_by_advisory(
+    conn: &DbConnection,
+    plugin_id: &PluginId,
+    version: &str,
+) -> VibexResult<()> {
+    let advisories = PluginRepository::list_advisories_for_plugin(conn, plugin_id)?;
+    if let Some(hit) = advisories
+        .into_iter()
+        .find(|adv| advisory_matches_version(adv, version))
+    {
+        return Err(VibexError::permission(
+            "plugin_blocked_by_advisory",
+            format!(
+                "plugin `{}` v{} is blocked by security advisory {}: {}",
+                plugin_id, version, hit.advisory_id, hit.reason
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn default_expose_tools(manifest: &PluginManifest) -> bool {
+    if manifest.contributes.mcp_servers.is_empty() {
+        return !manifest.contributes.agent_tools.is_empty();
+    }
+    manifest
+        .contributes
+        .mcp_servers
+        .iter()
+        .any(|s| s.expose_to_agents_by_default)
+}
+
+pub(crate) fn build_permission_grants(
+    manifest: &PluginManifest,
+    approved: &[String],
+) -> BTreeMap<String, bool> {
+    let approved_set: BTreeSet<&str> = approved.iter().map(String::as_str).collect();
+    let mut grants = BTreeMap::new();
+    for key in manifest.capabilities.canonical_keys() {
+        let granted = approved.is_empty() || approved_set.contains(key.as_str());
+        grants.insert(key, granted);
+    }
+    grants
+}
+
+pub(crate) fn active_install_dir_for_plugin(
+    plugin: &InstalledPlugin,
+    versions: &[PluginVersionRecord],
+) -> Option<PathBuf> {
+    versions
+        .iter()
+        .find(|rec| rec.version == plugin.installed_version)
+        .map(|rec| PathBuf::from(&rec.install_dir))
+        .or_else(|| {
+            matches!(
+                plugin.source_kind,
+                PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
+            )
+            .then(|| plugin.source_uri.as_ref().map(PathBuf::from))
+            .flatten()
+        })
+}
+
+pub(crate) fn sync_plugin_layer1_resources(
+    conn: &DbConnection,
+    plugin: &InstalledPlugin,
+    install_dir: Option<&Path>,
+) -> VibexResult<()> {
+    let owner_tag = format!("plugin:{}", plugin.plugin_id.as_str());
+    let now_ms = unix_timestamp_ms();
+    let is_enabled = plugin.lifecycle_state == PluginLifecycleState::Enabled;
+
+    // 1. Sync MCP servers contributed by this plugin.
+    let existing_mcps = McpServerRepository::list(conn)?;
+    let mut owned_mcps: BTreeMap<String, McpServer> = BTreeMap::new();
+    for server in existing_mcps {
+        if server.tags.iter().any(|t| t == &owner_tag) {
+            if let Some(item_tag) = server
+                .tags
+                .iter()
+                .find(|t| t.starts_with("plugin-mcp:"))
+                .cloned()
+            {
+                owned_mcps.insert(item_tag, server);
+            } else {
+                McpServerRepository::soft_delete(conn, &server.id)?;
+            }
+        }
+    }
+    let mcp_status = if is_enabled && plugin.expose_tools_to_agents {
+        McpServerStatus::Enabled
+    } else {
+        McpServerStatus::Disabled
+    };
+    let mut active_mcp_keys = BTreeSet::new();
+    for contrib in &plugin.manifest.contributes.mcp_servers {
+        let item_key = format!("plugin-mcp:{}:{}", plugin.plugin_id.as_str(), contrib.id);
+        active_mcp_keys.insert(item_key.clone());
+        let transport_kind = match contrib.transport.as_str() {
+            "http" => McpServerTransportKind::Http,
+            "sse" => McpServerTransportKind::Sse,
+            _ => McpServerTransportKind::Stdio,
+        };
+        let tags = vec![owner_tag.clone(), item_key.clone()];
+        if let Some(mut existing) = owned_mcps.remove(&item_key) {
+            existing.display_name = contrib.display_name.clone();
+            existing.transport_kind = transport_kind;
+            existing.status = mcp_status;
+            existing.command = contrib.command.clone();
+            existing.args = contrib.args.clone();
+            existing.url = contrib.url.clone();
+            existing.tags = tags;
+            existing.updated_at_ms = now_ms;
+            McpServerRepository::update(conn, &existing)?;
+        } else {
+            let server = McpServer {
+                id: McpServerId::new(),
+                display_name: contrib.display_name.clone(),
+                transport_kind,
+                status: mcp_status,
+                scope_kind: McpServerScopeKind::User,
+                project_id: None,
+                workspace_id: None,
+                command: contrib.command.clone(),
+                args: contrib.args.clone(),
+                env: Vec::new(),
+                url: contrib.url.clone(),
+                headers: Vec::new(),
+                description: Some(format!("Provided by plugin {}", plugin.display_name)),
+                tags,
+                secret_references: Vec::new(),
+                provider_matrix: Vec::new(),
+                agent_matrix: Vec::new(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                deleted_at_ms: None,
+            };
+            McpServerRepository::insert(conn, &server)?;
+        }
+    }
+    for (_, stale) in owned_mcps {
+        McpServerRepository::soft_delete(conn, &stale.id)?;
+    }
+
+    // 2. Sync Skills contributed by this plugin.
+    let existing_skills = SkillRepository::list(conn)?;
+    let mut owned_skills: BTreeMap<String, Skill> = BTreeMap::new();
+    for skill in existing_skills {
+        if skill.tags.iter().any(|t| t == &owner_tag) {
+            if let Some(item_tag) = skill
+                .tags
+                .iter()
+                .find(|t| t.starts_with("plugin-skill:"))
+                .cloned()
+            {
+                owned_skills.insert(item_tag, skill);
+            } else {
+                SkillRepository::soft_delete(conn, &skill.id)?;
+            }
+        }
+    }
+    let skill_status = if is_enabled {
+        SkillStatus::Enabled
+    } else {
+        SkillStatus::Disabled
+    };
+    for rel_path in &plugin.manifest.contributes.skills {
+        if !is_safe_plugin_relative_path(rel_path) {
+            continue;
+        }
+        let item_key = format!("plugin-skill:{}:{}", plugin.plugin_id.as_str(), rel_path);
+        let full_path = install_dir.map(|dir| dir.join(rel_path));
+        let body = full_path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let preview = body.chars().take(1_024).collect::<String>();
+        let display_name = derive_asset_display_name(rel_path, &plugin.display_name);
+        let tags = vec![owner_tag.clone(), item_key.clone()];
+        if let Some(mut existing) = owned_skills.remove(&item_key) {
+            existing.display_name = display_name;
+            existing.status = skill_status;
+            existing.source_uri = full_path.map(|p| p.to_string_lossy().into_owned());
+            existing.content_preview = Some(preview);
+            existing.body = Some(body);
+            existing.tags = tags;
+            existing.updated_at_ms = now_ms;
+            SkillRepository::update(conn, &existing)?;
+        } else {
+            let skill = Skill {
+                id: SkillId::new(),
+                display_name,
+                source_kind: SkillSourceKind::LocalFolder,
+                status: skill_status,
+                scope_kind: SkillScopeKind::User,
+                project_id: None,
+                workspace_id: None,
+                source_uri: full_path.map(|p| p.to_string_lossy().into_owned()),
+                description: Some(format!("Skill provided by plugin {}", plugin.display_name)),
+                tags,
+                content_preview: Some(preview),
+                body: Some(body),
+                provider_matrix: Vec::new(),
+                agent_matrix: Vec::new(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                deleted_at_ms: None,
+            };
+            SkillRepository::insert(conn, &skill)?;
+        }
+    }
+    for (_, stale) in owned_skills {
+        SkillRepository::soft_delete(conn, &stale.id)?;
+    }
+
+    // 3. Sync Prompts contributed by this plugin.
+    let existing_prompts = PromptRepository::list(conn)?;
+    let mut owned_prompts: BTreeMap<String, Prompt> = BTreeMap::new();
+    for prompt in existing_prompts {
+        if prompt.tags.iter().any(|t| t == &owner_tag) {
+            if let Some(item_tag) = prompt
+                .tags
+                .iter()
+                .find(|t| t.starts_with("plugin-prompt:"))
+                .cloned()
+            {
+                owned_prompts.insert(item_tag, prompt);
+            } else {
+                PromptRepository::soft_delete(conn, &prompt.id)?;
+            }
+        }
+    }
+    let prompt_status = if is_enabled {
+        PromptStatus::Enabled
+    } else {
+        PromptStatus::Disabled
+    };
+    for rel_path in &plugin.manifest.contributes.prompts {
+        if !is_safe_plugin_relative_path(rel_path) {
+            continue;
+        }
+        let item_key = format!("plugin-prompt:{}:{}", plugin.plugin_id.as_str(), rel_path);
+        let body = install_dir
+            .and_then(|dir| fs::read_to_string(dir.join(rel_path)).ok())
+            .unwrap_or_default();
+        let display_name = derive_asset_display_name(rel_path, &plugin.display_name);
+        let tags = vec![owner_tag.clone(), item_key.clone()];
+        if let Some(mut existing) = owned_prompts.remove(&item_key) {
+            existing.display_name = display_name;
+            existing.status = prompt_status;
+            existing.body = body;
+            existing.tags = tags;
+            existing.updated_at_ms = now_ms;
+            PromptRepository::update(conn, &existing)?;
+        } else {
+            let prompt = Prompt {
+                id: PromptId::new(),
+                display_name,
+                kind: PromptKind::ReusablePrompt,
+                status: prompt_status,
+                scope_kind: PromptScopeKind::User,
+                project_id: None,
+                workspace_id: None,
+                body,
+                description: Some(format!("Prompt provided by plugin {}", plugin.display_name)),
+                tags,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                deleted_at_ms: None,
+            };
+            PromptRepository::insert(conn, &prompt)?;
+        }
+    }
+    for (_, stale) in owned_prompts {
+        PromptRepository::soft_delete(conn, &stale.id)?;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn remove_plugin_layer1_resources(
+    conn: &DbConnection,
+    plugin_id: &PluginId,
+) -> VibexResult<()> {
+    let owner_tag = format!("plugin:{}", plugin_id.as_str());
+    for server in McpServerRepository::list(conn)? {
+        if server.tags.iter().any(|t| t == &owner_tag) {
+            McpServerRepository::soft_delete(conn, &server.id)?;
+        }
+    }
+    for skill in SkillRepository::list(conn)? {
+        if skill.tags.iter().any(|t| t == &owner_tag) {
+            SkillRepository::soft_delete(conn, &skill.id)?;
+        }
+    }
+    for prompt in PromptRepository::list(conn)? {
+        if prompt.tags.iter().any(|t| t == &owner_tag) {
+            PromptRepository::soft_delete(conn, &prompt.id)?;
+        }
+    }
+    Ok(())
+}
+
+fn derive_asset_display_name(rel_path: &str, plugin_name: &str) -> String {
+    let path = Path::new(rel_path);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.eq_ignore_ascii_case("SKILL"))
+        .or_else(|| {
+            path.parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+        })
+        .unwrap_or("resource");
+    format!("{plugin_name} · {stem}")
+}
+
+fn read_bounded_readme(dir: &Path) -> Option<String> {
+    for candidate in ["README.md", "readme.md", "Readme.md"] {
+        let path = dir.join(candidate);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if Read::by_ref(&mut file)
+            .take(MAX_README_BYTES as u64)
+            .read_to_end(&mut buf)
+            .is_ok()
+        {
+            return Some(String::from_utf8_lossy(&buf).into_owned());
+        }
+    }
+    None
+}
+
+fn redact_secret_hint(plaintext: &str) -> String {
+    let chars: Vec<char> = plaintext.chars().collect();
+    if chars.len() <= 4 {
+        "••••".to_owned()
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("••••{tail}")
+    }
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn hash_directory_deterministic(root: &Path) -> VibexResult<String> {
+    let mut files = Vec::new();
+    collect_relative_files(root, root, &mut files)?;
+    files.sort();
+    let mut hasher = Sha256::new();
+    for rel in files {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        let bytes = fs::read(root.join(&rel)).map_err(|err| {
+            VibexError::storage(
+                "plugin_hash_failed",
+                format!("failed to read `{rel}` while hashing plugin: {err}"),
+            )
+        })?;
+        hasher.update(bytes);
+        hasher.update([0u8]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn collect_relative_files(root: &Path, current: &Path, out: &mut Vec<String>) -> VibexResult<()> {
+    let entries = fs::read_dir(current).map_err(|err| {
+        VibexError::storage(
+            "plugin_dir_read_failed",
+            format!("failed to scan `{}`: {err}", current.display()),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            VibexError::storage(
+                "plugin_dir_read_failed",
+                format!("failed to inspect entry: {err}"),
+            )
+        })?;
+        let name = entry.file_name();
+        if name == ".git" || name == ".DS_Store" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            VibexError::storage(
+                "plugin_dir_read_failed",
+                format!("failed to inspect `{}`: {err}", path.display()),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!(
+                    "symbolic link `{}` is not permitted inside a plugin",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            collect_relative_files(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|err| VibexError::storage("plugin_hash_failed", err.to_string()))?;
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+fn walk_and_validate_directory(
+    root: &Path,
+    current: &Path,
+    max_total_bytes: u64,
+    file_count: &mut usize,
+    total_bytes: &mut u64,
+    findings: &mut Vec<PluginCheckFinding>,
+) -> VibexResult<()> {
+    let entries = fs::read_dir(current).map_err(|err| {
+        VibexError::validation(
+            "plugin_directory_unreadable",
+            format!("failed to read `{}`: {err}", current.display()),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            VibexError::validation("plugin_directory_unreadable", err.to_string())
+        })?;
+        let name = entry.file_name();
+        if name == ".git" || name == ".DS_Store" {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            VibexError::validation("plugin_directory_unreadable", err.to_string())
+        })?;
+        if meta.file_type().is_symlink() {
+            findings.push(PluginCheckFinding::error(
+                "plugin_archive_unsafe",
+                Some(rel),
+                "symbolic links are forbidden inside plugin packages",
+            ));
+            continue;
+        }
+        if meta.is_dir() {
+            walk_and_validate_directory(
+                root,
+                &path,
+                max_total_bytes,
+                file_count,
+                total_bytes,
+                findings,
+            )?;
+        } else if meta.is_file() {
+            *file_count += 1;
+            let len = meta.len();
+            *total_bytes = total_bytes.saturating_add(len);
+            if len > PLUGIN_MAX_SINGLE_FILE_BYTES {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_archive_unsafe",
+                    Some(rel.clone()),
+                    format!(
+                        "file exceeds maximum single-file limit ({len} > {PLUGIN_MAX_SINGLE_FILE_BYTES} bytes)"
+                    ),
+                ));
+            }
+            if *file_count == PLUGIN_MAX_FILES + 1 {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_archive_unsafe",
+                    None::<&str>,
+                    format!("package exceeds maximum file count ({PLUGIN_MAX_FILES})"),
+                ));
+            }
+            if *total_bytes > max_total_bytes && total_bytes.saturating_sub(len) <= max_total_bytes
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_archive_unsafe",
+                    None::<&str>,
+                    format!("package exceeds maximum extracted size ({max_total_bytes} bytes)"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_plugin_theme_json(
+    raw: &str,
+    rel_path: &str,
+    findings: &mut Vec<PluginCheckFinding>,
+) {
+    let parsed: Value = match serde_json::from_str(raw) {
+        Ok(val) => val,
+        Err(err) => {
+            findings.push(PluginCheckFinding::error(
+                "plugin_theme_invalid",
+                Some(rel_path),
+                format!("theme file is not valid JSON: {err}"),
+            ));
+            return;
+        }
+    };
+    let schema = parsed
+        .get("schemaVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if schema != THEME_FILE_SCHEMA_VERSION {
+        findings.push(PluginCheckFinding::error(
+            "plugin_theme_invalid",
+            Some(rel_path),
+            format!("theme schemaVersion must be `{THEME_FILE_SCHEMA_VERSION}`, found `{schema}`"),
+        ));
+    }
+    let Some(themes) = parsed.get("themes").and_then(Value::as_array) else {
+        findings.push(PluginCheckFinding::error(
+            "plugin_theme_invalid",
+            Some(rel_path),
+            "theme file must contain a `themes` array",
+        ));
+        return;
+    };
+    if themes.is_empty() {
+        findings.push(PluginCheckFinding::error(
+            "plugin_theme_invalid",
+            Some(rel_path),
+            "theme file must declare at least one theme entry",
+        ));
+        return;
+    }
+    let mut seen_ids = BTreeSet::new();
+    for (idx, item) in themes.iter().enumerate() {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+        if !is_plugin_segment(id, 48) {
+            findings.push(PluginCheckFinding::error(
+                "plugin_theme_invalid",
+                Some(format!("{rel_path}#themes[{idx}].id")),
+                format!("theme id `{id}` must be single-hyphen lowercase kebab-case"),
+            ));
+        } else if !seen_ids.insert(id.to_owned()) {
+            findings.push(PluginCheckFinding::error(
+                "plugin_theme_invalid",
+                Some(format!("{rel_path}#themes[{idx}].id")),
+                format!("duplicate theme id `{id}` inside theme file"),
+            ));
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if name.is_empty() {
+            findings.push(PluginCheckFinding::error(
+                "plugin_theme_invalid",
+                Some(format!("{rel_path}#themes[{idx}].name")),
+                "theme name must not be empty",
+            ));
+        }
+        let mode = item.get("mode").and_then(Value::as_str).unwrap_or_default();
+        if mode != "light" && mode != "dark" {
+            findings.push(PluginCheckFinding::error(
+                "plugin_theme_invalid",
+                Some(format!("{rel_path}#themes[{idx}].mode")),
+                format!("theme mode `{mode}` must be `light` or `dark`"),
+            ));
+        }
+        if let Some(colors) = item.get("semanticColors").and_then(Value::as_object) {
+            let mut parsed_hex: BTreeMap<&str, (u8, u8, u8)> = BTreeMap::new();
+            for (role, val) in colors {
+                let Some(color_str) = val.as_str() else {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_theme_invalid",
+                        Some(format!("{rel_path}#themes[{idx}].semanticColors.{role}")),
+                        "color value must be a string",
+                    ));
+                    continue;
+                };
+                if let Some(rgb) = parse_hex_rgb(color_str) {
+                    parsed_hex.insert(role.as_str(), rgb);
+                } else if !looks_like_oklch_color(color_str) {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_theme_invalid",
+                        Some(format!("{rel_path}#themes[{idx}].semanticColors.{role}")),
+                        format!("unsupported color syntax `{color_str}`"),
+                    ));
+                }
+            }
+            if let (Some(&bg), Some(&fg)) =
+                (parsed_hex.get("background"), parsed_hex.get("foreground"))
+            {
+                let ratio = wcag_contrast_ratio(fg, bg);
+                if ratio < 4.5 {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_theme_invalid",
+                        Some(format!("{rel_path}#themes[{idx}]")),
+                        format!(
+                            "foreground/background WCAG contrast ratio {ratio:.2}:1 is below the 4.5:1 floor"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn theme_json_contains_slug(raw: &str, slug: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    parsed
+        .get("themes")
+        .and_then(Value::as_array)
+        .is_some_and(|themes| {
+            themes
+                .iter()
+                .any(|item| item.get("id").and_then(Value::as_str) == Some(slug))
+        })
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let base = raw.split('/').next()?.trim();
+    let hex = base.strip_prefix('#')?;
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn looks_like_oklch_color(raw: &str) -> bool {
+    let base = raw.split('/').next().unwrap_or_default().trim();
+    let parts: Vec<&str> = base.split_whitespace().collect();
+    parts.len() == 3 && parts.iter().all(|p| p.parse::<f32>().is_ok())
+}
+
+fn wcag_contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+    let lum = |(r, g, b): (u8, u8, u8)| -> f32 {
+        let lin = |c: u8| {
+            let v = f32::from(c) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    };
+    let la = lum(a);
+    let lb = lum(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn extract_archive_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
+    if bytes.len() >= 4 && &bytes[0..2] == b"PK" {
+        extract_zip_safely(bytes, dest_dir)
+    } else if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        extract_targz_safely(bytes, dest_dir)
+    } else {
+        Err(VibexError::validation(
+            "plugin_archive_unsafe",
+            "unsupported plugin archive format; expected ZIP or .tar.gz (.vbxpkg)",
+        ))
+    }
+}
+
+fn extract_zip_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
+    let cursor = Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|err| {
+        VibexError::validation(
+            "plugin_archive_unsafe",
+            format!("failed to open ZIP plugin archive: {err}"),
+        )
+    })?;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|err| {
+            VibexError::validation("plugin_archive_unsafe", format!("corrupt ZIP entry: {err}"))
+        })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("invalid ZIP entry name: {err}"),
+                )
+            })?
+            .into_owned();
+        if entry.is_dir() {
+            continue;
+        }
+        // Reject UNIX symlink mode bits (0o120000).
+        if let Some(mode) = entry.unix_mode()
+            && (mode & 0o170000) == 0o120000
+        {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive entry `{name}` is a symbolic link"),
+            ));
+        }
+        if !is_safe_plugin_relative_path(&name) {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive entry `{name}` has an unsafe path"),
+            ));
+        }
+        file_count += 1;
+        if file_count > PLUGIN_MAX_FILES {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive exceeds maximum file count ({PLUGIN_MAX_FILES})"),
+            ));
+        }
+        let out_path = dest_dir.join(&name);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
+        }
+        let mut out_file = fs::File::create(&out_path)
+            .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
+        let written = copy_bounded(
+            &mut entry,
+            &mut out_file,
+            PLUGIN_MAX_SINGLE_FILE_BYTES,
+            PLUGIN_MAX_THEME_EXTRACTED_BYTES.saturating_sub(total_bytes),
+            &name,
+        )?;
+        total_bytes = total_bytes.saturating_add(written);
+    }
+    Ok(())
+}
+
+fn extract_targz_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
+    let decoder = GzDecoder::new(Cursor::new(bytes));
+    let mut archive = Archive::new(decoder);
+    let entries = archive.entries().map_err(|err| {
+        VibexError::validation(
+            "plugin_archive_unsafe",
+            format!("failed to read tar.gz plugin archive: {err}"),
+        )
+    })?;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in entries {
+        let mut entry = entry.map_err(|err| {
+            VibexError::validation("plugin_archive_unsafe", format!("corrupt tar entry: {err}"))
+        })?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry
+            .path()
+            .map_err(|err| VibexError::validation("plugin_archive_unsafe", err.to_string()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let normalized = raw_path.strip_prefix("./").unwrap_or(&raw_path).to_owned();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive entry `{normalized}` is a link, which is forbidden"),
+            ));
+        }
+        if entry_type.is_dir() || normalized.is_empty() {
+            continue;
+        }
+        if !entry_type.is_file() {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive entry `{normalized}` uses an unsupported file type"),
+            ));
+        }
+        if !is_safe_plugin_relative_path(&normalized) {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive entry `{normalized}` has an unsafe path"),
+            ));
+        }
+        file_count += 1;
+        if file_count > PLUGIN_MAX_FILES {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive exceeds maximum file count ({PLUGIN_MAX_FILES})"),
+            ));
+        }
+        let out_path = dest_dir.join(&normalized);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
+        }
+        let mut out_file = fs::File::create(&out_path)
+            .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
+        let written = copy_bounded(
+            &mut entry,
+            &mut out_file,
+            PLUGIN_MAX_SINGLE_FILE_BYTES,
+            PLUGIN_MAX_THEME_EXTRACTED_BYTES.saturating_sub(total_bytes),
+            &normalized,
+        )?;
+        total_bytes = total_bytes.saturating_add(written);
+    }
+    Ok(())
+}
+
+fn copy_bounded(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    single_limit: u64,
+    remaining_total: u64,
+    entry_name: &str,
+) -> VibexResult<u64> {
+    let limit = single_limit.min(remaining_total);
+    let mut written = 0u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|err| {
+            VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("failed reading archive entry `{entry_name}`: {err}"),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        written = written.saturating_add(n as u64);
+        if written > limit {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive entry `{entry_name}` exceeded extraction size ceiling"),
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
+    }
+    Ok(written)
+}
+
+fn locate_unpacked_package_root(stage_dir: &Path) -> VibexResult<PathBuf> {
+    if stage_dir.join("vibex-plugin.json").is_file() {
+        return Ok(stage_dir.to_path_buf());
+    }
+    let mut subdirs = Vec::new();
+    for entry in fs::read_dir(stage_dir)
+        .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?
+    {
+        let entry =
+            entry.map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
+        let path = entry.path();
+        if path.is_dir() && path.join("vibex-plugin.json").is_file() {
+            subdirs.push(path);
+        }
+    }
+    if subdirs.len() == 1 {
+        return Ok(subdirs.remove(0));
+    }
+    Err(VibexError::validation(
+        "plugin_manifest_missing",
+        "archive does not contain vibex-plugin.json at root or inside a single package folder",
+    ))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> VibexResult<()> {
+    fs::create_dir_all(dst)
+        .map_err(|err| VibexError::storage("plugin_store_copy_failed", err.to_string()))?;
+    for entry in fs::read_dir(src)
+        .map_err(|err| VibexError::storage("plugin_store_copy_failed", err.to_string()))?
+    {
+        let entry = entry
+            .map_err(|err| VibexError::storage("plugin_store_copy_failed", err.to_string()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&from)
+            .map_err(|err| VibexError::storage("plugin_store_copy_failed", err.to_string()))?;
+        if meta.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if meta.is_file() {
+            fs::copy(&from, &to)
+                .map_err(|err| VibexError::storage("plugin_store_copy_failed", err.to_string()))?;
+        }
+    }
+    Ok(())
+}

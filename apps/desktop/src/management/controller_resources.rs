@@ -37,6 +37,9 @@ impl ManagementCenter {
         let Some(cmd) = self.handle_nsh_provider_command(cmd, window, cx) else {
             return;
         };
+        let Some(cmd) = self.handle_nsh_plugin_command(cmd, window, cx) else {
+            return;
+        };
         match cmd {
             // ── Global / Navigation ──────────────────────────────────────
             ManagementCommand::SelectSection {

@@ -16,6 +16,7 @@ pub mod i18n;
 pub mod mcp;
 pub mod nav;
 pub mod overlays;
+pub mod plugins;
 pub mod prompts;
 pub mod providers;
 pub mod shared;
@@ -42,23 +43,26 @@ pub use bridge::{
     GatewayUpstreamKeysView, MARKET_PAGE_SIZE, MAX_ROUTE_GROUP_MEMBERS, MAX_SIDEBAR_AGENT_LOGOS,
     ManagementBridge, ManagementCommand, ManagementSnapshot, McpEditorDraftInit, McpEditorSubmit,
     McpSlice, ModelCapabilitySuggestionView, ModelCatalogFooterView, NativeImportCandidateView,
-    NativeImportSourceGroupView, NavSummarySlice, PresetCategoryKind, PromptEditorDraftInit,
-    PromptsSlice, ProviderAgentBindingView, ProviderBehaviourPatch, ProviderCredentialView,
-    ProviderDetailTab, ProviderDetailView, ProviderEndpointProbeView, ProviderExtraBodyRow,
-    ProviderFilterKind, ProviderFormSeed, ProviderFormSubmit, ProviderHealthTone,
-    ProviderModelEditSubmit, ProviderModelImportCandidate, ProviderModelImportModalView,
-    ProviderModelView, ProviderNativeImportModalView, ProviderPresetRegionView, ProviderPresetView,
-    ProviderRouteGroupRefView, ProviderSidebarItem, ProviderSortKind, ProviderWorkspaceSelection,
-    ProvidersSlice, RankedTrafficRowView, RecommendedRouteGroupView, RouteGroupDetailTab,
-    RouteGroupDetailView, RouteGroupFormSeed, RouteGroupFormSubmit, RouteGroupMemberSubmit,
-    RouteGroupMemberView, RouteGroupSidebarItem, RouteGroupSidebarMember, RoutePaletteProviderView,
-    RoutePaletteSuggestionView, RouteRequestOutcomeFilter, RouteTemplateKind,
-    SKILL_BUNDLE_VISIBLE_ROWS, SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit,
-    SkillsSlice, TrafficMetricsView, TrafficRangeKind, agent_matches_search,
-    classify_preset_category, format_compact_tokens, market_page_slice, market_timestamp_date,
-    mcp_market_command_preview, mcp_server_endpoint_summary, nearest_rank_percentile,
-    normalized_prompt_draft, parse_mcp_args_lines, parse_mcp_env_lines, parse_mcp_header_lines,
-    preset_matches_search, prompt_body_preview, prompt_draft_differs_from, provider_matches_filter,
+    NativeImportSourceGroupView, NavSummarySlice, PluginDetailTab, PluginMarketSort,
+    PluginPermissionRiskTier, PluginThemePreviewBannerView, PluginsSlice, PluginsSubView,
+    PresetCategoryKind, PromptEditorDraftInit, PromptsSlice, ProviderAgentBindingView,
+    ProviderBehaviourPatch, ProviderCredentialView, ProviderDetailTab, ProviderDetailView,
+    ProviderEndpointProbeView, ProviderExtraBodyRow, ProviderFilterKind, ProviderFormSeed,
+    ProviderFormSubmit, ProviderHealthTone, ProviderModelEditSubmit, ProviderModelImportCandidate,
+    ProviderModelImportModalView, ProviderModelView, ProviderNativeImportModalView,
+    ProviderPresetRegionView, ProviderPresetView, ProviderRouteGroupRefView, ProviderSidebarItem,
+    ProviderSortKind, ProviderWorkspaceSelection, ProvidersSlice, RankedTrafficRowView,
+    RecommendedRouteGroupView, RouteGroupDetailTab, RouteGroupDetailView, RouteGroupFormSeed,
+    RouteGroupFormSubmit, RouteGroupMemberSubmit, RouteGroupMemberView, RouteGroupSidebarItem,
+    RouteGroupSidebarMember, RoutePaletteProviderView, RoutePaletteSuggestionView,
+    RouteRequestOutcomeFilter, RouteTemplateKind, SKILL_BUNDLE_VISIBLE_ROWS,
+    SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit, SkillsSlice,
+    TrafficMetricsView, TrafficRangeKind, agent_matches_search, classify_plugin_permission_tier,
+    classify_preset_category, format_compact_tokens, group_installed_plugins, market_page_slice,
+    market_timestamp_date, mcp_market_command_preview, mcp_server_endpoint_summary,
+    nearest_rank_percentile, normalized_prompt_draft, parse_mcp_args_lines, parse_mcp_env_lines,
+    parse_mcp_header_lines, parse_safe_external_link_host, preset_matches_search,
+    prompt_body_preview, prompt_draft_differs_from, provider_matches_filter,
     provider_matches_search, provider_tls_override_locked, reasoning_effort_label,
     reorder_ids_by_step, resource_market_icon_url, route_group_matches_search,
     served_model_safe_label, skill_market_repo_url, skill_market_search_query,
@@ -76,6 +80,7 @@ use crate::{
         ConfirmModalState, NativeImportModalLocalState, render_confirm_modal,
         render_native_import_modal,
     },
+    plugins::PluginsLocalState,
     prompts::PromptsLocalState,
     providers::ProvidersLocalState,
     skills::SkillsLocalState,
@@ -137,6 +142,7 @@ impl Component for ManagementRoot {
         let mcp_local = McpLocalState::init();
         let skills_local = SkillsLocalState::init();
         let prompts_local = PromptsLocalState::init();
+        let plugins_local = PluginsLocalState::init();
         let native_import_local = NativeImportModalLocalState::init();
         let agent_provider_modal_local = AgentProviderModalLocalState::init();
         let confirm_modal: Signal<Option<ConfirmModalState>> = signal(None);
@@ -174,6 +180,7 @@ impl Component for ManagementRoot {
             mcp_local.sync_from_snapshot(&snap);
             skills_local.sync_from_snapshot(&snap);
             prompts_local.sync_from_snapshot(&snap);
+            plugins_local.sync_from_snapshot(&snap);
             native_import_local.sync_from_snapshot(&snap);
             agent_provider_modal_local.sync_from_snapshot(&snap);
 
@@ -246,6 +253,10 @@ impl Component for ManagementRoot {
                         ManagementSection::PromptsHooks => {
                             prompts_local.editor_open.set(false);
                         }
+                        ManagementSection::Plugins => {
+                            b_reset.send(ManagementCommand::ClosePluginDetail);
+                            b_reset.send(ManagementCommand::ClosePluginImportModal);
+                        }
                         _ => {}
                     },
                 )
@@ -310,6 +321,14 @@ impl Component for ManagementRoot {
                     )
                 })
                 .into_element(),
+                ManagementSection::Plugins => plugins::render_plugins_workbench_live(
+                    snap_sig,
+                    plugins_local,
+                    root_width,
+                    locale,
+                    theme,
+                    b_ws,
+                ),
                 _ => view().size(px(0.0)).into_element(),
             };
 
@@ -1909,6 +1928,105 @@ mod tests {
         assert!(
             root_src.contains("page_chrome_fade_motion_spec()"),
             "Config Center top navigation bar should use an anchored fade without vertical jump"
+        );
+    }
+
+    #[test]
+    fn plugins_grouping_risk_tiering_and_external_link_guard() {
+        use vibex_core::{
+            InstalledPlugin, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginAutoUpdatePolicy,
+            PluginCapabilities, PluginCategory, PluginContributes, PluginId, PluginLifecycleState,
+            PluginManifest, PluginSourceKind, PluginTrustTier,
+        };
+
+        let make_plugin = |slug: &str, state: PluginLifecycleState| -> InstalledPlugin {
+            let id = PluginId::parse(format!("acme.{slug}")).unwrap();
+            let manifest = PluginManifest {
+                schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+                id: id.clone(),
+                slug: slug.to_owned(),
+                name: slug.to_owned(),
+                version: "1.0.0".to_owned(),
+                min_vibex_version: "0.2.0".to_owned(),
+                nsh_runtime_version: None,
+                publisher: "acme".to_owned(),
+                license: "MIT".to_owned(),
+                description: "test".to_owned(),
+                description_locales: std::collections::BTreeMap::new(),
+                category: PluginCategory::Theme,
+                tags: vec![],
+                icon: None,
+                homepage: None,
+                repository: None,
+                contributes: PluginContributes::default(),
+                capabilities: PluginCapabilities::default(),
+            };
+            InstalledPlugin {
+                plugin_id: id,
+                slug: slug.to_owned(),
+                display_name: slug.to_owned(),
+                source_kind: PluginSourceKind::Marketplace,
+                trust_tier: PluginTrustTier::Verified,
+                category: PluginCategory::Theme,
+                lifecycle_state: state,
+                installed_version: "1.0.0".to_owned(),
+                pinned_version: None,
+                auto_update_policy: PluginAutoUpdatePolicy::Default,
+                expose_tools_to_agents: false,
+                idle_keep_forever: false,
+                source_uri: None,
+                created_by_session_id: None,
+                active_content_sha256: "a".repeat(64),
+                manifest,
+                last_used_at_ms: None,
+                last_error_code: None,
+                last_error_message: None,
+                installed_at_ms: 1,
+                updated_at_ms: 1,
+            }
+        };
+
+        let p_on = make_plugin("one", PluginLifecycleState::Enabled);
+        let p_off = make_plugin("two", PluginLifecycleState::Disabled);
+        let mixed = [&p_on, &p_off];
+        let (active, off) = group_installed_plugins(&mixed);
+        assert_eq!(active.len(), 1);
+        assert_eq!(off.len(), 1);
+
+        // When every filtered plugin is disabled, keep them directly visible.
+        let only_off = [&p_off];
+        let (active_only_off, folded) = group_installed_plugins(&only_off);
+        assert_eq!(active_only_off.len(), 1);
+        assert!(folded.is_empty());
+
+        // Permission risk tiering.
+        assert_eq!(
+            classify_plugin_permission_tier("workspace.read"),
+            PluginPermissionRiskTier::Read
+        );
+        assert_eq!(
+            classify_plugin_permission_tier("workspace.write"),
+            PluginPermissionRiskTier::Modify
+        );
+        assert_eq!(
+            classify_plugin_permission_tier("network.http:api.github.com"),
+            PluginPermissionRiskTier::Operate
+        );
+
+        // External URL phishing guard.
+        assert_eq!(
+            parse_safe_external_link_host("https://github.com/vibex-ai/vibex-plugins").as_deref(),
+            Some("github.com")
+        );
+        assert!(parse_safe_external_link_host("http://github.com/a/b").is_none());
+        assert!(parse_safe_external_link_host("https://trusted.com@evil.example/path").is_none());
+
+        // Localization labels & nav presence.
+        assert_eq!(i18n::nav_plugins_label(NshLocale::En), "Plugins");
+        assert_eq!(i18n::nav_plugins_label(NshLocale::ZhCn), "插件");
+        assert_eq!(
+            nav::section_title(ManagementSection::Plugins, NshLocale::ZhCn),
+            "插件"
         );
     }
 }

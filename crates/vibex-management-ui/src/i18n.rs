@@ -6,9 +6,10 @@
 //! - Supports all 10 shipped languages through `NshLocale`.
 
 use vibex_core::{
-    McpServerScopeKind, McpServerStatus, McpServerTransportKind, PromptKind, PromptScopeKind,
-    PromptStatus, ResourceAgentMatrixSourceKind, ResourceDiscoveryStatus, SkillScopeKind,
-    SkillSourceKind, SkillStatus,
+    McpServerScopeKind, McpServerStatus, McpServerTransportKind, PluginAutoUpdatePolicy,
+    PluginCategory, PluginLifecycleState, PluginSourceKind, PluginTrustTier, PluginVisibility,
+    PromptKind, PromptScopeKind, PromptStatus, ResourceAgentMatrixSourceKind,
+    ResourceDiscoveryStatus, SkillScopeKind, SkillSourceKind, SkillStatus,
 };
 use vibex_nsh_ui::NshLocale;
 
@@ -34,6 +35,71 @@ pub fn nav_skills_label(_locale: NshLocale) -> &'static str {
 
 pub fn nav_prompts_label(_locale: NshLocale) -> &'static str {
     "Prompt"
+}
+
+pub fn nav_plugins_label(locale: NshLocale) -> &'static str {
+    locale.tr("Plugins", "插件", "外掛")
+}
+
+pub fn plugin_category_label(category: PluginCategory, locale: NshLocale) -> &'static str {
+    match category {
+        PluginCategory::All => locale.tr("All", "全部", "全部"),
+        PluginCategory::NativeUi => locale.tr("Native UI", "原生界面", "原生介面"),
+        PluginCategory::Theme => locale.tr("Themes", "主题皮肤", "主題外觀"),
+        PluginCategory::McpBundle => locale.tr("MCP Bundles", "MCP 能力包", "MCP 能力包"),
+        PluginCategory::BotExtension => locale.tr("Bot Extensions", "Bot 扩展", "Bot 擴充"),
+        PluginCategory::Development => locale.tr("Development", "开发工具", "開發工具"),
+        PluginCategory::Data => locale.tr("Data", "数据处理", "資料處理"),
+        PluginCategory::Productivity => locale.tr("Productivity", "效率增强", "效率增強"),
+    }
+}
+
+pub fn plugin_trust_label(tier: PluginTrustTier, locale: NshLocale) -> &'static str {
+    match tier {
+        PluginTrustTier::Official => locale.tr("Official", "官方", "官方"),
+        PluginTrustTier::Verified => locale.tr("Verified", "认证", "認證"),
+        PluginTrustTier::Community => locale.tr("Community", "社区", "社群"),
+        PluginTrustTier::LocalDev => locale.tr("Local dev", "本地开发", "本機開發"),
+    }
+}
+
+pub fn plugin_source_label(source: PluginSourceKind, locale: NshLocale) -> &'static str {
+    match source {
+        PluginSourceKind::BuiltIn => locale.tr("Built-in", "内置", "內建"),
+        PluginSourceKind::Marketplace => locale.tr("Marketplace", "市场安装", "市集安裝"),
+        PluginSourceKind::GitRepository => locale.tr("Git Repo", "Git 仓库", "Git 儲存庫"),
+        PluginSourceKind::LocalDirectory => locale.tr("Local dev", "本地目录", "本機資料夾"),
+        PluginSourceKind::AiAuthored => locale.tr("Created with AI", "AI 创建", "AI 建立"),
+    }
+}
+
+pub fn plugin_lifecycle_label(state: PluginLifecycleState, locale: NshLocale) -> &'static str {
+    match state {
+        PluginLifecycleState::Enabled => locale.tr("Enabled", "已启用", "已啟用"),
+        PluginLifecycleState::Disabled => locale.tr("Disabled", "已停用", "已停用"),
+        PluginLifecycleState::PendingApproval => locale.tr("Needs approval", "待授权", "待授權"),
+        PluginLifecycleState::DisabledByAdvisory => {
+            locale.tr("Blocked for safety", "已因安全通告停用", "已因安全通告停用")
+        }
+        PluginLifecycleState::Incompatible => locale.tr("Incompatible", "版本不兼容", "版本不相容"),
+        PluginLifecycleState::Error => locale.tr("Error", "异常", "異常"),
+    }
+}
+
+pub fn plugin_auto_update_label(policy: PluginAutoUpdatePolicy, locale: NshLocale) -> &'static str {
+    match policy {
+        PluginAutoUpdatePolicy::Default => locale.tr("Default", "默认策略", "預設策略"),
+        PluginAutoUpdatePolicy::Auto => locale.tr("Auto-update", "自动更新", "自動更新"),
+        PluginAutoUpdatePolicy::Manual => locale.tr("Manual only", "仅手动更新", "僅手動更新"),
+    }
+}
+
+pub fn plugin_visibility_label(visibility: PluginVisibility, locale: NshLocale) -> &'static str {
+    match visibility {
+        PluginVisibility::Public => locale.tr("Public", "公开", "公開"),
+        PluginVisibility::Private => locale.tr("Only me", "仅自己可见", "僅自己可見"),
+        PluginVisibility::Unlisted => locale.tr("Unlisted", "已下架", "已下架"),
+    }
 }
 
 pub fn mcp_scope_label(scope: McpServerScopeKind, locale: NshLocale) -> &'static str {

@@ -313,7 +313,131 @@ fn shared_code_font_family() -> gpui::SharedString {
 /// compile is reported and skipped — it never keeps the app from starting, and
 /// never hides the themes in its valid siblings.
 pub fn install_user_themes(home: &std::path::Path) {
-    let _ = reload_user_and_plugin_themes(home, Vec::new());
+    let _ = reload_installed_themes(home);
+}
+
+/// Reloads user theme files from `home` alongside every enabled theme plugin
+/// persisted in `home/vibex.db` into the shared hot-reloadable catalog.
+pub fn reload_installed_themes(home: &std::path::Path) -> vibex_ui::ThemeCatalogReloadSummary {
+    let registrations = collect_enabled_plugin_theme_registrations(home);
+    reload_user_and_plugin_themes(home, registrations)
+}
+
+static LAST_APPLIED_APPEARANCE: std::sync::LazyLock<
+    std::sync::Mutex<Option<(AppearanceUiState, Backdrop)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Reloads user + enabled plugin themes from disk and immediately reapplies
+/// the active desktop appearance across GPUI and all mounted NSH views.
+pub fn reapply_installed_themes(home: &std::path::Path, cx: &mut App) {
+    let _ = reload_installed_themes(home);
+    let saved = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((appearance, backdrop)) = saved {
+        apply_appearance_inner(&appearance, backdrop, None, cx, false);
+    }
+}
+
+/// Temporarily paints a candidate plugin theme live across the desktop without
+/// persisting changes to SQLite. Call [`revert_live_plugin_theme_preview`] to
+/// restore the saved theme cleanly.
+pub fn preview_live_plugin_theme(
+    home: &std::path::Path,
+    plugin_id: &vibex_core::PluginId,
+    plugin_slug: &str,
+    theme_id: &str,
+    theme_json: &str,
+    cx: &mut App,
+) -> Result<(), String> {
+    let _ = apply_plugin_theme_preview(home, plugin_id, plugin_slug, theme_json)?;
+    let (mut appearance, backdrop) = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| (AppearanceUiState::default(), Backdrop::Theme));
+    appearance.theme_selection.light = Some(theme_id.to_owned());
+    appearance.theme_selection.dark = Some(theme_id.to_owned());
+    apply_appearance_inner(&appearance, backdrop, None, cx, false);
+    Ok(())
+}
+
+/// Restores the saved desktop theme and removes any transient preview palette.
+pub fn revert_live_plugin_theme_preview(home: &std::path::Path, cx: &mut App) {
+    reapply_installed_themes(home, cx);
+}
+
+/// Injects a transient candidate theme plugin payload into the live catalog so
+/// users can try on a marketplace or local theme without modifying persisted
+/// SQLite state. Call [`reload_installed_themes`] to revert cleanly.
+pub fn apply_plugin_theme_preview(
+    home: &std::path::Path,
+    plugin_id: &vibex_core::PluginId,
+    plugin_slug: &str,
+    theme_json: &str,
+) -> Result<vibex_ui::ThemeCatalogReloadSummary, String> {
+    let (compiled, errors) =
+        vibex_ui::load_plugin_themes_str(plugin_id.as_str(), plugin_slug, "preview", theme_json)
+            .map_err(|error| error.to_string())?;
+    if compiled.is_empty() {
+        let reason = errors
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "theme preview contained no valid palettes".to_owned());
+        return Err(reason);
+    }
+    let mut registrations = collect_enabled_plugin_theme_registrations(home);
+    registrations.extend(compiled);
+    Ok(reload_user_and_plugin_themes(home, registrations))
+}
+
+fn collect_enabled_plugin_theme_registrations(
+    home: &std::path::Path,
+) -> Vec<vibex_ui::PluginThemeRegistration> {
+    let db_path = home.join("vibex.db");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let service = vibex_config_switch::PluginConfigService::new(home, db_path);
+    let sources = match service.collect_enabled_plugin_themes() {
+        Ok(sources) => sources,
+        Err(error) => {
+            tracing::warn!(
+                code = %error.code,
+                "failed to collect enabled plugin themes: {error}"
+            );
+            return Vec::new();
+        }
+    };
+    let mut registrations = Vec::new();
+    for source in sources {
+        match vibex_ui::load_plugin_themes_str(
+            source.plugin_id.as_str(),
+            &source.plugin_slug,
+            &source.version,
+            &source.theme_json,
+        ) {
+            Ok((compiled, errors)) => {
+                for error in &errors {
+                    tracing::warn!(
+                        plugin = %source.plugin_id,
+                        code = error.stable_code(),
+                        "plugin theme entry skipped: {error}"
+                    );
+                }
+                registrations.extend(compiled);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %source.plugin_id,
+                    code = error.stable_code(),
+                    "plugin theme file skipped: {error}"
+                );
+            }
+        }
+    }
+    registrations
 }
 
 /// Reloads user theme files from `home` alongside enabled plugin themes into
@@ -601,6 +725,22 @@ pub fn apply_appearance(
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
+    apply_appearance_inner(appearance, backdrop, window, cx, true);
+}
+
+fn apply_appearance_inner(
+    appearance: &AppearanceUiState,
+    backdrop: Backdrop,
+    window: Option<&mut Window>,
+    cx: &mut App,
+    remember: bool,
+) {
+    if remember {
+        *LAST_APPLIED_APPEARANCE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((appearance.clone(), backdrop));
+    }
     // Pin the native chrome to the theme before anything reads the appearance.
     pin_native_appearance(appearance.theme, cx);
     match appearance.theme {

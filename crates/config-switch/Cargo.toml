@@ -13,7 +13,9 @@ default = []
 os-keychain = ["dep:keyring"]
 
 [dependencies]
+base64.workspace = true
 dirs = "6"
+ed25519-dalek.workspace = true
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust"], optional = true }
 flate2 = "1"
 reqwest = { version = "0.13.4", features = ["blocking", "json"] }
@@ -25,6 +27,7 @@ serde_yaml = "0.9"
 sha2.workspace = true
 tar = "0.4"
 toml = "0.8"
+url.workspace = true
 vibex-core = { path = "../core" }
 vibex-db = { path = "../db" }
 zip.workspace = true

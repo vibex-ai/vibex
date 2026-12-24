@@ -1,0 +1,1323 @@
+//! Sticky-breadcrumb 5-Tab Plugin Detail Workbench (`Overview`, `Settings`,
+//! `Permissions`, `Versions`, `Diagnostics`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nsh_core::prelude::*;
+use serde_json::Value;
+use vibex_core::{
+    InstalledPlugin, PluginAutoUpdatePolicy, PluginDetailResponse, PluginLifecycleState,
+    PluginManifest, PluginMarketDetail, PluginTrustTier,
+};
+use vibex_nsh_ui::{
+    NshLocale, NshTheme, UnderlineTabItem, accent_cta_btn, callout_banner, centered_stage,
+    danger_btn, empty_state, format_compact_number, ghost_btn, icons, kv_row, markdown_view,
+    muted_pill, secondary_btn, secret_field, section_card, setting_row, skeleton_bar, status_badge,
+    status_pill, text_field, toggle_switch, tonal_tile, workbench_breadcrumb_bar,
+    workbench_underline_tabs,
+};
+
+use crate::{
+    bridge::{
+        ManagementBridge, ManagementCommand, ManagementSnapshot, PluginDetailTab,
+        PluginPermissionRiskTier, classify_plugin_permission_tier,
+    },
+    i18n,
+    plugins::PluginsLocalState,
+    shared::{
+        DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, STAGE_HORIZONTAL_PADDING,
+        detail_identity_plate_with_extras, resource_mark_slot,
+    },
+};
+
+pub fn render_plugin_detail_workbench(
+    snap: &ManagementSnapshot,
+    local: PluginsLocalState,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let plugins = &snap.plugins;
+    let installed_detail = plugins.installed_detail.as_ref();
+    let market_detail = plugins.market_detail.as_ref();
+
+    let display_name = installed_detail
+        .map(|d| d.plugin.display_name.clone())
+        .or_else(|| market_detail.map(|m| m.entry.name.clone()))
+        .or_else(|| plugins.selected_detail_id.clone())
+        .unwrap_or_else(|| i18n::nav_plugins_label(locale).to_string());
+
+    let b_back = bridge.clone();
+    let breadcrumb = workbench_breadcrumb_bar(
+        i18n::nav_plugins_label(locale),
+        display_name,
+        installed_detail.map(|d| {
+            status_pill(
+                i18n::plugin_lifecycle_label(d.plugin.lifecycle_state, locale),
+                lifecycle_color(d.plugin.lifecycle_state, theme),
+                true,
+                theme,
+            )
+            .into_element()
+        }),
+        Vec::new(),
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || b_back.send(ManagementCommand::ClosePluginDetail),
+    );
+
+    if plugins.detail_loading && installed_detail.is_none() && market_detail.is_none() {
+        let skel = view()
+            .w_full()
+            .flex_col()
+            .gap(px(14.0))
+            .child(skeleton_bar(Some(240.0), 22.0, theme))
+            .child(skeleton_bar(Some(420.0), 14.0, theme))
+            .child(skeleton_bar(Some(560.0), 96.0, theme));
+        return view()
+            .size_full()
+            .flex_col()
+            .child(breadcrumb)
+            .child(scroll().flex_1().w_full().child(centered_stage(
+                DETAIL_STAGE_MAX_WIDTH,
+                STAGE_HORIZONTAL_PADDING,
+                skel.py(px(20.0)),
+            )))
+            .into_element();
+    }
+
+    let manifest = installed_detail
+        .map(|d| &d.plugin.manifest)
+        .or_else(|| market_detail.map(|m| &m.manifest));
+
+    let Some(manifest) = manifest else {
+        return view()
+            .size_full()
+            .flex_col()
+            .child(breadcrumb)
+            .child(centered_stage(
+                DETAIL_STAGE_MAX_WIDTH,
+                STAGE_HORIZONTAL_PADDING,
+                empty_state(
+                    icons::package(),
+                    locale.tr(
+                        "Plugin details unavailable",
+                        "无法加载插件详情",
+                        "無法載入外掛詳情",
+                    ),
+                    plugins.error.clone(),
+                    None,
+                    theme,
+                ),
+            ))
+            .into_element();
+    };
+
+    let identity = render_identity_plate(
+        snap,
+        manifest,
+        installed_detail,
+        market_detail,
+        local,
+        locale,
+        theme,
+        bridge.clone(),
+    );
+
+    // Dynamic 5-tab bar: show only tabs relevant to installed/marketplace state.
+    let mut tabs: Vec<(PluginDetailTab, UnderlineTabItem)> = vec![(
+        PluginDetailTab::Overview,
+        UnderlineTabItem::new(locale.tr("Overview", "概览", "概覽")),
+    )];
+    if installed_detail.is_some() {
+        tabs.push((
+            PluginDetailTab::Settings,
+            UnderlineTabItem::new(locale.tr("Settings", "配置", "設定")),
+        ));
+    }
+    tabs.push((
+        PluginDetailTab::Permissions,
+        UnderlineTabItem::new(locale.tr("Permissions", "权限", "權限")),
+    ));
+    let has_versions = market_detail.is_some_and(|m| !m.versions.is_empty())
+        || installed_detail.is_some_and(|d| !d.versions.is_empty());
+    if has_versions {
+        tabs.push((
+            PluginDetailTab::Versions,
+            UnderlineTabItem::new(locale.tr("Versions", "版本", "版本")),
+        ));
+    }
+    if installed_detail.is_some() {
+        tabs.push((
+            PluginDetailTab::Diagnostics,
+            UnderlineTabItem::new(locale.tr("Diagnostics", "诊断", "診斷")),
+        ));
+    }
+
+    let active_tab = local.detail_tab.get();
+    let active_idx = tabs
+        .iter()
+        .position(|(tab, _)| *tab == active_tab)
+        .unwrap_or(0);
+    let resolved_tab = tabs[active_idx].0;
+    let tab_keys: Vec<PluginDetailTab> = tabs.iter().map(|(tab, _)| *tab).collect();
+    let tab_items: Vec<UnderlineTabItem> = tabs.into_iter().map(|(_, item)| item).collect();
+    let tab_bar = workbench_underline_tabs(tab_items, active_idx, theme, move |idx| {
+        if let Some(&next) = tab_keys.get(idx) {
+            local.detail_tab.set(next);
+        }
+    });
+
+    let tab_body = match resolved_tab {
+        PluginDetailTab::Overview => render_overview_tab(
+            manifest,
+            installed_detail,
+            market_detail,
+            local,
+            locale,
+            theme,
+            bridge,
+        ),
+        PluginDetailTab::Settings => render_settings_tab(
+            installed_detail.expect("settings tab requires installed detail"),
+            local,
+            locale,
+            theme,
+            bridge,
+        ),
+        PluginDetailTab::Permissions => {
+            render_permissions_tab(manifest, installed_detail, locale, theme, bridge)
+        }
+        PluginDetailTab::Versions => {
+            render_versions_tab(installed_detail, market_detail, locale, theme, bridge)
+        }
+        PluginDetailTab::Diagnostics => render_diagnostics_tab(
+            installed_detail.expect("diagnostics tab requires installed detail"),
+            locale,
+            theme,
+        ),
+    };
+
+    let stage_col = view()
+        .w_full()
+        .flex_col()
+        .gap(px(18.0))
+        .py(px(18.0))
+        .pb(px(56.0))
+        .child(identity)
+        .child(
+            view()
+                .w_full()
+                .border_b_1()
+                .border_b_color(theme.divider_border)
+                .child(tab_bar),
+        )
+        .child(tab_body);
+
+    view()
+        .size_full()
+        .flex_col()
+        .min_h(px(0.0))
+        .child(breadcrumb)
+        .child(
+            scroll()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .child(centered_stage(
+                    DETAIL_STAGE_MAX_WIDTH,
+                    STAGE_HORIZONTAL_PADDING,
+                    stage_col,
+                )),
+        )
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_identity_plate(
+    snap: &ManagementSnapshot,
+    manifest: &PluginManifest,
+    installed_detail: Option<&PluginDetailResponse>,
+    market_detail: Option<&PluginMarketDetail>,
+    local: PluginsLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let plugin_id_str = manifest.id.as_str().to_string();
+    let icon_key = format!("plugin:{}", manifest.id.as_str());
+    let icon_uri = snap.market_icons.get(&icon_key).map(String::as_str);
+    let fallback_icon = if !manifest.contributes.themes.is_empty() {
+        icons::palette()
+    } else {
+        icons::package()
+    };
+    let icon_tile = resource_mark_slot(icon_uri, fallback_icon, 48.0, theme).into_element();
+
+    let trust_tier = installed_detail
+        .map(|d| d.plugin.trust_tier)
+        .or_else(|| market_detail.map(|m| m.entry.trust_tier))
+        .unwrap_or(PluginTrustTier::Community);
+    let trust_color = match trust_tier {
+        PluginTrustTier::Official => theme.info,
+        PluginTrustTier::Verified => theme.success,
+        PluginTrustTier::Community => theme.fg_muted,
+        PluginTrustTier::LocalDev => theme.warning,
+    };
+
+    let update_cand = snap
+        .plugins
+        .update_candidates
+        .iter()
+        .find(|u| u.plugin_id == manifest.id);
+
+    let mut header_actions: Vec<AnyElement> = Vec::new();
+    if let Some(inst) = installed_detail.map(|d| &d.plugin) {
+        if let Some(cand) = update_cand {
+            let pid = plugin_id_str.clone();
+            let b = bridge.clone();
+            header_actions.push(accent_cta_btn(
+                locale.tr_fmt(
+                    "Review & update to v{v}",
+                    "审核并更新至 v{v}",
+                    "審核並更新至 v{v}",
+                    &[("v", cand.target_version.clone())],
+                ),
+                Some(icons::refresh()),
+                false,
+                30.0,
+                theme,
+                move || {
+                    b.send(ManagementCommand::OpenPluginUpdateReview {
+                        plugin_id: pid.clone(),
+                    })
+                },
+            ));
+        } else if !manifest.contributes.themes.is_empty() {
+            let pid = plugin_id_str.clone();
+            let slug = manifest.slug.clone();
+            let b = bridge.clone();
+            header_actions.push(secondary_btn(
+                locale.tr("Try theme", "试穿主题", "試套主題"),
+                Some(icons::palette()),
+                false,
+                false,
+                30.0,
+                theme,
+                move || {
+                    b.send(ManagementCommand::TryPluginTheme {
+                        plugin_id: pid.clone(),
+                        theme_slug: slug.clone(),
+                    })
+                },
+            ));
+        }
+        let pid_pin = plugin_id_str.clone();
+        let next_pin = if inst.pinned_version.is_some() {
+            None
+        } else {
+            Some(inst.installed_version.clone())
+        };
+        let b_pin = bridge.clone();
+        header_actions.push(secondary_btn(
+            if inst.pinned_version.is_some() {
+                locale.tr("Resume updates", "恢复跟随更新", "恢復跟隨更新")
+            } else {
+                locale.tr("Pin version", "锁定当前版本", "鎖定目前版本")
+            },
+            None,
+            false,
+            false,
+            30.0,
+            theme,
+            move || {
+                b_pin.send(ManagementCommand::PinPluginVersion {
+                    plugin_id: pid_pin.clone(),
+                    pinned_version: next_pin.clone(),
+                })
+            },
+        ));
+        let pid_del = plugin_id_str.clone();
+        let name_del = inst.display_name.clone();
+        header_actions.push(danger_btn(
+            locale.tr("Uninstall plugin", "卸载插件", "解除安裝外掛"),
+            Some(icons::trash()),
+            false,
+            false,
+            30.0,
+            theme,
+            move || {
+                local
+                    .uninstall_confirm
+                    .set(Some((pid_del.clone(), name_del.clone())))
+            },
+        ));
+    } else {
+        if !manifest.contributes.themes.is_empty() {
+            let pid = plugin_id_str.clone();
+            let slug = manifest.slug.clone();
+            let b = bridge.clone();
+            header_actions.push(secondary_btn(
+                locale.tr("Try theme", "试穿主题", "試套主題"),
+                Some(icons::palette()),
+                false,
+                false,
+                30.0,
+                theme,
+                move || {
+                    b.send(ManagementCommand::TryPluginTheme {
+                        plugin_id: pid.clone(),
+                        theme_slug: slug.clone(),
+                    })
+                },
+            ));
+        }
+        let pid = plugin_id_str;
+        header_actions.push(accent_cta_btn(
+            locale.tr("Install plugin", "安装插件", "安裝外掛"),
+            Some(icons::download()),
+            false,
+            30.0,
+            theme,
+            move || {
+                bridge.send(ManagementCommand::InstallPlugin {
+                    plugin_id: Some(pid.clone()),
+                    version: None,
+                    source_uri: None,
+                    approved_permissions: Vec::new(),
+                })
+            },
+        ));
+    }
+
+    let mut specs = vec![
+        DetailSpecItem::text(
+            locale.tr("Version", "版本", "版本"),
+            format!("v{}", manifest.version),
+            true,
+            theme,
+        ),
+        DetailSpecItem::text(
+            locale.tr("Publisher", "发布者", "發佈者"),
+            format!("@{}", manifest.publisher),
+            false,
+            theme,
+        ),
+        DetailSpecItem::text(
+            locale.tr("License", "许可证", "授權條款"),
+            manifest.license.clone(),
+            true,
+            theme,
+        ),
+        DetailSpecItem::text(
+            locale.tr("Requires Vibex", "最低 Vibex 版本", "最低 Vibex 版本"),
+            format!(">= {}", manifest.min_vibex_version),
+            true,
+            theme,
+        ),
+    ];
+    if let Some(m) = market_detail {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Popularity", "热度", "熱度"),
+            format!(
+                "★ {} · ↓ {}",
+                format_compact_number(m.entry.stars),
+                format_compact_number(m.entry.downloads)
+            ),
+            false,
+            theme,
+        ));
+    }
+
+    detail_identity_plate_with_extras(
+        icon_tile,
+        manifest.name.clone(),
+        Some(
+            status_badge(i18n::plugin_trust_label(trust_tier, locale), trust_color).into_element(),
+        ),
+        Some(manifest.id.as_str().to_string()),
+        Some(manifest.description.clone()),
+        specs,
+        header_actions,
+        None,
+        theme,
+    )
+}
+
+fn render_overview_tab(
+    manifest: &PluginManifest,
+    installed_detail: Option<&PluginDetailResponse>,
+    market_detail: Option<&PluginMarketDetail>,
+    local: PluginsLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let mut col = view().w_full().flex_col().gap(px(16.0));
+
+    // Theme preview card when the plugin contributes themes.
+    if !manifest.contributes.themes.is_empty() {
+        let pid = manifest.id.as_str().to_string();
+        let slug = manifest.slug.clone();
+        let b_try = bridge;
+        col = col.child(
+            tonal_tile(theme).p(px(14.0)).child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                text(locale.tr(
+                                    "Zero-restart Theme Pack",
+                                    "零重启热插拔主题包",
+                                    "零重啟熱插拔主題包",
+                                ))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                            )
+                            .child(
+                                text(locale.tr(
+                                    "Validated against WCAG 4.5:1 foreground contrast floor. Try live before committing.",
+                                    "已通过 WCAG 4.5:1 文本对比度校验，支持安装前实时试穿。",
+                                    "已通過 WCAG 4.5:1 文字對比度驗證，支援安裝前即時試套。",
+                                ))
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_muted),
+                            ),
+                    )
+                    .child(secondary_btn(
+                        locale.tr("Try theme", "试穿主题", "試套主題"),
+                        Some(icons::palette()),
+                        false,
+                        true,
+                        28.0,
+                        theme,
+                        move || {
+                            b_try.send(ManagementCommand::TryPluginTheme {
+                                plugin_id: pid.clone(),
+                                theme_slug: slug.clone(),
+                            })
+                        },
+                    )),
+            ),
+        );
+    }
+
+    // Included assets summary strip.
+    let c = &manifest.contributes;
+    let mut asset_pills: Vec<AnyElement> = Vec::new();
+    if !c.views.is_empty() {
+        asset_pills
+            .push(muted_pill(format!("{} UI Views", c.views.len()), false, theme).into_element());
+    }
+    if !c.themes.is_empty() {
+        asset_pills
+            .push(muted_pill(format!("{} Themes", c.themes.len()), false, theme).into_element());
+    }
+    if !c.mcp_servers.is_empty() {
+        asset_pills.push(
+            muted_pill(format!("{} MCP Servers", c.mcp_servers.len()), false, theme).into_element(),
+        );
+    }
+    if !c.skills.is_empty() {
+        asset_pills
+            .push(muted_pill(format!("{} Skills", c.skills.len()), false, theme).into_element());
+    }
+    if !c.prompts.is_empty() {
+        asset_pills
+            .push(muted_pill(format!("{} Prompts", c.prompts.len()), false, theme).into_element());
+    }
+    if !c.agent_tools.is_empty() {
+        asset_pills.push(
+            muted_pill(format!("{} Agent Tools", c.agent_tools.len()), false, theme).into_element(),
+        );
+    }
+    if !asset_pills.is_empty() {
+        let mut strip = view().flex_row().flex_wrap().gap(px(6.0));
+        for pill in asset_pills {
+            strip = strip.child(pill);
+        }
+        col = col.child(section_card(
+            Some(locale.tr("Included assets", "包含的资源与能力", "包含的資源與能力")),
+            None,
+            None,
+            vec![view().p(px(12.0)).child(strip).into_element()],
+            theme,
+        ));
+    }
+
+    // README Markdown.
+    let readme = installed_detail
+        .and_then(|d| d.readme_markdown.as_deref())
+        .or_else(|| market_detail.and_then(|m| m.readme_markdown.as_deref()));
+    if let Some(md) = readme.filter(|s| !s.trim().is_empty()) {
+        col = col.child(section_card(
+            Some("README"),
+            None,
+            None,
+            vec![
+                view()
+                    .p(px(14.0))
+                    .child(markdown_view(md.to_owned(), "", theme, move |url| {
+                        local.external_link_confirm.set(Some(url));
+                    }))
+                    .into_element(),
+            ],
+            theme,
+        ));
+    }
+
+    // External links routed through the phishing confirmation modal.
+    let mut link_rows: Vec<AnyElement> = Vec::new();
+    if let Some(repo) = manifest.repository.clone() {
+        let r = repo.clone();
+        link_rows.push(setting_row(
+            locale.tr("Source repository", "源码仓库", "原始碼儲存庫"),
+            Some(repo),
+            ghost_btn(
+                locale.tr("Open link", "打开链接", "開啟連結"),
+                Some(icons::external_link()),
+                false,
+                false,
+                26.0,
+                theme,
+                move || local.external_link_confirm.set(Some(r.clone())),
+            ),
+            false,
+            false,
+            theme,
+        ));
+    }
+    if let Some(home) = manifest.homepage.clone() {
+        let h = home.clone();
+        link_rows.push(setting_row(
+            locale.tr("Homepage", "项目主页", "專案首頁"),
+            Some(home),
+            ghost_btn(
+                locale.tr("Open link", "打开链接", "開啟連結"),
+                Some(icons::external_link()),
+                false,
+                false,
+                26.0,
+                theme,
+                move || local.external_link_confirm.set(Some(h.clone())),
+            ),
+            false,
+            false,
+            theme,
+        ));
+    }
+    if !link_rows.is_empty() {
+        col = col.child(section_card(
+            Some(locale.tr("Links & verification", "链接与溯源", "連結與溯源")),
+            None,
+            None,
+            link_rows,
+            theme,
+        ));
+    }
+
+    col.into_element()
+}
+
+fn render_settings_tab(
+    detail: &PluginDetailResponse,
+    local: PluginsLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let plugin = &detail.plugin;
+    let pid = plugin.plugin_id.as_str().to_string();
+    let mut col = view().w_full().flex_col().gap(px(16.0));
+
+    // General runtime toggles (Agent tools exposure & Auto-update policy).
+    let mut general_rows: Vec<AnyElement> = Vec::new();
+    if !plugin.manifest.contributes.mcp_servers.is_empty()
+        || !plugin.manifest.contributes.agent_tools.is_empty()
+    {
+        let pid_t = pid.clone();
+        let next_expose = !plugin.expose_tools_to_agents;
+        let b_t = bridge.clone();
+        general_rows.push(setting_row(
+            locale.tr("Expose tools to Agents", "向 Agent 暴露插件工具", "向 Agent 暴露外掛工具"),
+            Some(
+                locale
+                    .tr(
+                        "When turned off, MCP tools are hidden from Agents while keeping plugin themes and UI active.",
+                        "关闭后对所有 Agent 隐藏该插件的 MCP 工具，但主题与界面面板继续保持可用。",
+                        "關閉後對所有 Agent 隱藏該外掛的 MCP 工具，但主題與介面面板繼續保持可用。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(plugin.expose_tools_to_agents, false, theme, move || {
+                b_t.send(ManagementCommand::SetPluginToolsExposed {
+                    plugin_id: pid_t.clone(),
+                    expose: next_expose,
+                })
+            }),
+            false,
+            false,
+            theme,
+        ));
+    }
+
+    let policy_locked = plugin.pinned_version.is_some()
+        || matches!(
+            plugin.source_kind,
+            vibex_core::PluginSourceKind::LocalDirectory | vibex_core::PluginSourceKind::AiAuthored
+        );
+    let mut policy_btns = view().flex_row().items_center().gap(px(4.0));
+    for policy in [
+        PluginAutoUpdatePolicy::Default,
+        PluginAutoUpdatePolicy::Auto,
+        PluginAutoUpdatePolicy::Manual,
+    ] {
+        let pid_p = pid.clone();
+        let b_p = bridge.clone();
+        policy_btns = policy_btns.child(ghost_btn(
+            i18n::plugin_auto_update_label(policy, locale),
+            None,
+            plugin.auto_update_policy == policy,
+            policy_locked,
+            26.0,
+            theme,
+            move || {
+                b_p.send(ManagementCommand::SetPluginAutoUpdate {
+                    plugin_id: pid_p.clone(),
+                    policy,
+                })
+            },
+        ));
+    }
+    general_rows.push(setting_row(
+        locale.tr("Update policy", "自动更新策略", "自動更新策略"),
+        Some(if policy_locked {
+            locale
+                .tr(
+                    "Auto-update is paused while this plugin is pinned or loaded from a local folder.",
+                    "已锁定版本或本地开发目录的插件不会自动更新。",
+                    "已鎖定版本或本機開發資料夾的外掛不會自動更新。",
+                )
+                .to_string()
+        } else {
+            locale
+                .tr(
+                    "Updates that add new permissions always pause for explicit review.",
+                    "凡新增权限的更新始终会暂停并等待你手动审核。",
+                    "凡新增權限的更新始終會暫停並等待你手動審核。",
+                )
+                .to_string()
+        }),
+        policy_btns.into_element(),
+        false,
+        false,
+        theme,
+    ));
+
+    col = col.child(section_card(
+        Some(locale.tr("Lifecycle & tools", "生命周期与工具", "生命週期與工具")),
+        None,
+        None,
+        general_rows,
+        theme,
+    ));
+
+    // Auto-generated schema settings form (non-secret + OS keychain secret fields).
+    if let Some(properties) = plugin
+        .manifest
+        .contributes
+        .settings_schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+        && !properties.is_empty()
+    {
+        let mut form_rows: Vec<AnyElement> = Vec::new();
+        for (key, prop) in properties {
+            let title = prop
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(key.as_str())
+                .to_string();
+            let desc = prop
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let is_secret = prop.get("format").and_then(Value::as_str) == Some("secret");
+            let prop_type = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+
+            if is_secret {
+                let existing_secret = detail.secrets.iter().find(|s| s.setting_key == *key);
+                let hint = existing_secret
+                    .filter(|s| s.setup_state == "configured")
+                    .map(|s| format!("OS Keychain ({})", s.redacted_hint))
+                    .unwrap_or_else(|| {
+                        locale
+                            .tr("Not configured", "未配置密钥", "未設定金鑰")
+                            .to_string()
+                    });
+                let k_change = key.clone();
+                let k_save = key.clone();
+                let pid_sec = pid.clone();
+                let b_sec = bridge.clone();
+                let draft_val = local
+                    .secret_drafts
+                    .get()
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_default();
+                let reveal = signal(false);
+                let control = view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(secret_field(
+                        draft_val,
+                        hint,
+                        reveal,
+                        false,
+                        Some(210.0),
+                        theme,
+                        move |v| {
+                            let mut map = local.secret_drafts.get_untracked();
+                            map.insert(k_change.clone(), v);
+                            local.secret_drafts.set(map);
+                        },
+                        None,
+                    ))
+                    .child(secondary_btn(
+                        locale.tr("Save", "保存", "儲存"),
+                        None,
+                        false,
+                        false,
+                        28.0,
+                        theme,
+                        move || {
+                            let val = local
+                                .secret_drafts
+                                .get_untracked()
+                                .get(&k_save)
+                                .cloned()
+                                .filter(|s| !s.trim().is_empty());
+                            b_sec.send(ManagementCommand::SavePluginSecret {
+                                plugin_id: pid_sec.clone(),
+                                setting_key: k_save.clone(),
+                                plaintext_value: val,
+                            });
+                        },
+                    ))
+                    .into_element();
+                form_rows.push(setting_row(title, desc, control, false, false, theme));
+            } else if prop_type == "boolean" {
+                let current_bool = detail
+                    .settings
+                    .iter()
+                    .find(|s| s.setting_key == *key)
+                    .and_then(|s| s.value.as_bool())
+                    .or_else(|| prop.get("default").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let k_b = key.clone();
+                let pid_b = pid.clone();
+                let b_b = bridge.clone();
+                form_rows.push(setting_row(
+                    title,
+                    desc,
+                    toggle_switch(current_bool, false, theme, move || {
+                        let mut values = BTreeMap::new();
+                        values.insert(k_b.clone(), Value::Bool(!current_bool));
+                        b_b.send(ManagementCommand::SavePluginSettings {
+                            plugin_id: pid_b.clone(),
+                            values,
+                        });
+                    }),
+                    false,
+                    false,
+                    theme,
+                ));
+            } else {
+                let saved_str = detail
+                    .settings
+                    .iter()
+                    .find(|s| s.setting_key == *key)
+                    .map(|s| match &s.value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .or_else(|| {
+                        prop.get("default").map(|v| match v {
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        })
+                    })
+                    .unwrap_or_default();
+                let current_str = local
+                    .settings_drafts
+                    .get()
+                    .get(key)
+                    .cloned()
+                    .unwrap_or(saved_str);
+                let k_change = key.clone();
+                let k_save = key.clone();
+                let pid_s = pid.clone();
+                let p_type = prop_type.to_owned();
+                let b_s = bridge.clone();
+                let control = view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(text_field(
+                        current_str,
+                        key.clone(),
+                        p_type == "integer" || p_type == "number",
+                        false,
+                        false,
+                        Some(210.0),
+                        theme,
+                        move |v| {
+                            let mut map = local.settings_drafts.get_untracked();
+                            map.insert(k_change.clone(), v);
+                            local.settings_drafts.set(map);
+                        },
+                    ))
+                    .child(secondary_btn(
+                        locale.tr("Save", "保存", "儲存"),
+                        None,
+                        false,
+                        false,
+                        28.0,
+                        theme,
+                        move || {
+                            let raw = local
+                                .settings_drafts
+                                .get_untracked()
+                                .get(&k_save)
+                                .cloned()
+                                .unwrap_or_default();
+                            let typed_val = match p_type.as_str() {
+                                "integer" => raw
+                                    .trim()
+                                    .parse::<i64>()
+                                    .map(Value::from)
+                                    .unwrap_or(Value::String(raw)),
+                                "number" => raw
+                                    .trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .and_then(serde_json::Number::from_f64)
+                                    .map(Value::Number)
+                                    .unwrap_or(Value::String(raw)),
+                                _ => Value::String(raw),
+                            };
+                            let mut values = BTreeMap::new();
+                            values.insert(k_save.clone(), typed_val);
+                            b_s.send(ManagementCommand::SavePluginSettings {
+                                plugin_id: pid_s.clone(),
+                                values,
+                            });
+                        },
+                    ))
+                    .into_element();
+                form_rows.push(setting_row(title, desc, control, false, false, theme));
+            }
+        }
+        col = col.child(section_card(
+            Some(locale.tr("Plugin settings", "插件参数配置", "外掛參數設定")),
+            Some(locale.tr(
+                "Secret values stay in your OS Keychain and are never read by Agents.",
+                "密钥类字段存储在系统密钥链中，绝不会对 Agent 暴露明文。",
+                "金鑰類欄位儲存在系統鑰匙圈中，絕不會對 Agent 暴露明文。",
+            )),
+            None,
+            form_rows,
+            theme,
+        ));
+    }
+
+    col.into_element()
+}
+
+fn render_permissions_tab(
+    manifest: &PluginManifest,
+    installed_detail: Option<&PluginDetailResponse>,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let keys = manifest.capabilities.canonical_keys();
+    if keys.is_empty() {
+        return empty_state(
+            icons::shield_check(),
+            locale.tr("No special permissions required", "无需特殊权限", "無需特殊權限"),
+            Some(
+                locale
+                    .tr(
+                        "This plugin declares zero filesystem, network, or Agent execution capabilities.",
+                        "该插件未申请任何文件写入、网络访问或 Agent 调用权限。",
+                        "該外掛未申請任何檔案寫入、網路存取或 Agent 呼叫權限。",
+                    )
+                    .to_string(),
+            ),
+            None,
+            theme,
+        );
+    }
+
+    let granted_map: BTreeMap<&str, bool> = installed_detail
+        .map(|d| {
+            d.permissions
+                .iter()
+                .map(|g| (g.capability_key.as_str(), g.granted))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut read_rows = Vec::new();
+    let mut modify_rows = Vec::new();
+    let mut operate_rows = Vec::new();
+
+    for key in keys {
+        let granted = granted_map.get(key.as_str()).copied().unwrap_or(true);
+        let control: AnyElement = if let Some(detail) = installed_detail {
+            let pid = detail.plugin.plugin_id.as_str().to_string();
+            let k = key.clone();
+            let b = bridge.clone();
+            toggle_switch(granted, false, theme, move || {
+                let mut grants = BTreeMap::new();
+                grants.insert(k.clone(), !granted);
+                b.send(ManagementCommand::SetPluginPermissions {
+                    plugin_id: pid.clone(),
+                    grants,
+                });
+            })
+        } else {
+            muted_pill(locale.tr("Declared", "清单声明", "清單聲明"), false, theme).into_element()
+        };
+        let row = setting_row(key.clone(), None, control, false, false, theme);
+        match classify_plugin_permission_tier(&key) {
+            PluginPermissionRiskTier::Read => read_rows.push(row),
+            PluginPermissionRiskTier::Modify => modify_rows.push(row),
+            PluginPermissionRiskTier::Operate => operate_rows.push(row),
+        }
+    }
+
+    let mut col = view().w_full().flex_col().gap(px(14.0));
+    if !read_rows.is_empty() {
+        col = col.child(section_card(
+            Some(locale.tr("Read", "只读权限", "唯讀權限")),
+            None,
+            None,
+            read_rows,
+            theme,
+        ));
+    }
+    if !modify_rows.is_empty() {
+        col = col.child(section_card(
+            Some(locale.tr("Modify", "可修改权限", "可修改權限")),
+            None,
+            None,
+            modify_rows,
+            theme,
+        ));
+    }
+    if !operate_rows.is_empty() {
+        col = col.child(section_card(
+            Some(locale.tr("Operate", "可操作与网络权限", "可操作與網路權限")),
+            None,
+            None,
+            operate_rows,
+            theme,
+        ));
+    }
+    col.into_element()
+}
+
+fn render_versions_tab(
+    installed_detail: Option<&PluginDetailResponse>,
+    market_detail: Option<&PluginMarketDetail>,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let installed_plugin = installed_detail.map(|d| &d.plugin);
+    let mut rows: Vec<AnyElement> = Vec::new();
+
+    if let Some(m) = market_detail {
+        for ver in &m.versions {
+            let is_current = installed_plugin.is_some_and(|p| p.installed_version == ver.version);
+            let is_pinned = installed_plugin.and_then(|p| p.pinned_version.as_deref())
+                == Some(ver.version.as_str());
+            let mut title_row = view().flex_row().items_center().gap(px(6.0)).child(
+                text(format!("v{}", ver.version))
+                    .text_size(px(13.0))
+                    .font_family(SharedString::from("monospace"))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
+            );
+            if is_current {
+                title_row = title_row.child(status_pill(
+                    locale.tr("Current", "当前版本", "目前版本"),
+                    theme.success,
+                    true,
+                    theme,
+                ));
+            }
+            if is_pinned {
+                title_row = title_row.child(status_pill(
+                    locale.tr("Pinned", "已锁定", "已鎖定"),
+                    theme.info,
+                    false,
+                    theme,
+                ));
+            }
+            if !ver.compatible {
+                title_row = title_row.child(status_pill(
+                    locale.tr_fmt(
+                        "Requires Vibex >= {v}",
+                        "需 Vibex >= {v}",
+                        "需 Vibex >= {v}",
+                        &[("v", ver.min_vibex_version.clone())],
+                    ),
+                    theme.warning,
+                    false,
+                    theme,
+                ));
+            }
+
+            let action: AnyElement = if is_current || ver.withdrawn || !ver.compatible {
+                muted_pill(
+                    if ver.withdrawn {
+                        locale.tr("Withdrawn", "已撤回", "已撤回")
+                    } else if is_current {
+                        locale.tr("Active", "使用中", "使用中")
+                    } else {
+                        locale.tr("Incompatible", "不兼容", "不相容")
+                    },
+                    false,
+                    theme,
+                )
+                .into_element()
+            } else if let Some(inst) = installed_plugin {
+                let pid = inst.plugin_id.as_str().to_string();
+                let target = ver.version.clone();
+                let b = bridge.clone();
+                secondary_btn(
+                    locale.tr("Switch to version", "切换至此版本", "切換至此版本"),
+                    None,
+                    false,
+                    false,
+                    26.0,
+                    theme,
+                    move || {
+                        b.send(ManagementCommand::SwitchPluginVersion {
+                            plugin_id: pid.clone(),
+                            target_version: target.clone(),
+                            approved_new_permissions: false,
+                        })
+                    },
+                )
+            } else {
+                let pid = m.entry.plugin_id.as_str().to_string();
+                let target = ver.version.clone();
+                let b = bridge.clone();
+                secondary_btn(
+                    locale.tr("Install", "安装", "安裝"),
+                    None,
+                    false,
+                    false,
+                    26.0,
+                    theme,
+                    move || {
+                        b.send(ManagementCommand::InstallPlugin {
+                            plugin_id: Some(pid.clone()),
+                            version: Some(target.clone()),
+                            source_uri: None,
+                            approved_permissions: Vec::new(),
+                        })
+                    },
+                )
+            };
+
+            rows.push(
+                view()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        view().flex_col().gap(px(3.0)).child(title_row).child(
+                            text(ver.release_notes.clone().unwrap_or_else(|| {
+                                format!("SHA-256: {}", &ver.sha256[..ver.sha256.len().min(12)])
+                            }))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                        ),
+                    )
+                    .child(action)
+                    .into_element(),
+            );
+        }
+    } else if let Some(detail) = installed_detail {
+        for ver in &detail.versions {
+            let is_current = detail.plugin.installed_version == ver.version;
+            let pid = detail.plugin.plugin_id.as_str().to_string();
+            let target = ver.version.clone();
+            let b = bridge.clone();
+            let action = if is_current {
+                status_pill(
+                    locale.tr("Current", "当前版本", "目前版本"),
+                    theme.success,
+                    true,
+                    theme,
+                )
+                .into_element()
+            } else {
+                secondary_btn(
+                    locale.tr("Switch to version", "切换至此版本", "切換至此版本"),
+                    None,
+                    false,
+                    false,
+                    26.0,
+                    theme,
+                    move || {
+                        b.send(ManagementCommand::SwitchPluginVersion {
+                            plugin_id: pid.clone(),
+                            target_version: target.clone(),
+                            approved_new_permissions: false,
+                        })
+                    },
+                )
+            };
+            rows.push(
+                view()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                text(format!("v{}", ver.version))
+                                    .text_size(px(13.0))
+                                    .font_family(SharedString::from("monospace"))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg),
+                            )
+                            .child(
+                                text(ver.install_dir.clone())
+                                    .text_size(px(11.5))
+                                    .font_family(SharedString::from("monospace"))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(action)
+                    .into_element(),
+            );
+        }
+    }
+
+    section_card(
+        Some(locale.tr("Release history", "版本历史", "版本歷史")),
+        None,
+        None,
+        rows,
+        theme,
+    )
+    .into_element()
+}
+
+fn render_diagnostics_tab(
+    detail: &PluginDetailResponse,
+    locale: NshLocale,
+    theme: NshTheme,
+) -> AnyElement {
+    let p: &InstalledPlugin = &detail.plugin;
+    let mut rows = vec![
+        kv_row(
+            locale.tr("Lifecycle state", "运行状态", "執行狀態"),
+            i18n::plugin_lifecycle_label(p.lifecycle_state, locale),
+            false,
+            theme,
+        ),
+        kv_row(
+            locale.tr("Source", "来源", "來源"),
+            i18n::plugin_source_label(p.source_kind, locale),
+            false,
+            theme,
+        ),
+        kv_row(
+            "Content SHA-256",
+            p.active_content_sha256.clone(),
+            true,
+            theme,
+        ),
+    ];
+    if let Some(uri) = p.source_uri.as_deref() {
+        rows.push(kv_row(
+            locale.tr("Install path / URI", "安装路径 / 来源", "安裝路徑 / 來源"),
+            uri,
+            true,
+            theme,
+        ));
+    }
+    if let Some(code) = p.last_error_code.as_deref() {
+        rows.push(kv_row(
+            locale.tr("Last error", "最近错误", "最近錯誤"),
+            format!(
+                "{code}: {}",
+                p.last_error_message.as_deref().unwrap_or_default()
+            ),
+            true,
+            theme,
+        ));
+    }
+
+    let mut col = view().w_full().flex_col().gap(px(14.0)).child(section_card(
+        Some(locale.tr("Runtime diagnostics", "运行时诊断", "執行階段診斷")),
+        None,
+        None,
+        rows,
+        theme,
+    ));
+
+    if !detail.advisories.is_empty() {
+        for adv in &detail.advisories {
+            col = col.child(callout_banner(
+                icons::shield_alert(),
+                format!("{} ({:?}): {}", adv.advisory_id, adv.severity, adv.reason),
+                theme.danger,
+                None,
+                theme,
+            ));
+        }
+    }
+
+    col.into_element()
+}
+
+fn lifecycle_color(state: PluginLifecycleState, theme: NshTheme) -> Hsla {
+    match state {
+        PluginLifecycleState::Enabled => theme.success,
+        PluginLifecycleState::Disabled => theme.fg_muted,
+        PluginLifecycleState::PendingApproval | PluginLifecycleState::Incompatible => theme.warning,
+        PluginLifecycleState::DisabledByAdvisory | PluginLifecycleState::Error => theme.danger,
+    }
+}
