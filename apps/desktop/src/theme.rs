@@ -1917,10 +1917,7 @@ mod tests {
     #[test]
     fn sidebar_frosted_glass_policy_covers_os_blur_and_wallpaper_modes() {
         let mut appearance = AppearanceUiState::default();
-        assert!(!sidebar_window_blur_active(&appearance, false));
-        assert!(!sidebar_window_blur_active(&appearance, true));
-
-        appearance.sidebar_frosted_glass = true;
+        assert!(appearance.sidebar_frosted_glass);
         assert!(sidebar_window_blur_active(&appearance, false));
         assert_eq!(
             workbench_window_background(&appearance, false),
@@ -1947,6 +1944,10 @@ mod tests {
         appearance.high_contrast = true;
         assert!(inline_sidebar_surface(&appearance, false, true).a > dark_os.a);
         assert!(inline_sidebar_surface(&appearance, false, false).a > light_os.a);
+
+        appearance.sidebar_frosted_glass = false;
+        assert!(!sidebar_window_blur_active(&appearance, false));
+        assert!(!sidebar_window_blur_active(&appearance, true));
 
         // Frosted sidebar controls stay genuinely translucent in both modes so
         // the underlying blur/wallpaper remains visible through tabs & pills.

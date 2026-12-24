@@ -534,9 +534,10 @@ pub struct AppearanceUiState {
     /// Give the docked left sidebar a translucent frosted-glass / acrylic
     /// surface (native vibrancy on macOS, DWM Acrylic on Windows 11, compositor
     /// blur on supported Linux Wayland desktops, and soft translucency
-    /// elsewhere). When a custom wallpaper is also configured, the sidebar
-    /// renders over a frosted blurred pass of that wallpaper.
-    #[serde(default)]
+    /// elsewhere). Enabled by default. When a custom wallpaper is also
+    /// configured, the sidebar renders over a frosted blurred pass of that
+    /// wallpaper.
+    #[serde(default = "default_sidebar_frosted_glass")]
     pub sidebar_frosted_glass: bool,
     /// Draw the code font's programming ligatures in terminal surfaces.
     ///
@@ -551,6 +552,10 @@ pub struct AppearanceUiState {
     /// instead of a rectangle pasted onto it.
     #[serde(default = "default_terminal_opacity_percent")]
     pub terminal_opacity_percent: u16,
+}
+
+const fn default_sidebar_frosted_glass() -> bool {
+    true
 }
 
 const fn default_terminal_opacity_percent() -> u16 {
@@ -882,7 +887,7 @@ impl Default for AppearanceUiState {
             high_contrast: false,
             theme_selection: ThemeSelection::default(),
             background_image: BackgroundImageUiState::default(),
-            sidebar_frosted_glass: false,
+            sidebar_frosted_glass: default_sidebar_frosted_glass(),
             terminal_ligatures: false,
             terminal_opacity_percent: default_terminal_opacity_percent(),
         }
@@ -6503,20 +6508,21 @@ mod tests {
         let store = UiStateStore::new(dir.path().join("desktop-ui-state.json"));
         let digest = "a".repeat(64);
         let mut state = DesktopUiStateV1::default();
+        assert!(state.appearance.sidebar_frosted_glass);
         state.appearance.background_image = BackgroundImageUiState {
             file: Some(format!("{digest}.webp")),
             fit: BackgroundImageFit::Contain,
             dim_percent: 55,
             blur_percent: 35,
         };
-        state.appearance.sidebar_frosted_glass = true;
+        state.appearance.sidebar_frosted_glass = false;
         store.save(&state).unwrap();
         let loaded = store.load_or_default(2_000).unwrap().state;
         assert_eq!(
             loaded.appearance.background_image,
             state.appearance.background_image
         );
-        assert!(loaded.appearance.sidebar_frosted_glass);
+        assert!(!loaded.appearance.sidebar_frosted_glass);
 
         // A veil or blur beyond the authored range comes back inside it, and an
         // unfit stored name is dropped rather than pointed at a file.
