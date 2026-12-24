@@ -241,19 +241,22 @@ pub fn classify_attachment(attachment: &MessageAttachment) -> InlineTokenKind {
 /// Whether `attachment` represents an image based on MIME type, data URI, or
 /// file extension.
 pub fn attachment_is_image(attachment: &MessageAttachment) -> bool {
-    if attachment
-        .mime_type
-        .as_deref()
-        .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
-    {
+    if attachment.mime_type.as_deref().is_some_and(|mime| {
+        mime.trim()
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"image/"))
+    }) {
         return true;
     }
     if let Some(uri) = attachment.uri.as_deref() {
         let trimmed = uri.trim();
-        if trimmed.to_ascii_lowercase().starts_with("data:image/") {
+        if vibex_core::is_data_image_uri(trimmed) {
             return true;
         }
-        if path_has_image_extension(trimmed) {
+        // A non-image `data:` URI carries an inline payload rather than a
+        // filename; avoid scanning multi-megabyte base64 bodies for extensions.
+        if !vibex_core::is_data_uri(trimmed) && path_has_image_extension(trimmed) {
             return true;
         }
     }
@@ -1809,5 +1812,32 @@ mod tests {
             spans[0].token.target,
             format!("vibex://session/{}", sid.as_str())
         );
+    }
+
+    #[test]
+    fn attachment_is_image_handles_data_uris_without_scanning_non_image_payloads() {
+        let data_img = MessageAttachment {
+            label: "clip".to_string(),
+            mime_type: None,
+            uri: Some("  DATA:Image/PNG;base64,AAAA".to_string()),
+            inline_text_offset: None,
+        };
+        assert!(attachment_is_image(&data_img));
+
+        let non_image_data = MessageAttachment {
+            label: "blob".to_string(),
+            mime_type: None,
+            uri: Some("data:application/octet-stream;base64,AAAA.png".to_string()),
+            inline_text_offset: None,
+        };
+        assert!(!attachment_is_image(&non_image_data));
+
+        let utf8_uri = MessageAttachment {
+            label: "说明".to_string(),
+            mime_type: None,
+            uri: Some("中文路径/文档.txt".to_string()),
+            inline_text_offset: None,
+        };
+        assert!(!attachment_is_image(&utf8_uri));
     }
 }

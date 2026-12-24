@@ -368,14 +368,15 @@ pub fn build_session_context_map(
                     );
                 }
                 for (att_idx, att) in msg.attachments.iter().enumerate() {
-                    let is_image = att
-                        .mime_type
+                    let is_image = att.mime_type.as_deref().is_some_and(|m| {
+                        m.trim()
+                            .as_bytes()
+                            .get(..6)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"image/"))
+                    }) || att
+                        .uri
                         .as_deref()
-                        .is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"))
-                        || att
-                            .uri
-                            .as_deref()
-                            .is_some_and(|u| u.to_ascii_lowercase().starts_with("data:image/"));
+                        .is_some_and(vibex_core::is_data_image_uri);
                     let (tag, est_tokens) = if is_image {
                         (ContextItemTag::Image, 1_200)
                     } else {

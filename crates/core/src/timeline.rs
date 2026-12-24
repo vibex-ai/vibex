@@ -263,11 +263,8 @@ impl MessageAttachment {
         if self
             .mime_type
             .as_deref()
-            .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
-            || self
-                .uri
-                .as_deref()
-                .is_some_and(|uri| uri.trim().to_ascii_lowercase().starts_with("data:image/"))
+            .is_some_and(|mime| has_ascii_prefix_ignore_case(mime.trim(), b"image/"))
+            || self.uri.as_deref().is_some_and(is_data_image_uri)
         {
             "Image"
         } else {
@@ -1913,6 +1910,25 @@ impl TimelineItem {
 /// window or trying to read a host-local path from its own disk.
 pub const INLINE_ATTACHMENT_URI_PREFIX: &str = "vibex-inline-attachment://";
 
+fn has_ascii_prefix_ignore_case(value: &str, prefix: &[u8]) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether `uri` is a `data:` URI, checked in O(1) without allocating or
+/// scanning the payload body.
+pub fn is_data_uri(uri: &str) -> bool {
+    has_ascii_prefix_ignore_case(uri.trim(), b"data:")
+}
+
+/// Whether `uri` is an inline `data:image/...` URI, checked in O(1) without
+/// allocating or scanning multi-megabyte base64 payloads.
+pub fn is_data_image_uri(uri: &str) -> bool {
+    has_ascii_prefix_ignore_case(uri.trim(), b"data:image/")
+}
+
 pub fn inline_attachment_index(uri: &str) -> Option<usize> {
     uri.strip_prefix(INLINE_ATTACHMENT_URI_PREFIX)
         .and_then(|index| index.parse().ok())
@@ -1946,15 +1962,15 @@ pub fn infer_image_mime_from_path(path: &str) -> Option<&'static str> {
 pub fn host_local_image_attachment_mime(attachment: &MessageAttachment) -> Option<String> {
     let uri = attachment.uri.as_deref()?.trim();
     if uri.is_empty()
-        || (uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
-        || (uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("http://"))
-        || (uri.len() >= 8 && uri[..8].eq_ignore_ascii_case("https://"))
+        || has_ascii_prefix_ignore_case(uri, b"data:")
+        || has_ascii_prefix_ignore_case(uri, b"http://")
+        || has_ascii_prefix_ignore_case(uri, b"https://")
         || uri.starts_with(crate::UI_SURFACE_QUOTE_URI_PREFIX)
         || uri.starts_with(INLINE_ATTACHMENT_URI_PREFIX)
     {
         return None;
     }
-    let path_part = if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("file://") {
+    let path_part = if has_ascii_prefix_ignore_case(uri, b"file://") {
         &uri[7..]
     } else if uri.starts_with('/') || uri.starts_with("\\\\") {
         uri
@@ -1974,7 +1990,7 @@ pub fn host_local_image_attachment_mime(attachment: &MessageAttachment) -> Optio
         .mime_type
         .as_deref()
         .map(str::trim)
-        .filter(|value| value.len() >= 6 && value[..6].eq_ignore_ascii_case("image/"))
+        .filter(|value| has_ascii_prefix_ignore_case(value, b"image/"))
     {
         return Some(mime.to_ascii_lowercase());
     }
@@ -3947,5 +3963,35 @@ mod tests {
                 reason: None,
             })
         );
+    }
+
+    #[test]
+    fn data_uri_prefix_helpers_are_case_insensitive_and_utf8_safe() {
+        assert!(is_data_uri("data:image/png;base64,AAAA"));
+        assert!(is_data_uri("  DATA:text/plain;base64,QQ== "));
+        assert!(!is_data_uri("file:///tmp/a.png"));
+        assert!(!is_data_uri("中文路径/截图.png"));
+        assert!(!is_data_uri(""));
+
+        assert!(is_data_image_uri("data:image/png;base64,AAAA"));
+        assert!(is_data_image_uri("  DATA:Image/WebP;base64,AAAA "));
+        assert!(!is_data_image_uri("data:text/plain;base64,AAAA"));
+        assert!(!is_data_image_uri("中文路径/图片文件.png"));
+
+        let unlabeled_data_img = MessageAttachment {
+            label: String::new(),
+            mime_type: None,
+            uri: Some("  DATA:Image/PNG;base64,AAAA".to_string()),
+            inline_text_offset: None,
+        };
+        assert_eq!(unlabeled_data_img.display_label(), "Image");
+
+        let utf8_path_att = MessageAttachment {
+            label: "中文.png".to_string(),
+            mime_type: None,
+            uri: Some("中文路径/截图.png".to_string()),
+            inline_text_offset: None,
+        };
+        assert_eq!(host_local_image_attachment_mime(&utf8_path_att), None);
     }
 }

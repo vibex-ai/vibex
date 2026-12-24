@@ -11064,8 +11064,7 @@ struct UserMessageMenuContext {
     edit_action_state: UserMessageEditActionState,
     row_is_live_view: bool,
     child_session: Option<String>,
-    copy_item: ClipboardItem,
-    attachments: Vec<MessageAttachment>,
+    attachments: Arc<[MessageAttachment]>,
     mentions: Vec<VibexUseMention>,
     timestamp: Option<i64>,
     foldable: bool,
@@ -17834,6 +17833,10 @@ impl VibexWorkbench {
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();
+        let clipboard_bucket = self
+            .config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"));
         // The row was resolved out of the borrowed view, so the session that
         // owns the read is the one whose timeline carries the item — not the
         // selection: a session group pane reads detail for its own session
@@ -17843,7 +17846,7 @@ impl VibexWorkbench {
         let row_id = row_id.to_string();
         self.timeline_detail_in_flight.insert(row_id.clone());
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            match runtime {
+            let outcome = match runtime {
                 Some(runtime) => runtime.agent().fetch_timeline_item(request).await,
                 None => {
                     let Some(backend) = backend else {
@@ -17858,6 +17861,23 @@ impl VibexWorkbench {
                         .await
                         .map_err(|error| vibex_core::VibexError::storage(error.code, error.message))
                 }
+            };
+            match (outcome, clipboard_bucket) {
+                (Ok(mut item), Some(bucket)) if timeline_item_has_data_image_attachment(&item) => {
+                    match tokio::task::spawn_blocking(move || {
+                        materialize_remote_timeline_item_images(&mut item, Some(&bucket));
+                        item
+                    })
+                    .await
+                    {
+                        Ok(item) => Ok(item),
+                        Err(error) => Err(vibex_core::VibexError::storage(
+                            "timeline_image_materialize_failed",
+                            error.to_string(),
+                        )),
+                    }
+                }
+                (outcome, _) => outcome,
             }
         });
         cx.spawn(
@@ -60517,7 +60537,7 @@ impl VibexWorkbench {
             if attachment
                 .uri
                 .as_deref()
-                .is_some_and(|uri| uri.trim().to_ascii_lowercase().starts_with("data:image/"))
+                .is_some_and(vibex_core::is_data_image_uri)
                 && let Some(path) =
                     message_attachment_image_file(attachment, clipboard_bucket.as_deref())
             {
@@ -64170,8 +64190,8 @@ impl VibexWorkbench {
                 entry.active = active;
                 entry.searched = None;
             }
-            let unchanged =
-                entry.source.len() == source.len() && Arc::ptr_eq(&entry.source, source);
+            let unchanged = entry.source.len() == source.len()
+                && (Arc::ptr_eq(&entry.source, source) || entry.source.as_ref() == source.as_ref());
             if !unchanged || entry.streaming != streaming {
                 let (prepared_source, prepared_edits) = if unchanged {
                     (entry.prepared_source.clone(), None)
@@ -66452,20 +66472,21 @@ impl VibexWorkbench {
             .config
             .as_ref()
             .map(|config| config.home_dir.join("clipboard-attachments"));
-        let attachments =
-            attachments
-                .into_iter()
-                .map(|mut attachment| {
-                    if attachment.uri.as_deref().is_some_and(|uri| {
-                        uri.trim().to_ascii_lowercase().starts_with("data:image/")
-                    }) && let Some(path) =
+        let attachments = attachments
+            .into_iter()
+            .map(|mut attachment| {
+                if attachment
+                    .uri
+                    .as_deref()
+                    .is_some_and(vibex_core::is_data_image_uri)
+                    && let Some(path) =
                         message_attachment_image_file(&attachment, clipboard_bucket.as_deref())
-                    {
-                        attachment.uri = Some(format!("file://{}", path.to_string_lossy()));
-                    }
-                    attachment
-                })
-                .collect::<Vec<_>>();
+                {
+                    attachment.uri = Some(format!("file://{}", path.to_string_lossy()));
+                }
+                attachment
+            })
+            .collect::<Vec<_>>();
         let (initial, attachments, serial) =
             composer_queue_edit_insertion(&initial, &attachments, self.composer_attachment_serial);
         self.composer_attachment_serial = serial;
@@ -107530,12 +107551,19 @@ impl VibexWorkbench {
             .separator();
 
         if has_body || has_attachments {
-            let copy_item = context.copy_item.clone();
+            let copy_body = context.row.body.clone();
+            let copy_attachments = context.attachments.clone();
+            let copy_mentions = context.mentions.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text("Copy", "复制", "複製"))
                     .icon(IconName::Copy)
                     .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(copy_item.clone());
+                        let copy_item = user_message_clipboard_item_with_mentions(
+                            &copy_body,
+                            &copy_attachments,
+                            &copy_mentions,
+                        );
+                        cx.write_to_clipboard(copy_item);
                     }),
             );
         }
@@ -107641,7 +107669,7 @@ impl VibexWorkbench {
                     let row_id = edit_row_id.clone();
                     let turn_id = edit_turn_id.clone();
                     let body = edit_body.clone();
-                    let attachments = edit_attachments.clone();
+                    let attachments = edit_attachments.to_vec();
                     let mentions = edit_mentions.clone();
                     let _ = edit_entity.update(cx, |this, cx| {
                         this.begin_inline_user_message_edit(
@@ -110196,8 +110224,10 @@ impl VibexWorkbench {
         }
         let (attachments, delivery, mentions, provenance) =
             self.resolve_user_message_row_metadata(row);
-        let copy_item =
-            user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
+        let attachments: Arc<[MessageAttachment]> = Arc::from(attachments);
+        let copy_text = row.body.clone();
+        let copy_attachments = attachments.clone();
+        let copy_mentions = mentions.clone();
         let edit_attachments = attachments.clone();
         let timestamp = self.timeline_row_timestamp(row);
         let locale = self.resolved_locale();
@@ -110241,7 +110271,7 @@ impl VibexWorkbench {
             let body_el = self.render_user_message_inline_content(
                 &row.id,
                 visible_body,
-                attachments,
+                &attachments,
                 &mentions,
                 search_highlight,
                 body_max_width,
@@ -110322,7 +110352,6 @@ impl VibexWorkbench {
                 .child_agent_render_session
                 .as_ref()
                 .map(|session_id| session_id.as_str().to_string()),
-            copy_item: copy_item.clone(),
             attachments: edit_attachments.clone(),
             mentions: mentions.clone(),
             timestamp,
@@ -110378,7 +110407,12 @@ impl VibexWorkbench {
                                 .icon(IconName::Copy)
                                 .tooltip(locale::text("Copy", "复制", "複製"))
                                 .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(copy_item.clone());
+                                    let copy_item = user_message_clipboard_item_with_mentions(
+                                        &copy_text,
+                                        &copy_attachments,
+                                        &copy_mentions,
+                                    );
+                                    cx.write_to_clipboard(copy_item);
                                 }),
                         )
                         .when(
@@ -110414,7 +110448,7 @@ impl VibexWorkbench {
                                                 edit_user_sequence,
                                                 source_end_sequence,
                                                 edit_text.clone(),
-                                                edit_attachments.clone(),
+                                                edit_attachments.to_vec(),
                                                 mentions.clone(),
                                                 window,
                                                 cx,
@@ -110460,8 +110494,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (attachments, _, mentions, provenance) = self.resolve_user_message_row_metadata(row);
-        let copy_item =
-            user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
+        let attachments: Arc<[MessageAttachment]> = Arc::from(attachments);
         let timestamp = self.timeline_row_timestamp(row);
         let search_highlight = self.session_search_highlight_for_rows(std::slice::from_ref(row));
         let search_highlight_active = search_highlight.is_some();
@@ -110476,7 +110509,7 @@ impl VibexWorkbench {
         let body_el = self.render_user_message_inline_content(
             &row.id,
             visible_body,
-            attachments.clone(),
+            &attachments,
             &mentions,
             search_highlight,
             None,
@@ -110521,7 +110554,6 @@ impl VibexWorkbench {
                 .child_agent_render_session
                 .as_ref()
                 .map(|session_id| session_id.as_str().to_string()),
-            copy_item,
             attachments,
             mentions,
             timestamp,
@@ -110699,7 +110731,7 @@ impl VibexWorkbench {
         if let Some(path) = attachment_local_path(uri) {
             return Some(UserMessageThumbnailSource::Path(PathBuf::from(path)));
         }
-        if !uri.to_ascii_lowercase().starts_with("data:image/") {
+        if !vibex_core::is_data_image_uri(uri) {
             return None;
         }
         let key = user_message_data_uri_key(uri);
@@ -115091,7 +115123,7 @@ impl VibexWorkbench {
         &mut self,
         message_id: &str,
         text: String,
-        attachments: Vec<MessageAttachment>,
+        attachments: &[MessageAttachment],
         mentions: &[VibexUseMention],
         search_highlight: Option<SessionSearchHighlight>,
         body_max_width: Option<f32>,
@@ -115117,7 +115149,7 @@ impl VibexWorkbench {
         let (source, attachment_actions, attachment_kinds) =
             user_message_inline_document_with_mentions(
                 &text,
-                &attachments,
+                attachments,
                 mentions,
                 &known,
                 self.resolved_locale(),
@@ -124289,7 +124321,7 @@ fn generated_image_preview_source(
     workspace_root: Option<&str>,
 ) -> Option<GeneratedImagePreviewSource> {
     let reference = reference.trim();
-    if reference.is_empty() {
+    if reference.is_empty() || vibex_core::is_data_uri(reference) {
         return None;
     }
     if let Ok(url) = url::Url::parse(reference) {
@@ -129277,31 +129309,42 @@ fn attachment_local_path(uri: &str) -> Option<String> {
     if uri.is_empty() {
         return None;
     }
-    if let Ok(url) = url::Url::parse(uri)
-        && url.scheme() == "file"
-    {
-        return file_url_to_path(&url).map(|path| {
-            strip_leading_slash_before_windows_drive(path.to_string_lossy().into_owned())
-        });
-    }
-    if let Some(rest) = uri
-        .strip_prefix("file://localhost/")
-        .or_else(|| uri.strip_prefix("file://"))
-    {
-        let decoded = percent_encoding::percent_decode_str(rest)
-            .decode_utf8_lossy()
-            .into_owned();
-        if decoded.is_empty() {
-            return None;
+    // Check the scheme prefix before calling `url::Url::parse`: remote image
+    // attachments can carry multi-megabyte `data:image/...;base64,...` URIs,
+    // which are valid URLs and would otherwise be scanned and copied in full
+    // only to fail the `url.scheme() == "file"` check.
+    let is_file_scheme = uri
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"));
+    if is_file_scheme {
+        if let Ok(url) = url::Url::parse(uri)
+            && url.scheme() == "file"
+        {
+            return file_url_to_path(&url).map(|path| {
+                strip_leading_slash_before_windows_drive(path.to_string_lossy().into_owned())
+            });
         }
-        let normalized = if is_windows_drive_path(&decoded) {
-            strip_leading_slash_before_windows_drive(decoded)
-        } else if decoded.starts_with('/') {
-            decoded
-        } else {
-            format!("/{decoded}")
-        };
-        return Some(normalized);
+        if let Some(rest) = uri
+            .strip_prefix("file://localhost/")
+            .or_else(|| uri.strip_prefix("file://"))
+        {
+            let decoded = percent_encoding::percent_decode_str(rest)
+                .decode_utf8_lossy()
+                .into_owned();
+            if decoded.is_empty() {
+                return None;
+            }
+            let normalized = if is_windows_drive_path(&decoded) {
+                strip_leading_slash_before_windows_drive(decoded)
+            } else if decoded.starts_with('/') {
+                decoded
+            } else {
+                format!("/{decoded}")
+            };
+            return Some(normalized);
+        }
+        return None;
     }
     (std::path::Path::new(uri).is_absolute() || uri.starts_with('/') || is_windows_drive_path(uri))
         .then(|| uri.to_string())
@@ -129356,6 +129399,55 @@ fn timeline_item_needs_inline_attachment_detail(item: &vibex_core::TimelineItem)
     })
 }
 
+/// Whether `item` is a `UserMessage` carrying at least one inline
+/// `data:image/...` attachment URI.
+fn timeline_item_has_data_image_attachment(item: &vibex_core::TimelineItem) -> bool {
+    let vibex_core::TimelinePayload::UserMessage(message) = &item.payload else {
+        return false;
+    };
+    message.attachments.iter().any(|attachment| {
+        attachment
+            .uri
+            .as_deref()
+            .is_some_and(vibex_core::is_data_image_uri)
+    })
+}
+
+/// Materializes inline `data:image/...;base64,...` attachments on a hydrated
+/// remote `UserMessage` item into the content-addressed `clipboard-attachments`
+/// directory and rewrites their URIs to local `file://` URLs.
+///
+/// Running this off the UI thread keeps multi-megabyte base64 strings out of
+/// resident timeline state and lets GPUI decode thumbnails asynchronously from
+/// disk just like local attachments. When no cache directory is available (or
+/// decoding/writing fails), the original `data:` URI is left intact.
+fn materialize_remote_timeline_item_images(
+    item: &mut vibex_core::TimelineItem,
+    clipboard_bucket: Option<&Path>,
+) {
+    let Some(bucket) = clipboard_bucket else {
+        return;
+    };
+    let vibex_core::TimelinePayload::UserMessage(message) = &mut item.payload else {
+        return;
+    };
+    for attachment in &mut message.attachments {
+        if !attachment
+            .uri
+            .as_deref()
+            .is_some_and(vibex_core::is_data_image_uri)
+        {
+            continue;
+        }
+        if let Some(path) = message_attachment_image_file(attachment, Some(bucket)) {
+            let file_uri = url::Url::from_file_path(&path)
+                .map(|url| url.to_string())
+                .unwrap_or_else(|_| format!("file://{}", path.to_string_lossy()));
+            attachment.uri = Some(file_uri);
+        }
+    }
+}
+
 /// Write picture bytes into the clipboard attachment bucket and answer the
 /// path they now have.
 ///
@@ -129363,7 +129455,11 @@ fn timeline_item_needs_inline_attachment_detail(item: &vibex_core::TimelineItem)
 /// clients — writes one file, and bounded, because these bytes arrived over a
 /// wire and a message cannot be allowed to fill the disk.
 fn persist_clipboard_image(root: &Path, image: &Image) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+    static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
     if image.bytes().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -129387,7 +129483,21 @@ fn persist_clipboard_image(root: &Path, image: &Image) -> std::io::Result<PathBu
         image.format().extension()
     ));
     if !destination.exists() {
-        std::fs::write(&destination, image.bytes())?;
+        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = root.join(format!(
+            ".clipboard-image-{digest}-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        if let Err(error) = std::fs::write(&temporary, image.bytes()) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&temporary, &destination) {
+            let _ = std::fs::remove_file(&temporary);
+            if !destination.is_file() {
+                return Err(error);
+            }
+        }
     }
     Ok(destination)
 }
@@ -144095,7 +144205,7 @@ pub(super) fn file_url_to_path(url: &url::Url) -> Option<std::path::PathBuf> {
 
 fn agent_file_operation_platform_path(path: &str) -> Option<std::path::PathBuf> {
     let path = path.trim();
-    if path.is_empty() {
+    if path.is_empty() || vibex_core::is_data_uri(path) {
         return None;
     }
     match url::Url::parse(path) {
@@ -181499,6 +181609,170 @@ Intro paragraph.
     }
 
     #[test]
+    fn attachment_local_path_fast_rejects_data_and_remote_uris_and_parses_file_uris() {
+        assert_eq!(
+            attachment_local_path("file:///tmp/vibex%20shot.png"),
+            Some("/tmp/vibex shot.png".to_string())
+        );
+        assert_eq!(
+            attachment_local_path("FILE:///tmp/upper.png"),
+            Some("/tmp/upper.png".to_string())
+        );
+        assert_eq!(
+            attachment_local_path("/tmp/direct.png"),
+            Some("/tmp/direct.png".to_string())
+        );
+        assert_eq!(
+            attachment_local_path("C:\\Users\\demo\\shot.png"),
+            Some("C:\\Users\\demo\\shot.png".to_string())
+        );
+        assert_eq!(attachment_local_path("https://example.com/shot.png"), None);
+        assert_eq!(attachment_local_path("vibex-inline-attachment://0"), None);
+        let large_data_uri = format!("data:image/png;base64,{}", "A".repeat(4 * 1024 * 1024));
+        assert_eq!(attachment_local_path(&large_data_uri), None);
+        assert_eq!(agent_file_operation_platform_path(&large_data_uri), None);
+        assert_eq!(
+            generated_image_preview_source(&large_data_uri, Some("/work")),
+            None
+        );
+    }
+
+    #[test]
+    fn materialize_remote_timeline_item_images_writes_cache_file_and_rewrites_uri() {
+        let home = tempfile::tempdir().unwrap();
+        let bucket = home.path().join("clipboard-attachments");
+        let encoded = BASE64_STANDARD.encode([137_u8, 80, 78, 71, 13, 10, 26, 10]);
+        let data_uri = format!("data:image/png;base64,{encoded}");
+        let make_item = || vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 7,
+            timestamp_ms: 100,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: "看截图".into(),
+                attachments: vec![
+                    MessageAttachment {
+                        label: "shot.png".into(),
+                        mime_type: Some("image/png".into()),
+                        uri: Some(data_uri.clone()),
+                        inline_text_offset: Some(0),
+                    },
+                    MessageAttachment {
+                        label: "notes.md".into(),
+                        mime_type: Some("text/markdown".into()),
+                        uri: Some("/work/notes.md".into()),
+                        inline_text_offset: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+        };
+
+        // Without a cache bucket, the inline data URI stays intact as a fallback.
+        let mut fallback_item = make_item();
+        materialize_remote_timeline_item_images(&mut fallback_item, None);
+        assert!(timeline_item_has_data_image_attachment(&fallback_item));
+
+        // With a cache bucket, the base64 payload is written once to disk and
+        // replaced with a lightweight `file://` URI.
+        let mut hydrated_item = make_item();
+        materialize_remote_timeline_item_images(&mut hydrated_item, Some(&bucket));
+        assert!(!timeline_item_has_data_image_attachment(&hydrated_item));
+        assert!(!timeline_item_needs_inline_attachment_detail(
+            &hydrated_item
+        ));
+
+        let vibex_core::TimelinePayload::UserMessage(message) = &hydrated_item.payload else {
+            panic!("expected UserMessage");
+        };
+        let rewritten_uri = message.attachments[0]
+            .uri
+            .as_deref()
+            .expect("rewritten file URI");
+        assert!(
+            rewritten_uri.starts_with("file://"),
+            "expected file:// URI, got {rewritten_uri}"
+        );
+        let local_path = attachment_local_path(rewritten_uri).expect("local path");
+        assert!(Path::new(&local_path).starts_with(&bucket));
+        assert_eq!(
+            std::fs::read(&local_path).unwrap(),
+            [137_u8, 80, 78, 71, 13, 10, 26, 10]
+        );
+        // Non-image attachments stay untouched.
+        assert_eq!(
+            message.attachments[1].uri.as_deref(),
+            Some("/work/notes.md")
+        );
+    }
+
+    #[test]
+    fn remote_data_uri_render_hotspots_avoid_eager_clipboard_and_full_uri_scans() {
+        let source = include_str!("app.rs");
+
+        let attachment_local = source
+            .split_once("fn attachment_local_path(")
+            .and_then(|(_, tail)| tail.split_once("\nfn composer_attachment_from_message("))
+            .map(|(body, _)| body)
+            .expect("attachment_local_path should remain inspectable");
+        let file_prefix_pos = attachment_local
+            .find("eq_ignore_ascii_case(b\"file:\")")
+            .expect("attachment_local_path must gate Url::parse on the file: prefix");
+        let url_parse_pos = attachment_local
+            .find("url::Url::parse(")
+            .expect("attachment_local_path should still parse file: URLs");
+        assert!(
+            file_prefix_pos < url_parse_pos,
+            "file: prefix guard must run before url::Url::parse"
+        );
+
+        let thumbnail = source
+            .split_once("    fn user_message_attachment_thumbnail(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn user_message_body_max_width("))
+            .map(|(body, _)| body)
+            .expect("user_message_attachment_thumbnail should remain inspectable");
+        assert!(
+            !thumbnail.contains("to_ascii_lowercase"),
+            "user_message_attachment_thumbnail must not lowercase full data URIs"
+        );
+        assert!(thumbnail.contains("vibex_core::is_data_image_uri"));
+
+        let user_row = source
+            .split_once("    fn render_user_message_row(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_child_agent_user_message_row("))
+            .map(|(body, _)| body)
+            .expect("render_user_message_row should remain inspectable");
+        let on_click_pos = user_row
+            .find(".on_click(move |_, _, cx| {\n                                    let copy_item = user_message_clipboard_item_with_mentions(")
+            .expect("copy button should build clipboard item lazily inside on_click");
+        assert_eq!(
+            user_row
+                .matches("user_message_clipboard_item_with_mentions(")
+                .count(),
+            1,
+            "render_user_message_row must not eagerly serialize clipboard metadata during render"
+        );
+        assert!(on_click_pos > 0);
+
+        let child_user_row = source
+            .split_once("    fn render_child_agent_user_message_row(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_user_message_attachment_strip("))
+            .map(|(body, _)| body)
+            .expect("render_child_agent_user_message_row should remain inspectable");
+        assert!(
+            !child_user_row.contains("user_message_clipboard_item_with_mentions("),
+            "render_child_agent_user_message_row must defer clipboard construction to the context menu"
+        );
+    }
+
+    #[test]
     fn timeline_body_height_estimate_expands_for_long_markdown() {
         assert_eq!(estimated_wrapped_lines("", 72), 1);
         assert_eq!(estimated_wrapped_lines("short", 72), 1);
@@ -185833,7 +186107,7 @@ mod route_picker_tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn build_agent_message_context_menu("))
             .map(|(body, _)| body)
             .expect("the user message menu should remain inspectable");
-        assert!(user_menu.contains("let copy_item = context.copy_item.clone();"));
+        assert!(user_menu.contains("user_message_clipboard_item_with_mentions("));
 
         let turn = source
             .split_once("    fn render_timeline_turn(")

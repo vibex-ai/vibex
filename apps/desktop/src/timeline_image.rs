@@ -157,7 +157,7 @@ fn resolve_local_image_path(raw: &str, workspace_root: Option<&str>) -> Option<P
 /// has nothing to resolve against.
 fn read_image_path(raw: &str, workspace_root: Option<&str>) -> Option<PathBuf> {
     let raw = raw.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || vibex_core::is_data_uri(raw) {
         return None;
     }
     let path = match url::Url::parse(raw) {
