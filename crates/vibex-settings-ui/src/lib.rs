@@ -1885,6 +1885,36 @@ mod tests {
         let controls = include_str!("controls.rs");
         assert!(controls.contains("pub fn anchored_menu_overlay("));
         assert!(controls.contains("overlay()"));
+        let anchored_body = controls
+            .split_once("pub fn anchored_menu_overlay(")
+            .and_then(|(_, tail)| tail.split_once("\n#[derive(Clone)]\npub struct DropdownOption"))
+            .map(|(body, _)| body)
+            .expect("anchored_menu_overlay should remain inspectable");
+        assert!(
+            anchored_body.contains(".inset_0()") && !anchored_body.contains(".anchor("),
+            "Settings anchored menus must stay unanchored inside the Dialog surface rather than deferring behind Dialog at priority 1"
+        );
+
+        // Placement math: below & right-aligned when space fits, flip above near bottom edge.
+        let (x_below, y_below) = controls::compute_anchored_menu_position(
+            (600.0, 120.0, 190.0, 32.0),
+            (960.0, 640.0),
+            (220.0, 200.0),
+            4.0,
+            10.0,
+        );
+        assert_eq!(x_below, 570.0);
+        assert_eq!(y_below, 156.0);
+
+        let (x_above, y_above) = controls::compute_anchored_menu_position(
+            (600.0, 560.0, 190.0, 32.0),
+            (960.0, 640.0),
+            (220.0, 200.0),
+            4.0,
+            10.0,
+        );
+        assert_eq!(x_above, 570.0);
+        assert_eq!(y_above, 356.0);
 
         let connections = include_str!("sections_connections.rs");
         assert!(

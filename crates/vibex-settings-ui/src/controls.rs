@@ -13,9 +13,8 @@ use nsh_base::{button, input, text_view};
 use nsh_core::{
     RevealOptions, ScrollAlignment,
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
-    element::{ImageSrc, overlay},
-    geometry::{Point, Points},
-    overlay::{Align, Placement},
+    element::{ImageSrc, overlay, spawn},
+    geometry::Points,
     prelude::*,
 };
 
@@ -1228,9 +1227,49 @@ pub fn slider_control(
 // Borderless Select Dropdown & Anchored Menu Overlay
 // ---------------------------------------------------------------------------
 
+/// Computes `(left, top)` in root-view coordinates for a floating menu panel
+/// anchored to `anchor = (x, y, w, h)` within `viewport = (vw, vh)`:
+/// - Aligns the menu's right edge with the anchor's right edge, clamped within
+///   `[margin, vw - panel_w - margin]`.
+/// - Places the menu `offset` px below the anchor and automatically flips above
+///   when it would overflow the bottom edge and more vertical room exists above.
+pub(crate) fn compute_anchored_menu_position(
+    anchor: (f32, f32, f32, f32),
+    viewport: (f32, f32),
+    panel: (f32, f32),
+    offset: f32,
+    margin: f32,
+) -> (f32, f32) {
+    let (ax, ay, aw, ah) = anchor;
+    let (vw, vh) = viewport;
+    let (pw, ph) = panel;
+
+    let max_x = (vw - pw - margin).max(margin);
+    let left = (ax + aw - pw).clamp(margin, max_x);
+
+    let below_top = ay + ah + offset;
+    let space_below = vh - margin - below_top;
+    let above_top = ay - ph - offset;
+    let space_above = ay - offset - margin;
+
+    let raw_top = if ph > 0.0 && below_top + ph > vh - margin && space_above > space_below {
+        above_top
+    } else {
+        below_top
+    };
+    let max_y = (vh - ph - margin).max(margin);
+    let top = raw_top.clamp(margin, max_y);
+    (left, top)
+}
+
 /// Floating borderless menu panel rendered in the root NSH overlay layer,
-/// anchored to `anchor` with automatic viewport edge collision flipping,
+/// positioned against `anchor` with automatic viewport edge collision flipping,
 /// outside-press dismissal, and Escape cancellation.
+///
+/// Uses an unanchored full-root `overlay().inset_0()` + `ElementRef::measure`
+/// rather than `overlay().anchor(...)`: Settings runs inside a GPUI `Dialog`
+/// (deferred priority >= 10), whereas `nsh-platform-gpui` defers `beyond_root`
+/// anchored overlays at priority 1 (behind the opaque Settings dialog).
 pub fn anchored_menu_overlay(
     anchor: &ElementRef,
     min_width_px: f32,
@@ -1242,6 +1281,22 @@ pub fn anchored_menu_overlay(
     let close_out = on_close.clone();
     let close_esc = on_close;
 
+    let anchor_ref = *anchor;
+    let anchor_box = signal::<Option<(f32, f32, f32, f32)>>(None);
+    let viewport_size = signal((960.0_f32, 640.0_f32));
+    let panel_size = signal((min_width_px, 0.0_f32));
+
+    spawn(async move {
+        if let Some(m) = anchor_ref.measure().await {
+            anchor_box.set(Some((
+                m.page.x.0,
+                m.page.y.0,
+                m.frame.size.width.0,
+                m.frame.size.height.0,
+            )));
+        }
+    });
+
     let enter_motion = motion().entering(
         MotionSpec::new(KeyframeTiming::new(150.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
             .values(MotionChannel::Opacity, [0.0, 1.0])
@@ -1250,7 +1305,30 @@ pub fn anchored_menu_overlay(
             .values(MotionChannel::TranslateY, [-4.0, 0.0]),
     );
 
+    let coords = computed(move || {
+        let (ax, ay, aw, ah) = anchor_box.get()?;
+        let (vw, vh) = viewport_size.get();
+        let (pw, ph) = panel_size.get();
+        Some(compute_anchored_menu_position(
+            (ax, ay, aw, ah),
+            (vw, vh),
+            (pw.max(min_width_px), ph),
+            4.0,
+            10.0,
+        ))
+    });
+
     let panel = view()
+        .absolute()
+        .left(move || px(coords.get().map_or(-10_000.0, |(x, _)| x)))
+        .top(move || px(coords.get().map_or(-10_000.0, |(_, y)| y)))
+        .opacity(move || {
+            if coords.get().is_some() && panel_size.get().1 > 0.0 {
+                1.0_f32
+            } else {
+                0.0_f32
+            }
+        })
         .min_w(px(min_width_px))
         .rounded(px(10.0))
         .bg(theme.surface_elevated)
@@ -1258,18 +1336,34 @@ pub fn anchored_menu_overlay(
         .p(px(6.0))
         .flex_col()
         .gap(px(4.0))
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            let h = b.size.height.0;
+            if w > 0.0 && h > 0.0 {
+                let (prev_w, prev_h) = panel_size.get_untracked();
+                if (prev_w - w).abs() > 0.5 || (prev_h - h).abs() > 0.5 {
+                    panel_size.set((w, h));
+                }
+            }
+        })
         .bind_motion(&enter_motion)
         .on_press(|_: &PressEvent| {})
         .child(content);
 
     overlay()
-        .anchor(anchor)
-        .placement(Placement::Bottom)
-        .align(Align::End)
-        .offset(px(4.0))
-        .margin(px(10.0))
-        .on_press_outside(move |_: &Point<Points>| close_out())
+        .inset_0()
         .on_cancel(move || close_esc())
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            let h = b.size.height.0;
+            if w > 0.0 && h > 0.0 {
+                let (prev_w, prev_h) = viewport_size.get_untracked();
+                if (prev_w - w).abs() > 0.5 || (prev_h - h).abs() > 0.5 {
+                    viewport_size.set((w, h));
+                }
+            }
+        })
+        .on_press(move |_: &PressEvent| close_out())
         .child(panel)
         .into_element()
 }
