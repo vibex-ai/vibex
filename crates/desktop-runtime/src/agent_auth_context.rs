@@ -21,8 +21,8 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentAuthContextRepository, AgentAuthModelCatalogRepository,
-    AgentAuthenticationOperationRepository, AgentSessionRuntimeRepository,
-    RuntimeBindingRepository, apply_migrations, open_database,
+    AgentAuthenticationOperationRepository, AgentSessionRuntimeRepository, DbConnection,
+    RuntimeBindingRepository, apply_migrations, database_is_current, open_database,
 };
 use vibex_remote::RemoteAgentAuthContextSource;
 
@@ -201,10 +201,17 @@ impl AgentAuthContextService {
         })
     }
 
+    fn open_connection(&self) -> VibexResult<DbConnection> {
+        let mut conn = open_database(&self.db_path)?;
+        if !database_is_current(&conn)? {
+            apply_migrations(&mut conn)?;
+        }
+        Ok(conn)
+    }
+
     pub fn ensure_default(&self, agent_id: &vibex_core::AgentId) -> VibexResult<AgentAuthContext> {
         self.acp_runtime.validate_agent_account(agent_id)?;
-        let mut conn = open_database(&self.db_path)?;
-        apply_migrations(&mut conn)?;
+        let conn = self.open_connection()?;
         let existed = AgentAuthContextRepository::get_by_agent(&conn, agent_id)?.is_some();
         let context = AgentAuthContextRepository::ensure_default(&conn, agent_id)?;
         if !existed {
@@ -343,8 +350,7 @@ impl AgentAuthContextService {
     }
 
     pub fn get(&self, auth_context_id: &AgentAuthContextId) -> VibexResult<AgentAuthContext> {
-        let mut conn = open_database(&self.db_path)?;
-        apply_migrations(&mut conn)?;
+        let conn = self.open_connection()?;
         AgentAuthContextRepository::get_by_id(&conn, auth_context_id)?.ok_or_else(|| {
             VibexError::validation(
                 "agent_auth_context_not_found",
@@ -354,8 +360,7 @@ impl AgentAuthContextService {
     }
 
     pub fn list(&self) -> VibexResult<Vec<AgentAuthContext>> {
-        let mut conn = open_database(&self.db_path)?;
-        apply_migrations(&mut conn)?;
+        let conn = self.open_connection()?;
         AgentAuthContextRepository::list(&conn)
     }
 

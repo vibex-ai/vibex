@@ -54,10 +54,10 @@ pub(crate) fn reward_key(agent_id: &str) -> Option<&'static str> {
 use crate::motion;
 use combat::{Arena, Controls, Guardian, Phase, STEP, Vec2};
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, Context, DismissEvent, Entity,
-    EventEmitter, FocusHandle, Global, KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Subscription, Task, Window,
-    actions, canvas, div, fill, hsla, point, prelude::*, px, size,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, Context, DismissEvent, ElementId,
+    Entity, EventEmitter, FocusHandle, Global, KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, StyleRefinement, Subscription,
+    Task, Window, actions, canvas, div, fill, hsla, point, prelude::*, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, WindowExt as _, button::ButtonCustomVariant, scroll::ScrollableElement as _,
@@ -67,6 +67,7 @@ use std::{
     cell::Cell,
     collections::BTreeSet,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -275,13 +276,6 @@ fn banner(state: &Entity<HomeArena>, window: &mut Window, cx: &mut App) -> AnyEl
     let seed = state.read(cx).preview_seed;
     let guardian = state.read(cx).selected.unwrap_or(sample.guardian);
     let state = state.downgrade();
-    let art = div()
-        .id("new-session-arena")
-        .debug_selector(|| "unbound-banner".into())
-        .absolute()
-        .inset_0()
-        .size_full()
-        .overflow_hidden();
     let reduced = motion::reduced_motion(cx);
     let chrome = ButtonCustomVariant::new(cx);
     if reduced || motion::pauses_while_inactive(!window.is_window_active()) {
@@ -290,25 +284,55 @@ fn banner(state: &Entity<HomeArena>, window: &mut Window, cx: &mut App) -> AnyEl
         } else {
             sample
         };
-        art.child(scene::Entry::new(sample, measured, reduced, state, chrome))
+        div()
+            .id("new-session-arena")
+            .debug_selector(|| "unbound-banner".into())
+            .absolute()
+            .inset_0()
+            .size_full()
+            .overflow_hidden()
+            .child(scene::Entry::new(sample, measured, reduced, state, chrome))
             .into_any_element()
     } else {
-        art.with_animation(
-            "unbound-vignette",
-            Animation::new(Duration::from_secs_f32(art::IDLE_PERIOD))
-                .repeat()
-                .with_max_fps(30.0),
-            move |this, phase| {
-                this.child(scene::Entry::new(
-                    scene::PreviewSample::at(guardian, seed + phase * art::IDLE_PERIOD, false),
-                    measured.clone(),
-                    false,
-                    state.clone(),
-                    chrome,
-                ))
-            },
+        // Keep the 30fps roaming banner inside its own `.cached()` animation
+        // host so frame ticks splice in place instead of invalidating the
+        // enclosing `VibexWorkbench` (and its sidebar/layout tree) 30 times a
+        // second. Keying by `(guardian, seed)` preserves phase across parent
+        // rebuilds (such as dialogs) while mounting a fresh host immediately
+        // whenever the selected guardian or resume seed changes.
+        let host_key = ElementId::NamedChild(
+            Arc::new("new-session-arena".into()),
+            format!("{}:{}", guardian.key(), seed.to_bits()).into(),
+        );
+        let cache_style = StyleRefinement::default()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .overflow_hidden();
+        motion::animated_host_cached(
+            window,
+            cx,
+            host_key,
+            cache_style,
+            motion::AnimatedHost::new(
+                StyleRefinement::default().size_full().overflow_hidden(),
+                Some("unbound-banner".into()),
+                "unbound-vignette".into(),
+                Animation::new(Duration::from_secs_f32(art::IDLE_PERIOD))
+                    .repeat()
+                    .with_max_fps(30.0),
+                move |phase| {
+                    scene::Entry::new(
+                        scene::PreviewSample::at(guardian, seed + phase * art::IDLE_PERIOD, false),
+                        measured.clone(),
+                        false,
+                        state.clone(),
+                        chrome,
+                    )
+                    .into_any_element()
+                },
+            ),
         )
-        .into_any_element()
     }
 }
 

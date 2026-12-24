@@ -72,6 +72,7 @@ struct Home {
     arena: Entity<HomeArena>,
     show_arena: bool,
     left_home: bool,
+    renders: Rc<Cell<usize>>,
     _subscription: Subscription,
 }
 impl Home {
@@ -84,12 +85,14 @@ impl Home {
             arena,
             show_arena: true,
             left_home: false,
+            renders: Rc::new(Cell::new(0)),
             _subscription: subscription,
         }
     }
 }
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
         let content = v_flex()
             .w_full()
             .max_w(rems(48.0))
@@ -659,5 +662,42 @@ fn an_open_dialog_keeps_the_home_guardian_roaming_while_blocking_battle_entry(
     assert!(
         after_dialog > during_dialog_second,
         "closing a dialog must not reset the roaming loop ({during_dialog_second} -> {after_dialog})"
+    );
+}
+
+/// The home roaming banner runs inside its own `.cached()` animation host so
+/// 30fps frame ticks splice in place without rebuilding the enclosing workbench
+/// view.
+#[gpui::test]
+fn roaming_home_banner_ticks_without_rebuilding_parent(cx: &mut TestAppContext) {
+    let (home, cx) = open_home(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+    let state = home.read_with(cx, |h, _| h.arena.clone());
+    let renders = home.read_with(cx, |h, _| h.renders.clone());
+
+    assert_eq!(
+        cx.debug_bounds("unbound-banner"),
+        cx.debug_bounds("new-session-home")
+    );
+    let renders_before = renders.get();
+    let mut prev_time = state.read_with(cx, |s, _| s.preview.get().time);
+
+    for _ in 0..5 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(80));
+        draw(cx);
+        let next_time = state.read_with(cx, |s, _| s.preview.get().time);
+        assert!(
+            next_time > prev_time,
+            "roaming banner should keep advancing ({prev_time} -> {next_time})"
+        );
+        prev_time = next_time;
+    }
+
+    assert_eq!(
+        renders.get(),
+        renders_before,
+        "30fps home banner animation ticks must not rebuild the parent home view"
     );
 }

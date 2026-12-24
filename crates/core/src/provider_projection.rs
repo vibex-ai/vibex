@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -1634,11 +1635,12 @@ pub struct AgentProviderProjectionResolution {
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentProviderProjectionRegistry {
-    descriptors: BTreeMap<AgentProviderProjectionDescriptorId, AgentProviderProjectionDescriptor>,
+    descriptors:
+        Arc<BTreeMap<AgentProviderProjectionDescriptorId, AgentProviderProjectionDescriptor>>,
 }
 
 impl AgentProviderProjectionRegistry {
-    pub fn builtin() -> VibexResult<Self> {
+    fn build_builtin() -> VibexResult<Self> {
         let mut registry = Self::default();
         for descriptor in [
             claude_projection_descriptor()?,
@@ -1652,6 +1654,16 @@ impl AgentProviderProjectionRegistry {
             registry.register(descriptor)?;
         }
         Ok(registry)
+    }
+
+    pub fn builtin() -> VibexResult<Self> {
+        static BUILTIN: OnceLock<AgentProviderProjectionRegistry> = OnceLock::new();
+        if let Some(cached) = BUILTIN.get() {
+            return Ok(cached.clone());
+        }
+        let built = Self::build_builtin()?;
+        let cached = BUILTIN.get_or_init(|| built);
+        Ok(cached.clone())
     }
 
     pub fn register(&mut self, descriptor: AgentProviderProjectionDescriptor) -> VibexResult<()> {
@@ -1691,7 +1703,7 @@ impl AgentProviderProjectionRegistry {
                 _ => {}
             }
         }
-        self.descriptors.insert(descriptor.id.clone(), descriptor);
+        Arc::make_mut(&mut self.descriptors).insert(descriptor.id.clone(), descriptor);
         Ok(())
     }
 
@@ -3333,6 +3345,36 @@ mod tests {
             .validate_against_descriptor(&descriptor)
             .unwrap_err();
         assert_eq!(error.code, "agent_model_interface_unsupported");
+    }
+
+    #[test]
+    fn builtin_registry_is_cached_and_copy_on_write() {
+        let first = AgentProviderProjectionRegistry::builtin().unwrap();
+        let second = AgentProviderProjectionRegistry::builtin().unwrap();
+        assert!(Arc::ptr_eq(&first.descriptors, &second.descriptors));
+
+        let baseline_len = first.descriptors().count();
+        let mut mutated = first.clone();
+        let mut exact = opencode_projection_descriptor().unwrap();
+        exact.id =
+            AgentProviderProjectionDescriptorId::parse("projection_opencode_cow_test").unwrap();
+        exact.compatibility = AgentVersionCompatibility::Exact {
+            adapter_version: None,
+            agent_version: Some("99.99.99".to_string()),
+            runtime_dependencies: BTreeMap::new(),
+        };
+        mutated.register(exact).unwrap();
+
+        assert_eq!(mutated.descriptors().count(), baseline_len + 1);
+        assert_eq!(first.descriptors().count(), baseline_len);
+        assert_eq!(
+            AgentProviderProjectionRegistry::builtin()
+                .unwrap()
+                .descriptors()
+                .count(),
+            baseline_len
+        );
+        assert!(!Arc::ptr_eq(&first.descriptors, &mutated.descriptors));
     }
 
     #[test]

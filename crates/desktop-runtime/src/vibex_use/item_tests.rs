@@ -496,3 +496,66 @@ async fn bot_item_read_tools_reject_non_bot_sessions() {
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn open_skips_migrations_when_database_is_current_and_applies_when_behind() {
+    let fx = ItemFixture::new().await;
+    let legacy_id = vibex_core::ProviderProfileId::parse("provider_open_guard_probe")
+        .expect("parse synthetic provider profile id");
+    {
+        let conn = fx.open_db();
+        assert!(vibex_db::database_is_current(&conn).expect("check current"));
+        let mut profile =
+            vibex_core::ProviderProfile::local_default(vibex_core::ProviderKind::Claude);
+        profile.id = legacy_id.clone();
+        profile.display_name = "Guard Probe".to_string();
+        profile.status = vibex_core::ProviderProfileStatus::Enabled;
+        profile.base_url = Some("https://example.invalid/v1".to_string());
+        profile.default_model = Some("claude-sonnet-4-5".to_string());
+        vibex_db::ProviderProfileRepository::insert(&conn, &profile)
+            .expect("insert synthetic legacy profile");
+    }
+
+    // Current schema: `open()` must skip `apply_migrations()` (and its legacy backfill).
+    let conn = fx.service.open().expect("open current db");
+    let binding_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM agent_model_provider_bindings_v2 WHERE legacy_provider_profile_id = ?1",
+            rusqlite::params![legacy_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("count backfilled bindings");
+    assert_eq!(
+        binding_count, 0,
+        "VibexUseService::open() must not rerun migrations when database_is_current() is true"
+    );
+
+    // Outdated schema: `open()` must detect `!database_is_current()` and apply migrations.
+    conn.execute(
+        "DELETE FROM schema_migrations WHERE version = ?1",
+        rusqlite::params![vibex_db::CURRENT_SCHEMA_VERSION],
+    )
+    .expect("rewind latest schema version");
+    assert!(!vibex_db::database_is_current(&conn).expect("check outdated"));
+    drop(conn);
+
+    let conn = fx.service.open().expect("open outdated db");
+    assert!(
+        vibex_db::database_is_current(&conn).expect("check restored current"),
+        "VibexUseService::open() must run migrations when database_is_current() is false"
+    );
+    let binding_count_after: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM agent_model_provider_bindings_v2 WHERE legacy_provider_profile_id = ?1",
+            rusqlite::params![legacy_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("count backfilled bindings after migration");
+    assert_eq!(
+        binding_count_after, 1,
+        "VibexUseService::open() should apply migrations and backfill when behind"
+    );
+    drop(conn);
+
+    fx.shutdown().await;
+}

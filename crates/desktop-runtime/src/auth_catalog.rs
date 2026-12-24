@@ -5,8 +5,8 @@ use vibex_agent::AgentManager;
 use vibex_config_switch::ProviderConfigService;
 use vibex_core::{AgentAuthCatalog, AgentId, ProviderProfileId, VibexResult, unix_timestamp_ms};
 use vibex_db::{
-    AgentAuthCatalogSnapshotRecord, AgentAuthCatalogSnapshotRepository, apply_migrations,
-    open_database,
+    AgentAuthCatalogSnapshotRecord, AgentAuthCatalogSnapshotRepository, DbConnection,
+    apply_migrations, database_is_current, open_database,
 };
 
 #[derive(Clone)]
@@ -82,6 +82,14 @@ impl AgentAuthCatalogService {
         lock.lock_owned().await
     }
 
+    fn open_connection(&self) -> VibexResult<DbConnection> {
+        let mut connection = open_database(self.provider_config.database_path())?;
+        if !database_is_current(&connection)? {
+            apply_migrations(&mut connection)?;
+        }
+        Ok(connection)
+    }
+
     async fn refresh_unlocked(
         &self,
         agent_id: AgentId,
@@ -91,8 +99,7 @@ impl AgentAuthCatalogService {
             .manager
             .list_agent_auth_methods(agent_id.clone(), provider_profile_id.clone())
             .await?;
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let connection = self.open_connection()?;
         AgentAuthCatalogSnapshotRepository::upsert(
             &connection,
             &AgentAuthCatalogSnapshotRecord {
@@ -110,8 +117,7 @@ impl AgentAuthCatalogService {
         agent_id: &AgentId,
         provider_profile_id: Option<&ProviderProfileId>,
     ) -> VibexResult<Option<AgentAuthCatalog>> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let connection = self.open_connection()?;
         Ok(
             AgentAuthCatalogSnapshotRepository::get(&connection, agent_id, provider_profile_id)?
                 .map(|record| record.catalog),
@@ -119,8 +125,7 @@ impl AgentAuthCatalogService {
     }
 
     pub fn delete_agent(&self, agent_id: &AgentId) -> VibexResult<()> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let connection = self.open_connection()?;
         AgentAuthCatalogSnapshotRepository::delete_agent(&connection, agent_id)
     }
 }

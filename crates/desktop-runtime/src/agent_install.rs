@@ -36,7 +36,7 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentManagedInstallationRecord, AgentManagedInstallationRepository, apply_migrations,
-    open_database,
+    database_is_current, open_database,
 };
 
 mod deepseek_runtime;
@@ -756,8 +756,7 @@ impl AgentInstallService {
     pub(crate) fn list_installed_managed_records(
         &self,
     ) -> VibexResult<Vec<AgentManagedInstallationRecord>> {
-        let mut conn = self.open_connection()?;
-        apply_migrations(&mut conn)?;
+        let conn = self.open_connection()?;
         let records = AgentManagedInstallationRepository::list(&conn)?;
         Ok(records
             .into_iter()
@@ -908,8 +907,7 @@ impl AgentInstallService {
                     .with_diagnostic("causeCode", error.code)
                 })?;
             }
-            let mut conn = self.open_connection()?;
-            apply_migrations(&mut conn)?;
+            let conn = self.open_connection()?;
             AgentManagedInstallationRepository::delete(&conn, &agent_id)?;
             drop(conn);
 
@@ -3358,27 +3356,28 @@ impl AgentInstallService {
     }
 
     fn open_connection(&self) -> VibexResult<vibex_db::DbConnection> {
-        open_database(&self.db_path)
+        let mut conn = open_database(&self.db_path)?;
+        if !database_is_current(&conn)? {
+            apply_migrations(&mut conn)?;
+        }
+        Ok(conn)
     }
 
     fn read_record(
         &self,
         agent_id: &AgentId,
     ) -> VibexResult<Option<AgentManagedInstallationRecord>> {
-        let mut conn = self.open_connection()?;
-        apply_migrations(&mut conn)?;
+        let conn = self.open_connection()?;
         AgentManagedInstallationRepository::get(&conn, agent_id)
     }
 
     fn write_record(&self, record: &AgentManagedInstallationRecord) -> VibexResult<()> {
-        let mut conn = self.open_connection()?;
-        apply_migrations(&mut conn)?;
+        let conn = self.open_connection()?;
         AgentManagedInstallationRepository::upsert(&conn, record)
     }
 
     fn recover_interrupted_operations(&self) -> VibexResult<()> {
-        let mut conn = self.open_connection()?;
-        apply_migrations(&mut conn)?;
+        let conn = self.open_connection()?;
         for mut record in AgentManagedInstallationRepository::list(&conn)? {
             if !matches!(
                 record.state.status,

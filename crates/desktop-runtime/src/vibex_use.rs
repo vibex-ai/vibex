@@ -58,7 +58,7 @@ use vibex_db::{
     SessionControllerRepository, SessionGrantRepository, SessionOwnershipRepository,
     SessionRepository, TimelineRepository, VibexUseEventRepository, VibexUseExecutionRepository,
     VibexUseOperationRepository, VibexUseOperationReservation, WorkspaceRepository,
-    apply_migrations, open_database,
+    apply_migrations, database_is_current, open_database,
 };
 use vibex_remote::RemoteSidebarOrganizationSource;
 
@@ -377,7 +377,9 @@ impl VibexUseService {
 
     fn open(&self) -> VibexResult<DbConnection> {
         let mut conn = open_database(&self.db_path)?;
-        apply_migrations(&mut conn)?;
+        if !database_is_current(&conn)? {
+            apply_migrations(&mut conn)?;
+        }
         Ok(conn)
     }
 

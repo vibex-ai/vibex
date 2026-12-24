@@ -18,9 +18,9 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentAuthModelCatalogRepository, AgentConfigRepository, AgentRuntimeOptionSnapshotRecord,
-    AgentRuntimeOptionSnapshotRepository, ProviderModelRuntimeOptionSnapshotRecord,
+    AgentRuntimeOptionSnapshotRepository, DbConnection, ProviderModelRuntimeOptionSnapshotRecord,
     ProviderModelRuntimeOptionSnapshotRepository, ProviderProfileRepository,
-    RuntimeOptionSnapshotAdapterIdentity, apply_migrations, open_database,
+    RuntimeOptionSnapshotAdapterIdentity, apply_migrations, database_is_current, open_database,
 };
 use vibex_desktop_model::{AgentOrderEntry, AgentOrdering, UiStateStore, ordered_agent_ids};
 use vibex_remote::RemoteRuntimeOptionCatalogSource;
@@ -885,9 +885,16 @@ impl RuntimeOptionCatalogService {
         }
     }
 
-    pub fn delete_agent_snapshot(&self, agent_id: &AgentId) -> Result<(), VibexError> {
+    fn open_connection(&self) -> Result<DbConnection, VibexError> {
         let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        if !database_is_current(&connection)? {
+            apply_migrations(&mut connection)?;
+        }
+        Ok(connection)
+    }
+
+    pub fn delete_agent_snapshot(&self, agent_id: &AgentId) -> Result<(), VibexError> {
+        let connection = self.open_connection()?;
         AgentRuntimeOptionSnapshotRepository::delete(&connection, agent_id)
     }
 
@@ -910,8 +917,7 @@ impl RuntimeOptionCatalogService {
         &self,
         provider_profile_id: &ProviderProfileId,
     ) -> Result<(), VibexError> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let connection = self.open_connection()?;
         ProviderModelRuntimeOptionSnapshotRepository::delete_profile(
             &connection,
             provider_profile_id,
@@ -932,8 +938,7 @@ impl RuntimeOptionCatalogService {
     }
 
     fn snapshot_records(&self) -> Result<Vec<AgentRuntimeOptionSnapshotRecord>, VibexError> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let connection = self.open_connection()?;
         AgentRuntimeOptionSnapshotRepository::list(&connection)
     }
 
@@ -950,8 +955,7 @@ impl RuntimeOptionCatalogService {
     fn model_snapshot_records(
         &self,
     ) -> Result<Vec<ProviderModelRuntimeOptionSnapshotRecord>, VibexError> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let connection = self.open_connection()?;
         ProviderModelRuntimeOptionSnapshotRepository::list(&connection)
     }
 
@@ -990,8 +994,7 @@ impl RuntimeOptionCatalogService {
         if stale_models.is_empty() {
             return Ok(());
         }
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let mut connection = self.open_connection()?;
         let transaction = connection.transaction().map_err(|error| {
             VibexError::storage(
                 "provider_model_runtime_option_snapshot_transaction_failed",
@@ -1021,8 +1024,7 @@ impl RuntimeOptionCatalogService {
         expected: &ProviderProfile,
         record: &ProviderModelRuntimeOptionSnapshotRecord,
     ) -> Result<bool, VibexError> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let mut connection = self.open_connection()?;
         let transaction = connection.transaction().map_err(|error| {
             VibexError::storage(
                 "provider_model_runtime_option_snapshot_transaction_failed",
@@ -1052,8 +1054,7 @@ impl RuntimeOptionCatalogService {
         attempted_at_ms: i64,
         error_code: &str,
     ) -> Result<bool, VibexError> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let mut connection = self.open_connection()?;
         let transaction = connection.transaction().map_err(|error| {
             VibexError::storage(
                 "provider_model_runtime_option_snapshot_transaction_failed",
@@ -1089,8 +1090,7 @@ impl RuntimeOptionCatalogService {
         expected_updated_at_ms: i64,
         record: &AgentRuntimeOptionSnapshotRecord,
     ) -> Result<bool, VibexError> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let mut connection = self.open_connection()?;
         let transaction = connection.transaction().map_err(|error| {
             VibexError::storage(
                 "agent_runtime_option_snapshot_transaction_failed",
@@ -1126,8 +1126,7 @@ impl RuntimeOptionCatalogService {
         attempted_at_ms: i64,
         error_code: &str,
     ) -> Result<bool, VibexError> {
-        let mut connection = open_database(self.provider_config.database_path())?;
-        apply_migrations(&mut connection)?;
+        let mut connection = self.open_connection()?;
         let transaction = connection.transaction().map_err(|error| {
             VibexError::storage(
                 "agent_runtime_option_snapshot_transaction_failed",
