@@ -1591,7 +1591,11 @@ impl VibexWorkbench {
             .rounded(px(seat / 2.0))
             .p(px(0.0))
             .child(composer_instrument_glyph(
-                Icon::default().path(COMPOSER_REPHRASE_ICON),
+                crate::plugin_theme_visuals::themed_icon(
+                    "composer_sparkle",
+                    cx.theme().is_dark(),
+                    || Icon::default().path(COMPOSER_REPHRASE_ICON),
+                ),
                 COMPOSER_SURFACE_GLYPH_SIZE,
                 ink,
             ))
@@ -1652,7 +1656,11 @@ impl VibexWorkbench {
                 .small()
                 .ghost()
                 .compact()
-                .icon(sidebar_icon(COMPOSER_REPHRASE_ICON))
+                .icon(crate::plugin_theme_visuals::themed_icon(
+                    "composer_sparkle",
+                    cx.theme().is_dark(),
+                    || sidebar_icon(COMPOSER_REPHRASE_ICON),
+                ))
                 .tooltip(tooltip)
                 .disabled(!ready),
             tooltip,

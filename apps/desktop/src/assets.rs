@@ -2853,6 +2853,9 @@ pub(crate) fn file_icon(kind: FileIconKind, cx: &App) -> Icon {
 
 impl AssetSource for VibexAssets {
     fn load(&self, path: &str) -> GpuiResult<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = crate::plugin_theme_visuals::load_dynamic_asset(path) {
+            return Ok(Some(bytes));
+        }
         if let Some((_, bytes)) = BUNDLED_GPUI_FONT_ASSETS
             .iter()
             .chain(VIBEX_ASSETS.iter())

@@ -44,6 +44,7 @@ pub mod phone_surface;
 pub mod platform;
 pub mod plugin_host;
 pub mod plugin_slots;
+pub mod plugin_theme_visuals;
 pub mod primitives;
 pub mod remote_access_pairing;
 pub mod remote_client;

@@ -1524,7 +1524,7 @@ mod tests {
             contributes: PluginContributes {
                 themes: vec![PluginThemeContribution {
                     path: "themes/ink.json".to_owned(),
-                    wallpaper: None,
+                    ..Default::default()
                 }],
                 mcp_servers: vec![PluginMcpServerContribution {
                     id: "helper-mcp".to_owned(),

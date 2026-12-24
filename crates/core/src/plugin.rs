@@ -51,6 +51,82 @@ pub const PLUGIN_IDLE_SUGGESTION_DAYS: i64 = 30;
 pub const PLUGIN_IDLE_SUGGESTION_MS: i64 = PLUGIN_IDLE_SUGGESTION_DAYS * 24 * 60 * 60 * 1000;
 pub const PLUGIN_MAX_RELEASE_NOTES_CHARS: usize = 4_000;
 pub const PLUGIN_MAX_AGENT_TOOL_NAME_CHARS: usize = 64;
+pub const PLUGIN_THEME_MAX_DECORATIONS: usize = 8;
+pub const PLUGIN_THEME_MAX_SVG_BYTES: usize = 256 * 1024;
+
+/// Whitelisted desktop UI icon slots that theme plugins may override with
+/// static, sanitized SVG icons.
+pub const PLUGIN_THEME_ALLOWED_ICON_SLOTS: &[&str] = &[
+    "composer_send",
+    "brand_mark",
+    "composer_sparkle",
+    "sidebar_new_session",
+    "sidebar_plugins",
+];
+
+/// Validates that an SVG asset contributed by a theme plugin is static,
+/// self-contained, and free of scripts, inline event handlers, and external
+/// network references (while permitting standard XML namespace URIs).
+pub fn is_safe_plugin_svg_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > PLUGIN_THEME_MAX_SVG_BYTES {
+        return false;
+    }
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("<svg") || !lower.contains("</svg>") {
+        return false;
+    }
+    for forbidden in [
+        "<script",
+        "</script",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "url(http://",
+        "url(https://",
+        "url('http://",
+        "url('https://",
+        "url(\"http://",
+        "url(\"https://",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    // Reject inline `on*="..."` event handler attributes.
+    let bytes_lc = lower.as_bytes();
+    for i in 0..bytes_lc.len().saturating_sub(4) {
+        if matches!(bytes_lc[i], b' ' | b'\t' | b'\n' | b'\r' | b'/')
+            && bytes_lc[i + 1] == b'o'
+            && bytes_lc[i + 2] == b'n'
+            && bytes_lc[i + 3].is_ascii_alphabetic()
+        {
+            let mut j = i + 4;
+            while j < bytes_lc.len() && bytes_lc[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < bytes_lc.len() && bytes_lc[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes_lc.len() && bytes_lc[j] == b'=' {
+                return false;
+            }
+        }
+    }
+    // Reject `href` / `src` attributes pointing to external network URLs.
+    for attr in ["href=\"http", "href='http", "src=\"http", "src='http"] {
+        if lower.contains(attr) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Returns `true` when `value` parses as a valid SemVer version string.
 pub fn is_valid_plugin_semver(value: &str) -> bool {
@@ -382,7 +458,7 @@ pub struct PluginCustomEditorContribution {
     pub priority: PluginCustomEditorPriority,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginThemeWallpaper {
     #[serde(default)]
@@ -393,14 +469,102 @@ pub struct PluginThemeWallpaper {
     pub fit: Option<String>,
     #[serde(default)]
     pub default_opacity: Option<f32>,
+    #[serde(default)]
+    pub dim_percent: Option<u8>,
+    #[serde(default)]
+    pub blur_percent: Option<u8>,
 }
 
+/// Whitelisted declarative decoration anchor slots for Theme Pack v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginThemeDecorationSlot {
+    ComposerTopLeft,
+    ComposerTopRight,
+    ComposerTopEdge,
+    SidebarFooter,
+    WindowTopRight,
+}
+
+fn default_decoration_size() -> f32 {
+    44.0
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+/// One declarative, non-interactive visual ornament anchored to a desktop UI
+/// slot (for example a seasonal hat perched on the composer corner).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemeDecoration {
+    pub slot: PluginThemeDecorationSlot,
+    pub asset: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default = "default_decoration_size")]
+    pub width: f32,
+    #[serde(default = "default_decoration_size")]
+    pub height: f32,
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default)]
+    pub offset_y: f32,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+}
+
+/// Declarative composer focus/ambient border glow effect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginComposerBorderEffect {
+    pub kind: String,
+    #[serde(default)]
+    pub colors: Vec<String>,
+    #[serde(default)]
+    pub intensity: Option<f32>,
+    #[serde(default = "default_true_flag")]
+    pub animated: bool,
+}
+
+/// Declarative window background ambient particle/atmosphere effect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAmbientEffect {
+    pub kind: String,
+    #[serde(default)]
+    pub colors: Vec<String>,
+    #[serde(default)]
+    pub density: Option<f32>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+}
+
+/// Optional Theme Pack v2 visual effects block (`composerBorder` and `ambient`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemeEffects {
+    #[serde(default)]
+    pub composer_border: Option<PluginComposerBorderEffect>,
+    #[serde(default)]
+    pub ambient: Option<PluginAmbientEffect>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginThemeContribution {
     pub path: String,
     #[serde(default)]
     pub wallpaper: Option<PluginThemeWallpaper>,
+    #[serde(default)]
+    pub icon_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub decorations: Vec<PluginThemeDecoration>,
+    #[serde(default)]
+    pub effects: Option<PluginThemeEffects>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

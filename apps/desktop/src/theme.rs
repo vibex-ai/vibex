@@ -451,6 +451,9 @@ fn collect_enabled_plugin_theme_registrations(
 ) -> Vec<vibex_ui::PluginThemeRegistration> {
     let db_path = home.join("vibex.db");
     if !db_path.is_file() {
+        crate::plugin_theme_visuals::replace_all_visuals(
+            crate::plugin_theme_visuals::ThemeVisualsRegistry::default(),
+        );
         return Vec::new();
     }
     let service = vibex_config_switch::PluginConfigService::new(home, db_path);
@@ -465,6 +468,7 @@ fn collect_enabled_plugin_theme_registrations(
         }
     };
     let mut registrations = Vec::new();
+    let mut visuals_batch = crate::plugin_theme_visuals::ThemeVisualsRegistry::default();
     for source in sources {
         match vibex_ui::load_plugin_themes_str(
             source.plugin_id.as_str(),
@@ -480,6 +484,12 @@ fn collect_enabled_plugin_theme_registrations(
                         "plugin theme entry skipped: {error}"
                     );
                 }
+                crate::plugin_theme_visuals::collect_visuals_for_source(
+                    &mut visuals_batch,
+                    &source.install_dir,
+                    &source.contribution,
+                    &compiled,
+                );
                 registrations.extend(compiled);
             }
             Err(error) => {
@@ -491,6 +501,7 @@ fn collect_enabled_plugin_theme_registrations(
             }
         }
     }
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
     registrations
 }
 
@@ -808,7 +819,14 @@ fn apply_appearance_inner(
     // goes with it, because whether a container lets an image through is part
     // of the color it resolves to.
     set_active_selection(&appearance.theme_selection);
-    set_wallpaper_backdrop(backdrop);
+    let effective_backdrop = if backdrop.is_wallpaper()
+        || crate::plugin_theme_visuals::active_wallpaper(Theme::global(cx).is_dark()).is_some()
+    {
+        Backdrop::Wallpaper
+    } else {
+        backdrop
+    };
+    set_wallpaper_backdrop(effective_backdrop);
     set_sidebar_frosted_glass_active(appearance.sidebar_frosted_glass);
     // Keep gpui's global animation flag in step with the user preference: the
     // vendored gpui snaps every `with_animation` element (modal slides, menu

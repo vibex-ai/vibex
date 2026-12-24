@@ -76840,8 +76840,8 @@ impl VibexWorkbench {
             .plugin_slots
             .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
         {
-            let selected = panel_open
-                && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
+            let selected =
+                panel_open && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
             let click_key = entry.key.clone();
             let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
             let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
@@ -76860,9 +76860,11 @@ impl VibexWorkbench {
                         )
                         .tooltip(tooltip_text)
                         .selected(selected)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_right_rail_plugin(click_key.clone(), window, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.toggle_right_rail_plugin(click_key.clone(), window, cx);
+                            },
+                        )),
                     )
                     .into_any_element(),
             );
@@ -80623,6 +80625,26 @@ impl VibexWorkbench {
             self.config.as_ref().map(|config| config.home_dir.as_path()),
             &self.ui_state.appearance.background_image,
         )
+        .or_else(crate::plugin_theme_visuals::any_active_wallpaper_path)
+    }
+
+    /// Resolves the effective wallpaper path and settings for the current
+    /// appearance mode: a user-chosen personal wallpaper always takes
+    /// precedence, otherwise falls back to the active Theme Pack v2 wallpaper.
+    fn effective_wallpaper(
+        &self,
+        is_dark: bool,
+    ) -> Option<(
+        std::path::PathBuf,
+        vibex_desktop_model::BackgroundImageUiState,
+    )> {
+        if let Some(user_path) = appearance_background::resolve(
+            self.config.as_ref().map(|config| config.home_dir.as_path()),
+            &self.ui_state.appearance.background_image,
+        ) {
+            return Some((user_path, self.ui_state.appearance.background_image.clone()));
+        }
+        crate::plugin_theme_visuals::active_wallpaper(is_dark)
     }
 
     /// What the appearance pass paints behind the workbench's surfaces.
@@ -98705,29 +98727,54 @@ impl VibexWorkbench {
                                 )
                             })
                             .child(
-                                v_flex()
+                                div()
+                                    .relative()
                                     .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
                                     .when(self.new_session_expanded, |this| {
                                         this.flex_1().min_h(px(240.0))
                                     })
-                                    // The prompt box wears the transport it
-                                    // will create, and keeps one silhouette
-                                    // while doing it: the corner radius is the
-                                    // page's, not the mode's, so switching
-                                    // modes changes what the box *is* without
-                                    // making the layout jump.
-                                    .rounded(px(20.0))
-                                    // One appearance for both modes. The mode
-                                    // is announced by the prompt mark inside the
-                                    // box, not by repainting it: a box that
-                                    // changes surface, border and padding moved
-                                    // the input line whenever the reader switched.
-                                    .border_color(cx.theme().border.opacity(0.72))
-                                    .bg(card_color)
-                                    .border_1()
-                                    .shadow_lg()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .when(self.new_session_expanded, |this| {
+                                                this.flex_1().min_h(px(240.0))
+                                            })
+                                            // The prompt box wears the transport it
+                                            // will create, and keeps one silhouette
+                                            // while doing it: the corner radius is the
+                                            // page's, not the mode's, so switching
+                                            // modes changes what the box *is* without
+                                            // making the layout jump.
+                                            .rounded(px(20.0))
+                                            // One appearance for both modes. The mode
+                                            // is announced by the prompt mark inside the
+                                            // box, not by repainting it: a box that
+                                            // changes surface, border and padding moved
+                                            // the input line whenever the reader switched.
+                                            .border_color(
+                                                crate::plugin_theme_visuals::composer_border_override(
+                                                    cx.theme().is_dark(),
+                                                    false,
+                                                    cx.theme().border.opacity(0.72),
+                                                ),
+                                            )
+                                            .bg(card_color)
+                                            .border_1()
+                                            .map(|this| {
+                                                if let Some(glow) =
+                                                    crate::plugin_theme_visuals::composer_glow_shadows(
+                                                        cx.theme().is_dark(),
+                                                        false,
+                                                    )
+                                                {
+                                                    this.shadow(glow)
+                                                } else {
+                                                    this.shadow_lg()
+                                                }
+                                            })
                                     .on_prepaint(move |bounds, _, cx| {
                                         let _ = surface_geometry_entity.update(cx, |this, cx| {
                                             if this.new_session_composer_geometry.surface_bounds
@@ -99144,7 +99191,13 @@ impl VibexWorkbench {
                                                                 .compact()
                                                                 .size(px(40.0))
                                                                 .rounded(px(20.0))
-                                                                .icon(IconName::ArrowUp)
+                                                                .icon(
+                                                                    crate::plugin_theme_visuals::themed_icon(
+                                                                        "composer_send",
+                                                                        cx.theme().is_dark(),
+                                                                        || Icon::new(IconName::ArrowUp),
+                                                                    ),
+                                                                )
                                                                 .tooltip(if self.new_session_schedule.is_some() {
                                                                     locale::text("Schedule message", "定时发送", "定時傳送")
                                                                 } else { strings.new_session_create })
@@ -99160,7 +99213,22 @@ impl VibexWorkbench {
                                                         ),
                                                 ),
                                         )
-                                    })
+                                    }),
+                                    )
+                                    .when_some(
+                                        crate::plugin_theme_visuals::render_composer_border_shimmer(
+                                            cx.theme().is_dark(),
+                                            false,
+                                            self.plugin_reduced_motion(),
+                                            20.0,
+                                        ),
+                                        |this, shimmer| this.child(shimmer),
+                                    )
+                                    .children(
+                                        crate::plugin_theme_visuals::render_composer_decorations(
+                                            cx.theme().is_dark(),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(workspace_controls),
@@ -117577,9 +117645,13 @@ impl VibexWorkbench {
                 // the disc never shows two marks at once.
                 .when(!send_loading, |button| {
                     button.child(
-                        Icon::new(IconName::ArrowUp)
-                            .size(px(16.0))
-                            .text_color(send_ink),
+                        crate::plugin_theme_visuals::themed_icon(
+                            "composer_send",
+                            cx.theme().is_dark(),
+                            || Icon::new(IconName::ArrowUp),
+                        )
+                        .size(px(16.0))
+                        .text_color(send_ink),
                     )
                 })
                 .tooltip(if self.composer_message_schedule().is_some() {
@@ -118093,57 +118165,86 @@ impl VibexWorkbench {
                         this.child(approval)
                     })
                     .child(
-                        v_flex()
+                        div()
+                            .relative()
                             .w_full()
                             .min_w_0()
-                            // The surface paints the morphed height while the
-                            // density decision has already committed its final
-                            // layout: the box sweeps between the one-line bar
-                            // and the growing multi-row box, and the caret and
-                            // draft inside it never remount. Both densities
-                            // read the same border, fill and shadow.
-                            .h(px(composer_surface_height_now))
-                            .overflow_hidden()
                             .when(self.composer_expanded, |this| {
-                                this.h_auto().flex_1().min_h(px(240.0))
+                                this.flex_1().min_h(px(240.0))
                             })
-                            .rounded(px(composer_surface_radius))
-                            .border_1()
-                            // The focused pane's composer is where that pane
-                            // says it holds the keyboard: the box wears the
-                            // focus ring every focused control wears, while the
-                            // pane frame stays quiet. In the single-session
-                            // column there is no pane to mark, so the caret in
-                            // the box is what lights the edge.
-                            .border_color(composer_surface_border(
-                                is_dark,
-                                pane_focused,
-                                composer_input_focused,
-                                cx,
-                            ))
-                            .bg(composer_background)
-                            .when(composer_extension_visible, |this| {
-                                this.shadow(vec![
-                                    gpui::BoxShadow::new(
-                                        px(0.0),
-                                        px(-2.0),
-                                        cx.theme().foreground.opacity(if is_dark {
-                                            0.075
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    // The surface paints the morphed height while the
+                                    // density decision has already committed its final
+                                    // layout: the box sweeps between the one-line bar
+                                    // and the growing multi-row box, and the caret and
+                                    // draft inside it never remount. Both densities
+                                    // read the same border, fill and shadow.
+                                    .h(px(composer_surface_height_now))
+                                    .overflow_hidden()
+                                    .when(self.composer_expanded, |this| {
+                                        this.h_auto().flex_1().min_h(px(240.0))
+                                    })
+                                    .rounded(px(composer_surface_radius))
+                                    .border_1()
+                                    // The focused pane's composer is where that pane
+                                    // says it holds the keyboard: the box wears the
+                                    // focus ring every focused control wears, while the
+                                    // pane frame stays quiet. In the single-session
+                                    // column there is no pane to mark, so the caret in
+                                    // the box is what lights the edge.
+                                    .border_color(
+                                        crate::plugin_theme_visuals::composer_border_override(
+                                            is_dark,
+                                            pane_focused || composer_input_focused,
+                                            composer_surface_border(
+                                                is_dark,
+                                                pane_focused,
+                                                composer_input_focused,
+                                                cx,
+                                            ),
+                                        ),
+                                    )
+                                    .bg(composer_background)
+                                    .map(|this| {
+                                        if let Some(glow) =
+                                            crate::plugin_theme_visuals::composer_glow_shadows(
+                                                is_dark,
+                                                pane_focused || composer_input_focused,
+                                            )
+                                        {
+                                            this.shadow(glow)
+                                        } else if composer_extension_visible {
+                                            this.shadow(vec![
+                                                gpui::BoxShadow::new(
+                                                    px(0.0),
+                                                    px(-2.0),
+                                                    cx.theme().foreground.opacity(if is_dark {
+                                                        0.075
+                                                    } else {
+                                                        0.055
+                                                    }),
+                                                )
+                                                .blur_radius(px(6.0)),
+                                                gpui::BoxShadow::new(
+                                                    px(0.0),
+                                                    px(6.0),
+                                                    gpui::black().opacity(if is_dark {
+                                                        0.18
+                                                    } else {
+                                                        0.08
+                                                    }),
+                                                )
+                                                .blur_radius(px(18.0)),
+                                            ])
+                                        } else if is_dark {
+                                            this.shadow_lg()
                                         } else {
-                                            0.055
-                                        }),
-                                    )
-                                    .blur_radius(px(6.0)),
-                                    gpui::BoxShadow::new(
-                                        px(0.0),
-                                        px(6.0),
-                                        gpui::black().opacity(if is_dark { 0.18 } else { 0.08 }),
-                                    )
-                                    .blur_radius(px(18.0)),
-                                ])
-                            })
-                            .when(!composer_extension_visible && is_dark, |this| this.shadow_lg())
-                            .when(!composer_extension_visible && !is_dark, |this| this.shadow_sm())
+                                            this.shadow_sm()
+                                        }
+                                    })
                             .on_prepaint({
                                 let surface_session = geometry_session.clone();
                                 let surface_morph_key = composer_morph_key.clone();
@@ -118871,6 +118972,19 @@ impl VibexWorkbench {
                                     ),
                                 )
                             }),
+                            )
+                            .when_some(
+                                crate::plugin_theme_visuals::render_composer_border_shimmer(
+                                    is_dark,
+                                    pane_focused || composer_input_focused,
+                                    self.plugin_reduced_motion(),
+                                    composer_surface_radius,
+                                ),
+                                |this, shimmer| this.child(shimmer),
+                            )
+                            .children(crate::plugin_theme_visuals::render_composer_decorations(
+                                is_dark,
+                            )),
                     )
                     .child(self.render_composer_footer(
                         enabled,
@@ -121069,33 +121183,42 @@ impl VibexWorkbench {
         }
         let animation_state = *animation_state.read(cx);
         let panel = if animation_state.render_child && !floating_active {
-            let has_wallpaper = self.background_image_path().is_some();
             let is_dark = cx.theme().is_dark();
+            let effective_wp = self.effective_wallpaper(is_dark);
+            let has_wallpaper = effective_wp.is_some();
             let sidebar_bg =
                 theme::inline_sidebar_surface(&self.ui_state.appearance, has_wallpaper, is_dark);
             let window_radii = gpui_component::window_corner_radii(window, cx);
-            let main_blur_percent = self
-                .ui_state
-                .appearance
-                .background_image
-                .blur_percent
+            let main_blur_percent = effective_wp
+                .as_ref()
+                .map(|(_, state)| state.blur_percent)
+                .unwrap_or(self.ui_state.appearance.background_image.blur_percent)
                 .min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
-            let sidebar_blur_percent = appearance_background::effective_sidebar_blur_percent(
-                &self.ui_state.appearance.background_image,
-                self.ui_state.appearance.sidebar_frosted_glass,
-            );
-            let sidebar_wallpaper_layer = (has_wallpaper
-                && sidebar_blur_percent > main_blur_percent)
-                .then(|| self.resolve_blurred_wallpaper_path(sidebar_blur_percent, cx))
-                .flatten()
-                .map(|blurred_path| {
-                    appearance_background::sidebar_frosted_wallpaper_layer(
-                        &self.ui_state.appearance.background_image,
-                        &blurred_path,
-                        window.viewport_size(),
-                        is_dark,
+            let sidebar_blur_percent = effective_wp
+                .as_ref()
+                .map(|(_, state)| {
+                    appearance_background::effective_sidebar_blur_percent(
+                        state,
+                        self.ui_state.appearance.sidebar_frosted_glass,
                     )
-                });
+                })
+                .unwrap_or(0);
+            let sidebar_wallpaper_layer = effective_wp.as_ref().and_then(|(wp_path, wp_state)| {
+                if !has_wallpaper || sidebar_blur_percent <= main_blur_percent {
+                    return None;
+                }
+                let render_path = if wp_state.file.is_some() {
+                    self.resolve_blurred_wallpaper_path(sidebar_blur_percent, cx)?
+                } else {
+                    wp_path.clone()
+                };
+                Some(appearance_background::sidebar_frosted_wallpaper_layer(
+                    wp_state,
+                    &render_path,
+                    window.viewport_size(),
+                    is_dark,
+                ))
+            });
             let mut panel = div()
                 .relative()
                 .overflow_hidden()
@@ -121124,7 +121247,8 @@ impl VibexWorkbench {
                         self.ensure_sidebar_view(cx)
                             .cached(StyleRefinement::default().size_full()),
                     ),
-                );
+                )
+                .children(crate::plugin_theme_visuals::render_sidebar_footer_decorations(is_dark));
             if visible {
                 panel = panel.child(self.render_sidebar_resize_handle(
                     visibility,
@@ -140956,6 +141080,9 @@ fn new_session_agent_mark(
 fn startup_loading_wordmark(show_shimmer: bool, cx: &App) -> AnyElement {
     let base = cx.theme().muted_foreground.opacity(0.75);
     let glow = cx.theme().foreground;
+    let brand_mark_path =
+        crate::plugin_theme_visuals::themed_icon_path("brand_mark", cx.theme().is_dark())
+            .unwrap_or_else(|| "icons/vibex/vibex-mark.svg".to_owned());
     let wordmark = move |scan_position: Option<f32>| {
         let color_at = |position| {
             scan_position.map_or(glow, |scan_position| {
@@ -140967,7 +141094,7 @@ fn startup_loading_wordmark(show_shimmer: bool, cx: &App) -> AnyElement {
             .gap(px(1.0))
             .child(
                 Icon::default()
-                    .path("icons/vibex/vibex-mark.svg")
+                    .path(brand_mark_path.clone())
                     .w(px(46.0))
                     .h(px(45.0))
                     .mt(px(2.0))
@@ -141362,23 +141489,27 @@ impl Render for VibexWorkbench {
         // plate of the theme's own page color, so the window is never
         // translucent to whatever sits behind it. A `Contain` fit's letterbox
         // lands on that plate, which is the same color the veil is mixed from.
+        let is_dark = cx.theme().is_dark();
         let wallpaper_layer = (!opaque_cover_active)
-            .then(|| self.background_image_path())
+            .then(|| self.effective_wallpaper(is_dark))
             .flatten()
-            .map(|original_path| {
-                let blur_percent = self.ui_state.appearance.background_image.blur_percent;
-                let render_path = if blur_percent > 0 {
-                    self.resolve_blurred_wallpaper_path(blur_percent, cx)
+            .map(|(original_path, wp_state)| {
+                let render_path = if wp_state.file.is_some() && wp_state.blur_percent > 0 {
+                    self.resolve_blurred_wallpaper_path(wp_state.blur_percent, cx)
                         .unwrap_or(original_path)
                 } else {
                     original_path
                 };
-                appearance_background::wallpaper_layer(
-                    &self.ui_state.appearance.background_image,
-                    &render_path,
-                    cx.theme().is_dark(),
-                )
+                appearance_background::wallpaper_layer(&wp_state, &render_path, is_dark)
             });
+        let ambient_effect_layer = (!opaque_cover_active)
+            .then(|| {
+                crate::plugin_theme_visuals::render_ambient_effect_layer(
+                    is_dark,
+                    self.plugin_reduced_motion(),
+                )
+            })
+            .flatten();
         let frosted_window_shell =
             theme::sidebar_window_blur_active(&self.ui_state.appearance, wallpaper_layer.is_some())
                 && !opaque_cover_active
@@ -141705,6 +141836,12 @@ impl Render for VibexWorkbench {
                 self.ui_state.appearance.interface_font.weight as f32,
             ))
             .when_some(wallpaper_layer, |this, layer| this.child(layer))
+            .when_some(ambient_effect_layer, |this, layer| this.child(layer))
+            .when(!opaque_cover_active, |this| {
+                this.children(
+                    crate::plugin_theme_visuals::render_window_top_right_decorations(is_dark),
+                )
+            })
             .when_some(content, |this, content| this.child(content))
             // The chrome floats over the shell, so it paints after it — and
             // before the overlay layers, which still cover the bar.

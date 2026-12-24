@@ -17,18 +17,19 @@ use vibex_core::{
     InstalledPlugin, McpServer, McpServerId, McpServerScopeKind, McpServerStatus,
     McpServerTransportKind, PLUGIN_IDLE_SUGGESTION_MS, PLUGIN_MAX_EXTRACTED_BYTES,
     PLUGIN_MAX_FILES, PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
-    PluginActionKind, PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy,
-    PluginAutoUpdateRequest, PluginBatchIdsRequest, PluginBatchResult, PluginCategory,
-    PluginCheckFinding, PluginCheckReport, PluginCheckSeverity, PluginDetailResponse, PluginId,
+    PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind,
+    PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy, PluginAutoUpdateRequest,
+    PluginBatchIdsRequest, PluginBatchResult, PluginCategory, PluginCheckFinding,
+    PluginCheckReport, PluginCheckSeverity, PluginDetailResponse, PluginId,
     PluginInstalledListResponse, PluginLifecycleState, PluginLocalAttachRequest, PluginManifest,
     PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginSecretSetRequest,
     PluginSecretStatus, PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSourceKind,
-    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginToolsExposedRequest,
-    PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest, PluginUninstallRequest,
-    PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind, PromptStatus,
-    PublishedPluginsResponse, Skill, SkillId, SkillScopeKind, SkillSourceKind, SkillStatus,
-    VibexError, VibexResult, is_plugin_segment, is_safe_plugin_relative_path,
-    is_valid_plugin_semver, unix_timestamp_ms,
+    PluginThemeContribution, PluginThemePreviewPayload, PluginThemePreviewRequest,
+    PluginToolsExposedRequest, PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest,
+    PluginUninstallRequest, PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind,
+    PromptStatus, PublishedPluginsResponse, Skill, SkillId, SkillScopeKind, SkillSourceKind,
+    SkillStatus, VibexError, VibexResult, is_plugin_segment, is_safe_plugin_relative_path,
+    is_safe_plugin_svg_bytes, is_valid_plugin_semver, unix_timestamp_ms,
 };
 use vibex_db::{
     DbConnection, McpServerRepository, PluginActionClaim, PluginRepository, PromptRepository,
@@ -57,13 +58,17 @@ pub const DEFAULT_PLUGIN_CATALOG_ENDPOINTS: &[&str] = &[
 const THEME_FILE_SCHEMA_VERSION: &str = "vibex-theme-file.v1";
 const MAX_README_BYTES: usize = 256 * 1024;
 
-/// A compiled-ready theme file contributed by an enabled plugin.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A compiled-ready theme file contributed by an enabled plugin, together with
+/// its Theme Pack v2 visual metadata (wallpaper, icon overrides, decorations,
+/// and effects) and active install directory.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnabledPluginThemeSource {
     pub plugin_id: PluginId,
     pub plugin_slug: String,
     pub version: String,
+    pub install_dir: PathBuf,
     pub theme_json: String,
+    pub contribution: PluginThemeContribution,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +226,91 @@ impl PluginConfigService {
                     required_paths.push(("contributes.themes.wallpaper.dark", dark));
                 }
             }
+            for (slot, rel) in &theme.icon_overrides {
+                if !PLUGIN_THEME_ALLOWED_ICON_SLOTS.contains(&slot.as_str()) {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_theme_invalid",
+                        Some(format!("contributes.themes.iconOverrides.{slot}")),
+                        format!("unknown icon override slot `{slot}`"),
+                    ));
+                } else if !is_safe_plugin_relative_path(rel)
+                    || !rel.to_ascii_lowercase().ends_with(".svg")
+                {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_theme_invalid",
+                        Some(format!("contributes.themes.iconOverrides.{slot}")),
+                        format!("icon override `{rel}` must be a safe relative .svg path"),
+                    ));
+                } else {
+                    required_paths.push(("contributes.themes.iconOverrides", rel.as_str()));
+                }
+            }
+            if theme.decorations.len() > PLUGIN_THEME_MAX_DECORATIONS {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_theme_invalid",
+                    Some("contributes.themes.decorations"),
+                    format!(
+                        "theme declares {} decorations (maximum is {PLUGIN_THEME_MAX_DECORATIONS})",
+                        theme.decorations.len()
+                    ),
+                ));
+            }
+            for deco in &theme.decorations {
+                let lower = deco.asset.to_ascii_lowercase();
+                let allowed_ext = [".png", ".webp", ".gif", ".jpg", ".jpeg", ".svg"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext));
+                if !is_safe_plugin_relative_path(&deco.asset) || !allowed_ext {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_theme_invalid",
+                        Some("contributes.themes.decorations"),
+                        format!(
+                            "decoration asset `{}` must be a safe relative image/SVG path",
+                            deco.asset
+                        ),
+                    ));
+                } else {
+                    required_paths.push(("contributes.themes.decorations", deco.asset.as_str()));
+                }
+            }
+            if let Some(effects) = &theme.effects {
+                if let Some(border) = &effects.composer_border {
+                    if !matches!(border.kind.as_str(), "glow" | "festive_shimmer" | "frost") {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_theme_invalid",
+                            Some("contributes.themes.effects.composerBorder.kind"),
+                            format!("unsupported composerBorder effect kind `{}`", border.kind),
+                        ));
+                    }
+                    for color in &border.colors {
+                        if parse_hex_rgb(color).is_none() {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_theme_invalid",
+                                Some("contributes.themes.effects.composerBorder.colors"),
+                                format!("invalid hex color `{color}`"),
+                            ));
+                        }
+                    }
+                }
+                if let Some(ambient) = &effects.ambient {
+                    if !matches!(ambient.kind.as_str(), "snowfall" | "stardust" | "aurora") {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_theme_invalid",
+                            Some("contributes.themes.effects.ambient.kind"),
+                            format!("unsupported ambient effect kind `{}`", ambient.kind),
+                        ));
+                    }
+                    for color in &ambient.colors {
+                        if parse_hex_rgb(color).is_none() {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_theme_invalid",
+                                Some("contributes.themes.effects.ambient.colors"),
+                                format!("invalid hex color `{color}`"),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         for view in &manifest.contributes.views {
             required_paths.push(("contributes.views", view.entry.as_str()));
@@ -259,14 +349,42 @@ impl PluginConfigService {
             }
         }
 
-        // Validate every declared theme JSON file (schema, mode, colors, contrast).
+        // Validate every declared theme JSON file (schema, mode, colors, contrast)
+        // and sanitize SVG assets referenced by Theme Pack v2 iconOverrides / decorations.
         for theme in &manifest.contributes.themes {
-            if !is_safe_plugin_relative_path(&theme.path) {
-                continue;
+            if is_safe_plugin_relative_path(&theme.path) {
+                let theme_path = directory.join(&theme.path);
+                if let Ok(raw) = fs::read_to_string(&theme_path) {
+                    validate_plugin_theme_json(&raw, &theme.path, &mut findings);
+                }
             }
-            let theme_path = directory.join(&theme.path);
-            if let Ok(raw) = fs::read_to_string(&theme_path) {
-                validate_plugin_theme_json(&raw, &theme.path, &mut findings);
+            for (slot, rel) in &theme.icon_overrides {
+                if is_safe_plugin_relative_path(rel)
+                    && let Ok(bytes) = fs::read(directory.join(rel))
+                    && !is_safe_plugin_svg_bytes(&bytes)
+                {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_theme_invalid",
+                        Some(format!("contributes.themes.iconOverrides.{slot}")),
+                        format!("SVG icon `{rel}` failed static safety validation"),
+                    ));
+                }
+            }
+            for deco in &theme.decorations {
+                if is_safe_plugin_relative_path(&deco.asset)
+                    && deco.asset.to_ascii_lowercase().ends_with(".svg")
+                    && let Ok(bytes) = fs::read(directory.join(&deco.asset))
+                    && !is_safe_plugin_svg_bytes(&bytes)
+                {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_theme_invalid",
+                        Some("contributes.themes.decorations"),
+                        format!(
+                            "SVG decoration `{}` failed static safety validation",
+                            deco.asset
+                        ),
+                    ));
+                }
             }
         }
 
@@ -798,7 +916,9 @@ impl PluginConfigService {
                     plugin_id: plugin.plugin_id.clone(),
                     plugin_slug: plugin.slug.clone(),
                     version: plugin.installed_version.clone(),
+                    install_dir: active_dir.clone(),
                     theme_json,
+                    contribution: contribution.clone(),
                 });
             }
         }
