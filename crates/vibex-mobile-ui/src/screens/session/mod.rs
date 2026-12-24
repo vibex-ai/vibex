@@ -24,6 +24,7 @@ use std::{
 use nsh_base::{ButtonElement, button};
 use nsh_core::{
     element::{ImageSrc, Painter, Position, TextSelectionEvent, canvas},
+    keymap::{OverFocused, When},
     prelude::*,
 };
 
@@ -1642,6 +1643,72 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             }
         }
     });
+    // Hardware keyboard workspace shortcuts (iPadOS Magic Keyboard / Android keyboard).
+    // `When::Auto` fires unless a focused text input claims the keystroke itself.
+    on_key_with("mod+b", KeyOptions::default(), move |_| {
+        pager.toggle_sessions();
+    });
+    on_key_with("mod+j", KeyOptions::default(), move |_| {
+        pager.toggle_workbench();
+    });
+    on_key_with("mod+shift+b", KeyOptions::default(), move |_| {
+        pager.toggle_workbench();
+    });
+    {
+        let on_new_session = host.on_new_session.clone();
+        let on_close_forge = host.forge.on_close.clone();
+        let on_close_management = host.management.on_close.clone();
+        let on_close_usage = host.usage.on_close.clone();
+        on_key_with("mod+n", KeyOptions::default(), move |_| {
+            dismiss_keyboard();
+            if forge_open.get_untracked() {
+                on_close_forge();
+            }
+            if management_open.get_untracked() {
+                on_close_management();
+            }
+            if usage_open.get_untracked() {
+                on_close_usage();
+            }
+            on_new_session();
+            pager.focus_conversation();
+        });
+    }
+    {
+        let on_toggle_find = host.on_toggle_find.clone();
+        on_key_with("mod+f", KeyOptions::default(), move |_| {
+            if pager.workbench_visible_untracked() && tab.get_untracked() == WorkbenchTab::Terminal
+            {
+                terminal_find.update(|open| *open = !*open);
+            } else if session_terminal_visible.get_untracked() {
+                session_terminal_find.update(|open| *open = !*open);
+            } else if !creating.get_untracked()
+                && !forge_open.get_untracked()
+                && !management_open.get_untracked()
+                && !usage_open.get_untracked()
+                && bot_room_active.with_untracked(Option::is_none)
+            {
+                on_toggle_find();
+            }
+        });
+    }
+    for (shortcut, target_tab) in [
+        ("mod+1", WorkbenchTab::Files),
+        ("mod+2", WorkbenchTab::Changes),
+        ("mod+3", WorkbenchTab::Terminal),
+    ] {
+        on_key_with(shortcut, KeyOptions::default(), move |_| {
+            if !creating.get_untracked()
+                && !forge_open.get_untracked()
+                && !management_open.get_untracked()
+                && !usage_open.get_untracked()
+                && bot_banner.with_untracked(Option::is_none)
+            {
+                tab.set(target_tab);
+                pager.open(ShellPage::Workbench);
+            }
+        });
+    }
     let drawer_host = host.clone();
     view()
         .flex_1()
@@ -8551,6 +8618,35 @@ fn composer(
             scroll_to_end_rev.update(|rev| *rev = rev.wrapping_add(1));
         })
     };
+    {
+        let submit_hotkey = submit.clone();
+        let creating_sig = host.new_session_open;
+        let forge_sig = host.forge.open;
+        let management_sig = host.management.open;
+        let usage_sig = host.usage.open;
+        let bot_room_sig = host.bot.room.active_room;
+        let session_term_sig = host.session_terminal.visible;
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: When::Always,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                if pager.home_visible()
+                    && !creating_sig.get_untracked()
+                    && !forge_sig.get_untracked()
+                    && !management_sig.get_untracked()
+                    && !usage_sig.get_untracked()
+                    && bot_room_sig.with_untracked(Option::is_none)
+                    && !session_term_sig.get_untracked()
+                {
+                    submit_hotkey();
+                }
+            },
+        );
+    }
     let add_open = signal(false);
     effect(move || {
         active.get();

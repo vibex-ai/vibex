@@ -520,6 +520,36 @@ pub fn bot_room_page(
     let on_send_msg = host.on_send.clone();
     let on_stop_room = host.on_stop.clone();
     let on_open_member_bot = host.on_open_member_bot.clone();
+    {
+        let on_send_hotkey = on_send_msg.clone();
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                if !can_send.get_untracked() {
+                    return;
+                }
+                let body = draft.get_untracked();
+                let trimmed = body.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let Some(rid) =
+                    active_room.with_untracked(|r| r.as_ref().map(|v| v.room_id.clone()))
+                else {
+                    return;
+                };
+                crate::motion::tick();
+                draft.set(String::new());
+                at_bottom.set(true);
+                on_send_hotkey(&rid, trimmed);
+            },
+        );
+    }
     let chips_touch_lock = pager::track_horizontal_scroll();
     let chips_scroll_lock = pager::track_horizontal_scroll();
 

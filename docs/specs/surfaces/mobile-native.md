@@ -128,6 +128,20 @@ pnpm build:mobile:ios
   triggering pane (`Menu::scoped`), Settings opens as a centered Master-Detail
   modal on wide viewports, and workspace/session terminal resizes debounce
   trailing changes (`120 ms`) after an immediate leading resize.
+- **Tablet peripherals (hardware keyboard, resizable splits, pointer hover).**
+  `nsh` physical keyboard bindings (`on_key_with`) wire `mod+b` (toggle
+  sidebar), `mod+j` / `mod+shift+b` (toggle Workbench), `mod+n` (new session),
+  `mod+f` (find in active terminal or transcript), `mod+1`/`2`/`3` (jump to
+  Workbench Files/Changes/Terminal), `mod+,` (toggle Settings), `escape`
+  (unified back/dismiss fallback to hiding the keyboard), and `mod+enter`
+  (send prompt from Session, New Session, and Bot Room composers while leaving
+  plain `Enter` for multiline editing). In `Expanded` mode, 1pt hairline split
+  dividers (`13pt` horizontal hit-slop, `Cursor::ColResize`) let users drag
+  sidebar (`240–380pt`) and Workbench (`320–560pt`) widths while preserving at
+  least `400pt` for the center column, persisting widths across restarts in
+  `vibex.mobile.settings.v1`. Primary chrome controls, segmented tracks,
+  composer pills, sidebar rows, and tablet Settings rows provide restrained
+  pointer hover states and `Cursor::Pointer` feedback for trackpad/mouse use.
 - The phone's text fields are the platform's own (Android `EditText`, UIKit text
   input through `nsh`'s text engine), so composition, selection, IME actions,
   and the caret belong to the system. The app owns the document; it never

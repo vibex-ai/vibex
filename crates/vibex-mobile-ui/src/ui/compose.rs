@@ -71,6 +71,8 @@ pub fn add_button(label: &'static str, on_press: impl Fn() + 'static) -> ButtonE
         .bg(theme::fill)
         .items_center()
         .justify_center()
+        .cursor(Cursor::Pointer)
+        .hover(|style| style.bg(theme::fill_strong()))
         .active(|style| style.opacity(0.6))
         .disabled_style(|style| style.opacity(0.38))
         .child(
@@ -108,6 +110,8 @@ pub fn pill_in(
         .gap(px(6.0))
         .rounded_full()
         .bg(theme::fill)
+        .cursor(Cursor::Pointer)
+        .hover(|style| style.bg(theme::fill_strong()))
         .active(|style| style.opacity(0.6))
         .disabled_style(|style| style.opacity(0.42))
         .child(
@@ -158,6 +162,8 @@ pub fn runtime_pill(
         .gap(px(6.0))
         .rounded_full()
         .bg(theme::fill)
+        .cursor(Cursor::Pointer)
+        .hover(|style| style.bg(theme::fill_strong()))
         .active(|style| style.opacity(0.6))
         .disabled_style(|style| style.opacity(0.42))
         .child(dynamic(move || {
@@ -208,6 +214,8 @@ pub fn option(
         .items_center()
         .justify_center()
         .rounded_full()
+        .cursor(Cursor::Pointer)
+        .hover(|style| style.bg(theme::row_pressed_bg()))
         .active(|style| style.bg(theme::row_pressed_bg()))
         .disabled_style(|style| style.opacity(0.42))
         .child(svg(icon).size(px(theme::ICON_MD)).text_color(move || {
@@ -242,6 +250,8 @@ pub fn send_button(
                 theme::fill_strong()
             }
         })
+        .cursor(Cursor::Pointer)
+        .hover(|style| style.opacity(0.88))
         .active(|style| style.opacity(0.75))
         .disabled(move || !ready())
         .child(svg(icon).size(px(theme::ICON_MD)).text_color(move || {

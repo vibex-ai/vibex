@@ -88,6 +88,10 @@ pub struct Pager {
     sidebar_open: Signal<bool>,
     /// Whether the right Workbench pane is open in wide layouts.
     workbench_open: Signal<bool>,
+    /// User-resized left sidebar width in `Expanded` mode (`None` uses default).
+    custom_sidebar_width: Signal<Option<f32>>,
+    /// User-resized right Workbench width in `Expanded` mode (`None` uses default).
+    custom_workbench_width: Signal<Option<f32>>,
     /// The page the workspace rests on, or is settling on (Compact mode).
     page: Signal<ShellPage>,
     /// Whether each side page is laid out in Compact mode: while it is open,
@@ -165,6 +169,8 @@ impl Pager {
             prev_class: stored(initial_class),
             sidebar_open: signal(true),
             workbench_open: signal(false),
+            custom_sidebar_width: signal(layout::preferred_sidebar_width()),
+            custom_workbench_width: signal(layout::preferred_workbench_width()),
             page: signal(ShellPage::Home),
             sessions_shown: signal(false),
             workbench_shown: signal(false),
@@ -298,12 +304,85 @@ impl Pager {
 
     /// Current width of the left Sessions column in wide modes (reactive).
     pub fn sidebar_width(self) -> f32 {
-        layout::sidebar_width_for(self.layout_class())
+        let class = self.layout_class();
+        match class {
+            LayoutClass::Compact => 0.0,
+            LayoutClass::Medium => layout::SIDEBAR_WIDTH_MEDIUM,
+            LayoutClass::Expanded => {
+                let win_w = window().width.0;
+                let wb_w = if self.workbench_visible() {
+                    let desired_wb = self
+                        .custom_workbench_width
+                        .get()
+                        .unwrap_or(layout::WORKBENCH_WIDTH_EXPANDED);
+                    desired_wb.clamp(layout::WORKBENCH_MIN_WIDTH, layout::WORKBENCH_MAX_WIDTH)
+                } else {
+                    0.0
+                };
+                let desired = self
+                    .custom_sidebar_width
+                    .get()
+                    .unwrap_or(layout::SIDEBAR_WIDTH_EXPANDED);
+                layout::clamp_sidebar_width(desired, win_w, wb_w)
+            }
+        }
     }
 
     /// Current width of the right Workbench pane (reactive).
     pub fn workbench_width(self) -> f32 {
-        layout::workbench_width_for(self.layout_class(), window().width.0)
+        let class = self.layout_class();
+        let win_w = window().width.0;
+        match class {
+            LayoutClass::Compact | LayoutClass::Medium => layout::workbench_width_for(class, win_w),
+            LayoutClass::Expanded => {
+                let side_w = if self.sidebar_open.get() {
+                    let desired_side = self
+                        .custom_sidebar_width
+                        .get()
+                        .unwrap_or(layout::SIDEBAR_WIDTH_EXPANDED);
+                    desired_side.clamp(layout::SIDEBAR_MIN_WIDTH, layout::SIDEBAR_MAX_WIDTH)
+                } else {
+                    0.0
+                };
+                let desired = self
+                    .custom_workbench_width
+                    .get()
+                    .unwrap_or(layout::WORKBENCH_WIDTH_EXPANDED);
+                layout::clamp_workbench_width(desired, win_w, side_w)
+            }
+        }
+    }
+
+    /// Updates the user-resized `Expanded` sidebar width (clamped to valid bounds).
+    pub fn set_expanded_sidebar_width(self, desired: f32) {
+        let win_w = untracked(|| window().width.0);
+        let wb_w = if self.workbench_visible_untracked() {
+            untracked(|| self.workbench_width())
+        } else {
+            0.0
+        };
+        let clamped = layout::clamp_sidebar_width(desired, win_w, wb_w);
+        self.custom_sidebar_width.set(Some(clamped));
+    }
+
+    /// Updates the user-resized `Expanded` Workbench width (clamped to valid bounds).
+    pub fn set_expanded_workbench_width(self, desired: f32) {
+        let win_w = untracked(|| window().width.0);
+        let side_w = if self.sidebar_open.get_untracked() {
+            untracked(|| self.sidebar_width())
+        } else {
+            0.0
+        };
+        let clamped = layout::clamp_workbench_width(desired, win_w, side_w);
+        self.custom_workbench_width.set(Some(clamped));
+    }
+
+    /// Persists the current customized tablet pane widths to the host store.
+    pub fn persist_pane_widths(self) {
+        layout::notify_pane_widths_changed(
+            self.custom_sidebar_width.get_untracked(),
+            self.custom_workbench_width.get_untracked(),
+        );
     }
 
     /// Current available width of the center conversation column (reactive).
@@ -314,7 +393,7 @@ impl Pager {
             LayoutClass::Compact => win_w,
             LayoutClass::Medium => {
                 let side = if self.sidebar_open.get() {
-                    layout::sidebar_width_for(class)
+                    self.sidebar_width()
                 } else {
                     0.0
                 };
@@ -322,12 +401,12 @@ impl Pager {
             }
             LayoutClass::Expanded => {
                 let side = if self.sidebar_open.get() {
-                    layout::sidebar_width_for(class)
+                    self.sidebar_width()
                 } else {
                     0.0
                 };
                 let wb = if self.workbench_visible() {
-                    layout::workbench_width_for(class, win_w)
+                    self.workbench_width()
                 } else {
                     0.0
                 };
@@ -364,7 +443,7 @@ impl Pager {
             return None;
         }
         let safe_left = untracked(|| safe_area().left.0);
-        let sidebar_w = layout::sidebar_width_for(class);
+        let sidebar_w = untracked(|| self.sidebar_width());
         Some((safe_left, (sidebar_w - safe_left).max(1.0)))
     }
 
@@ -381,13 +460,13 @@ impl Pager {
             (w, sa.left.0, sa.right.0)
         });
         let left = if self.sidebar_open.get_untracked() {
-            layout::sidebar_width_for(class)
+            untracked(|| self.sidebar_width())
         } else {
             safe_left
         };
         let right_reserved = if class == LayoutClass::Expanded && self.workbench_visible_untracked()
         {
-            layout::workbench_width_for(class, win_w)
+            untracked(|| self.workbench_width())
         } else {
             safe_right
         };
@@ -995,7 +1074,7 @@ pub fn pager(
                             style.hidden()
                         }
                     }
-                    LayoutClass::Medium | LayoutClass::Expanded => {
+                    LayoutClass::Medium => {
                         let style = style
                             .relative()
                             .h_full()
@@ -1009,9 +1088,29 @@ pub fn pager(
                             style.hidden()
                         }
                     }
+                    LayoutClass::Expanded => {
+                        let style = style
+                            .relative()
+                            .h_full()
+                            .w(px(pager.sidebar_width()))
+                            .flex_shrink_0();
+                        if pager.sidebar_open.get() {
+                            style
+                        } else {
+                            style.hidden()
+                        }
+                    }
                 })
                 .child(sessions),
         )
+        // 1b. Draggable sidebar split divider (Expanded mode only).
+        .child(split_divider(
+            "split-divider-sidebar",
+            move || pager.layout_class() == LayoutClass::Expanded && pager.sidebar_open(),
+            move || untracked(|| pager.sidebar_width()),
+            move |start, delta| pager.set_expanded_sidebar_width(start + delta),
+            move || pager.persist_pane_widths(),
+        ))
         // 2. Center column: Conversation and auxiliary pages.
         .child(
             view()
@@ -1056,6 +1155,14 @@ pub fn pager(
                     |style| style.hidden(),
                 ),
         )
+        // 4b. Draggable Workbench split divider (Expanded mode only).
+        .child(split_divider(
+            "split-divider-workbench",
+            move || pager.layout_class() == LayoutClass::Expanded && pager.workbench_visible(),
+            move || untracked(|| pager.workbench_width()),
+            move |start, delta| pager.set_expanded_workbench_width(start - delta),
+            move || pager.persist_pane_widths(),
+        ))
         // 5. Right column: Workbench (full-screen swipe page in Compact;
         //    slide-over drawer in Medium; docked third column in Expanded).
         .child(
@@ -1101,9 +1208,7 @@ pub fn pager(
                             .relative()
                             .h_full()
                             .w(px(pager.workbench_width()))
-                            .flex_shrink_0()
-                            .border_l_1()
-                            .border_l_color(theme::hairline);
+                            .flex_shrink_0();
                         if pager.workbench_visible() {
                             style
                         } else {
@@ -1113,6 +1218,72 @@ pub fn pager(
                 })
                 .child(when(move || pager.workbench_made.get(), workbench)),
         )
+}
+
+/// Interactive 1pt hairline split divider with a generous horizontal hit-slop
+/// (`13pt` grab target) for resizing docked columns in `Expanded` tablet mode.
+fn split_divider(
+    id: &'static str,
+    visible: impl Fn() -> bool + Copy + 'static,
+    read_width: impl Fn() -> f32 + 'static,
+    apply_width: impl Fn(f32, f32) + 'static,
+    on_commit: impl Fn() + 'static,
+) -> View {
+    let hovered = signal(false);
+    let dragging = signal(false);
+    let start_width = stored(0.0_f32);
+    let on_commit = Rc::new(on_commit);
+    let end_drag = {
+        let on_commit = on_commit.clone();
+        move |_: &ResponderEvent| {
+            if dragging.get_untracked() {
+                dragging.set(false);
+                on_commit();
+            }
+        }
+    };
+    view()
+        .test_id(id)
+        .w(px(1.0))
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::ColResize)
+        .hit_slop(Edges {
+            left: px(6.0),
+            right: px(6.0),
+            ..Edges::default()
+        })
+        .bg(move || {
+            if dragging.get() {
+                theme::primary()
+            } else if hovered.get() {
+                theme::text_muted().opacity(0.45)
+            } else {
+                theme::hairline()
+            }
+        })
+        .style_when(move || !visible(), |style| style.hidden())
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
+            if visible() {
+                request.claim();
+            }
+        }))
+        .keep_touches(true)
+        .on_responder_grant(move |_: &ResponderEvent| {
+            start_width.replace(read_width());
+            dragging.set(true);
+        })
+        .on_responder_move(move |event: &ResponderEvent| {
+            if dragging.get_untracked() {
+                apply_width(start_width.get(), event.gesture.delta.x.0);
+            }
+        })
+        .on_responder_release(end_drag.clone())
+        .on_responder_terminate(end_drag)
 }
 
 #[cfg(test)]
@@ -1410,9 +1581,9 @@ mod tests {
             .unwrap()
             .bounds;
         let expected_center =
-            1194.0 - layout::SIDEBAR_WIDTH_EXPANDED - layout::WORKBENCH_WIDTH_EXPANDED;
+            1194.0 - layout::SIDEBAR_WIDTH_EXPANDED - layout::WORKBENCH_WIDTH_EXPANDED - 2.0;
         assert!((exp_side.size.width.0 - layout::SIDEBAR_WIDTH_EXPANDED).abs() <= 2.0);
-        assert!((exp_home.origin.x.0 - layout::SIDEBAR_WIDTH_EXPANDED).abs() <= 2.0);
+        assert!((exp_home.origin.x.0 - (layout::SIDEBAR_WIDTH_EXPANDED + 1.0)).abs() <= 2.0);
         assert!(
             (exp_home.size.width.0 - expected_center).abs() <= 2.0,
             "expected Expanded center width {expected_center}, got {}",
@@ -1443,5 +1614,161 @@ mod tests {
         app.set_viewport(Size::new(px(390.0), px(844.0))).unwrap();
         app.wait_for("state=Compact:Workbench:side=true:wb=true:mounts=1,1,1:wbback=1")
             .unwrap();
+    }
+
+    #[component]
+    fn ResizableSplitHarness() -> impl IntoElement {
+        layout::set_preferred_pane_widths(None, None);
+        let save_count = signal(0u32);
+        let saved_summary = signal(String::new());
+        layout::set_on_pane_widths_change(Rc::new(move |s, w| {
+            save_count.update(|n| *n += 1);
+            saved_summary.set(format!(
+                "saved={}:{:?}:{:?}",
+                save_count.get_untracked(),
+                s.is_some(),
+                w.is_some()
+            ));
+        }));
+        let pager = Pager::new();
+        view()
+            .size_full()
+            .flex_col()
+            .child(
+                view()
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(text(move || {
+                        format!(
+                            "resize-wb={}:{}",
+                            pager.workbench_visible(),
+                            saved_summary.get()
+                        )
+                    }))
+                    .child(
+                        nsh_base::button()
+                            .test_id("btn-open-wb")
+                            .on_press(move || pager.toggle_workbench())
+                            .child(text("open-wb")),
+                    ),
+            )
+            .child(super::pager(
+                pager,
+                view().test_id("pane-home").flex_1().child(text("home")),
+                view()
+                    .test_id("pane-sessions")
+                    .flex_1()
+                    .child(text("sessions")),
+                || {
+                    view()
+                        .test_id("pane-workbench")
+                        .flex_1()
+                        .child(text("workbench"))
+                        .into_element()
+                },
+            ))
+    }
+
+    #[test]
+    fn expanded_split_dividers_resize_panes_and_persist_widths() {
+        use nsh_core::geometry::{Point, Size};
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::{DragOptions, Headless};
+
+        let mut config = EngineConfig::new(Root::of::<ResizableSplitHarness>());
+        config.viewport = Size::new(px(1194.0), px(834.0));
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("resize-wb=false:").unwrap();
+        app.press("id:btn-open-wb").unwrap();
+        app.wait_for("resize-wb=true:").unwrap();
+
+        // Drag left sidebar divider right by +44pt (296 -> 340).
+        app.drag(
+            "id:split-divider-sidebar",
+            Point::new(px(44.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("resize-wb=true:saved=1:true:false").unwrap();
+
+        let resized_side = app
+            .screen()
+            .layout("id:pane-sessions")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            (resized_side.size.width.0 - (layout::SIDEBAR_WIDTH_EXPANDED + 44.0)).abs() <= 4.0,
+            "expected sidebar width ~{}, got {}",
+            layout::SIDEBAR_WIDTH_EXPANDED + 44.0,
+            resized_side.size.width.0
+        );
+
+        // Drag right Workbench divider left by -36pt (396 -> 432).
+        app.drag(
+            "id:split-divider-workbench",
+            Point::new(px(-36.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("resize-wb=true:saved=2:true:true").unwrap();
+
+        let resized_wb = app
+            .screen()
+            .layout("id:pane-workbench")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            (resized_wb.size.width.0 - (layout::WORKBENCH_WIDTH_EXPANDED + 36.0)).abs() <= 4.0,
+            "expected workbench width ~{}, got {}",
+            layout::WORKBENCH_WIDTH_EXPANDED + 36.0,
+            resized_wb.size.width.0
+        );
+    }
+
+    #[component]
+    fn KeyboardShortcutsHarness() -> impl IntoElement {
+        let pager = Pager::new();
+        on_key_with("mod+b", KeyOptions::default(), move |_| {
+            pager.toggle_sessions();
+        });
+        on_key_with("mod+j", KeyOptions::default(), move |_| {
+            pager.toggle_workbench();
+        });
+        view().size_full().flex_col().child(super::pager(
+            pager,
+            view().flex_1().child(text(move || {
+                format!(
+                    "kbd-side={}-wb={}",
+                    pager.sidebar_open(),
+                    pager.workbench_visible()
+                )
+            })),
+            view().flex_1().child(text("side")),
+            || view().flex_1().child(text("wb")).into_element(),
+        ))
+    }
+
+    #[test]
+    fn hardware_keyboard_shortcuts_toggle_sidebar_and_workbench() {
+        use nsh_core::geometry::Size;
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig::new(Root::of::<KeyboardShortcutsHarness>());
+        config.viewport = Size::new(px(1194.0), px(834.0));
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("kbd-side=true-wb=false").unwrap();
+
+        app.press_key("mod+b").unwrap();
+        app.wait_for("kbd-side=false-wb=false").unwrap();
+        app.press_key("mod+j").unwrap();
+        app.wait_for("kbd-side=false-wb=true").unwrap();
+        app.press_key("mod+b").unwrap();
+        app.wait_for("kbd-side=true-wb=true").unwrap();
     }
 }

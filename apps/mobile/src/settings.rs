@@ -149,6 +149,10 @@ struct StoredSettings {
     auto_continue: bool,
     #[serde(default)]
     update_channel: String,
+    #[serde(default)]
+    tablet_sidebar_width: Option<f32>,
+    #[serde(default)]
+    tablet_workbench_width: Option<f32>,
 }
 
 impl Default for StoredSettings {
@@ -170,6 +174,8 @@ impl Default for StoredSettings {
             show_reasoning: true,
             auto_continue: false,
             update_channel: String::new(),
+            tablet_sidebar_width: None,
+            tablet_workbench_width: None,
         }
     }
 }
@@ -202,6 +208,10 @@ pub struct SettingsState {
     pub auto_continue: Signal<bool>,
     /// The release channel the app checks for updates (`Stable` or `Nightly`).
     pub update_channel: Signal<vibex_mobile_ui::update::UpdateChannel>,
+    /// User-resized tablet left sidebar width in `Expanded` mode, if customized.
+    pub tablet_sidebar_width: Signal<Option<f32>>,
+    /// User-resized tablet right Workbench width in `Expanded` mode, if customized.
+    pub tablet_workbench_width: Signal<Option<f32>>,
     /// Bumped on every language change: the root rebuilds the copy in place.
     pub revision: Signal<u64>,
 }
@@ -246,6 +256,8 @@ impl SettingsState {
             show_reasoning: signal(stored.show_reasoning),
             auto_continue: signal(stored.auto_continue),
             update_channel: signal(initial_channel),
+            tablet_sidebar_width: signal(stored.tablet_sidebar_width),
+            tablet_workbench_width: signal(stored.tablet_workbench_width),
             revision: signal(0),
         };
         if imported {
@@ -274,6 +286,22 @@ impl SettingsState {
         self.refresh_notifications();
         vibex_mobile_ui::motion::set_reduce_motion(self.reduce_motion.get_untracked());
         vibex_mobile_ui::update::set_channel(self.update_channel.get_untracked());
+        vibex_mobile_ui::layout::set_preferred_pane_widths(
+            self.tablet_sidebar_width.get_untracked(),
+            self.tablet_workbench_width.get_untracked(),
+        );
+    }
+
+    /// Persists user-resized `Expanded` tablet split column widths.
+    pub fn set_tablet_pane_widths(&self, sidebar: Option<f32>, workbench: Option<f32>) {
+        if self.tablet_sidebar_width.get_untracked() == sidebar
+            && self.tablet_workbench_width.get_untracked() == workbench
+        {
+            return;
+        }
+        self.tablet_sidebar_width.set(sidebar);
+        self.tablet_workbench_width.set(workbench);
+        self.persist();
     }
 
     /// Chooses an appearance and keeps it.
@@ -441,6 +469,8 @@ impl SettingsState {
             show_reasoning: self.show_reasoning.get_untracked(),
             auto_continue: self.auto_continue.get_untracked(),
             update_channel: self.update_channel.get_untracked().to_storage().to_owned(),
+            tablet_sidebar_width: self.tablet_sidebar_width.get_untracked(),
+            tablet_workbench_width: self.tablet_workbench_width.get_untracked(),
         };
         if let Ok(text) = serde_json::to_string(&stored) {
             let _ = Storage::set_item(SETTINGS_KEY, text);
@@ -469,6 +499,8 @@ impl From<crate::migration::ImportedSettings> for StoredSettings {
             show_reasoning: true,
             auto_continue: false,
             update_channel: String::new(),
+            tablet_sidebar_width: None,
+            tablet_workbench_width: None,
         }
     }
 }

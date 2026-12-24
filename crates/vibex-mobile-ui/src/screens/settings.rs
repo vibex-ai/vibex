@@ -569,6 +569,8 @@ fn tablet_nav_row(
                 theme::block_surface()
             }
         })
+        .cursor(Cursor::Pointer)
+        .hover(|style| style.bg(theme::row_pressed_bg()))
         .active(|style| style.bg(theme::row_pressed_bg()))
         .on_press(on_press)
         .child(

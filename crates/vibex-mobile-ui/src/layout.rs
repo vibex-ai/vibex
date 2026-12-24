@@ -5,6 +5,8 @@
 //! columns, horizontal safe-area clearance (landscape cutouts and iPadOS
 //! window controls), and centered modal overlays.
 
+use std::{cell::RefCell, rc::Rc};
+
 use nsh_core::prelude::*;
 
 /// Minimum logical viewport width for a two-pane tablet/foldable layout.
@@ -49,8 +51,24 @@ pub const SIDEBAR_WIDTH_MEDIUM: f32 = 280.0;
 /// Persistent left Sessions sidebar width in `Expanded` three-pane layouts.
 pub const SIDEBAR_WIDTH_EXPANDED: f32 = 296.0;
 
+/// Minimum user-resized width for the `Expanded` left Sessions sidebar.
+pub const SIDEBAR_MIN_WIDTH: f32 = 240.0;
+
+/// Maximum user-resized width for the `Expanded` left Sessions sidebar.
+pub const SIDEBAR_MAX_WIDTH: f32 = 380.0;
+
 /// Docked right Workbench pane width in `Expanded` three-pane layouts.
 pub const WORKBENCH_WIDTH_EXPANDED: f32 = 396.0;
+
+/// Minimum user-resized width for the `Expanded` right Workbench pane.
+pub const WORKBENCH_MIN_WIDTH: f32 = 320.0;
+
+/// Maximum user-resized width for the `Expanded` right Workbench pane.
+pub const WORKBENCH_MAX_WIDTH: f32 = 560.0;
+
+/// Minimum width guaranteed to the center conversation pane when sidebars are
+/// resized in `Expanded` three-pane mode.
+pub const CENTER_MIN_WIDTH: f32 = 400.0;
 
 /// Minimum width of the slide-over Workbench drawer in `Medium` layouts.
 pub const WORKBENCH_OVERLAY_MIN_WIDTH: f32 = 360.0;
@@ -137,6 +155,78 @@ pub fn workbench_width_for(class: LayoutClass, viewport_width: f32) -> f32 {
     }
 }
 
+/// Clamps a desired `Expanded` left sidebar width while preserving at least
+/// [`CENTER_MIN_WIDTH`] for the center conversation column.
+pub fn clamp_sidebar_width(desired: f32, viewport_width: f32, active_workbench_width: f32) -> f32 {
+    let available_max = (viewport_width - active_workbench_width - CENTER_MIN_WIDTH)
+        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    desired.clamp(SIDEBAR_MIN_WIDTH, available_max)
+}
+
+/// Clamps a desired `Expanded` right Workbench width while preserving at least
+/// [`CENTER_MIN_WIDTH`] for the center conversation column.
+pub fn clamp_workbench_width(desired: f32, viewport_width: f32, active_sidebar_width: f32) -> f32 {
+    let available_max = (viewport_width - active_sidebar_width - CENTER_MIN_WIDTH)
+        .clamp(WORKBENCH_MIN_WIDTH, WORKBENCH_MAX_WIDTH);
+    desired.clamp(WORKBENCH_MIN_WIDTH, available_max)
+}
+
+type PaneWidthObserver = Rc<dyn Fn(Option<f32>, Option<f32>)>;
+
+#[derive(Default)]
+struct PaneWidthPrefs {
+    sidebar: Option<f32>,
+    workbench: Option<f32>,
+    on_change: Option<PaneWidthObserver>,
+}
+
+thread_local! {
+    /// Persisted user-resized tablet column widths for the current engine thread.
+    static PANE_WIDTH_PREFS: RefCell<PaneWidthPrefs> = RefCell::new(PaneWidthPrefs::default());
+}
+
+/// Loads saved tablet column widths from the host app's preference store.
+pub fn set_preferred_pane_widths(sidebar: Option<f32>, workbench: Option<f32>) {
+    let sidebar = sidebar
+        .filter(|w| w.is_finite())
+        .map(|w| w.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH));
+    let workbench = workbench
+        .filter(|w| w.is_finite())
+        .map(|w| w.clamp(WORKBENCH_MIN_WIDTH, WORKBENCH_MAX_WIDTH));
+    PANE_WIDTH_PREFS.with(|prefs| {
+        let mut prefs = prefs.borrow_mut();
+        prefs.sidebar = sidebar;
+        prefs.workbench = workbench;
+    });
+}
+
+/// Returns the user-preferred `Expanded` left sidebar width, if set.
+pub fn preferred_sidebar_width() -> Option<f32> {
+    PANE_WIDTH_PREFS.with(|prefs| prefs.borrow().sidebar)
+}
+
+/// Returns the user-preferred `Expanded` right Workbench width, if set.
+pub fn preferred_workbench_width() -> Option<f32> {
+    PANE_WIDTH_PREFS.with(|prefs| prefs.borrow().workbench)
+}
+
+/// Registers a host callback invoked when the user finishes resizing a tablet
+/// split column so the widths persist across restarts.
+pub fn set_on_pane_widths_change(observer: PaneWidthObserver) {
+    PANE_WIDTH_PREFS.with(|prefs| {
+        prefs.borrow_mut().on_change = Some(observer);
+    });
+}
+
+/// Records updated column widths and notifies the persistence observer, if any.
+pub fn notify_pane_widths_changed(sidebar: Option<f32>, workbench: Option<f32>) {
+    set_preferred_pane_widths(sidebar, workbench);
+    let observer = PANE_WIDTH_PREFS.with(|prefs| prefs.borrow().on_change.clone());
+    if let Some(observer) = observer {
+        observer(preferred_sidebar_width(), preferred_workbench_width());
+    }
+}
+
 /// Full-width column centered inside its parent and capped at `max_width` on
 /// wide viewports.
 pub fn centered_column(max_width: f32) -> View {
@@ -184,6 +274,21 @@ mod tests {
     fn content_width_caps_wide_viewports_without_shrinking_phones() {
         assert_eq!(content_width_for(390.0, PROSE_MAX_WIDTH), 390.0);
         assert_eq!(content_width_for(1194.0, PROSE_MAX_WIDTH), PROSE_MAX_WIDTH);
+    }
+
+    #[test]
+    fn pane_width_clamping_preserves_center_minimum_width() {
+        // 1194pt Expanded with 396pt workbench -> max sidebar = min(380, 1194 - 396 - 400 = 398) = 380.
+        assert_eq!(clamp_sidebar_width(500.0, 1194.0, 396.0), SIDEBAR_MAX_WIDTH);
+        assert_eq!(clamp_sidebar_width(120.0, 1194.0, 396.0), SIDEBAR_MIN_WIDTH);
+        // Tighter 1080pt Expanded with 396pt workbench -> max sidebar = 1080 - 396 - 400 = 284.
+        assert_eq!(clamp_sidebar_width(360.0, 1080.0, 396.0), 284.0);
+        // 1194pt Expanded with 296pt sidebar -> max workbench = min(560, 1194 - 296 - 400 = 498) = 498.
+        assert_eq!(clamp_workbench_width(560.0, 1194.0, 296.0), 498.0);
+        assert_eq!(
+            clamp_workbench_width(200.0, 1194.0, 296.0),
+            WORKBENCH_MIN_WIDTH
+        );
     }
 
     #[component]

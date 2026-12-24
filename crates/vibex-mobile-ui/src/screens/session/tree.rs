@@ -894,6 +894,10 @@ fn row_item(
                 .flex_row()
                 .items_center()
                 .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                .cursor(Cursor::Pointer)
+                .when(!active, |plate| {
+                    plate.hover(|style| style.bg(theme::row_pressed_bg()))
+                })
                 .when(active && !in_card, |plate| {
                     plate.bg(theme::sidebar_open_row_bg()).shadow_xs()
                 })
