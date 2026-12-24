@@ -2481,9 +2481,207 @@ impl Drop for InitialTurnGuard {
     }
 }
 
+fn is_subagent_room_timeline_item(item: &TimelineItem) -> bool {
+    item.subagent_parent_ref().is_some()
+        || item
+            .provider_correlation_id
+            .as_deref()
+            .is_some_and(|cid| cid.starts_with("subagent:"))
+}
+
+fn is_claude_transcript_echo_room_tool(tool: &vibex_core::ToolCallPayload) -> bool {
+    matches!(
+        tool.tool_name.as_str(),
+        "claude_prompt" | "claude_message" | "claude_thinking" | "claude_tool"
+    ) || tool.summary == "Claude tool call"
+}
+
+fn join_room_reply_segments(sealed: &[String], tail: Option<&str>) -> Option<String> {
+    let mut parts: Vec<&str> = sealed
+        .iter()
+        .map(String::as_str)
+        .filter(|seg| !seg.trim().is_empty() && !is_bot_quiet_reply(seg))
+        .collect();
+    if let Some(t) = tail
+        && !t.trim().is_empty()
+        && !is_bot_quiet_reply(t)
+    {
+        parts.push(t);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n[[NEXT]]\n"))
+    }
+}
+
+/// Reconstructs the full visible Bot reply (joining multiple assistant text
+/// segments separated by tool calls, provider message IDs, or phase boundaries
+/// with `[[NEXT]]`) from a turn's persisted timeline items.
+fn collect_room_turn_reply_from_items<'a>(
+    items: impl IntoIterator<Item = &'a TimelineItem>,
+) -> Option<String> {
+    let mut sealed_segments: Vec<String> = Vec::new();
+    let mut open_text = String::new();
+    let mut open_correlation: Option<String> = None;
+    let mut open_phase: Option<AgentMessagePhase> = None;
+    let mut unreset_sealed_prefix = String::new();
+    let mut saw_quiet_only = false;
+
+    let seal_open = |sealed_segments: &mut Vec<String>,
+                     open_text: &mut String,
+                     open_correlation: &mut Option<String>,
+                     open_phase: &mut Option<AgentMessagePhase>,
+                     unreset_sealed_prefix: &mut String,
+                     resets_acp_segment: bool| {
+        if !open_text.is_empty() {
+            let raw = std::mem::take(open_text);
+            if resets_acp_segment {
+                unreset_sealed_prefix.clear();
+            } else {
+                unreset_sealed_prefix.push_str(&raw);
+            }
+            if !raw.trim().is_empty() && !is_bot_quiet_reply(&raw) {
+                sealed_segments.push(raw);
+            }
+        } else if resets_acp_segment {
+            unreset_sealed_prefix.clear();
+        }
+        *open_correlation = None;
+        *open_phase = None;
+    };
+
+    for item in items {
+        match &item.payload {
+            TimelinePayload::AgentMessageDelta(delta) => {
+                if is_subagent_room_timeline_item(item)
+                    || delta.phase == Some(AgentMessagePhase::Commentary)
+                    || delta.text_delta.is_empty()
+                {
+                    continue;
+                }
+                let correlation = item
+                    .provider_correlation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let phase_changed =
+                    !open_text.is_empty() && delta.phase.is_some() && open_phase != delta.phase;
+                let correlation_changed = !open_text.is_empty()
+                    && correlation.is_some()
+                    && open_correlation.is_some()
+                    && open_correlation.as_deref() != correlation;
+                if phase_changed || correlation_changed {
+                    seal_open(
+                        &mut sealed_segments,
+                        &mut open_text,
+                        &mut open_correlation,
+                        &mut open_phase,
+                        &mut unreset_sealed_prefix,
+                        phase_changed,
+                    );
+                }
+                if open_correlation.is_none()
+                    && let Some(cid) = correlation
+                {
+                    open_correlation = Some(cid.to_string());
+                }
+                if open_phase.is_none() && delta.phase.is_some() {
+                    open_phase = delta.phase;
+                }
+                open_text.push_str(&delta.text_delta);
+            }
+            TimelinePayload::AgentMessage(msg) => {
+                if is_subagent_room_timeline_item(item) {
+                    continue;
+                }
+                open_text.clear();
+                open_correlation = None;
+                open_phase = None;
+                let effective = if !unreset_sealed_prefix.is_empty()
+                    && let Some(rem) = msg.text.strip_prefix(unreset_sealed_prefix.as_str())
+                {
+                    rem
+                } else {
+                    msg.text.as_str()
+                };
+                unreset_sealed_prefix.clear();
+                if is_bot_quiet_reply(effective) {
+                    saw_quiet_only = true;
+                    continue;
+                }
+                if !effective.trim().is_empty() {
+                    sealed_segments.push(effective.to_string());
+                }
+            }
+            TimelinePayload::ToolCall(tool) => {
+                if is_subagent_room_timeline_item(item) || is_claude_transcript_echo_room_tool(tool)
+                {
+                    continue;
+                }
+                seal_open(
+                    &mut sealed_segments,
+                    &mut open_text,
+                    &mut open_correlation,
+                    &mut open_phase,
+                    &mut unreset_sealed_prefix,
+                    true,
+                );
+            }
+            TimelinePayload::Command(_)
+            | TimelinePayload::FileOperation(_)
+            | TimelinePayload::WebSearch(_)
+            | TimelinePayload::Collaboration(_)
+            | TimelinePayload::ImageGeneration(_) => {
+                if is_subagent_room_timeline_item(item) {
+                    continue;
+                }
+                seal_open(
+                    &mut sealed_segments,
+                    &mut open_text,
+                    &mut open_correlation,
+                    &mut open_phase,
+                    &mut unreset_sealed_prefix,
+                    true,
+                );
+            }
+            TimelinePayload::Reasoning(_)
+            | TimelinePayload::Plan(_)
+            | TimelinePayload::TodoUpdate(_)
+            | TimelinePayload::PermissionRequest(_)
+            | TimelinePayload::ElicitationRequest(_)
+            | TimelinePayload::UiSurface(_) => {
+                if is_subagent_room_timeline_item(item) {
+                    continue;
+                }
+                seal_open(
+                    &mut sealed_segments,
+                    &mut open_text,
+                    &mut open_correlation,
+                    &mut open_phase,
+                    &mut unreset_sealed_prefix,
+                    false,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    join_room_reply_segments(&sealed_segments, Some(&open_text)).or_else(|| {
+        if saw_quiet_only || is_bot_quiet_reply(&open_text) {
+            Some("[[QUIET]]".to_string())
+        } else {
+            None
+        }
+    })
+}
+
 struct RoomStreamAccumulator {
+    sealed_segments: Vec<String>,
     streamed_text: String,
-    saw_final_answer_phase: bool,
+    open_correlation: Option<String>,
+    open_phase: Option<AgentMessagePhase>,
+    unreset_sealed_prefix: String,
     captured_final: Option<String>,
     streaming_emitted: bool,
     streamed_multi_bubble: bool,
@@ -2492,12 +2690,39 @@ struct RoomStreamAccumulator {
 impl RoomStreamAccumulator {
     fn new(emitted_streaming: bool) -> Self {
         Self {
+            sealed_segments: Vec::new(),
             streamed_text: String::new(),
-            saw_final_answer_phase: false,
+            open_correlation: None,
+            open_phase: None,
+            unreset_sealed_prefix: String::new(),
             captured_final: None,
             streaming_emitted: emitted_streaming,
             streamed_multi_bubble: false,
         }
+    }
+
+    fn seal_open_segment(&mut self, resets_acp_segment: bool) {
+        if !self.streamed_text.is_empty() {
+            let raw = std::mem::take(&mut self.streamed_text);
+            if resets_acp_segment {
+                self.unreset_sealed_prefix.clear();
+            } else {
+                self.unreset_sealed_prefix.push_str(&raw);
+            }
+            if !raw.trim().is_empty() && !is_bot_quiet_reply(&raw) {
+                self.sealed_segments.push(raw);
+            }
+        } else if resets_acp_segment {
+            self.unreset_sealed_prefix.clear();
+        }
+        self.open_correlation = None;
+        self.open_phase = None;
+    }
+
+    fn take_resolved_reply(&mut self) -> Option<String> {
+        self.captured_final
+            .take()
+            .or_else(|| join_room_reply_segments(&self.sealed_segments, Some(&self.streamed_text)))
     }
 
     fn handle_live_event(
@@ -2514,25 +2739,44 @@ impl RoomStreamAccumulator {
         }
         match &live.item.payload {
             TimelinePayload::AgentMessageDelta(delta) => {
-                if delta.phase == Some(AgentMessagePhase::Commentary) {
-                    return;
-                }
-                if delta.phase == Some(AgentMessagePhase::FinalAnswer) {
-                    if !self.saw_final_answer_phase {
-                        self.saw_final_answer_phase = true;
-                        self.streamed_text.clear();
-                    }
-                    self.streamed_text.push_str(&delta.text_delta);
-                } else if !self.saw_final_answer_phase {
-                    self.streamed_text.push_str(&delta.text_delta);
-                } else {
-                    return;
-                }
-                if !self.streamed_text.trim().is_empty()
-                    && !is_bot_quiet_reply(&self.streamed_text)
-                    && !is_potential_bot_quiet_prefix(&self.streamed_text)
+                if is_subagent_room_timeline_item(&live.item)
+                    || delta.phase == Some(AgentMessagePhase::Commentary)
+                    || delta.text_delta.is_empty()
                 {
-                    if split_bot_message_bubbles_streaming(&self.streamed_text).len() > 1 {
+                    return;
+                }
+                let correlation = live
+                    .item
+                    .provider_correlation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let phase_changed = !self.streamed_text.is_empty()
+                    && delta.phase.is_some()
+                    && self.open_phase != delta.phase;
+                let correlation_changed = !self.streamed_text.is_empty()
+                    && correlation.is_some()
+                    && self.open_correlation.is_some()
+                    && self.open_correlation.as_deref() != correlation;
+                if phase_changed || correlation_changed {
+                    self.seal_open_segment(phase_changed);
+                }
+                if self.open_correlation.is_none()
+                    && let Some(cid) = correlation
+                {
+                    self.open_correlation = Some(cid.to_string());
+                }
+                if self.open_phase.is_none() && delta.phase.is_some() {
+                    self.open_phase = delta.phase;
+                }
+                self.streamed_text.push_str(&delta.text_delta);
+
+                let open_tail = (!self.streamed_text.trim().is_empty()
+                    && !is_bot_quiet_reply(&self.streamed_text)
+                    && !is_potential_bot_quiet_prefix(&self.streamed_text))
+                .then_some(self.streamed_text.as_str());
+                if let Some(combined) = join_room_reply_segments(&self.sealed_segments, open_tail) {
+                    if split_bot_message_bubbles_streaming(&combined).len() > 1 {
                         self.streamed_multi_bubble = true;
                     }
                     self.streaming_emitted = true;
@@ -2540,12 +2784,53 @@ impl RoomStreamAccumulator {
                         room_id: room_id.to_string(),
                         bot_id: target_bot.id.clone(),
                         sender_label: target_bot.name.clone(),
-                        text: self.streamed_text.clone(),
+                        text: combined,
                     });
                 }
             }
             TimelinePayload::AgentMessage(msg) if msg.is_final && !msg.text.trim().is_empty() => {
-                self.captured_final = Some(msg.text.clone());
+                if is_subagent_room_timeline_item(&live.item) {
+                    return;
+                }
+                self.streamed_text.clear();
+                self.open_correlation = None;
+                self.open_phase = None;
+                let effective = if !self.unreset_sealed_prefix.is_empty()
+                    && let Some(rem) = msg.text.strip_prefix(self.unreset_sealed_prefix.as_str())
+                {
+                    rem
+                } else {
+                    msg.text.as_str()
+                };
+                self.unreset_sealed_prefix.clear();
+                self.captured_final =
+                    join_room_reply_segments(&self.sealed_segments, Some(effective))
+                        .or_else(|| is_bot_quiet_reply(effective).then(|| "[[QUIET]]".to_string()));
+            }
+            TimelinePayload::ToolCall(tool)
+                if !is_subagent_room_timeline_item(&live.item)
+                    && !is_claude_transcript_echo_room_tool(tool) =>
+            {
+                self.seal_open_segment(true);
+            }
+            TimelinePayload::Command(_)
+            | TimelinePayload::FileOperation(_)
+            | TimelinePayload::WebSearch(_)
+            | TimelinePayload::Collaboration(_)
+            | TimelinePayload::ImageGeneration(_)
+                if !is_subagent_room_timeline_item(&live.item) =>
+            {
+                self.seal_open_segment(true);
+            }
+            TimelinePayload::Reasoning(_)
+            | TimelinePayload::Plan(_)
+            | TimelinePayload::TodoUpdate(_)
+            | TimelinePayload::PermissionRequest(_)
+            | TimelinePayload::ElicitationRequest(_)
+            | TimelinePayload::UiSurface(_)
+                if !is_subagent_room_timeline_item(&live.item) =>
+            {
+                self.seal_open_segment(false);
             }
             _ => {}
         }
@@ -13360,16 +13645,8 @@ impl BotService {
 
         match dispatch_result {
             Ok(items) => {
-                let immediate_reply = items
-                    .iter()
-                    .rev()
-                    .find_map(|item| match &item.payload {
-                        TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                            Some(msg.text.clone())
-                        }
-                        _ => None,
-                    })
-                    .or_else(|| accumulator.captured_final.take());
+                let immediate_reply = collect_room_turn_reply_from_items(items.iter())
+                    .or_else(|| accumulator.take_resolved_reply());
                 if let Some(reply_text) = immediate_reply {
                     let posted = self
                         .settle_room_reply(
@@ -13454,41 +13731,30 @@ impl BotService {
                                 }
                             };
                             if settled {
-                                let reply = accumulator.captured_final.take().or_else(|| {
-                                    open_database(&service.db_path)
-                                        .ok()
-                                        .and_then(|conn| {
-                                            TimelineRepository::fetch_before(
-                                                &conn,
-                                                &target_session_id,
-                                                None,
-                                                30,
-                                            )
+                                let reply = accumulator
+                                    .captured_final
+                                    .take()
+                                    .or_else(|| {
+                                        open_database(&service.db_path)
                                             .ok()
-                                        })
-                                        .and_then(|page| {
-                                            page.items
-                                                .iter()
-                                                .rev()
-                                                .filter(|item| item.sequence > seq_before)
-                                                .find_map(|item| match &item.payload {
-                                                    TimelinePayload::AgentMessage(msg)
-                                                        if !msg.text.trim().is_empty() =>
-                                                    {
-                                                        Some(msg.text.clone())
-                                                    }
-                                                    _ => None,
-                                                })
-                                        })
-                                        .or_else(|| {
-                                            let trimmed = accumulator.streamed_text.trim();
-                                            if trimmed.is_empty() {
-                                                None
-                                            } else {
-                                                Some(accumulator.streamed_text.clone())
-                                            }
-                                        })
-                                });
+                                            .and_then(|conn| {
+                                                TimelineRepository::fetch_before(
+                                                    &conn,
+                                                    &target_session_id,
+                                                    None,
+                                                    60,
+                                                )
+                                                .ok()
+                                            })
+                                            .and_then(|page| {
+                                                collect_room_turn_reply_from_items(
+                                                    page.items
+                                                        .iter()
+                                                        .filter(|item| item.sequence > seq_before),
+                                                )
+                                            })
+                                    })
+                                    .or_else(|| accumulator.take_resolved_reply());
                                 if let Some(reply_text) = reply {
                                     let posted = service
                                         .settle_room_reply(
@@ -14036,12 +14302,7 @@ impl BotService {
             }
         }
 
-        let immediate_reply = items.iter().rev().find_map(|item| match &item.payload {
-            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                Some(msg.text.clone())
-            }
-            _ => None,
-        });
+        let immediate_reply = collect_room_turn_reply_from_items(items.iter());
 
         let reply_text = if let Some(immediate) = immediate_reply {
             immediate
@@ -14096,29 +14357,22 @@ impl BotService {
             }
             accumulator
                 .captured_final
+                .take()
                 .or_else(|| {
                     open_database(&self.db_path)
                         .ok()
                         .and_then(|conn| {
-                            TimelineRepository::fetch_before(&conn, &target_session_id, None, 20)
+                            TimelineRepository::fetch_before(&conn, &target_session_id, None, 60)
                                 .ok()
                         })
                         .and_then(|page| {
-                            page.items
-                                .iter()
-                                .rev()
-                                .filter(|item| item.sequence > seq_before)
-                                .find_map(|item| match &item.payload {
-                                    TimelinePayload::AgentMessage(msg)
-                                        if !msg.text.trim().is_empty() =>
-                                    {
-                                        Some(msg.text.clone())
-                                    }
-                                    _ => None,
-                                })
+                            collect_room_turn_reply_from_items(
+                                page.items.iter().filter(|item| item.sequence > seq_before),
+                            )
                         })
                 })
-                .unwrap_or(accumulator.streamed_text)
+                .or_else(|| accumulator.take_resolved_reply())
+                .unwrap_or_default()
         };
 
         let quiet = reply_text.trim().is_empty() || is_bot_quiet_reply(&reply_text);
@@ -18935,6 +19189,88 @@ mod tests {
         assert!(acc.streaming_emitted);
         assert!(acc.streamed_multi_bubble);
         assert_eq!(acc.captured_final.as_deref(), Some("第一段[[NEXT]]第二段"));
+
+        // Multi-reply turn separated by tool calls preserves earlier segment with [[NEXT]].
+        let mut multi_acc = RoomStreamAccumulator::new(false);
+        multi_acc.handle_live_event(
+            &make_live(
+                &session_id,
+                10,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "先确认第一个问题".into(),
+                    chunk_index: 0,
+                    phase: None,
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        multi_acc.handle_live_event(
+            &make_live(
+                &session_id,
+                11,
+                TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                    tool_call_id: "tc_room_1".into(),
+                    tool_name: "read_file".into(),
+                    status: vibex_core::ToolCallStatus::Completed,
+                    summary: "Read file".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        multi_acc.handle_live_event(
+            &make_live(
+                &session_id,
+                12,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "再确认第二个问题".into(),
+                    chunk_index: 1,
+                    phase: None,
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        multi_acc.handle_live_event(
+            &make_live(
+                &session_id,
+                13,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "再确认第二个问题".into(),
+                    is_final: true,
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        let _ = rx.try_recv();
+        let multi_second = rx.try_recv().expect("second segment streaming emitted");
+        assert!(matches!(
+            multi_second,
+            BotEvent::RoomReplyStreaming { ref text, .. }
+                if text == "先确认第一个问题\n[[NEXT]]\n再确认第二个问题"
+        ));
+        assert!(multi_acc.streamed_multi_bubble);
+        assert_eq!(
+            multi_acc.take_resolved_reply().as_deref(),
+            Some("先确认第一个问题\n[[NEXT]]\n再确认第二个问题")
+        );
 
         // Quiet prefix must not emit streaming events.
         let mut quiet_acc = RoomStreamAccumulator::new(false);

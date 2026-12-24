@@ -20388,6 +20388,31 @@ fn is_streaming_timeline_delta(payload: &TimelinePayload) -> bool {
 /// - Preserves structured `BotTimelineEventPayload` pills, inline elicitation
 ///   questions, deduplicated `UiSurface` smart cards, error banners, and a single
 ///   compact typing bubble while the Bot is working.
+fn is_subagent_bot_timeline_item(item: &vibex_core::TimelineItem) -> bool {
+    item.subagent_parent_ref().is_some()
+        || item
+            .provider_correlation_id
+            .as_deref()
+            .is_some_and(|cid| cid.starts_with("subagent:"))
+}
+
+fn is_claude_transcript_echo_bot_tool(tool: &vibex_core::ToolCallPayload) -> bool {
+    matches!(
+        tool.tool_name.as_str(),
+        "claude_prompt" | "claude_message" | "claude_thinking" | "claude_tool"
+    ) || tool.summary == "Claude tool call"
+}
+
+struct OpenMobileBotTextRun {
+    anchor_seq: i64,
+    last_seq: i64,
+    ts_ms: i64,
+    turn_id: String,
+    correlation: Option<String>,
+    phase: Option<vibex_core::AgentMessagePhase>,
+    text: String,
+}
+
 fn project_bot_timeline_entries(
     items: &[vibex_core::TimelineItem],
     pending: Option<&PendingTurn>,
@@ -20401,58 +20426,57 @@ fn project_bot_timeline_entries(
     let mut seen_surfaces: BTreeSet<vibex_core::UiSurfaceId> = BTreeSet::new();
     let mut entries = Vec::new();
     let mut current_turn_id = String::from("bot-turn");
-    let mut pending_text = String::new();
-    let mut pending_ts: Option<i64> = None;
-    let mut pending_first_seq: Option<i64> = None;
-    let mut pending_seq: i64 = 0;
-    let mut pending_turn_id = current_turn_id.clone();
-    let mut pending_saw_final_answer = false;
+    let mut open_run: Option<OpenMobileBotTextRun> = None;
+    let mut unreset_sealed_prefix = String::new();
     let mut stream_flush_count: usize = 0;
 
-    let mut flush_pending = |entries: &mut Vec<TimelineEntry>,
-                             pending_text: &mut String,
-                             pending_ts: &mut Option<i64>,
-                             pending_first_seq: &mut Option<i64>,
-                             pending_seq: i64,
-                             pending_turn_id: &str,
-                             pending_saw_final_answer: &mut bool| {
-        let raw = std::mem::take(pending_text);
-        let ts_ms = pending_ts.unwrap_or(0);
-        let anchor_seq = pending_first_seq.take().unwrap_or(pending_seq);
-        let bubbles = vibex_core::split_bot_message_bubbles_streaming(&raw);
-        if !bubbles.is_empty() {
-            let flush_id = stream_flush_count;
-            stream_flush_count += 1;
-            for (idx, bubble) in bubbles.into_iter().enumerate() {
-                entries.push(TimelineEntry {
-                    id: format!("bot-stream:{flush_id}:{anchor_seq}:{idx}"),
-                    kind: EntryKind::Agent,
-                    body: bubble,
-                    streaming: true,
-                    turn_id: pending_turn_id.to_owned(),
-                    last_sequence: pending_seq,
-                    started_at_ms: ts_ms,
-                    complete: false,
-                    conclusion: true,
-                    ..TimelineEntry::default()
-                });
+    let session_settled = matches!(
+        effective_state,
+        Some(AgentSessionState::Idle | AgentSessionState::Error | AgentSessionState::Closed)
+    );
+
+    let mut seal_open_run = |entries: &mut Vec<TimelineEntry>,
+                             open_run: &mut Option<OpenMobileBotTextRun>,
+                             unreset_sealed_prefix: &mut String,
+                             resets_acp_segment: bool| {
+        if let Some(run) = open_run.take() {
+            if resets_acp_segment {
+                unreset_sealed_prefix.clear();
+            } else {
+                unreset_sealed_prefix.push_str(&run.text);
             }
+            let bubbles = vibex_core::split_bot_message_bubbles(&run.text);
+            if !bubbles.is_empty() {
+                let flush_id = stream_flush_count;
+                stream_flush_count += 1;
+                for (idx, bubble) in bubbles.into_iter().enumerate() {
+                    entries.push(TimelineEntry {
+                        id: format!("bot-stream:{flush_id}:{}:{idx}", run.anchor_seq),
+                        kind: EntryKind::Agent,
+                        body: bubble,
+                        streaming: false,
+                        turn_id: run.turn_id.clone(),
+                        last_sequence: run.last_seq,
+                        started_at_ms: run.ts_ms,
+                        complete: true,
+                        conclusion: true,
+                        ..TimelineEntry::default()
+                    });
+                }
+            }
+        } else if resets_acp_segment {
+            unreset_sealed_prefix.clear();
         }
-        *pending_ts = None;
-        *pending_saw_final_answer = false;
     };
 
     for item in items {
         match &item.payload {
             TimelinePayload::UserMessage(msg) => {
-                flush_pending(
+                seal_open_run(
                     &mut entries,
-                    &mut pending_text,
-                    &mut pending_ts,
-                    &mut pending_first_seq,
-                    pending_seq,
-                    &pending_turn_id,
-                    &mut pending_saw_final_answer,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    true,
                 );
                 if is_hidden_internal_bot_trigger(msg)
                     || (msg.text.trim().is_empty() && msg.attachments.is_empty())
@@ -20484,36 +20508,64 @@ fn project_bot_timeline_entries(
                 });
             }
             TimelinePayload::AgentMessageDelta(delta) => {
-                if delta.phase == Some(vibex_core::AgentMessagePhase::Commentary) {
+                if is_subagent_bot_timeline_item(item) || delta.text_delta.is_empty() {
                     continue;
                 }
-                if delta.phase == Some(vibex_core::AgentMessagePhase::FinalAnswer) {
-                    if !pending_saw_final_answer {
-                        pending_text.clear();
-                        pending_saw_final_answer = true;
+                let correlation = item
+                    .provider_correlation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(run) = open_run.as_ref() {
+                    let phase_changed = delta.phase.is_some() && run.phase != delta.phase;
+                    let correlation_changed = correlation.is_some()
+                        && run.correlation.is_some()
+                        && run.correlation.as_deref() != correlation;
+                    if phase_changed || correlation_changed {
+                        seal_open_run(
+                            &mut entries,
+                            &mut open_run,
+                            &mut unreset_sealed_prefix,
+                            phase_changed,
+                        );
                     }
-                    pending_text.push_str(&delta.text_delta);
-                    pending_ts.get_or_insert(item.timestamp_ms);
-                    pending_first_seq.get_or_insert(item.sequence);
-                    pending_seq = item.sequence;
-                    pending_turn_id = current_turn_id.clone();
-                } else if !pending_saw_final_answer {
-                    pending_text.push_str(&delta.text_delta);
-                    pending_ts.get_or_insert(item.timestamp_ms);
-                    pending_first_seq.get_or_insert(item.sequence);
-                    pending_seq = item.sequence;
-                    pending_turn_id = current_turn_id.clone();
                 }
+                let run = open_run.get_or_insert_with(|| OpenMobileBotTextRun {
+                    anchor_seq: item.sequence,
+                    last_seq: item.sequence,
+                    ts_ms: item.timestamp_ms,
+                    turn_id: current_turn_id.clone(),
+                    correlation: correlation.map(str::to_owned),
+                    phase: delta.phase,
+                    text: String::new(),
+                });
+                if run.correlation.is_none()
+                    && let Some(cid) = correlation
+                {
+                    run.correlation = Some(cid.to_owned());
+                }
+                run.last_seq = item.sequence;
+                run.text.push_str(&delta.text_delta);
             }
             TimelinePayload::AgentMessage(msg) => {
-                pending_text.clear();
-                pending_ts = None;
-                pending_first_seq = None;
-                pending_saw_final_answer = false;
-                if msg.text.trim().is_empty() || vibex_core::is_bot_quiet_reply(&msg.text) {
+                if is_subagent_bot_timeline_item(item) {
                     continue;
                 }
-                for (idx, bubble) in vibex_core::split_bot_message_bubbles(&msg.text)
+                open_run = None;
+                let effective_text = if !unreset_sealed_prefix.is_empty()
+                    && let Some(remainder) = msg.text.strip_prefix(unreset_sealed_prefix.as_str())
+                {
+                    remainder
+                } else {
+                    msg.text.as_str()
+                };
+                unreset_sealed_prefix.clear();
+                if effective_text.trim().is_empty()
+                    || vibex_core::is_bot_quiet_reply(effective_text)
+                {
+                    continue;
+                }
+                for (idx, bubble) in vibex_core::split_bot_message_bubbles(effective_text)
                     .into_iter()
                     .enumerate()
                 {
@@ -20530,15 +20582,52 @@ fn project_bot_timeline_entries(
                     });
                 }
             }
-            TimelinePayload::ElicitationRequest(request) => {
-                flush_pending(
+            TimelinePayload::ToolCall(tool) => {
+                if is_subagent_bot_timeline_item(item) || is_claude_transcript_echo_bot_tool(tool) {
+                    continue;
+                }
+                seal_open_run(
                     &mut entries,
-                    &mut pending_text,
-                    &mut pending_ts,
-                    &mut pending_first_seq,
-                    pending_seq,
-                    &pending_turn_id,
-                    &mut pending_saw_final_answer,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    true,
+                );
+            }
+            TimelinePayload::Command(_)
+            | TimelinePayload::FileOperation(_)
+            | TimelinePayload::WebSearch(_)
+            | TimelinePayload::Collaboration(_)
+            | TimelinePayload::ImageGeneration(_) => {
+                if is_subagent_bot_timeline_item(item) {
+                    continue;
+                }
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    true,
+                );
+            }
+            TimelinePayload::Reasoning(_)
+            | TimelinePayload::Plan(_)
+            | TimelinePayload::TodoUpdate(_)
+            | TimelinePayload::PermissionRequest(_) => {
+                if is_subagent_bot_timeline_item(item) {
+                    continue;
+                }
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
+                );
+            }
+            TimelinePayload::ElicitationRequest(request) => {
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
                 );
                 entries.push(TimelineEntry {
                     id: format!("bot-question:{}", item.id.as_str()),
@@ -20553,14 +20642,11 @@ fn project_bot_timeline_entries(
                 });
             }
             TimelinePayload::UiSurface(payload) => {
-                flush_pending(
+                seal_open_run(
                     &mut entries,
-                    &mut pending_text,
-                    &mut pending_ts,
-                    &mut pending_first_seq,
-                    pending_seq,
-                    &pending_turn_id,
-                    &mut pending_saw_final_answer,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
                 );
                 if seen_surfaces.insert(payload.surface_id.clone())
                     && let Some(resolved) = resolved_surfaces.get(&payload.surface_id)
@@ -20598,6 +20684,12 @@ fn project_bot_timeline_entries(
                 ) else {
                     continue;
                 };
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
+                );
                 entries.push(TimelineEntry {
                     id: format!("bot-event:{}", item.id.as_str()),
                     kind: EntryKind::Notice,
@@ -20610,14 +20702,11 @@ fn project_bot_timeline_entries(
                 });
             }
             TimelinePayload::Error(error) => {
-                flush_pending(
+                seal_open_run(
                     &mut entries,
-                    &mut pending_text,
-                    &mut pending_ts,
-                    &mut pending_first_seq,
-                    pending_seq,
-                    &pending_turn_id,
-                    &mut pending_saw_final_answer,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    true,
                 );
                 entries.push(TimelineEntry {
                     id: format!("bot-error:{}", item.id.as_str()),
@@ -20634,15 +20723,33 @@ fn project_bot_timeline_entries(
         }
     }
 
-    flush_pending(
-        &mut entries,
-        &mut pending_text,
-        &mut pending_ts,
-        &mut pending_first_seq,
-        pending_seq,
-        &pending_turn_id,
-        &mut pending_saw_final_answer,
-    );
+    if session_settled {
+        seal_open_run(
+            &mut entries,
+            &mut open_run,
+            &mut unreset_sealed_prefix,
+            true,
+        );
+    } else if let Some(run) = open_run.take() {
+        let bubbles = vibex_core::split_bot_message_bubbles_streaming(&run.text);
+        if !bubbles.is_empty() {
+            let flush_id = stream_flush_count;
+            for (idx, bubble) in bubbles.into_iter().enumerate() {
+                entries.push(TimelineEntry {
+                    id: format!("bot-stream:{flush_id}:{}:{idx}", run.anchor_seq),
+                    kind: EntryKind::Agent,
+                    body: bubble,
+                    streaming: true,
+                    turn_id: run.turn_id.clone(),
+                    last_sequence: run.last_seq,
+                    started_at_ms: run.ts_ms,
+                    complete: false,
+                    conclusion: true,
+                    ..TimelineEntry::default()
+                });
+            }
+        }
+    }
 
     let has_active_streaming = entries
         .last()
@@ -29887,17 +29994,22 @@ mod background_send_reconciliation_tests {
         assert_eq!(running_entries[1].kind, EntryKind::Generating);
         assert!(running_entries[1].body.is_empty());
 
-        // Commentary deltas are skipped; FinalAnswer splits [[NEXT]] and hides partial trailing marker.
+        // Subagent commentary deltas are skipped; main-conversation Commentary &
+        // FinalAnswer blocks stay separate, splitting [[NEXT]] and hiding partial trailing marker.
         let mut streaming_items = user_only;
-        streaming_items.push(make_item(
+        let mut subagent_commentary = make_item(
             2,
             TimelineSource::Agent,
             TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
-                text_delta: "internal commentary".to_owned(),
+                text_delta: "subagent internal commentary".to_owned(),
                 chunk_index: 0,
                 phase: Some(AgentMessagePhase::Commentary),
             }),
-        ));
+        );
+        subagent_commentary.provider_correlation_id = Some(
+            vibex_core::claude_subagent_message_correlation_id("subagent_ref_1", Some("m0")),
+        );
+        streaming_items.push(subagent_commentary);
         streaming_items.push(make_item(
             3,
             TimelineSource::Agent,
@@ -29955,6 +30067,76 @@ mod background_send_reconciliation_tests {
             "streaming Bot bubble 1 id must remain stable across consecutive deltas"
         );
         assert_eq!(continued_entries[3].body, "Part 3");
+
+        // Multi-reply turn with tool calls in between preserves earlier sealed replies
+        // when the final AgentMessage only contains the last segment.
+        let multi_reply_items = vec![
+            make_item(
+                1,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "请帮我评估".to_owned(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: UserMessageDelivery::Prompt,
+                    provenance: MessageProvenance::HumanInput,
+                }),
+            ),
+            make_item(
+                2,
+                TimelineSource::Agent,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "第一个问题：你的目标平台是什么？".to_owned(),
+                    chunk_index: 0,
+                    phase: None,
+                }),
+            ),
+            make_item(
+                3,
+                TimelineSource::Agent,
+                TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                    tool_call_id: "tc_1".to_owned(),
+                    tool_name: "read_file".to_owned(),
+                    status: vibex_core::ToolCallStatus::Completed,
+                    summary: "Read file".to_owned(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            make_item(
+                4,
+                TimelineSource::Agent,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "第二个问题：是否需要离线支持？".to_owned(),
+                    chunk_index: 1,
+                    phase: None,
+                }),
+            ),
+            make_item(
+                5,
+                TimelineSource::Agent,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "第二个问题：是否需要离线支持？".to_owned(),
+                    is_final: true,
+                }),
+            ),
+        ];
+        let multi_entries = project_bot_timeline_entries(
+            &multi_reply_items,
+            None,
+            false,
+            Some(AgentSessionState::Idle),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+        );
+        assert_eq!(multi_entries.len(), 3);
+        assert_eq!(multi_entries[0].kind, EntryKind::User);
+        assert_eq!(multi_entries[1].body, "第一个问题：你的目标平台是什么？");
+        assert!(multi_entries[1].complete && !multi_entries[1].streaming);
+        assert_eq!(multi_entries[2].body, "第二个问题：是否需要离线支持？");
+        assert!(multi_entries[2].complete && !multi_entries[2].streaming);
     }
 
     #[test]

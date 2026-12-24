@@ -1328,44 +1328,103 @@ impl DirectRenderEntry {
     }
 }
 
+fn is_subagent_timeline_item(item: &TimelineItem) -> bool {
+    item.subagent_parent_ref().is_some()
+        || item
+            .provider_correlation_id
+            .as_deref()
+            .is_some_and(|cid| cid.starts_with("subagent:"))
+}
+
+fn is_claude_transcript_echo_tool(tool: &vibex_core::ToolCallPayload) -> bool {
+    matches!(
+        tool.tool_name.as_str(),
+        "claude_prompt" | "claude_message" | "claude_thinking" | "claude_tool"
+    ) || tool.summary == "Claude tool call"
+}
+
+struct OpenBotTextRun {
+    anchor_idx: usize,
+    ts_ms: i64,
+    correlation: Option<String>,
+    phase: Option<AgentMessagePhase>,
+    text: String,
+}
+
+fn is_direct_timeline_settled(snap: &BotSpaceSnapshot, bot_id: &BotId) -> bool {
+    if snap.direct_session_running != Some(false) {
+        return false;
+    }
+    let active_sid = snap.active_session_id_for(bot_id);
+    if let Some(sid) = active_sid.as_ref()
+        && snap.is_sending_session(sid)
+    {
+        return false;
+    }
+    if active_sid.is_none() && snap.is_sending_bot(bot_id) {
+        return false;
+    }
+    snap.statuses
+        .iter()
+        .find(|s| s.bot.id == *bot_id)
+        .is_none_or(|status| {
+            !snap.is_direct_session_generating(bot_id, active_sid.as_ref(), status)
+        })
+}
+
 /// Projects raw direct-session timeline items into visible render entries,
-/// coalescing incremental [`TimelinePayload::AgentMessageDelta`] chunks into
-/// live streaming Bot bubble(s) whenever no finalized [`TimelinePayload::AgentMessage`]
-/// has superseded that turn yet. Internal host continuation triggers (greetings,
-/// worker wakes, timers, routines) and `[[QUIET]]` replies are hidden,
-/// `[[NEXT]]` bursts split into consecutive bubbles, while interactive
-/// elicitation forms and deduplicated `UiSurface` cards are surfaced inline.
+/// preserving each distinct assistant message block across tool/activity
+/// boundaries, provider message IDs, and phase transitions while coalescing
+/// trailing open [`TimelinePayload::AgentMessageDelta`] chunks into live
+/// streaming Bot bubble(s). Internal host continuation triggers (greetings,
+/// worker wakes, timers, routines), subagent transcripts, and `[[QUIET]]`
+/// replies are hidden, `[[NEXT]]` bursts split into consecutive bubbles, and
+/// interactive elicitation forms and deduplicated `UiSurface` cards are
+/// surfaced inline.
+#[cfg(test)]
 fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEntry>, bool) {
+    collect_direct_chat_entries_with_state(timeline, false)
+}
+
+fn collect_direct_chat_entries_with_state(
+    timeline: &[TimelineItem],
+    session_settled: bool,
+) -> (Vec<DirectRenderEntry>, bool) {
     let mut entries = Vec::new();
     let mut ui_surface_positions: HashMap<UiSurfaceId, usize> = HashMap::new();
-    let mut pending_text = String::new();
-    let mut pending_ts: Option<i64> = None;
-    let mut pending_saw_final_answer = false;
+    let mut open_run: Option<OpenBotTextRun> = None;
+    let mut unreset_sealed_prefix = String::new();
 
-    let flush_pending = |entries: &mut Vec<DirectRenderEntry>,
-                         pending_text: &mut String,
-                         pending_ts: &mut Option<i64>,
-                         pending_saw_final_answer: &mut bool| {
-        let raw = std::mem::take(pending_text);
-        let ts_ms = pending_ts.unwrap_or(0);
-        for bubble in split_bot_message_bubbles_streaming(&raw) {
-            entries.push(DirectRenderEntry::StreamingBot {
-                text: bubble,
-                ts_ms,
-            });
+    let seal_open_run = |entries: &mut Vec<DirectRenderEntry>,
+                         open_run: &mut Option<OpenBotTextRun>,
+                         unreset_sealed_prefix: &mut String,
+                         resets_acp_segment: bool| {
+        if let Some(run) = open_run.take() {
+            if resets_acp_segment {
+                unreset_sealed_prefix.clear();
+            } else {
+                unreset_sealed_prefix.push_str(&run.text);
+            }
+            for bubble in split_bot_message_bubbles(&run.text) {
+                entries.push(DirectRenderEntry::BotBubble {
+                    orig_idx: run.anchor_idx,
+                    text: bubble,
+                    ts_ms: run.ts_ms,
+                });
+            }
+        } else if resets_acp_segment {
+            unreset_sealed_prefix.clear();
         }
-        *pending_ts = None;
-        *pending_saw_final_answer = false;
     };
 
     for (idx, item) in timeline.iter().enumerate() {
         match &item.payload {
             TimelinePayload::UserMessage(msg) => {
-                flush_pending(
+                seal_open_run(
                     &mut entries,
-                    &mut pending_text,
-                    &mut pending_ts,
-                    &mut pending_saw_final_answer,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    true,
                 );
                 if is_hidden_internal_bot_trigger(msg)
                     || (msg.text.trim().is_empty() && msg.attachments.is_empty())
@@ -1379,33 +1438,63 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                 });
             }
             TimelinePayload::AgentMessageDelta(delta) => {
-                if delta.phase == Some(AgentMessagePhase::Commentary) {
+                if is_subagent_timeline_item(item) || delta.text_delta.is_empty() {
                     continue;
                 }
-                if delta.phase == Some(AgentMessagePhase::FinalAnswer) {
-                    if !pending_saw_final_answer {
-                        pending_text.clear();
-                        pending_saw_final_answer = true;
+                let correlation = item
+                    .provider_correlation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(run) = open_run.as_ref() {
+                    let phase_changed = delta.phase.is_some() && run.phase != delta.phase;
+                    let correlation_changed = correlation.is_some()
+                        && run.correlation.is_some()
+                        && run.correlation.as_deref() != correlation;
+                    if phase_changed || correlation_changed {
+                        seal_open_run(
+                            &mut entries,
+                            &mut open_run,
+                            &mut unreset_sealed_prefix,
+                            phase_changed,
+                        );
                     }
-                    pending_text.push_str(&delta.text_delta);
-                    pending_ts.get_or_insert(item.timestamp_ms);
-                } else if !pending_saw_final_answer {
-                    pending_text.push_str(&delta.text_delta);
-                    pending_ts.get_or_insert(item.timestamp_ms);
                 }
+                let run = open_run.get_or_insert_with(|| OpenBotTextRun {
+                    anchor_idx: idx,
+                    ts_ms: item.timestamp_ms,
+                    correlation: correlation.map(str::to_string),
+                    phase: delta.phase,
+                    text: String::new(),
+                });
+                if run.correlation.is_none()
+                    && let Some(cid) = correlation
+                {
+                    run.correlation = Some(cid.to_string());
+                }
+                run.text.push_str(&delta.text_delta);
             }
             TimelinePayload::AgentMessage(msg) => {
-                pending_text.clear();
-                pending_ts = None;
-                pending_saw_final_answer = false;
-                if msg.text.trim().is_empty() || is_bot_quiet_reply(&msg.text) {
+                if is_subagent_timeline_item(item) {
                     continue;
                 }
-                let bubbles = split_bot_message_bubbles(&msg.text);
+                open_run = None;
+                let (effective_text, stripped_prefix) = if !unreset_sealed_prefix.is_empty()
+                    && let Some(remainder) = msg.text.strip_prefix(unreset_sealed_prefix.as_str())
+                {
+                    (remainder, true)
+                } else {
+                    (msg.text.as_str(), false)
+                };
+                unreset_sealed_prefix.clear();
+                if effective_text.trim().is_empty() || is_bot_quiet_reply(effective_text) {
+                    continue;
+                }
+                let bubbles = split_bot_message_bubbles(effective_text);
                 if bubbles.is_empty() {
                     continue;
                 }
-                if bubbles.len() == 1 {
+                if bubbles.len() == 1 && !stripped_prefix {
                     entries.push(DirectRenderEntry::TimelineItem {
                         orig_idx: idx,
                         kind: DirectEntryKind::Bot,
@@ -1421,12 +1510,62 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                     }
                 }
             }
-            TimelinePayload::ElicitationRequest(_) => {
-                flush_pending(
+            TimelinePayload::ToolCall(tool) => {
+                if is_subagent_timeline_item(item) || is_claude_transcript_echo_tool(tool) {
+                    continue;
+                }
+                seal_open_run(
                     &mut entries,
-                    &mut pending_text,
-                    &mut pending_ts,
-                    &mut pending_saw_final_answer,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    true,
+                );
+            }
+            TimelinePayload::Command(_)
+            | TimelinePayload::FileOperation(_)
+            | TimelinePayload::WebSearch(_)
+            | TimelinePayload::Collaboration(_)
+            | TimelinePayload::ImageGeneration(_) => {
+                if is_subagent_timeline_item(item) {
+                    continue;
+                }
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    true,
+                );
+            }
+            TimelinePayload::Reasoning(_) => {
+                if is_subagent_timeline_item(item) {
+                    continue;
+                }
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
+                );
+            }
+            TimelinePayload::Plan(_)
+            | TimelinePayload::TodoUpdate(_)
+            | TimelinePayload::PermissionRequest(_) => {
+                if is_subagent_timeline_item(item) {
+                    continue;
+                }
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
+                );
+            }
+            TimelinePayload::ElicitationRequest(_) => {
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
                 );
                 entries.push(DirectRenderEntry::TimelineItem {
                     orig_idx: idx,
@@ -1435,11 +1574,11 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                 });
             }
             TimelinePayload::UiSurface(payload) => {
-                flush_pending(
+                seal_open_run(
                     &mut entries,
-                    &mut pending_text,
-                    &mut pending_ts,
-                    &mut pending_saw_final_answer,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
                 );
                 if !ui_surface_positions.contains_key(&payload.surface_id) {
                     let pos = entries.len();
@@ -1457,9 +1596,16 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                     .or_else(|| item.correlation_id.as_ref().map(|c| c.as_str()));
                 if BotTimelineEventPayload::try_parse_from_notice(correlation, &notice.message)
                     .is_none()
+                    && parse_live_summary_notice(correlation, &notice.message).is_none()
                 {
                     continue;
                 }
+                seal_open_run(
+                    &mut entries,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    false,
+                );
                 entries.push(DirectRenderEntry::TimelineItem {
                     orig_idx: idx,
                     kind: DirectEntryKind::System,
@@ -1467,11 +1613,11 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                 });
             }
             TimelinePayload::Error(_) => {
-                flush_pending(
+                seal_open_run(
                     &mut entries,
-                    &mut pending_text,
-                    &mut pending_ts,
-                    &mut pending_saw_final_answer,
+                    &mut open_run,
+                    &mut unreset_sealed_prefix,
+                    true,
                 );
                 entries.push(DirectRenderEntry::TimelineItem {
                     orig_idx: idx,
@@ -1483,12 +1629,21 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
         }
     }
 
-    flush_pending(
-        &mut entries,
-        &mut pending_text,
-        &mut pending_ts,
-        &mut pending_saw_final_answer,
-    );
+    if session_settled {
+        seal_open_run(
+            &mut entries,
+            &mut open_run,
+            &mut unreset_sealed_prefix,
+            true,
+        );
+    } else if let Some(run) = open_run.take() {
+        for bubble in split_bot_message_bubbles_streaming(&run.text) {
+            entries.push(DirectRenderEntry::StreamingBot {
+                text: bubble,
+                ts_ms: run.ts_ms,
+            });
+        }
+    }
 
     let has_active_streaming =
         matches!(entries.last(), Some(DirectRenderEntry::StreamingBot { .. }));
@@ -3281,9 +3436,12 @@ fn restore_rejected_bot_messages_to_composer(
     }
 }
 
-fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
+fn direct_timeline_counts_with_state(
+    timeline: &[TimelineItem],
+    session_settled: bool,
+) -> (usize, usize) {
     let mut user_count = 0usize;
-    let mut reply_count = 0usize;
+    let mut error_count = 0usize;
     for item in timeline {
         match &item.payload {
             TimelinePayload::UserMessage(msg)
@@ -3292,18 +3450,32 @@ fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
             {
                 user_count += 1;
             }
-            TimelinePayload::AgentMessage(msg)
-                if !msg.text.trim().is_empty() && !is_bot_quiet_reply(&msg.text) =>
-            {
-                reply_count += 1;
-            }
             TimelinePayload::Error(_) => {
-                reply_count += 1;
+                error_count += 1;
             }
             _ => {}
         }
     }
-    (user_count, reply_count)
+    let (entries, _) = collect_direct_chat_entries_with_state(timeline, session_settled);
+    let bot_reply_count = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                DirectRenderEntry::BotBubble { .. }
+                    | DirectRenderEntry::TimelineItem {
+                        kind: DirectEntryKind::Bot,
+                        ..
+                    }
+            )
+        })
+        .count();
+    (user_count, bot_reply_count + error_count)
+}
+
+#[cfg(test)]
+fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
+    direct_timeline_counts_with_state(timeline, false)
 }
 
 fn room_messages_for_room<'a>(
@@ -4133,10 +4305,11 @@ fn direct_stream_memo(
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
 
+    let session_settled = is_direct_timeline_settled(snap, bot_id);
     let (visible_entries, has_active_streaming) =
-        collect_direct_chat_entries(&snap.direct_timeline);
+        collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
     let (persisted_user_count, persisted_reply_count) =
-        direct_timeline_counts(&snap.direct_timeline);
+        direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
     let effective_pending = pending.effective_direct(
         persisted_user_count,
         persisted_reply_count,
@@ -4869,7 +5042,10 @@ fn direct_activity_pill_memo(
     let active_session_id = snap.active_session_id_for(bot_id);
     let locale = snap.locale;
     let is_working = snap.is_direct_session_generating(bot_id, active_session_id.as_ref(), status);
-    let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+    let (_, has_active_streaming) = collect_direct_chat_entries_with_state(
+        &snap.direct_timeline,
+        is_direct_timeline_settled(snap, bot_id),
+    );
     let has_pending_approval = status.needs_you.iter().any(|entry| {
         entry.approval_request_id.is_some()
             && active_session_id
@@ -7023,9 +7199,11 @@ pub fn render_direct_chat_stage(
             let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
                 return;
             };
-            let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+            let session_settled = is_direct_timeline_settled(&snap, &bot_id);
+            let (_, has_active_streaming) =
+                collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
             let (persisted_user_count, persisted_reply_count) =
-                direct_timeline_counts(&snap.direct_timeline);
+                direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
             let active_session_id = snap.active_session_id_for(&bot_id);
             let backend_busy =
                 snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
@@ -7130,7 +7308,10 @@ pub fn render_direct_chat_stage(
                     let (active_session_id, is_busy, locale) = snapshot.with_untracked(|snap| {
                         let sid = snap.active_session_id_for(&bot_id);
                         let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
-                        let (_, has_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+                        let (_, has_streaming) = collect_direct_chat_entries_with_state(
+                            &snap.direct_timeline,
+                            is_direct_timeline_settled(snap, &bot_id),
+                        );
                         let has_blocking_input =
                             has_direct_blocking_input(&snap.direct_timeline, status, sid.as_ref());
                         let busy = status.is_some_and(|st| {
@@ -7275,14 +7456,17 @@ pub fn render_direct_chat_stage(
                 action_error_revision,
                 is_generating,
             ) = snapshot.with_untracked(|snap| {
-                let (u, r) = direct_timeline_counts(&snap.direct_timeline);
+                let session_settled = is_direct_timeline_settled(snap, &bot_id);
+                let (u, r) =
+                    direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
                 let bot_default = status.and_then(|s| s.bot.default_runtime.as_ref());
                 let rt = resolve_effective_selection(
                     snap.runtime_catalog.as_ref(),
                     snap.active_bot_runtime.as_ref().or(bot_default),
                 );
-                let (_, has_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+                let (_, has_streaming) =
+                    collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
                 let busy = status.is_some_and(|st| {
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
                 }) || has_streaming
@@ -7402,7 +7586,10 @@ pub fn render_direct_chat_stage(
                     .direct_memory
                     .as_ref()
                     .is_some_and(|m| m.soul_drift.is_some());
-                let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+                let (_, has_active_streaming) = collect_direct_chat_entries_with_state(
+                    &snap.direct_timeline,
+                    is_direct_timeline_settled(snap, &bot_id),
+                );
                 let (motion_state, base_mood, gaze) =
                     derive_direct_avatar_behavior_with_session_state(
                         status,
@@ -7487,10 +7674,11 @@ pub fn render_direct_chat_stage(
                 let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
                     return false;
                 };
+                let session_settled = is_direct_timeline_settled(snap, &bot_id);
                 let (visible_entries, has_active_streaming) =
-                    collect_direct_chat_entries(&snap.direct_timeline);
+                    collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
                 let (persisted_user_count, persisted_reply_count) =
-                    direct_timeline_counts(&snap.direct_timeline);
+                    direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
                 let active_session_id = snap.active_session_id_for(&bot_id);
                 let is_working =
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
@@ -8962,10 +9150,11 @@ pub fn render_direct_chat_stage(
                 let active_session_id = snap.active_session_id_for(&bot_id);
                 let is_working =
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
+                let session_settled = is_direct_timeline_settled(snap, &bot_id);
                 let (visible_entries, has_active_streaming) =
-                    collect_direct_chat_entries(&snap.direct_timeline);
+                    collect_direct_chat_entries_with_state(&snap.direct_timeline, session_settled);
                 let (persisted_user_count, persisted_reply_count) =
-                    direct_timeline_counts(&snap.direct_timeline);
+                    direct_timeline_counts_with_state(&snap.direct_timeline, session_settled);
                 let (keyed_optimistic, _) = pending.effective_direct_keyed(
                     persisted_user_count,
                     persisted_reply_count,
@@ -11486,7 +11675,10 @@ pub fn render_direct_chat_stage(
             snapshot.with(|snap| {
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
                 let active_session_id = snap.active_session_id_for(&bot_id);
-                let (_, has_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+                let (_, has_streaming) = collect_direct_chat_entries_with_state(
+                    &snap.direct_timeline,
+                    is_direct_timeline_settled(snap, &bot_id),
+                );
                 status.is_some_and(|st| {
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
                 }) || has_streaming
@@ -18042,6 +18234,18 @@ mod tests {
 
     #[test]
     fn direct_chat_coalesces_streaming_deltas_and_replaces_when_final_arrives() {
+        let mut subagent_commentary = make_item(
+            2,
+            1_100,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "subagent internal exploration...".into(),
+                chunk_index: 0,
+                phase: Some(AgentMessagePhase::Commentary),
+            }),
+        );
+        subagent_commentary.provider_correlation_id = Some(
+            vibex_core::claude_subagent_message_correlation_id("subagent_ref_1", Some("m0")),
+        );
         let streaming_timeline = vec![
             make_item(
                 1,
@@ -18051,15 +18255,7 @@ mod tests {
                     ..Default::default()
                 }),
             ),
-            make_item(
-                2,
-                1_100,
-                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
-                    text_delta: "thinking...".into(),
-                    chunk_index: 0,
-                    phase: Some(AgentMessagePhase::Commentary),
-                }),
-            ),
+            subagent_commentary,
             make_item(
                 3,
                 1_200,
@@ -18119,6 +18315,231 @@ mod tests {
                 kind: DirectEntryKind::Bot,
                 ts_ms: 1_300,
             }
+        );
+    }
+
+    #[test]
+    fn direct_chat_preserves_multiple_replies_across_tools_phases_and_message_ids() {
+        use vibex_core::{ReasoningPayload, ToolCallPayload, ToolCallStatus};
+
+        // 1. Multi-reply turn separated by tool calls (where final AgentMessage
+        //    only carries the last post-tool segment) + trailing predict_input tool.
+        let tool_split_timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "帮我看看这个方案".into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                1_100,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "第一个问题：你的目标环境是什么？".into(),
+                    chunk_index: 0,
+                    phase: None,
+                }),
+            ),
+            make_item(
+                3,
+                1_200,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "tc_1".into(),
+                    tool_name: "read_file".into(),
+                    status: ToolCallStatus::Completed,
+                    summary: "Read config".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            make_item(
+                4,
+                1_300,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "第二个问题：是否需要兼容旧版本？".into(),
+                    chunk_index: 1,
+                    phase: None,
+                }),
+            ),
+            make_item(
+                5,
+                1_350,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "tc_2".into(),
+                    tool_name: "Agent-delegation_vibex_predict_input".into(),
+                    status: ToolCallStatus::Completed,
+                    summary: "Predict next input".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            make_item(
+                6,
+                1_400,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "确认这两个问题后我就可以开始处理了。".into(),
+                    chunk_index: 2,
+                    phase: None,
+                }),
+            ),
+            make_item(
+                7,
+                1_450,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "确认这两个问题后我就可以开始处理了。".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+
+        let (entries, active) = collect_direct_chat_entries(&tool_split_timeline);
+        assert!(!active);
+        assert_eq!(
+            entries,
+            vec![
+                DirectRenderEntry::TimelineItem {
+                    orig_idx: 0,
+                    kind: DirectEntryKind::User,
+                    ts_ms: 1_000,
+                },
+                DirectRenderEntry::BotBubble {
+                    orig_idx: 1,
+                    text: "第一个问题：你的目标环境是什么？".into(),
+                    ts_ms: 1_100,
+                },
+                DirectRenderEntry::BotBubble {
+                    orig_idx: 3,
+                    text: "第二个问题：是否需要兼容旧版本？".into(),
+                    ts_ms: 1_300,
+                },
+                DirectRenderEntry::TimelineItem {
+                    orig_idx: 6,
+                    kind: DirectEntryKind::Bot,
+                    ts_ms: 1_450,
+                },
+            ]
+        );
+
+        // 2. Main-conversation Commentary followed by FinalAnswer preserves both bubbles.
+        let phase_split_timeline = vec![
+            make_item(
+                1,
+                2_000,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "先问第一个问题：要用哪个分支？".into(),
+                    chunk_index: 0,
+                    phase: Some(AgentMessagePhase::Commentary),
+                }),
+            ),
+            make_item(
+                2,
+                2_100,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "再问第二个问题：是否需要自动发布？".into(),
+                    chunk_index: 1,
+                    phase: Some(AgentMessagePhase::FinalAnswer),
+                }),
+            ),
+            make_item(
+                3,
+                2_200,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "再问第二个问题：是否需要自动发布？".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+        let (phase_entries, phase_active) = collect_direct_chat_entries(&phase_split_timeline);
+        assert!(!phase_active);
+        assert_eq!(
+            phase_entries,
+            vec![
+                DirectRenderEntry::BotBubble {
+                    orig_idx: 0,
+                    text: "先问第一个问题：要用哪个分支？".into(),
+                    ts_ms: 2_000,
+                },
+                DirectRenderEntry::TimelineItem {
+                    orig_idx: 2,
+                    kind: DirectEntryKind::Bot,
+                    ts_ms: 2_200,
+                },
+            ]
+        );
+
+        // 3. Distinct provider message IDs (or reasoning separation) without tool reset
+        //    do not duplicate the already-sealed prefix when final AgentMessage arrives.
+        let mut msg1 = make_item(
+            1,
+            3_000,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "第一条回复。".into(),
+                chunk_index: 0,
+                phase: None,
+            }),
+        );
+        msg1.provider_correlation_id = Some("provider_msg_1".into());
+        let reasoning = make_item(
+            2,
+            3_050,
+            TimelinePayload::Reasoning(ReasoningPayload {
+                text: "internal reasoning".into(),
+                is_final: true,
+            }),
+        );
+        let mut msg2 = make_item(
+            3,
+            3_100,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "第二条回复。".into(),
+                chunk_index: 1,
+                phase: None,
+            }),
+        );
+        msg2.provider_correlation_id = Some("provider_msg_2".into());
+        let combined_final = make_item(
+            4,
+            3_200,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "第一条回复。第二条回复。".into(),
+                is_final: true,
+            }),
+        );
+        let (cid_entries, cid_active) =
+            collect_direct_chat_entries(&[msg1.clone(), reasoning, msg2, combined_final]);
+        assert!(!cid_active);
+        assert_eq!(
+            cid_entries,
+            vec![
+                DirectRenderEntry::BotBubble {
+                    orig_idx: 0,
+                    text: "第一条回复。".into(),
+                    ts_ms: 3_000,
+                },
+                DirectRenderEntry::BotBubble {
+                    orig_idx: 3,
+                    text: "第二条回复。".into(),
+                    ts_ms: 3_200,
+                },
+            ]
+        );
+
+        // 4. Settled commentary-only / stopped turn without trailing AgentMessage
+        //    graduates cleanly out of StreamingBot so composer does not stay stuck.
+        let (settled_entries, settled_active) =
+            super::collect_direct_chat_entries_with_state(&[msg1], true);
+        assert!(!settled_active);
+        assert_eq!(
+            settled_entries,
+            vec![DirectRenderEntry::BotBubble {
+                orig_idx: 0,
+                text: "第一条回复。".into(),
+                ts_ms: 3_000,
+            }]
         );
     }
 
