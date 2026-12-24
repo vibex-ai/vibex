@@ -597,6 +597,8 @@ impl VibexWorkbench {
             (host.sidebar_view.clone(), host.bridge.clone())
         };
 
+        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
+
         div()
             .id("bot-nsh-sidebar")
             .relative()
@@ -604,7 +606,7 @@ impl VibexWorkbench {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .bg(cx.theme().sidebar)
+            .when(!frosted_glass, |this| this.bg(cx.theme().sidebar))
             .child(
                 gpui::canvas(
                     move |bounds, _window, _cx| {
@@ -879,7 +881,10 @@ impl VibexWorkbench {
     fn build_bot_space_snapshot(&self, cx: &Context<Self>) -> BotSpaceSnapshot {
         let locale = current_bot_locale();
         let dark_mode = cx.theme().is_dark();
-        let theme_palette = Some(build_bot_theme_palette(cx));
+        let theme_palette = Some(build_bot_theme_palette(
+            cx,
+            self.ui_state.appearance.sidebar_frosted_glass,
+        ));
         let appearance = self.build_bot_space_appearance(cx);
         let host_label = self.bot_host_label();
         let host_offline = self.bot_host_is_offline();
@@ -6918,13 +6923,17 @@ fn resolve_user_bubble_colors(
     }
 }
 
-fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
+fn build_bot_theme_palette<T>(
+    cx: &Context<T>,
+    sidebar_frosted_glass: bool,
+) -> BotSpaceThemePalette {
     let t = cx.theme();
     let is_dark = t.is_dark();
-    // When a wallpaper backdrop makes `t.sidebar` translucent, the desktop's
-    // `render_agent_sidebar` already paints `.bg(cx.theme().sidebar)`; keep
-    // the nested NSH sidebar root transparent so alpha doesn't double-compound.
-    let sidebar_bg = if t.sidebar.a < 0.99 {
+    // When frosted glass or a wallpaper backdrop is active, the desktop's
+    // docked sidebar container owns the blurred/translucent surface; keep the
+    // nested NSH sidebar root transparent so it shines straight through without
+    // opaque cover or double-compounding alpha.
+    let sidebar_bg = if sidebar_frosted_glass || t.sidebar.a < 0.99 {
         ThemeRgba(0x00000000)
     } else {
         hsla_to_theme_rgba(t.sidebar)
@@ -7754,7 +7763,7 @@ impl VibexWorkbench {
 
         let appearance_state = self.ui_state.appearance.clone();
         let backdrop = self.backdrop();
-        let theme_palette = build_bot_theme_palette(cx);
+        let theme_palette = build_bot_theme_palette(cx, false);
         let bot_appearance = self.build_bot_space_appearance(cx);
         let ui_scale = bot_appearance.ui_scale().clamp(0.5, 3.0);
 

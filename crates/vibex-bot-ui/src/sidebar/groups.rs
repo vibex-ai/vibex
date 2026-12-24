@@ -114,7 +114,7 @@ pub(crate) fn render_custom_group_header(
                     .h(px(26.0))
                     .px(px(8.0))
                     .rounded(px(7.0))
-                    .bg(theme.surface_subtle)
+                    .bg(theme.sidebar_subtle_surface())
                     .border_1()
                     .border_color(theme.primary)
                     .justify_center()
@@ -477,7 +477,7 @@ pub(crate) fn render_runtime_status_banner(
                 .px(px(10.0))
                 .py(px(6.5))
                 .rounded(px(9.0))
-                .bg(theme.surface_subtle)
+                .bg(theme.sidebar_subtle_surface())
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -500,10 +500,10 @@ pub(crate) fn render_runtime_status_banner(
                         .h(px(22.0))
                         .px(px(8.0))
                         .rounded(px(6.0))
-                        .bg(theme.surface_card)
+                        .bg(theme.sidebar_selected_card())
                         .border_1()
-                        .border_color(theme.border_subtle)
-                        .hover(move |s| s.bg(theme.surface_hover))
+                        .border_color(theme.sidebar_glass_border())
+                        .hover(move |s| s.bg(theme.sidebar_hover_surface()))
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
@@ -538,7 +538,13 @@ pub(crate) fn render_runtime_section_header(
         BotRuntimeHealthTone::Danger => theme.danger,
         BotRuntimeHealthTone::Muted => scale_alpha(theme.fg_muted, 0.45),
     };
-    let header_bg = if section.is_focal {
+    let header_bg = if theme.is_frosted_sidebar() {
+        if section.is_focal {
+            with_alpha(theme.fg, if theme.dark { 0.09 } else { 0.06 })
+        } else {
+            with_alpha(theme.fg, if theme.dark { 0.055 } else { 0.035 })
+        }
+    } else if section.is_focal {
         if theme.dark {
             mix_hsla(theme.sidebar_bg, theme.fg, 0.06)
         } else {
@@ -549,7 +555,9 @@ pub(crate) fn render_runtime_section_header(
     } else {
         scale_alpha(theme.fg, 0.028)
     };
-    let header_hover = if theme.dark {
+    let header_hover = if theme.is_frosted_sidebar() {
+        with_alpha(theme.fg, if theme.dark { 0.125 } else { 0.085 })
+    } else if theme.dark {
         mix_hsla(theme.sidebar_bg, theme.fg, 0.085)
     } else {
         scale_alpha(theme.fg, 0.068)

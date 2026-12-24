@@ -753,7 +753,7 @@ fn render_topic_row(
             .px(px(6.0))
             .py(px(3.0))
             .rounded(px(7.0))
-            .bg(theme.surface_card)
+            .bg(theme.sidebar_selected_card())
             .border_1()
             .border_color(theme.primary)
             .flex_row()
@@ -766,7 +766,7 @@ fn render_topic_row(
                     .h(px(22.0))
                     .px(px(6.0))
                     .rounded(px(5.0))
-                    .bg(theme.surface_subtle)
+                    .bg(theme.sidebar_subtle_surface())
                     .justify_center()
                     .child(
                         input()
@@ -934,9 +934,9 @@ fn render_topic_row(
                 )
             });
             if is_selected {
-                theme.surface_active
+                theme.sidebar_control_active()
             } else if is_ctx || row_hovered.get() {
-                theme.surface_hover
+                theme.sidebar_hover_surface()
             } else {
                 Hsla::transparent_black()
             }
@@ -964,7 +964,7 @@ fn render_topic_row(
         });
 
     if !is_selected {
-        row = row.hover(move |st| st.bg(theme.surface_hover));
+        row = row.hover(move |st| st.bg(theme.sidebar_hover_surface()));
     }
 
     let mut hit = view()

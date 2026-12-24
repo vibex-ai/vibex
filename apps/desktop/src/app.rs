@@ -1143,12 +1143,39 @@ const SIDEBAR_SESSION_LIST_HOVER_TRACK: &str = "sidebar-session-list";
 /// sliding hover highlight behind the navigation list acts as the sole hover
 /// fill while preserving the selected/active fill and foreground tokens.
 fn sidebar_nav_ghost_variant(cx: &App) -> gpui_component::button::ButtonCustomVariant {
+    let is_dark = cx.theme().is_dark();
+    let active_bg = if theme::sidebar_frosted_glass_enabled() {
+        theme::sidebar_frosted_control_surface(is_dark)
+    } else {
+        cx.theme().secondary_active
+    };
     gpui_component::button::ButtonCustomVariant::new(cx)
         .color(cx.theme().transparent)
         .foreground(cx.theme().secondary_foreground)
         .hover_foreground(cx.theme().accent_foreground)
         .hover(cx.theme().transparent)
-        .active(cx.theme().secondary_active)
+        .active(active_bg)
+}
+
+/// Ghost button variant for controls sitting on the left sidebar surface.
+///
+/// Uses translucent frosted-glass hover and active/selected washes when sidebar
+/// frosted glass is active, and falls back to the kit's standard `Ghost`
+/// variant otherwise.
+fn sidebar_ghost_variant(cx: &App) -> gpui_component::button::ButtonVariant {
+    if theme::sidebar_frosted_glass_enabled() {
+        let is_dark = cx.theme().is_dark();
+        gpui_component::button::ButtonVariant::Custom(
+            gpui_component::button::ButtonCustomVariant::new(cx)
+                .color(cx.theme().transparent)
+                .foreground(cx.theme().foreground)
+                .hover_foreground(cx.theme().accent_foreground)
+                .hover(theme::sidebar_frosted_control_hover(is_dark))
+                .active(theme::sidebar_frosted_control_surface(is_dark)),
+        )
+    } else {
+        gpui_component::button::ButtonVariant::Ghost
+    }
 }
 const SIDEBAR_PROJECT_REORDER_GAP: f32 = 12.0;
 const SIDEBAR_PROJECT_CONTENT_GAP: f32 = 4.0;
@@ -33692,7 +33719,7 @@ impl VibexWorkbench {
         };
         Button::new("sidebar-multi-instance-layout")
             .small()
-            .ghost()
+            .with_variant(sidebar_ghost_variant(cx))
             .compact()
             .w(px(30.0))
             .h(px(32.0))
@@ -33827,11 +33854,16 @@ impl VibexWorkbench {
                 .hover(accent.opacity(0.16))
                 .active(accent.opacity(0.22))
         } else if open {
+            let open_bg = if self.ui_state.appearance.sidebar_frosted_glass {
+                theme::sidebar_frosted_control_surface(is_dark)
+            } else {
+                cx.theme().secondary_active
+            };
             ButtonCustomVariant::new(cx)
-                .color(cx.theme().secondary_active)
+                .color(open_bg)
                 .foreground(cx.theme().foreground)
-                .hover(cx.theme().secondary_active)
-                .active(cx.theme().secondary_active)
+                .hover(open_bg)
+                .active(open_bg)
         } else {
             sidebar_nav_ghost_variant(cx)
         };
@@ -38303,7 +38335,7 @@ impl VibexWorkbench {
                     .child(
                         Button::new("agg-connecting-cancel")
                             .xsmall()
-                            .ghost()
+                            .with_variant(sidebar_ghost_variant(cx))
                             .label(locale::text("Cancel", "取消", "取消"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_pending_runtime_switch(cx);
@@ -38373,7 +38405,10 @@ impl VibexWorkbench {
                         .rounded(px(7.0))
                         .cursor_pointer()
                         .bg(if item.is_selected {
-                            cx.theme().sidebar_accent
+                            sidebar_selected_session_background(
+                                cx.theme().sidebar_accent,
+                                cx.theme().is_dark(),
+                            )
                         } else {
                             cx.theme().transparent
                         })
@@ -38612,8 +38647,11 @@ impl VibexWorkbench {
                     .into_any_element()
             };
 
+            let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
             let header_bg = if drop_active {
                 cx.theme().sidebar_accent.opacity(0.22)
+            } else if frosted_glass {
+                theme::sidebar_frosted_section_surface(is_dark, is_focal, false)
             } else if is_focal {
                 if is_dark {
                     crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.06)
@@ -38625,7 +38663,9 @@ impl VibexWorkbench {
             } else {
                 cx.theme().foreground.opacity(0.028)
             };
-            let header_hover_bg = if is_dark {
+            let header_hover_bg = if frosted_glass {
+                theme::sidebar_frosted_section_surface(is_dark, is_focal, true)
+            } else if is_dark {
                 crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.085)
             } else {
                 cx.theme().foreground.opacity(0.068)
@@ -38764,7 +38804,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new(scoped_element_id("agg-rt-focus", &rt_id, "eye"))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .size(px(22.0))
                                 .px_0()
@@ -38782,7 +38822,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new(scoped_element_id("agg-rt-more", &rt_id, "menu"))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .size(px(22.0))
                                 .px_0()
@@ -38807,7 +38847,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new(scoped_element_id("agg-rt-new", &rt_id, "plus"))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .size(px(22.0))
                                 .px_0()
@@ -39134,12 +39174,19 @@ impl VibexWorkbench {
             .iter()
             .map(|section| section.runtime_id.clone())
             .collect();
-        let active_bg = if is_dark {
+        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
+        let active_bg = if frosted_glass {
+            theme::sidebar_frosted_control_surface(is_dark)
+        } else if is_dark {
             crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.10)
         } else {
             cx.theme().background
         };
-        let active_border = cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 });
+        let active_border = if frosted_glass {
+            theme::sidebar_frosted_control_border(is_dark)
+        } else {
+            cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 })
+        };
         let strip_available_ids = available_ids.to_vec();
 
         let mut strip = h_flex()
@@ -45187,7 +45234,7 @@ impl VibexWorkbench {
         workbench: WeakEntity<Self>,
         session_id: &str,
         hover_group: &SharedString,
-        _cx: &App,
+        cx: &App,
     ) -> Option<AnyElement> {
         if !self.delegated_has_children(session_id) {
             return None;
@@ -45211,7 +45258,7 @@ impl VibexWorkbench {
                             move || format!("sidebar-delegated-toggle-{id}")
                         })
                         .xsmall()
-                        .ghost()
+                        .with_variant(sidebar_ghost_variant(cx))
                         .compact()
                         .w(px(SIDEBAR_BRANCH_TOGGLE_SIZE))
                         .h(px(SIDEBAR_BRANCH_TOGGLE_SIZE))
@@ -82264,6 +82311,11 @@ impl VibexWorkbench {
         let window_radii = gpui_component::window_corner_radii(window, cx);
         let left_controls_over_frosted_sidebar =
             sidebar_inline_open && self.ui_state.appearance.sidebar_frosted_glass;
+        let titlebar_sidebar_button_variant = if left_controls_over_frosted_sidebar {
+            sidebar_ghost_variant(cx)
+        } else {
+            gpui_component::button::ButtonVariant::Ghost
+        };
         let show_app_update_entry =
             self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
         let show_agent_update_entry = self.agent_update_entry_visible();
@@ -82393,7 +82445,7 @@ impl VibexWorkbench {
                                             .child(
                                                 Button::new("toggle-sidebar")
                                                     .small()
-                                                    .ghost()
+                                                    .with_variant(titlebar_sidebar_button_variant)
                                                     .compact()
                                                     .size(px(TITLE_BAR_CONTROL_SIZE))
                                                     .px_0()
@@ -82416,7 +82468,7 @@ impl VibexWorkbench {
                                             .child(
                                                 Button::new("navigate-back")
                                                     .small()
-                                                    .ghost()
+                                                    .with_variant(titlebar_sidebar_button_variant)
                                                     .compact()
                                                     .size(px(TITLE_BAR_CONTROL_SIZE))
                                                     .px_0()
@@ -82436,7 +82488,7 @@ impl VibexWorkbench {
                                             .child(
                                                 Button::new("navigate-forward")
                                                     .small()
-                                                    .ghost()
+                                                    .with_variant(titlebar_sidebar_button_variant)
                                                     .compact()
                                                     .size(px(TITLE_BAR_CONTROL_SIZE))
                                                     .px_0()
@@ -83338,7 +83390,7 @@ impl VibexWorkbench {
         let entity = cx.weak_entity();
         let trigger = Button::new("sidebar-session-filter")
             .small()
-            .ghost()
+            .with_variant(sidebar_ghost_variant(cx))
             .compact()
             .w(px(28.0))
             .h(px(28.0))
@@ -84355,7 +84407,7 @@ impl VibexWorkbench {
                             .child(
                                 Button::new("sidebar-toolbar-more")
                                     .small()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
@@ -84389,7 +84441,7 @@ impl VibexWorkbench {
                             .child(
                                 Button::new("sidebar-collapse-all")
                                     .small()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
@@ -84407,7 +84459,7 @@ impl VibexWorkbench {
                             .child(
                                 Button::new("sidebar-locate-session")
                                     .small()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
@@ -84426,7 +84478,7 @@ impl VibexWorkbench {
                                 this.child(
                                     Button::new("sidebar-new-project")
                                         .small()
-                                        .ghost()
+                                        .with_variant(sidebar_ghost_variant(cx))
                                         .compact()
                                         .w(px(28.0))
                                         .h(px(28.0))
@@ -84502,7 +84554,7 @@ impl VibexWorkbench {
                                         .child(
                                             Button::new("sidebar-clear-batch")
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .label(strings.sidebar_clear)
                                                 .disabled(selected_count == 0)
@@ -84514,7 +84566,7 @@ impl VibexWorkbench {
                                         .child(
                                             Button::new("sidebar-exit-batch")
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .icon(IconName::Close)
                                                 .tooltip(strings.sidebar_exit_batch)
@@ -84874,7 +84926,7 @@ impl VibexWorkbench {
                         this.child(
                             Button::new("sidebar-clear-session-filter")
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .label(locale::text(
                                     "Show all sessions",
                                     "显示全部会话",
@@ -89525,7 +89577,7 @@ impl VibexWorkbench {
                                                     "sidebar-group-toggle-{group_id}"
                                                 )))
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
@@ -89553,7 +89605,7 @@ impl VibexWorkbench {
                                                     "sidebar-group-menu-{group_id}"
                                                 )))
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
@@ -89581,7 +89633,7 @@ impl VibexWorkbench {
                                                     "sidebar-group-new-{group_id}"
                                                 )))
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
@@ -90383,7 +90435,7 @@ impl VibexWorkbench {
                                                 "sidebar-folder-menu-{folder_id}"
                                             )))
                                             .xsmall()
-                                            .ghost()
+                                            .with_variant(sidebar_ghost_variant(cx))
                                             .compact()
                                             .size(px(24.0))
                                             .icon(IconName::Ellipsis)
@@ -90423,7 +90475,7 @@ impl VibexWorkbench {
                                                     "sidebar-folder-new-{folder_id}"
                                                 )))
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
@@ -91382,7 +91434,7 @@ impl VibexWorkbench {
                                 "sidebar-project-toggle-{project_id_string}"
                             )))
                             .xsmall()
-                            .ghost()
+                            .with_variant(sidebar_ghost_variant(cx))
                             .compact()
                             .w(px(24.0))
                             .h(px(24.0))
@@ -91415,7 +91467,7 @@ impl VibexWorkbench {
                                     "sidebar-project-menu-{project_id_string}"
                                 )))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .w(px(24.0))
                                 .h(px(24.0))
@@ -91438,7 +91490,7 @@ impl VibexWorkbench {
                                     "sidebar-project-new-{project_id_string}"
                                 )))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .w(px(24.0))
                                 .h(px(24.0))
@@ -92049,7 +92101,7 @@ impl VibexWorkbench {
                                     "sidebar-workspace-new-{workspace_id}"
                                 )))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .w(px(24.0))
                                 .h(px(24.0))
@@ -92087,7 +92139,7 @@ impl VibexWorkbench {
                                         "sidebar-workspace-edit-{workspace_id}"
                                     )))
                                     .xsmall()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(24.0))
                                     .h(px(24.0))
@@ -92113,7 +92165,7 @@ impl VibexWorkbench {
                                         "sidebar-workspace-delete-{workspace_id}"
                                     )))
                                     .xsmall()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(24.0))
                                     .h(px(24.0))
@@ -127429,6 +127481,9 @@ fn sidebar_unselected_session_foreground(foreground: Hsla, is_dark: bool) -> Hsl
 }
 
 fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
+    if theme::sidebar_frosted_glass_enabled() {
+        return theme::sidebar_frosted_selection_surface(is_dark, false);
+    }
     if is_dark {
         accent.lighten(0.24)
     } else {
@@ -127437,6 +127492,9 @@ fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
 }
 
 fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
+    if theme::sidebar_frosted_glass_enabled() {
+        return theme::sidebar_frosted_selection_surface(is_dark, true);
+    }
     if is_dark {
         accent.lighten(0.30)
     } else {
@@ -133019,11 +133077,9 @@ fn workbench_window_controls(
         })
         .border_color(cx.theme().border)
         .when(!transparent_bg, |this| this.bg(cx.theme().background))
-        .children(
-            controls
-                .iter()
-                .map(|control| window_control_button(*control, control_width, maximized, cx)),
-        )
+        .children(controls.iter().map(|control| {
+            window_control_button(*control, control_width, maximized, transparent_bg, cx)
+        }))
         .into_any_element()
 }
 
@@ -133054,9 +133110,9 @@ pub(crate) fn render_onboarding_window_controls(
         .flex_none()
         .items_stretch()
         .children(
-            controls
-                .iter()
-                .map(|control| window_control_button(*control, control_width, maximized, cx)),
+            controls.iter().map(|control| {
+                window_control_button(*control, control_width, maximized, false, cx)
+            }),
         )
         .into_any_element()
 }
@@ -133065,9 +133121,11 @@ fn window_control_button(
     control: WindowControl,
     width: f32,
     maximized: bool,
+    frosted_surface: bool,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let is_dark = theme.is_dark();
     let label = match control {
         WindowControl::Minimize => locale::text("Minimize", "最小化", "最小化"),
         WindowControl::Maximize if maximized => locale::text("Restore", "还原", "還原"),
@@ -133078,6 +133136,8 @@ fn window_control_button(
     let foreground = theme.foreground.opacity(0.7);
     let hover_background = if closes_window {
         theme.danger
+    } else if frosted_surface {
+        theme::sidebar_frosted_control_hover(is_dark)
     } else {
         theme.sidebar_accent
     };
@@ -133088,6 +133148,8 @@ fn window_control_button(
     };
     let active_background = if closes_window {
         theme.danger
+    } else if frosted_surface {
+        theme::sidebar_frosted_control_surface(is_dark)
     } else {
         theme.sidebar_accent.opacity(0.8)
     };

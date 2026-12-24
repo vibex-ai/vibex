@@ -183,7 +183,7 @@ pub(crate) fn render_sidebar_header(
                         || signals.has_active_filters()
                         || signals.sort_mode.get() != BotSidebarSort::Smart;
                     if active {
-                        theme.surface_active
+                        theme.sidebar_control_active()
                     } else {
                         Hsla::transparent_black()
                     }
@@ -191,7 +191,7 @@ pub(crate) fn render_sidebar_header(
                 .transition_all()
                 .duration(130.0)
                 .ease_out()
-                .hover(move |s| s.bg(theme_memo.get_untracked().surface_hover))
+                .hover(move |s| s.bg(theme_memo.get_untracked().sidebar_hover_surface()))
                 .active(|s| s.scale(0.93))
                 .child(svg(icons::filter()).size(px(13.0)).text_color(move || {
                     let theme = theme_memo.get();
@@ -242,7 +242,7 @@ pub(crate) fn render_sidebar_header(
         .bg(move || {
             let theme = theme_memo.get();
             if search_visible_memo.get() {
-                theme.surface_active
+                theme.sidebar_control_active()
             } else {
                 Hsla::transparent_black()
             }
@@ -250,7 +250,7 @@ pub(crate) fn render_sidebar_header(
         .transition_all()
         .duration(130.0)
         .ease_out()
-        .hover(move |s| s.bg(theme_memo.get_untracked().surface_hover))
+        .hover(move |s| s.bg(theme_memo.get_untracked().sidebar_hover_surface()))
         .active(|s| s.scale(0.93))
         .child(svg(icons::search()).size(px(13.5)).text_color(move || {
             let theme = theme_memo.get();
@@ -285,7 +285,7 @@ pub(crate) fn render_sidebar_header(
                         || signals.new_group_open.get()
                         || header_memo.get().is_create_route_active;
                     if active {
-                        theme.surface_active
+                        theme.sidebar_control_active()
                     } else {
                         Hsla::transparent_black()
                     }
@@ -293,7 +293,7 @@ pub(crate) fn render_sidebar_header(
                 .transition_all()
                 .duration(130.0)
                 .ease_out()
-                .hover(move |s| s.bg(theme_memo.get_untracked().surface_hover))
+                .hover(move |s| s.bg(theme_memo.get_untracked().sidebar_hover_surface()))
                 .active(|s| s.scale(0.93))
                 .child(svg(icons::plus()).size(px(14.5)).text_color(move || {
                     let theme = theme_memo.get();
@@ -421,14 +421,14 @@ pub(crate) fn render_sidebar_header(
                 .h(px(32.0))
                 .px(px(10.0))
                 .rounded_full()
-                .bg(move || theme_memo.get().surface_subtle)
+                .bg(move || theme_memo.get().sidebar_subtle_surface())
                 .border_1()
                 .border_color(move || {
                     let t = theme_memo.get();
                     if signals.search_focused.get() {
                         with_alpha(t.primary, 0.5)
                     } else {
-                        t.border_subtle
+                        t.sidebar_glass_border()
                     }
                 })
                 .flex_row()
@@ -523,7 +523,7 @@ pub(crate) fn render_sidebar_header(
                 .h(px(28.0))
                 .px(px(8.0))
                 .rounded(px(8.0))
-                .bg(theme.surface_subtle)
+                .bg(theme.sidebar_subtle_surface())
                 .border_1()
                 .border_color(theme.primary)
                 .flex_row()
@@ -680,9 +680,9 @@ pub(crate) fn render_multi_select_bar(
         .w_full()
         .p(px(8.0))
         .rounded(px(10.0))
-        .bg(theme.surface_card)
+        .bg(theme.sidebar_selected_card())
         .border_1()
-        .border_color(theme.border_subtle)
+        .border_color(theme.sidebar_glass_border())
         .gap(px(7.0))
         .child(
             view()
@@ -720,11 +720,11 @@ pub(crate) fn render_multi_select_bar(
                                 .h(px(24.0))
                                 .px(px(8.0))
                                 .rounded_full()
-                                .bg(theme.surface_subtle)
+                                .bg(theme.sidebar_subtle_surface())
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(theme.surface_hover))
+                                .hover(move |s| s.bg(theme.sidebar_hover_surface()))
                                 .child(
                                     text(if all_visible_selected {
                                         locale.tr("Clear", "取消全选", "取消全選")
@@ -742,11 +742,11 @@ pub(crate) fn render_multi_select_bar(
                                 .h(px(24.0))
                                 .px(px(8.0))
                                 .rounded_full()
-                                .bg(theme.surface_subtle)
+                                .bg(theme.sidebar_subtle_surface())
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(theme.surface_hover))
+                                .hover(move |s| s.bg(theme.sidebar_hover_surface()))
                                 .child(
                                     text(locale.tr("Done", "完成", "完成"))
                                         .text_size(px(11.0))
@@ -799,11 +799,11 @@ pub(crate) fn render_multi_select_bar(
                 locale.tr("Group", "分组", "分組"),
                 Some(icons::folder()),
                 if group_picker_open {
-                    theme.surface_active
+                    theme.sidebar_control_active()
                 } else {
-                    theme.surface_subtle
+                    theme.sidebar_subtle_surface()
                 },
-                theme.surface_hover,
+                theme.sidebar_hover_surface(),
                 if group_picker_open {
                     theme.primary
                 } else {
@@ -831,8 +831,8 @@ pub(crate) fn render_multi_select_bar(
                 } else {
                     icons::play()
                 }),
-                theme.surface_subtle,
-                theme.surface_hover,
+                theme.sidebar_subtle_surface(),
+                theme.sidebar_hover_surface(),
                 theme.fg_secondary,
                 None,
                 move || {
@@ -852,8 +852,8 @@ pub(crate) fn render_multi_select_bar(
                     locale.tr("Pin", "置顶", "置頂")
                 },
                 Some(icons::star(all_pinned)),
-                theme.surface_subtle,
-                theme.surface_hover,
+                theme.sidebar_subtle_surface(),
+                theme.sidebar_hover_surface(),
                 theme.fg_secondary,
                 None,
                 move || {
@@ -903,7 +903,7 @@ pub(crate) fn render_multi_select_bar(
                 .w_full()
                 .p(px(4.0))
                 .rounded(px(9.0))
-                .bg(theme.surface_subtle)
+                .bg(theme.sidebar_subtle_surface())
                 .gap(px(2.0));
             for g in &snap.custom_groups {
                 let gid = g.id.clone();

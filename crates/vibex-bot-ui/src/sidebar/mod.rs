@@ -792,7 +792,7 @@ pub(crate) fn render_inline_tag_pill(
         .px(px(if compact { 5.0 } else { 6.0 }))
         .py(px(if compact { 1.0 } else { 1.5 }))
         .rounded(px(5.0))
-        .bg(theme.surface_subtle)
+        .bg(theme.sidebar_subtle_surface())
         .child(
             text(tag.to_string())
                 .text_size(px(if compact { 9.5 } else { 10.5 }))
@@ -1391,7 +1391,7 @@ pub fn render_sidebar_root(
                         if is_hovered.get() {
                             with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.12 })
                         } else {
-                            theme.surface_subtle
+                            theme.sidebar_subtle_surface()
                         }
                     })
                     .on_mouse_enter(move |_ev: &MouseEvent| {
@@ -1462,8 +1462,8 @@ pub fn render_sidebar_root(
                             .h(px(22.0))
                             .px(px(8.0))
                             .rounded_full()
-                            .bg(theme.surface_subtle)
-                            .hover(move |s| s.bg(theme.surface_hover))
+                            .bg(theme.sidebar_subtle_surface())
+                            .hover(move |s| s.bg(theme.sidebar_hover_surface()))
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
@@ -1682,7 +1682,7 @@ fn render_single_instance_body(
                     view()
                         .size(px(44.0))
                         .rounded_full()
-                        .bg(theme.surface_subtle)
+                        .bg(theme.sidebar_subtle_surface())
                         .items_center()
                         .justify_center()
                         .child(
@@ -1964,7 +1964,7 @@ fn render_single_instance_body(
                             .px(px(12.0))
                             .py(px(10.0))
                             .rounded(px(9.0))
-                            .bg(theme.surface_subtle)
+                            .bg(theme.sidebar_subtle_surface())
                             .items_center()
                             .child(
                                 text(locale.tr(
@@ -2155,7 +2155,7 @@ fn render_linked_colleagues_section(
                 .px(px(8.0))
                 .py(px(7.0))
                 .rounded(px(9.0))
-                .bg(theme.surface_subtle)
+                .bg(theme.sidebar_subtle_surface())
                 .gap(px(5.0))
                 .child(
                     view()
@@ -2175,9 +2175,9 @@ fn render_linked_colleagues_section(
                                     view()
                                         .size(px(24.0))
                                         .rounded_full()
-                                        .bg(theme.surface_card)
+                                        .bg(theme.sidebar_selected_card())
                                         .border_1()
-                                        .border_color(theme.border_subtle)
+                                        .border_color(theme.sidebar_glass_border())
                                         .items_center()
                                         .justify_center()
                                         .flex_shrink_0()
@@ -2285,8 +2285,8 @@ fn render_linked_colleagues_section(
                                 .child(pill_button(
                                     locale.tr("Cancel", "取消", "取消"),
                                     None,
-                                    theme.surface_card,
-                                    theme.surface_hover,
+                                    theme.sidebar_selected_card(),
+                                    theme.sidebar_hover_surface(),
                                     theme.fg_secondary,
                                     None,
                                     move || signals.colleague_disconnect_armed.set(None),
@@ -2338,8 +2338,8 @@ fn render_linked_colleagues_section(
                                     .child(pill_button(
                                         locale.tr("Ask", "提问", "提問"),
                                         None,
-                                        theme.surface_card,
-                                        theme.surface_hover,
+                                        theme.sidebar_selected_card(),
+                                        theme.sidebar_hover_surface(),
                                         theme.fg,
                                         None,
                                         move || {
@@ -2357,8 +2357,8 @@ fn render_linked_colleagues_section(
                                     .child(pill_button(
                                         locale.tr("Room", "拉群", "拉群"),
                                         None,
-                                        theme.surface_card,
-                                        theme.surface_hover,
+                                        theme.sidebar_selected_card(),
+                                        theme.sidebar_hover_surface(),
                                         theme.fg_secondary,
                                         None,
                                         move || {
@@ -2528,7 +2528,7 @@ fn render_non_focal_tab_body(
                 view()
                     .size(px(44.0))
                     .rounded_full()
-                    .bg(theme.surface_subtle)
+                    .bg(theme.sidebar_subtle_surface())
                     .items_center()
                     .justify_center()
                     .child(
@@ -2935,8 +2935,8 @@ fn render_grouped_multi_instance_body(
                                     .h(px(22.0))
                                     .px(px(8.0))
                                     .rounded(px(6.0))
-                                    .bg(theme.surface_subtle)
-                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .bg(theme.sidebar_subtle_surface())
+                                    .hover(move |s| s.bg(theme.sidebar_hover_surface()))
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()

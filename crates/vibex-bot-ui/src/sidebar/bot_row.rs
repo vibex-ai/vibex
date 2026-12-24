@@ -208,7 +208,7 @@ pub(crate) fn render_bot_row(
             .px(px(9.0))
             .py(px(7.0))
             .rounded(px(12.0))
-            .bg(theme.surface_card)
+            .bg(theme.sidebar_selected_card())
             .border_1()
             .border_color(theme.primary)
             .flex_row()
@@ -230,7 +230,7 @@ pub(crate) fn render_bot_row(
                     .h(px(26.0))
                     .px(px(7.0))
                     .rounded(px(6.0))
-                    .bg(theme.surface_subtle)
+                    .bg(theme.sidebar_subtle_surface())
                     .justify_center()
                     .child(
                         input()
@@ -313,11 +313,11 @@ pub(crate) fn render_bot_row(
         is_active_chat
     };
     let row_bg = if multi_select_active && is_multi_checked {
-        theme.surface_active
+        theme.sidebar_control_active()
     } else if is_active_chat {
-        theme.surface_card
+        theme.sidebar_selected_card()
     } else if is_search_highlighted {
-        theme.surface_hover
+        theme.sidebar_hover_surface()
     } else {
         theme.sidebar_bg
     };
@@ -472,7 +472,7 @@ pub(crate) fn render_bot_row(
             } else if is_ctx {
                 with_alpha(theme.fg, 0.16)
             } else if is_highlighted {
-                theme.border_subtle
+                theme.sidebar_glass_border()
             } else {
                 Hsla::transparent_black()
             }
@@ -490,7 +490,7 @@ pub(crate) fn render_bot_row(
             if is_highlighted {
                 row_bg
             } else if is_search_highlighted || is_ctx || row_hovered.get() {
-                theme.surface_hover
+                theme.sidebar_hover_surface()
             } else {
                 Hsla::transparent_black()
             }
@@ -506,7 +506,7 @@ pub(crate) fn render_bot_row(
         row = row.opacity(0.62);
     }
     if !is_highlighted {
-        row = row.hover(move |st| st.bg(theme.surface_hover));
+        row = row.hover(move |st| st.bg(theme.sidebar_hover_surface()));
     }
 
     let mut main_hit = view()
@@ -896,7 +896,7 @@ pub(crate) fn render_room_row(
             .px(px(9.0))
             .py(px(7.0))
             .rounded(px(12.0))
-            .bg(theme.surface_card)
+            .bg(theme.sidebar_selected_card())
             .border_1()
             .border_color(theme.primary)
             .flex_row()
@@ -905,7 +905,7 @@ pub(crate) fn render_room_row(
             .child(view().flex_shrink_0().child(bot_group_avatar(
                 &members,
                 34.0,
-                theme.surface_card,
+                theme.sidebar_selected_card(),
                 theme.dark,
             )))
             .child(
@@ -915,7 +915,7 @@ pub(crate) fn render_room_row(
                     .h(px(26.0))
                     .px(px(7.0))
                     .rounded(px(6.0))
-                    .bg(theme.surface_subtle)
+                    .bg(theme.sidebar_subtle_surface())
                     .justify_center()
                     .child(
                         input()
@@ -992,9 +992,9 @@ pub(crate) fn render_room_row(
 
     let is_selected = matches!(&snap.target, BotSpaceViewTarget::Room(id) if id == &r.id);
     let row_bg = if is_selected {
-        theme.surface_card
+        theme.sidebar_selected_card()
     } else if is_search_highlighted {
-        theme.surface_hover
+        theme.sidebar_hover_surface()
     } else {
         theme.sidebar_bg
     };
@@ -1083,7 +1083,7 @@ pub(crate) fn render_room_row(
             } else if is_ctx {
                 with_alpha(theme.fg, 0.16)
             } else if is_selected {
-                theme.border_subtle
+                theme.sidebar_glass_border()
             } else {
                 Hsla::transparent_black()
             }
@@ -1099,9 +1099,9 @@ pub(crate) fn render_room_row(
                 )
             });
             if is_selected {
-                theme.surface_card
+                theme.sidebar_selected_card()
             } else if is_search_highlighted || is_ctx {
-                theme.surface_hover
+                theme.sidebar_hover_surface()
             } else {
                 Hsla::transparent_black()
             }
@@ -1116,7 +1116,7 @@ pub(crate) fn render_room_row(
         .active(|s| s.scale(0.985));
 
     if !is_selected {
-        row = row.hover(move |s| s.bg(theme.surface_hover));
+        row = row.hover(move |s| s.bg(theme.sidebar_hover_surface()));
     }
 
     let mut name_cluster = view()
@@ -1722,7 +1722,7 @@ pub(crate) fn render_mirrored_room_row(
             Hsla::transparent_black()
         })
         .bg(if is_search_highlighted {
-            theme.surface_hover
+            theme.sidebar_hover_surface()
         } else {
             Hsla::transparent_black()
         })
@@ -1733,7 +1733,7 @@ pub(crate) fn render_mirrored_room_row(
         .transition_all()
         .duration(130.0)
         .ease_out()
-        .hover(move |s| s.bg(theme.surface_hover))
+        .hover(move |s| s.bg(theme.sidebar_hover_surface()))
         .active(|s| s.scale(0.985))
         .child(bot_group_avatar(
             &members,

@@ -96,6 +96,76 @@ pub struct SpaceTheme {
 }
 
 impl SpaceTheme {
+    /// Whether the Bot sidebar is hosted over a transparent or frosted desktop
+    /// sidebar surface (`sidebar_bg` alpha near zero).
+    #[inline]
+    pub fn is_frosted_sidebar(&self) -> bool {
+        self.sidebar_bg.a < 0.01
+    }
+
+    /// Selected/active Bot or Room card fill inside the left sidebar.
+    ///
+    /// Uses translucent frosted glass over a transparent/frosted desktop
+    /// sidebar while preserving the opaque card fill in standard mode.
+    #[inline]
+    pub fn sidebar_selected_card(&self) -> Hsla {
+        if self.is_frosted_sidebar() {
+            if self.dark {
+                with_alpha(self.fg, 0.11)
+            } else {
+                with_alpha(self.surface_card, 0.68)
+            }
+        } else {
+            self.surface_card
+        }
+    }
+
+    /// Subtle glass surface for sidebar controls (search pill, tags, filter
+    /// chips, peer cards, and inline banners) when the sidebar is frosted.
+    #[inline]
+    pub fn sidebar_subtle_surface(&self) -> Hsla {
+        if self.is_frosted_sidebar() {
+            with_alpha(self.fg, if self.dark { 0.075 } else { 0.055 })
+        } else {
+            self.surface_subtle
+        }
+    }
+
+    /// Active/selected icon button or topic pill fill inside the left sidebar.
+    #[inline]
+    pub fn sidebar_control_active(&self) -> Hsla {
+        if self.is_frosted_sidebar() {
+            if self.dark {
+                with_alpha(self.fg, 0.14)
+            } else {
+                with_alpha(self.surface_card, 0.72)
+            }
+        } else {
+            self.surface_active
+        }
+    }
+
+    /// Hover wash for sidebar rows and buttons.
+    #[inline]
+    pub fn sidebar_hover_surface(&self) -> Hsla {
+        if self.is_frosted_sidebar() {
+            with_alpha(self.fg, if self.dark { 0.08 } else { 0.065 })
+        } else {
+            self.surface_hover
+        }
+    }
+
+    /// Subtle specular hairline border for elevated cards/pills on a frosted
+    /// sidebar.
+    #[inline]
+    pub fn sidebar_glass_border(&self) -> Hsla {
+        if self.is_frosted_sidebar() {
+            with_alpha(self.fg, if self.dark { 0.13 } else { 0.10 })
+        } else {
+            self.border_subtle
+        }
+    }
+
     /// Resolve `SpaceTheme` from the desktop snapshot's active Vibex theme
     /// palette, falling back to `for_mode(snap.dark_mode)` when unset.
     pub fn from_snapshot(snap: &BotSpaceSnapshot) -> Self {

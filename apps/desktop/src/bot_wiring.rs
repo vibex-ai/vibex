@@ -14,9 +14,9 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use gpui::{
-    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
-    div, prelude::FluentBuilder as _, px, relative,
+    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity,
+    Window, div, prelude::FluentBuilder as _, px, relative, rems,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -73,6 +73,149 @@ fn bot_text_filled(
     args: &[(&str, String)],
 ) -> String {
     bot_locale().tr_fmt(en, zh_cn, zh_tw, args)
+}
+
+type FrostedModeTabSelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Frosted-glass variant of the sidebar's two-way `Projects | Bots` segmented
+/// switcher. Keeps the same `2rem` segmented geometry and spring-sliding thumb
+/// as `gpui-component`'s `TabBar::segmented`, using translucent glass fills so
+/// the sidebar's OS vibrancy or blurred wallpaper shines through both the track
+/// and the active pill.
+#[derive(IntoElement)]
+struct FrostedSidebarModeTabs {
+    selected_index: usize,
+    first_selector: &'static str,
+    second_selector: &'static str,
+    first_label: &'static str,
+    second_label: &'static str,
+    first_content: AnyElement,
+    second_content: AnyElement,
+    on_select: FrostedModeTabSelectHandler,
+}
+
+impl RenderOnce for FrostedSidebarModeTabs {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_dark = cx.theme().is_dark();
+        let track_bg = crate::theme::sidebar_frosted_track_surface(is_dark);
+        let track_border = crate::theme::sidebar_frosted_control_border(is_dark);
+        let thumb_bg = crate::theme::sidebar_frosted_control_surface(is_dark);
+        let thumb_border = crate::theme::sidebar_frosted_control_border(is_dark);
+        let hover_bg = crate::theme::sidebar_frosted_control_hover(is_dark);
+        let active_fg = cx.theme().sidebar_foreground;
+        let inactive_fg = cx
+            .theme()
+            .sidebar_foreground
+            .opacity(if is_dark { 0.72 } else { 0.74 });
+        let outer_radius = cx.theme().radius;
+        let inner_radius = (outer_radius - px(2.0)).max(px(4.0));
+
+        let selected_target = if self.selected_index == 0 {
+            0.0_f32
+        } else {
+            1.0_f32
+        };
+        let indicator_pos = gpui_base::spring(
+            SharedString::from("sidebar-mode-tabs-frosted-indicator"),
+            selected_target,
+            cx.theme().motion_tokens().spring_move,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+
+        let on_select_first = self.on_select.clone();
+        let on_select_second = self.on_select;
+        let first_selected = self.selected_index == 0;
+        let second_selected = self.selected_index == 1;
+        let first_selector = self.first_selector;
+        let second_selector = self.second_selector;
+
+        div()
+            .id("sidebar-mode-tabs")
+            .relative()
+            .w_full()
+            .h(rems(2.0))
+            .flex()
+            .items_center()
+            .p(px(3.0))
+            .gap(px(2.0))
+            .rounded(outer_radius)
+            .bg(track_bg)
+            .border_1()
+            .border_color(track_border)
+            .role(Role::TabList)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.0))
+                    .bottom(px(3.0))
+                    .left(px(3.0))
+                    .right(px(3.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(indicator_pos * 0.5))
+                            .w(relative(0.5))
+                            .rounded(inner_radius)
+                            .bg(thumb_bg)
+                            .border_1()
+                            .border_color(thumb_border),
+                    ),
+            )
+            .child(
+                div()
+                    .id(first_selector)
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(inner_radius)
+                    .cursor_pointer()
+                    .role(Role::Tab)
+                    .aria_label(self.first_label)
+                    .debug_selector(move || first_selector.into())
+                    .text_color(if first_selected {
+                        active_fg
+                    } else {
+                        inactive_fg
+                    })
+                    .when(!first_selected, |this| {
+                        this.hover(move |s| s.bg(hover_bg).text_color(active_fg))
+                    })
+                    .on_click(move |_, window, cx| on_select_first(0, window, cx))
+                    .child(self.first_content),
+            )
+            .child(
+                div()
+                    .id(second_selector)
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(inner_radius)
+                    .cursor_pointer()
+                    .role(Role::Tab)
+                    .aria_label(self.second_label)
+                    .debug_selector(move || second_selector.into())
+                    .text_color(if second_selected {
+                        active_fg
+                    } else {
+                        inactive_fg
+                    })
+                    .when(!second_selected, |this| {
+                        this.hover(move |s| s.bg(hover_bg).text_color(active_fg))
+                    })
+                    .on_click(move |_, window, cx| on_select_second(1, window, cx))
+                    .child(self.second_content),
+            )
+    }
 }
 
 /// Active conversation target in the embedded Bot workspace.
@@ -4548,6 +4691,59 @@ impl VibexWorkbench {
             )
             .child(bots_label)
             .children(bots_unread_badge);
+
+        if self.ui_state.appearance.sidebar_frosted_glass {
+            let (
+                first_selector,
+                first_label,
+                first_content,
+                second_selector,
+                second_label,
+                second_content,
+            ) = match tab_order {
+                SidebarModeTabOrder::ProjectsFirst => (
+                    "sidebar-mode-tab-projects",
+                    projects_label,
+                    projects_content.into_any_element(),
+                    "sidebar-mode-tab-bots",
+                    bots_label,
+                    bots_content.into_any_element(),
+                ),
+                SidebarModeTabOrder::BotsFirst => (
+                    "sidebar-mode-tab-bots",
+                    bots_label,
+                    bots_content.into_any_element(),
+                    "sidebar-mode-tab-projects",
+                    projects_label,
+                    projects_content.into_any_element(),
+                ),
+            };
+            let entity = cx.weak_entity();
+            return FrostedSidebarModeTabs {
+                selected_index,
+                first_selector,
+                second_selector,
+                first_label,
+                second_label,
+                first_content,
+                second_content,
+                on_select: Rc::new(move |index, _window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        match this
+                            .ui_state
+                            .workbench
+                            .sidebar_mode_tab_order
+                            .bot_mode_for_index(index)
+                        {
+                            Some(false) => this.exit_bot_mode(cx),
+                            Some(true) => this.enter_bot_mode(cx),
+                            None => {}
+                        }
+                    });
+                }),
+            }
+            .into_any_element();
+        }
 
         let projects_tab = Tab::new()
             .flex_1()

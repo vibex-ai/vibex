@@ -92,6 +92,22 @@ static ACTIVE_DARK: AtomicUsize = AtomicUsize::new(UNSET);
 /// panel behind it lets the image through.
 static WALLPAPER: AtomicBool = AtomicBool::new(false);
 
+/// Whether the docked left sidebar currently uses a frosted-glass / acrylic
+/// surface. Mirrored here so paint helpers without `VibexWorkbench` access
+/// (selected-row and sidebar button variants) stay aligned with the active
+/// appearance.
+static SIDEBAR_FROSTED_GLASS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the docked left sidebar currently renders on a frosted-glass surface.
+pub fn sidebar_frosted_glass_enabled() -> bool {
+    SIDEBAR_FROSTED_GLASS.load(Ordering::Relaxed)
+}
+
+/// Synchronizes the process-wide frosted-sidebar flag.
+pub fn set_sidebar_frosted_glass_active(enabled: bool) {
+    SIDEBAR_FROSTED_GLASS.store(enabled, Ordering::Relaxed);
+}
+
 /// Active unscaled window zoom (`window_scale_percent`, 75–200) and unscaled
 /// typography sizes mirrored whenever [`apply_appearance`] runs, so embedded
 /// `nsh_platform_gpui::AppView` hosts can separate `set_ui_scale` (interface
@@ -351,14 +367,52 @@ pub fn preview_live_plugin_theme(
     theme_json: &str,
     cx: &mut App,
 ) -> Result<(), String> {
-    let _ = apply_plugin_theme_preview(home, plugin_id, plugin_slug, theme_json)?;
+    let (compiled, errors) =
+        vibex_ui::load_plugin_themes_str(plugin_id.as_str(), plugin_slug, "preview", theme_json)
+            .map_err(|error| error.to_string())?;
+    if compiled.is_empty() {
+        let reason = errors
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "theme preview contained no valid palettes".to_owned());
+        return Err(reason);
+    }
+
+    // When a theme pack ships paired Light and Dark palettes, match each mode
+    // to its corresponding palette so "Try theme" looks right immediately in
+    // either desktop appearance.
+    let light_id = compiled
+        .iter()
+        .find(|r| r.definition.id == theme_id && r.definition.mode == GpuiThemeMode::Light)
+        .or_else(|| {
+            compiled
+                .iter()
+                .find(|r| r.definition.mode == GpuiThemeMode::Light)
+        })
+        .map(|r| r.definition.id.to_owned())
+        .unwrap_or_else(|| theme_id.to_owned());
+    let dark_id = compiled
+        .iter()
+        .find(|r| r.definition.id == theme_id && r.definition.mode == GpuiThemeMode::Dark)
+        .or_else(|| {
+            compiled
+                .iter()
+                .find(|r| r.definition.mode == GpuiThemeMode::Dark)
+        })
+        .map(|r| r.definition.id.to_owned())
+        .unwrap_or_else(|| theme_id.to_owned());
+
+    let mut registrations = collect_enabled_plugin_theme_registrations(home);
+    registrations.extend(compiled);
+    let _ = reload_user_and_plugin_themes(home, registrations);
+
     let (mut appearance, backdrop) = LAST_APPLIED_APPEARANCE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .unwrap_or_else(|| (AppearanceUiState::default(), Backdrop::Theme));
-    appearance.theme_selection.light = Some(theme_id.to_owned());
-    appearance.theme_selection.dark = Some(theme_id.to_owned());
+    appearance.theme_selection.light = Some(light_id);
+    appearance.theme_selection.dark = Some(dark_id);
     apply_appearance_inner(&appearance, backdrop, None, cx, false);
     Ok(())
 }
@@ -755,6 +809,7 @@ fn apply_appearance_inner(
     // of the color it resolves to.
     set_active_selection(&appearance.theme_selection);
     set_wallpaper_backdrop(backdrop);
+    set_sidebar_frosted_glass_active(appearance.sidebar_frosted_glass);
     // Keep gpui's global animation flag in step with the user preference: the
     // vendored gpui snaps every `with_animation` element (modal slides, menu
     // fades, entrance lifts) to its end state and schedules no frames while it
@@ -973,7 +1028,75 @@ pub fn apply_workbench_window_backdrop(
     has_wallpaper: bool,
     window: &mut Window,
 ) {
+    set_sidebar_frosted_glass_active(appearance.sidebar_frosted_glass);
     window.set_background_appearance(workbench_window_background(appearance, has_wallpaper));
+}
+
+/// Recessed translucent glass track behind segmented controls (such as the
+/// `Projects | Bots` switcher) over the frosted sidebar.
+pub fn sidebar_frosted_track_surface(is_dark: bool) -> Hsla {
+    if is_dark {
+        gpui::black().opacity(0.24)
+    } else {
+        semantic_color_for(active_theme(GpuiThemeMode::Light), "foreground").alpha(0.065)
+    }
+}
+
+/// Elevated translucent glass fill for active tabs, active segmented thumbs,
+/// and selected/pressed controls over the frosted sidebar.
+pub fn sidebar_frosted_control_surface(is_dark: bool) -> Hsla {
+    if is_dark {
+        semantic_color_for(active_theme(GpuiThemeMode::Dark), "foreground").alpha(0.14)
+    } else {
+        page_plate(false).alpha(0.68)
+    }
+}
+
+/// Translucent hover wash for icon/toolbar buttons sitting on the frosted
+/// sidebar.
+pub fn sidebar_frosted_control_hover(is_dark: bool) -> Hsla {
+    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(if is_dark {
+        0.09
+    } else {
+        0.075
+    })
+}
+
+/// Subtle specular hairline border for elevated glass pills and tracks on the
+/// frosted sidebar.
+pub fn sidebar_frosted_control_border(is_dark: bool) -> Hsla {
+    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(if is_dark {
+        0.13
+    } else {
+        0.10
+    })
+}
+
+/// Translucent section header surface for grouped multi-instance headers over
+/// the frosted sidebar.
+pub fn sidebar_frosted_section_surface(is_dark: bool, is_focal: bool, hovered: bool) -> Hsla {
+    let alpha = if hovered {
+        if is_dark { 0.125 } else { 0.085 }
+    } else if is_focal {
+        if is_dark { 0.09 } else { 0.06 }
+    } else if is_dark {
+        0.055
+    } else {
+        0.035
+    };
+    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(alpha)
+}
+
+/// Translucent glass highlight for selected and move-selected session rows
+/// over the frosted sidebar.
+pub fn sidebar_frosted_selection_surface(is_dark: bool, move_selected: bool) -> Hsla {
+    let alpha = match (is_dark, move_selected) {
+        (true, false) => 0.12,
+        (true, true) => 0.18,
+        (false, false) => 0.09,
+        (false, true) => 0.14,
+    };
+    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(alpha)
 }
 
 /// Surface fill for the docked inline left sidebar.
@@ -1101,6 +1224,7 @@ mod tests {
         light: usize,
         dark: usize,
         wallpaper: bool,
+        frosted_sidebar: bool,
     }
 
     impl SlotRestore {
@@ -1109,6 +1233,7 @@ mod tests {
                 light: mode_slot(GpuiThemeMode::Light).load(Ordering::Relaxed),
                 dark: mode_slot(GpuiThemeMode::Dark).load(Ordering::Relaxed),
                 wallpaper: wallpaper_backdrop(),
+                frosted_sidebar: sidebar_frosted_glass_enabled(),
             }
         }
     }
@@ -1118,6 +1243,7 @@ mod tests {
             mode_slot(GpuiThemeMode::Light).store(self.light, Ordering::Relaxed);
             mode_slot(GpuiThemeMode::Dark).store(self.dark, Ordering::Relaxed);
             WALLPAPER.store(self.wallpaper, Ordering::Relaxed);
+            SIDEBAR_FROSTED_GLASS.store(self.frosted_sidebar, Ordering::Relaxed);
         }
     }
 
@@ -1821,5 +1947,22 @@ mod tests {
         appearance.high_contrast = true;
         assert!(inline_sidebar_surface(&appearance, false, true).a > dark_os.a);
         assert!(inline_sidebar_surface(&appearance, false, false).a > light_os.a);
+
+        // Frosted sidebar controls stay genuinely translucent in both modes so
+        // the underlying blur/wallpaper remains visible through tabs & pills.
+        for is_dark in [true, false] {
+            assert!(sidebar_frosted_track_surface(is_dark).a < 0.4);
+            assert!(sidebar_frosted_control_surface(is_dark).a < 0.8);
+            assert!(sidebar_frosted_control_hover(is_dark).a < 0.2);
+            assert!(sidebar_frosted_control_border(is_dark).a < 0.25);
+            assert!(
+                sidebar_frosted_selection_surface(is_dark, true).a
+                    > sidebar_frosted_selection_surface(is_dark, false).a
+            );
+            assert!(
+                sidebar_frosted_section_surface(is_dark, true, true).a
+                    > sidebar_frosted_section_surface(is_dark, true, false).a
+            );
+        }
     }
 }

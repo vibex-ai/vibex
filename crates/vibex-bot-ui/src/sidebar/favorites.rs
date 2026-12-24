@@ -164,7 +164,7 @@ fn render_favorite_tile(
             false,
             false,
             theme.primary,
-            theme.surface_active,
+            theme.sidebar_control_active(),
             None,
         ),
     };
@@ -335,7 +335,7 @@ fn render_favorite_tile(
             if is_selected {
                 soft_tint
             } else if is_ctx {
-                theme.surface_hover
+                theme.sidebar_hover_surface()
             } else {
                 Hsla::transparent_black()
             }
@@ -346,7 +346,7 @@ fn render_favorite_tile(
         .transition_all()
         .duration(150.0)
         .ease_out()
-        .hover(move |s| s.bg(theme.surface_hover).scale(1.03))
+        .hover(move |s| s.bg(theme.sidebar_hover_surface()).scale(1.03))
         .active(|s| s.scale(0.96));
 
     if compact_strip {
@@ -649,7 +649,7 @@ fn render_mirrored_favorite_tile(
         .transition_all()
         .duration(150.0)
         .ease_out()
-        .hover(move |s| s.bg(theme.surface_hover).scale(1.03))
+        .hover(move |s| s.bg(theme.sidebar_hover_surface()).scale(1.03))
         .active(|s| s.scale(0.96));
 
     if compact_strip {
