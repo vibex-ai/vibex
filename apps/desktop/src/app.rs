@@ -1424,6 +1424,11 @@ const TIMELINE_PROCESS_RUN_OVERSCAN_PX: f32 = 640.0;
 /// Units a turn lays out in flow rather than windowing. Below this the run
 /// costs less to build outright than to place unit by unit.
 const TIMELINE_PROCESS_RUN_FLOW_LIMIT: usize = 16;
+/// Maximum combined height before a multi-unit process run or expanded activity
+/// group switches from inline flow to viewport windowing, even when its unit or
+/// row count sits below the count threshold (for example, several expanded diff
+/// cards or reasoning blocks in one turn).
+const TIMELINE_PROCESS_RUN_FLOW_MAX_HEIGHT_PX: f32 = 720.0;
 /// Rows an expanded process group must hold before its body windows them.
 ///
 /// A short group costs less to build outright than to place row by row, the
@@ -1443,6 +1448,22 @@ const TIMELINE_PROCESS_UNIT_GAP: f32 = 12.0;
 const TIMELINE_TURN_FILE_CHANGES_CACHE_LIMIT: usize = 256;
 const TIMELINE_TURN_FILE_CHANGES_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const TURN_FILE_CHANGES_VISIBLE_COUNT: usize = 3;
+/// Maximum number of full inline file-diff cards kept active by default in a
+/// single turn before earlier file operations fold into lightweight one-line
+/// entries (click any folded line to open its diff, or unfold all cards from
+/// the turn's process fold bar).
+const TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT: usize = 6;
+
+fn timeline_turn_file_edits_fold_key(turn_id: &str) -> String {
+    format!("turn-file-edits-unfolded:{turn_id}")
+}
+
+fn turn_file_operation_row_count(turn: &TimelineConversationTurn) -> usize {
+    turn.process_rows
+        .iter()
+        .filter(|row| row.kind == TimelineRowKind::FileOperation)
+        .count()
+}
 const AGENT_TIMELINE_IDLE_POLL_THRESHOLD: u16 = 4;
 const AGENT_TIMELINE_IDLE_POLL_MAX_MS: u64 = 2_000;
 const AGENT_TURN_PREVIEW_EDGE_TRIGGER_WIDTH: f32 = 18.0;
@@ -39760,9 +39781,10 @@ impl VibexWorkbench {
                     // patched. The authority publishes one per session update,
                     // up to four a second while Agents work, so the re-read is
                     // coalesced: the pass in flight finishes and at most one
-                    // follow-up runs behind it.
+                    // follow-up runs behind it. Requesting that async pass
+                    // mutates no visible chrome synchronously, so do not force
+                    // a full-shell rebuild before the read returns.
                     self.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
-                    repaint.merge(RuntimeUiRepaint::shell());
                 }
                 RuntimeUiSignal::GitInvalidated => {
                     // Names no workspace, so every context is re-read, on the
@@ -39814,6 +39836,7 @@ impl VibexWorkbench {
                     if this.agent_catalog_generation != generation {
                         return;
                     }
+                    let mut should_notify = false;
                     match outcome {
                         Ok(Ok((agents, profiles))) => {
                             let preferred_new_session_agent = this
@@ -39830,10 +39853,14 @@ impl VibexWorkbench {
                                         .fallback_default_runtime_selection()
                                         .map(|selection| selection.agent_id.clone())
                                 });
-                            this.new_session_agent_id = default_new_session_agent_id(
+                            let next_new_session_agent_id = default_new_session_agent_id(
                                 &agents,
                                 preferred_new_session_agent.as_ref(),
                             );
+                            if this.new_session_agent_id != next_new_session_agent_id {
+                                this.new_session_agent_id = next_new_session_agent_id;
+                                should_notify = true;
+                            }
                             this.sync_home_arena_agent(cx);
                             // Keep the last complete catalog visible while a
                             // profile-only refresh fetches the authoritative
@@ -39849,14 +39876,22 @@ impl VibexWorkbench {
                                         &BTreeMap::new(),
                                     )));
                                 this.runtime_catalog_is_provisional = true;
+                                should_notify = true;
                             }
-                            this.runtime_provider_profiles = profiles;
-                            this.agent_snapshots = agents;
+                            if this.runtime_provider_profiles != profiles {
+                                this.runtime_provider_profiles = profiles;
+                                should_notify = true;
+                            }
+                            if this.agent_snapshots != agents {
+                                this.agent_snapshots = agents;
+                                should_notify = true;
+                            }
                             this.refresh_agent_auth_contexts(cx);
-                            if this.reconcile_new_session_runtime_selection()
-                                && this.new_session_open
-                            {
-                                this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                            if this.reconcile_new_session_runtime_selection() {
+                                should_notify = true;
+                                if this.new_session_open {
+                                    this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                                }
                             }
                             this.watch_new_session_agent_downloads(cx);
                             this.load_agent_runtime_catalog(cx);
@@ -39870,10 +39905,14 @@ impl VibexWorkbench {
                                     "Configured runtime catalog deferred due to transient remote RPC concurrency limit"
                                 );
                             } else {
-                                this.runtime_note_error = Some(format!(
+                                let next_error = Some(format!(
                                     "Configured runtime catalog unavailable ({}: {})",
                                     error.code, error.message
                                 ));
+                                if this.runtime_note_error != next_error {
+                                    this.runtime_note_error = next_error;
+                                    should_notify = true;
+                                }
                             }
                             // This read is only the provisional half. A failure
                             // here must not leave the selectors on a catalogue
@@ -39882,12 +39921,18 @@ impl VibexWorkbench {
                             this.load_agent_runtime_catalog(cx);
                         }
                         Err(error) => {
-                            this.runtime_note_error =
+                            let next_error =
                                 Some(format!("configured runtime catalog task failed: {error}"));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                             this.load_agent_runtime_catalog(cx);
                         }
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
             },
         ));
@@ -40863,8 +40908,9 @@ impl VibexWorkbench {
                         return;
                     }
                     this.workspace_context_task = None;
+                    let mut should_notify = false;
                     match outcome {
-                        Ok(Ok((Some(summaries), targets, contexts))) => {
+                        Ok(Ok((Some(summaries), targets, mut contexts))) => {
                             let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = summaries
                                 .into_iter()
                                 .map(|summary| (summary.project, summary.workspace))
@@ -40884,14 +40930,15 @@ impl VibexWorkbench {
                                     })
                                     .collect()
                             };
-                            let workspaces_changed = this.workspaces != workspaces;
-                            this.workspaces = workspaces;
-                            this.workspace_contexts = contexts;
-                            this.workspace_contexts.retain(|workspace_id, _| {
-                                this.workspaces
+                            contexts.retain(|workspace_id, _| {
+                                workspaces
                                     .iter()
                                     .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
                             });
+                            let workspaces_changed = this.workspaces != workspaces;
+                            let contexts_changed = this.workspace_contexts != contexts;
+                            this.workspaces = workspaces;
+                            this.workspace_contexts = contexts;
                             this.remote_reads
                                 .workspace_contexts
                                 .record(&targets, &newest);
@@ -40899,31 +40946,54 @@ impl VibexWorkbench {
                             if workspaces_changed {
                                 this.publish_sidebar_invalidation();
                             }
+                            should_notify = workspaces_changed || contexts_changed;
                         }
                         Ok(Ok((None, targets, contexts))) => {
                             // A partial refresh patches the contexts it read
                             // into the map; the list it read them for is the
                             // overview's, which already landed.
-                            this.workspace_contexts.extend(contexts);
+                            for (workspace_id, context) in contexts {
+                                if this
+                                    .workspaces
+                                    .iter()
+                                    .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
+                                    && this.workspace_contexts.get(&workspace_id) != Some(&context)
+                                {
+                                    this.workspace_contexts.insert(workspace_id, context);
+                                    should_notify = true;
+                                }
+                            }
+                            let before_len = this.workspace_contexts.len();
                             this.workspace_contexts.retain(|workspace_id, _| {
                                 this.workspaces
                                     .iter()
                                     .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
                             });
+                            if this.workspace_contexts.len() != before_len {
+                                should_notify = true;
+                            }
                             this.remote_reads
                                 .workspace_contexts
                                 .record(&targets, &newest);
                             this.reconcile_sidebar_state();
                         }
                         Ok(Err(error)) => {
-                            this.runtime_note_error = Some(format!(
+                            let next_error = Some(format!(
                                 "Workspace context refresh failed: {}: {}",
                                 error.code, error.message
                             ));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                         }
                         Err(error) => {
-                            this.runtime_note_error =
+                            let next_error =
                                 Some(format!("Workspace context task failed: {error}"));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                         }
                     }
                     let workspaces = &this.workspaces;
@@ -40937,7 +41007,9 @@ impl VibexWorkbench {
                     if this.remote_reads.workspace_contexts.take_pending() {
                         this.refresh_workspace_contexts_after_overview(cx);
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
             },
         ));
@@ -40979,36 +41051,56 @@ impl VibexWorkbench {
                     if this.agent_catalog_generation != generation {
                         return;
                     }
+                    let mut should_notify = false;
                     match outcome {
                         Ok(Ok(catalog)) => {
                             this.agent_catalog_retry_pending = false;
                             this.agent_catalog_retry_task = None;
-                            this.runtime_catalog = Some(Rc::new(catalog));
-                            this.runtime_catalog_is_provisional = false;
+                            let catalog_changed = this.runtime_catalog_is_provisional
+                                || this
+                                    .runtime_catalog
+                                    .as_deref()
+                                    .is_none_or(|existing| existing != &catalog);
+                            if catalog_changed {
+                                this.runtime_catalog = Some(Rc::new(catalog));
+                                this.runtime_catalog_is_provisional = false;
+                                should_notify = true;
+                            }
                             if this.new_session_runtime_selection_provisional {
                                 this.new_session_runtime_selection = None;
                                 this.new_session_runtime_selection_provisional = false;
+                                should_notify = true;
                             }
-                            if this.reconcile_new_session_runtime_selection()
-                                && this.new_session_open
-                            {
-                                this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                            if this.reconcile_new_session_runtime_selection() {
+                                should_notify = true;
+                                if this.new_session_open {
+                                    this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                                }
                             }
                         }
                         Ok(Err(error)) => {
-                            this.runtime_note_error = Some(format!(
+                            let next_error = Some(format!(
                                 "Runtime catalog unavailable ({}: {})",
                                 error.code, error.message
                             ));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                             this.schedule_agent_catalog_retry(retry_entity, cx);
                         }
                         Err(error) => {
-                            this.runtime_note_error =
-                                Some(format!("Runtime catalog task failed: {error}"));
+                            let next_error = Some(format!("Runtime catalog task failed: {error}"));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                             this.schedule_agent_catalog_retry(retry_entity, cx);
                         }
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
             },
         ));
@@ -55546,6 +55638,10 @@ impl VibexWorkbench {
                 .copied()
                 .unwrap_or(false))
         .hash(&mut hasher);
+        self.timeline_command_expansion
+            .get(&timeline_turn_file_edits_fold_key(&turn.id))
+            .copied()
+            .hash(&mut hasher);
         self.ui_state
             .session
             .reasoning_display_mode
@@ -55636,6 +55732,10 @@ impl VibexWorkbench {
                 .copied()
                 .unwrap_or(false))
         .hash(&mut hasher);
+        self.timeline_command_expansion
+            .get(&timeline_turn_file_edits_fold_key(&turn.id))
+            .copied()
+            .hash(&mut hasher);
         self.ui_state
             .session
             .reasoning_display_mode
@@ -55774,6 +55874,10 @@ impl VibexWorkbench {
             .hash(&mut hasher);
         self.timeline_file_changes_expansion
             .get(&turn.id)
+            .copied()
+            .hash(&mut hasher);
+        self.timeline_command_expansion
+            .get(&timeline_turn_file_edits_fold_key(&turn.id))
             .copied()
             .hash(&mut hasher);
         self.ui_state
@@ -103755,6 +103859,7 @@ impl VibexWorkbench {
             let conclusion_row = timeline_turn_conclusion_row(turn);
             if !has_ui_surface_rows {
                 if process_reveal > 0.0 && has_collapsible_process_rows {
+                    let fold_bar = self.render_turn_file_edits_fold_bar(turn, cx);
                     let rows = self.render_timeline_process_rows(turn, turn_index, window, cx);
                     response = response.child(timeline_disclosure_body(
                         format!("process-body:{}", turn.id),
@@ -103764,6 +103869,7 @@ impl VibexWorkbench {
                             .min_w_0()
                             .flex_none()
                             .gap_2()
+                            .when_some(fold_bar, |this, bar| this.child(bar))
                             .children(rows)
                             .into_any_element(),
                     ));
@@ -103790,6 +103896,9 @@ impl VibexWorkbench {
                     ));
                 }
             } else {
+                let mut fold_bar = (process_reveal > 0.0 && has_collapsible_process_rows)
+                    .then(|| self.render_turn_file_edits_fold_bar(turn, cx))
+                    .flatten();
                 let units = if process_reveal > 0.0 && has_collapsible_process_rows {
                     self.timeline_process_units(turn)
                 } else {
@@ -103818,6 +103927,7 @@ impl VibexWorkbench {
                                             .min_w_0()
                                             .flex_none()
                                             .gap_2()
+                                            .when_some(fold_bar.take(), |this, bar| this.child(bar))
                                             .children(rows)
                                             .into_any_element(),
                                     ));
@@ -104567,8 +104677,12 @@ impl VibexWorkbench {
             return Vec::new();
         }
         // A short section, and every child-agent preview, lays out in flow
-        // where the measured height is always the real one.
-        if self.rendering_child_agent_timeline() || units.len() <= TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+        // where the measured height is always the real one; once either unit
+        // count or combined height crosses the flow budget, windowing takes
+        // over so off-screen cards are not rebuilt every frame.
+        if self.rendering_child_agent_timeline()
+            || !self.timeline_process_units_exceed_flow_budget(&units)
+        {
             return units
                 .iter()
                 .map(|unit| self.render_timeline_process_unit(turn, unit, window, cx))
@@ -104658,7 +104772,9 @@ impl VibexWorkbench {
         if slice.is_empty() {
             return Vec::new();
         }
-        if self.rendering_child_agent_timeline() || slice.len() <= TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+        if self.rendering_child_agent_timeline()
+            || !self.timeline_process_units_exceed_flow_budget(slice)
+        {
             return slice
                 .iter()
                 .map(|unit| self.render_timeline_process_unit(turn, unit, window, cx))
@@ -105773,6 +105889,12 @@ impl VibexWorkbench {
             }
             TimelineRowKind::FileOperation
                 if !self.rendering_child_agent_timeline()
+                    && self.timeline_file_operation_row_is_folded(turn, row) =>
+            {
+                self.render_folded_file_operation_entry(row, None, turn_live, window, cx)
+            }
+            TimelineRowKind::FileOperation
+                if !self.rendering_child_agent_timeline()
                     && self.ui_state.session.enhanced_file_operation_display =>
             {
                 self.render_file_operation_card(row, turn_live, window, cx)
@@ -106155,28 +106277,47 @@ impl VibexWorkbench {
     }
 
     /// File snapshots can be large, and a line diff is substantially more expensive than
-    /// rendering its bounded preview. Reuse the projection until the timeline row changes.
-    fn agent_file_diff_preview_cached(
+    /// rendering its bounded preview. Reuse the projection until the timeline row changes,
+    /// borrowing the row's latest [`vibex_core::FileOperationPayload`] without cloning its
+    /// full snapshot strings on every frame.
+    fn agent_file_diff_preview_cached_for_row(
         &mut self,
         row: &TimelineRow,
-        operation: &vibex_core::FileOperationPayload,
-    ) -> Rc<AgentFileDiffPreview> {
-        if let Some((sequence, preview)) = self.timeline_file_diff_previews.get(&row.id)
-            && *sequence == row.last_sequence
-        {
-            return preview.clone();
+        fallback_operation: Option<&vibex_core::FileOperationPayload>,
+    ) -> Option<(String, Option<Rc<AgentFileDiffPreview>>)> {
+        let cached_preview = self
+            .timeline_file_diff_previews
+            .get(&row.id)
+            .filter(|(sequence, _)| *sequence == row.last_sequence)
+            .map(|(_, preview)| preview.clone());
+        let (path, computed_preview) = {
+            let operation = self
+                .timeline_row_latest_item(row)
+                .and_then(|item| match &item.payload {
+                    TimelinePayload::FileOperation(operation) => Some(operation),
+                    _ => None,
+                })
+                .or(fallback_operation)?;
+            let path = operation.path.clone();
+            if cached_preview.is_some() {
+                return Some((path, cached_preview));
+            }
+            let preview = file_operation_has_diff(operation)
+                .then(|| Rc::new(agent_file_operation_diff_preview(operation)));
+            (path, preview)
+        };
+        if let Some(preview) = computed_preview.as_ref() {
+            insert_bounded_timeline_projection(
+                &mut self.timeline_file_diff_previews,
+                row.id.clone(),
+                row.last_sequence,
+                preview.clone(),
+                TIMELINE_FILE_DIFF_PREVIEW_CACHE_LIMIT,
+                TIMELINE_FILE_DIFF_PREVIEW_CACHE_BYTES,
+                |preview| preview.approximate_bytes(),
+            );
         }
-        let preview = Rc::new(agent_file_operation_diff_preview(operation));
-        insert_bounded_timeline_projection(
-            &mut self.timeline_file_diff_previews,
-            row.id.clone(),
-            row.last_sequence,
-            preview.clone(),
-            TIMELINE_FILE_DIFF_PREVIEW_CACHE_LIMIT,
-            TIMELINE_FILE_DIFF_PREVIEW_CACHE_BYTES,
-            |preview| preview.approximate_bytes(),
-        );
-        preview
+        Some((path, computed_preview))
     }
 
     fn agent_file_diff_scroll_handle(&mut self, row_id: &str) -> gpui::ScrollHandle {
@@ -109328,6 +109469,11 @@ impl VibexWorkbench {
             }
             let process_expanded = timeline_turn_process_expanded(turn, explicit_process_expansion);
             if process_expanded {
+                if !self.rendering_child_agent_timeline()
+                    && turn_file_operation_row_count(turn) > TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT
+                {
+                    height += 38.0;
+                }
                 height += self.estimated_timeline_process_rows_height(turn);
             }
             for ui_row in turn
@@ -111100,7 +111246,7 @@ impl VibexWorkbench {
                 || self.pending_session_search_reveal_item_id.is_some();
             let rows_element = if timeline_group_body_windowing()
                 && !pending_reveal
-                && rows.len() > TIMELINE_GROUP_ROW_WINDOW_MIN_ROWS
+                && self.timeline_group_rows_exceed_flow_budget(rows)
             {
                 // SPIKE: build only the rows the viewport shows. See
                 // [`timeline_group_body`] for what the real element still owes.
@@ -111112,7 +111258,15 @@ impl VibexWorkbench {
                     .map(|(index, row)| {
                         #[cfg(test)]
                         self.timeline_group_rows_built.push(index);
-                        self.render_group_body_row(row, index, rows.len(), turn_live, window, cx)
+                        self.render_group_body_row(
+                            turn,
+                            row,
+                            index,
+                            rows.len(),
+                            turn_live,
+                            window,
+                            cx,
+                        )
                     })
                     .collect::<Vec<_>>();
                 v_flex()
@@ -111146,8 +111300,10 @@ impl VibexWorkbench {
     }
 
     /// One row of an expanded process group's body, as both bodies paint it.
+    #[allow(clippy::too_many_arguments)]
     fn render_group_body_row(
         &mut self,
+        turn: &TimelineConversationTurn,
         row: &TimelineRow,
         index: usize,
         row_count: usize,
@@ -111157,6 +111313,10 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let continues = Some(index + 1 < row_count);
         if row.kind == TimelineRowKind::FileOperation
+            && self.timeline_file_operation_row_is_folded(turn, row)
+        {
+            self.render_folded_file_operation_entry(row, continues, turn_live, window, cx)
+        } else if row.kind == TimelineRowKind::FileOperation
             && self.ui_state.session.enhanced_file_operation_display
         {
             self.render_file_operation_entry(row, continues, turn_live, window, cx)
@@ -111207,7 +111367,15 @@ impl VibexWorkbench {
                         };
                         #[cfg(test)]
                         this.timeline_group_rows_built.push(index);
-                        this.render_group_body_row(row, index, rows.len(), turn_live, window, cx)
+                        this.render_group_body_row(
+                            &turn,
+                            row,
+                            index,
+                            rows.len(),
+                            turn_live,
+                            window,
+                            cx,
+                        )
                     })
                 })
                 .unwrap_or_else(|_| Empty.into_any_element())
@@ -111361,12 +111529,85 @@ impl VibexWorkbench {
                     .unwrap_or(true);
             }
         }
-        self.ui_state.session.enhanced_command_execution_display
-            && self
-                .timeline_command_expansion
-                .get(&row.id)
-                .copied()
-                .unwrap_or(false)
+        self.timeline_command_expansion
+            .get(&row.id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn timeline_process_units_exceed_flow_budget(&self, units: &[TimelineProcessUnit]) -> bool {
+        if units.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return true;
+        }
+        if units.len() <= 1 {
+            return false;
+        }
+        let mut total_height = 0.0_f32;
+        for (index, unit) in units.iter().enumerate() {
+            let height = cached_timeline_process_unit_height(
+                self.timeline_process_unit_heights.get(&unit.id),
+                unit.revision,
+                unit.streaming,
+            )
+            .unwrap_or(unit.estimated_height);
+            total_height += height.max(1.0);
+            if index > 0 {
+                total_height += TIMELINE_PROCESS_UNIT_GAP;
+            }
+            if total_height > TIMELINE_PROCESS_RUN_FLOW_MAX_HEIGHT_PX {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn timeline_group_rows_exceed_flow_budget(&mut self, rows: &[TimelineRow]) -> bool {
+        if rows.len() > TIMELINE_GROUP_ROW_WINDOW_MIN_ROWS {
+            return true;
+        }
+        if rows.len() <= 2 {
+            return false;
+        }
+        let width = self.timeline_layout_width;
+        let mut total_height = 0.0_f32;
+        for row in rows {
+            total_height += self.timeline_group_row_height(row, width).max(1.0);
+            if total_height > TIMELINE_PROCESS_RUN_FLOW_MAX_HEIGHT_PX {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn timeline_turn_uses_windowed_process_rows(
+        &mut self,
+        turn: &TimelineConversationTurn,
+    ) -> bool {
+        if turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return true;
+        }
+        let units = self.timeline_process_units(turn);
+        if self.timeline_process_units_exceed_flow_budget(&units) {
+            return true;
+        }
+        if !timeline_group_body_windowing() {
+            return false;
+        }
+        for unit in units.iter() {
+            if let TimelineProcessUnitKind::Group(group) = &unit.kind
+                && timeline_activity::group_open(
+                    turn,
+                    group,
+                    self.timeline_command_expansion.get(&group.id).copied(),
+                    self.ui_state.session.auto_collapse_tool_calls,
+                )
+                && let Some(rows) = turn.process_rows.get(group.start_row..group.end_row)
+                && self.timeline_group_rows_exceed_flow_budget(rows)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// The height one row of an expanded group is placed at this frame.
@@ -112030,13 +112271,8 @@ impl VibexWorkbench {
                 cx,
             );
         }
-        let Some(operation) = self
-            .timeline_row_latest_item(row)
-            .and_then(|item| match &item.payload {
-                TimelinePayload::FileOperation(operation) => Some(operation.clone()),
-                _ => None,
-            })
-            .or_else(|| projection.file_operation.as_deref().cloned())
+        let Some((operation_path, preview)) =
+            self.agent_file_diff_preview_cached_for_row(row, projection.file_operation.as_deref())
         else {
             return self.render_process_activity_entry(row, continues, turn_live, window, cx);
         };
@@ -112046,12 +112282,10 @@ impl VibexWorkbench {
             .copied()
             .unwrap_or(false);
         let progress = self.timeline_disclosure_progress(&row.id, expanded, window, cx);
-        let preview = file_operation_has_diff(&operation)
-            .then(|| self.agent_file_diff_preview_cached(row, &operation));
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
         let open_path = agent_file_operation_preview_path(
-            &operation.path,
+            &operation_path,
             self.view_session()
                 .map(|session| session.workspace_root.as_str()),
         );
@@ -112160,7 +112394,7 @@ impl VibexWorkbench {
         &self,
         preview: &AgentFileDiffPreview,
         scroll: &gpui::ScrollHandle,
-        cx: &App,
+        cx: &Context<Self>,
     ) -> AnyElement {
         if preview.lines.is_empty() {
             return div()
@@ -112177,8 +112411,9 @@ impl VibexWorkbench {
                 ))
                 .into_any_element();
         }
-        let rows = preview
-            .lines
+        let total_lines = preview.lines.len();
+        let window = agent_file_diff_virtual_window(total_lines, scroll.offset().y);
+        let rows = preview.lines[window.clone()]
             .iter()
             .map(|line| {
                 let (prefix, background, foreground) = match line.kind {
@@ -112200,9 +112435,10 @@ impl VibexWorkbench {
                     ),
                 };
                 h_flex()
+                    .h(px(AGENT_FILE_DIFF_ROW_HEIGHT_PX))
                     .min_w_full()
                     .flex_none()
-                    .items_start()
+                    .items_center()
                     .bg(background)
                     .px_2()
                     .font_family(cx.theme().mono_font_family.clone())
@@ -112215,7 +112451,229 @@ impl VibexWorkbench {
                     .into_any_element()
             })
             .collect::<Vec<_>>();
-        render_agent_file_diff_scroll_area(rows, scroll, cx)
+        if window.start == 0 && window.end >= total_lines {
+            render_agent_file_diff_scroll_area(rows, scroll, cx)
+        } else {
+            render_agent_file_diff_virtualized_scroll_area(
+                rows,
+                window,
+                total_lines,
+                preview.max_line_chars,
+                scroll,
+                cx.weak_entity(),
+                cx,
+            )
+        }
+    }
+
+    fn timeline_file_operation_row_is_folded(
+        &self,
+        turn: &TimelineConversationTurn,
+        row: &TimelineRow,
+    ) -> bool {
+        if row.kind != TimelineRowKind::FileOperation
+            || self.rendering_child_agent_timeline()
+            || row.pending_permission
+            || row.streaming
+        {
+            return false;
+        }
+        if self
+            .timeline_command_expansion
+            .get(&timeline_turn_file_edits_fold_key(&turn.id))
+            .copied()
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if self
+            .timeline_command_expansion
+            .get(&row.id)
+            .copied()
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if self
+            .session_search_highlight_for_rows(std::slice::from_ref(row))
+            .is_some()
+        {
+            return false;
+        }
+        let mut trailing_file_ops = 0usize;
+        for candidate in turn.process_rows.iter().rev() {
+            if candidate.kind != TimelineRowKind::FileOperation {
+                continue;
+            }
+            if candidate.id == row.id {
+                return trailing_file_ops >= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT;
+            }
+            trailing_file_ops += 1;
+            if trailing_file_ops >= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT
+                && candidate.first_sequence > row.first_sequence
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn render_turn_file_edits_fold_bar(
+        &self,
+        turn: &TimelineConversationTurn,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.rendering_child_agent_timeline() {
+            return None;
+        }
+        let total_file_ops = turn_file_operation_row_count(turn);
+        if total_file_ops <= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT {
+            return None;
+        }
+        let fold_key = timeline_turn_file_edits_fold_key(&turn.id);
+        let unfolded = self
+            .timeline_command_expansion
+            .get(&fold_key)
+            .copied()
+            .unwrap_or(false);
+        let folded_count = if unfolded {
+            0
+        } else {
+            turn.process_rows
+                .iter()
+                .filter(|row| self.timeline_file_operation_row_is_folded(turn, row))
+                .count()
+        };
+        if !unfolded && folded_count == 0 {
+            return None;
+        }
+        let summary_text = if unfolded {
+            locale::text_filled(
+                "Showing all {total} file diff cards in this turn",
+                "已展开本轮全部 {total} 张文件对比卡片",
+                "已展開本輪全部 {total} 張檔案對比卡片",
+                &[("total", total_file_ops.to_string())],
+            )
+        } else {
+            locale::text_filled(
+                "{folded} earlier file diffs folded ({total} file edits in this turn)",
+                "已折叠前 {folded} 处文件对比（本轮共 {total} 处文件修改）",
+                "已摺疊前 {folded} 處檔案對比（本輪共 {total} 處檔案修改）",
+                &[
+                    ("folded", folded_count.to_string()),
+                    ("total", total_file_ops.to_string()),
+                ],
+            )
+        };
+        let button_label = if unfolded {
+            locale::text("Fold earlier diffs", "折叠早期对比", "摺疊早期對比")
+        } else {
+            locale::text(
+                "Show all diff cards",
+                "展开全部对比卡片",
+                "展開全部對比卡片",
+            )
+        };
+        let turn_id = turn.id.clone();
+        Some(
+            h_flex()
+                .id(SharedString::from(format!(
+                    "turn-file-edits-fold-bar:{}",
+                    turn.id
+                )))
+                .debug_selector({
+                    let selector = format!("turn-file-edits-fold-bar:{}", turn.id);
+                    move || selector.clone()
+                })
+                .w_full()
+                .min_w_0()
+                .h(px(30.0))
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2p5()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .bg(cx.theme().muted.opacity(0.38))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/file-text.svg")
+                                .size(px(13.0))
+                                .flex_none()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(div().min_w_0().truncate().child(summary_text)),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "toggle-turn-file-edits:{}",
+                        turn.id
+                    )))
+                    .xsmall()
+                    .ghost()
+                    .label(button_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_timeline_disclosure(fold_key.clone(), Some(&turn_id), !unfolded);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_folded_file_operation_entry(
+        &mut self,
+        row: &TimelineRow,
+        continues: Option<bool>,
+        turn_live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.timeline_disclosure_progress(&row.id, false, window, cx) > 0.0
+            || self.timeline_phone_frame(row).is_some()
+        {
+            return self.render_file_operation_entry(row, continues, turn_live, window, cx);
+        }
+        let activity = self.activity_projection_cached(row);
+        if self.timeline_viewed_image_path(row, &activity).is_some() {
+            return self.render_file_operation_entry(row, continues, turn_live, window, cx);
+        }
+        let toggle_id = row.id.clone();
+        let turn_id = row.turn_id.clone();
+        let header = timeline_activity::header(
+            format!("file-card-header:{}", row.id),
+            &activity,
+            timeline_activity::is_running(row, turn_live),
+            Some((false, 0.0)),
+            None,
+            None,
+            self.live_label_frame_gate.animating(),
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), true);
+            cx.notify();
+        }))
+        .into_any_element();
+        timeline_activity::row(
+            &row.id,
+            activity.icon(),
+            activity.is_failed(),
+            continues,
+            header,
+            None,
+            cx,
+        )
     }
 
     /// Applies one goal-control action to the selected session's live Agent.
@@ -119730,24 +120188,28 @@ impl VibexWorkbench {
         {
             return None;
         }
-        // Keep expanded long process runs uncached so viewport-windowed rows
-        // always track clip masks directly.
+        // Keep expanded windowed process runs/groups uncached so viewport-windowed
+        // rows always track clip masks directly.
         let process_expanded = timeline_turn_process_expanded(
             turn,
             self.timeline_process_expansion.get(&turn.id).copied(),
         );
-        if process_expanded && turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+        if process_expanded && self.timeline_turn_uses_windowed_process_rows(turn) {
             return None;
         }
-        // Keep turns with viewport-windowed long bodies uncached so scrolling
-        // through a multi-chunk turn mounts newly visible chunks on demand.
+        // Keep turns with visible viewport-windowed long bodies uncached so
+        // scrolling through a multi-chunk turn mounts newly visible chunks on
+        // demand. Collapsed process rows are not mounted and must not poison
+        // settled-turn retention.
         if turn.conclusion_row.as_ref().is_some_and(|row| {
             self.timeline_body_windows.contains_key(&row.id)
                 || self.timeline_body_windowed(&row.body)
-        }) || turn.process_rows.iter().any(|row| {
-            self.timeline_body_windows.contains_key(&row.id)
-                || self.timeline_body_windowed(&row.body)
-        }) {
+        }) || (process_expanded
+            && turn.process_rows.iter().any(|row| {
+                self.timeline_body_windows.contains_key(&row.id)
+                    || self.timeline_body_windowed(&row.body)
+            }))
+        {
             return None;
         }
         // Inline user-message editing mounts live text inputs inside the turn.
@@ -119901,7 +120363,7 @@ impl VibexWorkbench {
             turn,
             self.timeline_process_expansion.get(&turn.id).copied(),
         );
-        if process_expanded && turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+        if process_expanded && self.timeline_turn_uses_windowed_process_rows(turn) {
             return None;
         }
         if let Some(edit) = self.inline_user_message_edit.as_ref()
@@ -122809,10 +123271,16 @@ enum AgentFileDiffLineKind {
     Omitted,
 }
 
+const AGENT_FILE_DIFF_ROW_HEIGHT_PX: f32 = 20.0;
+const AGENT_FILE_DIFF_MAX_VIEWPORT_HEIGHT_PX: f32 = 320.0;
+const AGENT_FILE_DIFF_VIRTUALIZE_THRESHOLD: usize = 28;
+const AGENT_FILE_DIFF_OVERSCAN_ROWS: usize = 6;
+const AGENT_FILE_DIFF_REWINDOW_MARGIN_ROWS: usize = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentFileDiffLine {
     kind: AgentFileDiffLineKind,
-    text: String,
+    text: SharedString,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122821,6 +123289,7 @@ struct AgentFileDiffPreview {
     added_lines: usize,
     removed_lines: usize,
     omitted_lines: usize,
+    max_line_chars: usize,
 }
 
 impl AgentFileDiffPreview {
@@ -122870,7 +123339,7 @@ impl AgentFileDiffPreviewBuilder {
         }
         let line = AgentFileDiffLine {
             kind,
-            text: bounded_agent_diff_line(text),
+            text: SharedString::from(bounded_agent_diff_line(text)),
         };
         self.total_preview_lines = self.total_preview_lines.saturating_add(1);
         if self.head.len() < self.head_limit {
@@ -122891,17 +123360,167 @@ impl AgentFileDiffPreviewBuilder {
         if omitted_lines > 0 {
             lines.push(AgentFileDiffLine {
                 kind: AgentFileDiffLineKind::Omitted,
-                text: format!("{omitted_lines} diff lines omitted"),
+                text: SharedString::from(format!("{omitted_lines} diff lines omitted")),
             });
         }
         lines.extend(self.tail);
+        let max_line_chars = lines
+            .iter()
+            .map(|line| line.text.chars().count())
+            .max()
+            .unwrap_or(0);
         AgentFileDiffPreview {
             lines,
             added_lines: self.added_lines,
             removed_lines: self.removed_lines,
             omitted_lines,
+            max_line_chars,
         }
     }
+}
+
+fn agent_file_diff_virtual_window(total_lines: usize, scroll_offset_y: Pixels) -> Range<usize> {
+    if total_lines <= AGENT_FILE_DIFF_VIRTUALIZE_THRESHOLD {
+        return 0..total_lines;
+    }
+    let visible_rows = (AGENT_FILE_DIFF_MAX_VIEWPORT_HEIGHT_PX / AGENT_FILE_DIFF_ROW_HEIGHT_PX)
+        .ceil() as usize
+        + 1;
+    let window_span = visible_rows + AGENT_FILE_DIFF_OVERSCAN_ROWS * 2;
+    if total_lines <= window_span {
+        return 0..total_lines;
+    }
+    let scroll_top = (-f32::from(scroll_offset_y)).max(0.0);
+    let first_visible = (scroll_top / AGENT_FILE_DIFF_ROW_HEIGHT_PX).floor() as usize;
+    let end = (first_visible + visible_rows + AGENT_FILE_DIFF_OVERSCAN_ROWS).min(total_lines);
+    let start = first_visible
+        .saturating_sub(AGENT_FILE_DIFF_OVERSCAN_ROWS)
+        .min(end.saturating_sub(window_span));
+    start..end
+}
+
+fn agent_file_diff_virtual_window_needs_update(
+    total_lines: usize,
+    mounted: &Range<usize>,
+    scroll_offset_y: Pixels,
+) -> bool {
+    if total_lines <= AGENT_FILE_DIFF_VIRTUALIZE_THRESHOLD
+        || (mounted.start == 0 && mounted.end >= total_lines)
+    {
+        return false;
+    }
+    let visible_rows = (AGENT_FILE_DIFF_MAX_VIEWPORT_HEIGHT_PX / AGENT_FILE_DIFF_ROW_HEIGHT_PX)
+        .ceil() as usize
+        + 1;
+    let scroll_top = (-f32::from(scroll_offset_y)).max(0.0);
+    let first_visible = ((scroll_top / AGENT_FILE_DIFF_ROW_HEIGHT_PX).floor() as usize)
+        .min(total_lines.saturating_sub(1));
+    let last_visible = (first_visible + visible_rows).min(total_lines);
+    let low_guard = if mounted.start == 0 {
+        0
+    } else {
+        mounted.start + AGENT_FILE_DIFF_REWINDOW_MARGIN_ROWS
+    };
+    let high_guard = if mounted.end >= total_lines {
+        total_lines
+    } else {
+        mounted
+            .end
+            .saturating_sub(AGENT_FILE_DIFF_REWINDOW_MARGIN_ROWS)
+    };
+    first_visible < low_guard || last_visible > high_guard
+}
+
+fn render_agent_file_diff_virtualized_scroll_area(
+    rows: Vec<AnyElement>,
+    mounted_window: Range<usize>,
+    total_lines: usize,
+    max_line_chars: usize,
+    scroll: &gpui::ScrollHandle,
+    workbench: WeakEntity<VibexWorkbench>,
+    cx: &App,
+) -> AnyElement {
+    let viewport_height = (total_lines.max(1) as f32 * AGENT_FILE_DIFF_ROW_HEIGHT_PX)
+        .min(AGENT_FILE_DIFF_MAX_VIEWPORT_HEIGHT_PX);
+    let min_content_width = px((max_line_chars as f32
+        * f32::from(cx.theme().mono_font_size)
+        * 0.62
+        + 38.0)
+        .ceil()
+        .max(1.0));
+    let top_spacer_height = mounted_window.start as f32 * AGENT_FILE_DIFF_ROW_HEIGHT_PX;
+    let bottom_spacer_height =
+        total_lines.saturating_sub(mounted_window.end) as f32 * AGENT_FILE_DIFF_ROW_HEIGHT_PX;
+    let scroll_for_wheel = scroll.clone();
+    let wheel_window = mounted_window.clone();
+    let wheel_workbench = workbench.clone();
+    let scroll_for_prepaint = scroll.clone();
+    let prepaint_window = mounted_window;
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .h(px(viewport_height))
+        .flex_none()
+        .overflow_hidden()
+        .border_t_1()
+        .border_color(cx.theme().border.opacity(0.72))
+        .child(
+            v_flex().flex_1().min_h_0().overflow_hidden().child(
+                div().flex_1().min_h_0().overflow_hidden().child(
+                    v_flex()
+                        .id("agent-file-diff-scroll-area")
+                        .size_full()
+                        .min_w_0()
+                        .relative()
+                        .track_scroll(scroll)
+                        .overflow_scroll()
+                        .scroll_gutter_both()
+                        .on_scroll(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if agent_file_diff_virtual_window_needs_update(
+                                total_lines,
+                                &wheel_window,
+                                scroll_for_wheel.offset().y,
+                            ) {
+                                let _ = wheel_workbench.update(cx, |this, cx| {
+                                    this.notify_timeline_surface_views_only(cx);
+                                });
+                            }
+                        })
+                        .on_prepaint(move |_, _, cx| {
+                            if agent_file_diff_virtual_window_needs_update(
+                                total_lines,
+                                &prepaint_window,
+                                scroll_for_prepaint.offset().y,
+                            ) {
+                                let _ = workbench.update(cx, |this, cx| {
+                                    this.notify_timeline_surface_views_only(cx);
+                                });
+                            }
+                        })
+                        .when(top_spacer_height > 0.0, |this| {
+                            this.child(
+                                div()
+                                    .h(px(top_spacer_height))
+                                    .min_w(min_content_width)
+                                    .flex_none(),
+                            )
+                        })
+                        .children(rows)
+                        .when(bottom_spacer_height > 0.0, |this| {
+                            this.child(
+                                div()
+                                    .h(px(bottom_spacer_height))
+                                    .min_w(min_content_width)
+                                    .flex_none(),
+                            )
+                        })
+                        .lazy_pinned_scrollbar(scroll, ScrollbarAxis::Both),
+                ),
+            ),
+        )
+        .into_any_element()
 }
 
 fn render_agent_file_diff_scroll_area(
@@ -182558,6 +183177,195 @@ Intro paragraph.
             line.text.len(),
             AGENT_FILE_DIFF_MAX_LINE_BYTES + "...(truncated)".len()
         );
+    }
+
+    #[test]
+    fn agent_file_diff_virtual_window_bounds_mounted_rows_with_hysteresis() {
+        assert_eq!(agent_file_diff_virtual_window(20, px(0.0)), 0..20);
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            20,
+            &(0..20),
+            px(-160.0)
+        ));
+
+        let total = 161;
+        let top_window = agent_file_diff_virtual_window(total, px(0.0));
+        assert_eq!(top_window.start, 0);
+        assert!(top_window.len() <= 32, "top window: {top_window:?}");
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            total,
+            &top_window,
+            px(0.0)
+        ));
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            total,
+            &top_window,
+            px(-60.0)
+        ));
+        assert!(agent_file_diff_virtual_window_needs_update(
+            total,
+            &top_window,
+            px(-260.0)
+        ));
+
+        let mid_window = agent_file_diff_virtual_window(total, px(-800.0));
+        assert!(mid_window.start > 20 && mid_window.end < total);
+        assert!(mid_window.len() <= 32, "mid window: {mid_window:?}");
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            total,
+            &mid_window,
+            px(-800.0)
+        ));
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            total,
+            &mid_window,
+            px(-840.0)
+        ));
+
+        let bottom_window = agent_file_diff_virtual_window(total, px(-3_200.0));
+        assert_eq!(bottom_window.end, total);
+        assert!(
+            bottom_window.len() <= 32,
+            "bottom window: {bottom_window:?}"
+        );
+    }
+
+    #[test]
+    fn file_operation_diff_pipeline_avoids_per_frame_payload_clones_and_spurious_shell_notifies() {
+        let source = include_str!("app.rs");
+        let entry = source
+            .split_once("    fn render_file_operation_entry(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_file_diff_preview("))
+            .map(|(body, _)| body)
+            .expect("render_file_operation_entry should remain inspectable");
+        assert!(entry.contains("agent_file_diff_preview_cached_for_row"));
+        assert!(
+            !entry.contains("operation.clone()"),
+            "file operation rendering must not deep-clone old_text/new_text payloads per frame"
+        );
+
+        let settled = source
+            .split_once("    fn try_render_settled_timeline_turn_cached(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn timeline_turn_has_pending_markdown_parse(")
+            })
+            .map(|(body, _)| body)
+            .expect("try_render_settled_timeline_turn_cached should remain inspectable");
+        assert!(settled.contains("timeline_turn_uses_windowed_process_rows(turn)"));
+        assert!(
+            settled.contains("|| (process_expanded\n            && turn.process_rows.iter().any(")
+        );
+
+        let signals = source
+            .split_once("RuntimeUiSignal::SidebarInvalidated => {")
+            .and_then(|(_, tail)| tail.split_once("RuntimeUiSignal::GitInvalidated => {"))
+            .map(|(body, _)| body)
+            .expect("SidebarInvalidated arm should remain inspectable");
+        assert!(
+            !signals.contains("RuntimeUiRepaint::shell()"),
+            "SidebarInvalidated only schedules a coalesced async overview read and must not force synchronous shell rebuilds"
+        );
+    }
+
+    #[gpui::test]
+    fn multi_file_edit_turn_folds_earlier_diff_cards_and_updates_turn_signatures(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let operations = (0..10)
+            .map(|index| FileOperationPayload {
+                operation: FileOperationKind::Edit,
+                path: format!("src/module_{index}.rs"),
+                summary: format!("Edit module_{index}.rs"),
+                old_text: Some(format!("fn v{index}() {{ 1 }}\n")),
+                new_text: Some(format!("fn v{index}() {{ 2 }}\n")),
+                patch: None,
+                raw_extension: None,
+            })
+            .collect::<Vec<_>>();
+        let (_items, turn) = completed_turn_with_file_operations(operations);
+        assert_eq!(turn_file_operation_row_count(&turn), 10);
+
+        let (workbench, cx) = cx.add_window_view(|window, cx| {
+            VibexWorkbench::with_initial_state(None, DesktopUiStateV1::default(), None, window, cx)
+        });
+        let file_rows = turn
+            .process_rows
+            .iter()
+            .filter(|row| row.kind == TimelineRowKind::FileOperation)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(file_rows.len(), 10);
+
+        workbench.update(cx, |this, _| {
+            for row in &file_rows[..4] {
+                assert!(
+                    this.timeline_file_operation_row_is_folded(&turn, row),
+                    "earlier file edit {} should fold by default",
+                    row.id
+                );
+            }
+            for row in &file_rows[4..] {
+                assert!(
+                    !this.timeline_file_operation_row_is_folded(&turn, row),
+                    "latest 6 file edits ({}) should stay active",
+                    row.id
+                );
+            }
+
+            let shape_folded = this.timeline_turn_shape_key(&turn, Some(true));
+            let layout_folded = this.timeline_turn_layout_signature(&turn, Some(true));
+            let estimate_folded = this.timeline_turn_estimate_signature(&turn, Some(true));
+            let height_exceeds_small_budget = {
+                let units = [
+                    TimelineProcessUnit {
+                        rows: 0..1,
+                        id: "u1".into(),
+                        revision: 1,
+                        streaming: false,
+                        estimated_height: 360.0,
+                        kind: TimelineProcessUnitKind::Row,
+                    },
+                    TimelineProcessUnit {
+                        rows: 1..2,
+                        id: "u2".into(),
+                        revision: 2,
+                        streaming: false,
+                        estimated_height: 380.0,
+                        kind: TimelineProcessUnitKind::Row,
+                    },
+                ];
+                this.timeline_process_units_exceed_flow_budget(&units)
+            };
+            assert!(
+                height_exceeds_small_budget,
+                "2 tall expanded diff cards (>720px) must activate TimelineProcessRun windowing"
+            );
+
+            // Expanding a single folded row promotes only that row.
+            this.set_timeline_disclosure(file_rows[0].id.clone(), Some(&turn.id), true);
+            assert!(!this.timeline_file_operation_row_is_folded(&turn, &file_rows[0]));
+            assert!(this.timeline_file_operation_row_is_folded(&turn, &file_rows[1]));
+
+            // Unfolding at the turn level unfolds all rows and invalidates turn signatures.
+            let fold_key = timeline_turn_file_edits_fold_key(&turn.id);
+            this.set_timeline_disclosure(fold_key, Some(&turn.id), true);
+            for row in &file_rows {
+                assert!(!this.timeline_file_operation_row_is_folded(&turn, row));
+            }
+            assert_ne!(
+                shape_folded,
+                this.timeline_turn_shape_key(&turn, Some(true))
+            );
+            assert_ne!(
+                layout_folded,
+                this.timeline_turn_layout_signature(&turn, Some(true))
+            );
+            assert_ne!(
+                estimate_folded,
+                this.timeline_turn_estimate_signature(&turn, Some(true))
+            );
+        });
     }
 
     #[test]
