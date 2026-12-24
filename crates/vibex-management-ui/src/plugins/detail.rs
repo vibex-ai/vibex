@@ -203,10 +203,10 @@ pub fn render_plugin_detail_workbench(
 
     let stage_col = view()
         .w_full()
+        .pt(px(20.0))
+        .pb(px(56.0))
         .flex_col()
         .gap(px(18.0))
-        .py(px(18.0))
-        .pb(px(56.0))
         .child(identity)
         .child(
             view()

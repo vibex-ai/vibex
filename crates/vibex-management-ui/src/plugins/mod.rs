@@ -398,7 +398,13 @@ fn render_plugins_overview(
         (root_width.min(WORKBENCH_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
     let columns = card_grid_columns(stage_inner_w);
 
-    let mut stage_col = view().w_full().flex_col().gap(px(18.0)).child(header);
+    let mut stage_col = view()
+        .w_full()
+        .pt(px(22.0))
+        .pb(px(56.0))
+        .flex_col()
+        .gap(px(16.0))
+        .child(header);
 
     if let Some(error) = plugins.error.as_deref() {
         stage_col = stage_col.child(callout_banner(
@@ -433,7 +439,7 @@ fn render_plugins_overview(
     let content = centered_stage(
         WORKBENCH_STAGE_MAX_WIDTH,
         STAGE_HORIZONTAL_PADDING,
-        stage_col.pb(px(56.0)),
+        stage_col,
     );
     scroll()
         .flex_1()
