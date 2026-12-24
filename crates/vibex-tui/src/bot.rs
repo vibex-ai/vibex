@@ -13,7 +13,24 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
-use vibex_core::{BotExpressionState, BotId, BotNeedsYouEntry, VibexSessionId};
+use vibex_core::{
+    BotExpressionState, BotId, BotNeedsYouEntry, BotPeerLinkPreset, PeerNeedsYouActionKind,
+    VibexSessionId,
+};
+
+/// Canonical localized label for each of the 4 colleague Bot Peer Link presets
+/// (`不互联` / `只传话` / `先审后发` / `信任互联`) shared across TUI surfaces.
+pub fn peer_link_preset_label_for_locale(
+    preset: BotPeerLinkPreset,
+    locale: Locale,
+) -> &'static str {
+    match preset {
+        BotPeerLinkPreset::Off => locale.text("Off", "不互联", "不互聯"),
+        BotPeerLinkPreset::RelayOnly => locale.text("Relay Only", "只传话", "只傳話"),
+        BotPeerLinkPreset::ReviewBeforeSend => locale.text("Review First", "先审后发", "先審後發"),
+        BotPeerLinkPreset::TrustedAuto => locale.text("Trusted Link", "信任互联", "信任互聯"),
+    }
+}
 use vibex_desktop_model::{BotSidebarCollapsedBadge, BotSidebarProjection};
 use vibex_ui::{bot_expression_label_for_locale, locale::Locale};
 
@@ -324,6 +341,11 @@ pub fn collect_needs_you_entries_from_statuses(
                 approval_request_id: None,
                 source_instance_id: None,
                 source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
                 unread: true,
                 created_at_ms: status.bot.updated_at_ms,
             });
@@ -396,6 +418,66 @@ pub fn render_tui_needs_you_overlay_for_locale(
                 ),
                 style,
             )));
+            if entry.peer_collaboration_id.is_some() {
+                let recipient = entry
+                    .peer_recipient_label
+                    .as_deref()
+                    .or(entry.source_instance_label.as_deref())
+                    .or(entry.source_instance_id.as_deref())
+                    .unwrap_or("Peer Bot");
+                let action_tag = match entry
+                    .peer_action_kind
+                    .unwrap_or(PeerNeedsYouActionKind::AnswerColleagueQuestion)
+                {
+                    PeerNeedsYouActionKind::ReviewOutboundDraft => {
+                        locale.text("Review draft", "先审后发", "先審後發")
+                    }
+                    PeerNeedsYouActionKind::AnswerColleagueQuestion => {
+                        locale.text("Bot Link ask", "互联来问", "互聯來問")
+                    }
+                    PeerNeedsYouActionKind::ApproveConsensus => {
+                        locale.text("Approve consensus", "共识确认", "共識確認")
+                    }
+                    PeerNeedsYouActionKind::ClaimHandoffTask => {
+                        locale.text("Task handoff", "任务交接", "任務交接")
+                    }
+                };
+                lines.push(Line::from(Span::styled(
+                    locale.text_filled(
+                        "    [{kind}] From {name} · Reply will be sent to {name}",
+                        "    [{kind}] 来自 {name} · 回复将发给 {name}",
+                        "    [{kind}] 來自 {name} · 回覆將發給 {name}",
+                        &[
+                            ("kind", action_tag.to_string()),
+                            ("name", recipient.to_string()),
+                        ],
+                    ),
+                    Style::default().fg(Color::Yellow),
+                )));
+                if let Some(warning) = entry
+                    .peer_redaction_warning
+                    .as_deref()
+                    .filter(|w| !w.trim().is_empty())
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!("    [!] {warning}"),
+                        Style::default().fg(Color::Red),
+                    )));
+                }
+                if let Some(draft) = entry
+                    .peer_reply_draft
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "    {}: {draft}",
+                            locale.text("Draft", "待发草稿", "待發草稿")
+                        ),
+                        Style::default().fg(Color::Cyan),
+                    )));
+                }
+            }
             if !entry.detail.trim().is_empty() {
                 lines.push(Line::from(Span::styled(
                     format!("    {}", entry.detail),
@@ -568,6 +650,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1,
             updated_at_ms: 1,
             archived_at_ms: None,
@@ -591,6 +674,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 100,
         }
@@ -851,5 +939,55 @@ mod tests {
             overlay.selected_entry().map(|e| e.id.as_str()),
             Some("item:1")
         );
+    }
+
+    #[test]
+    fn tui_peer_link_presets_and_needs_you_overlay_render_anti_mis_send_context() {
+        assert_eq!(
+            peer_link_preset_label_for_locale(BotPeerLinkPreset::Off, Locale::ZhCn),
+            "不互联"
+        );
+        assert_eq!(
+            peer_link_preset_label_for_locale(BotPeerLinkPreset::RelayOnly, Locale::ZhCn),
+            "只传话"
+        );
+        assert_eq!(
+            peer_link_preset_label_for_locale(BotPeerLinkPreset::ReviewBeforeSend, Locale::ZhCn),
+            "先审后发"
+        );
+        assert_eq!(
+            peer_link_preset_label_for_locale(BotPeerLinkPreset::TrustedAuto, Locale::ZhCn),
+            "信任互联"
+        );
+
+        let bot = sample_bot("BobHelper", false);
+        let mut entry = sample_needs_you(&bot, "peer-1", "Auth v2 schema");
+        entry.peer_collaboration_id = Some("collab-42".to_string());
+        entry.peer_action_kind = Some(PeerNeedsYouActionKind::ReviewOutboundDraft);
+        entry.peer_recipient_label = Some("Alice".to_string());
+        entry.peer_reply_draft = Some("Schema v2 is frozen.".to_string());
+        entry.peer_redaction_warning = Some("Possible secret masked".to_string());
+
+        let mut overlay = TuiNeedsYouOverlayState::default();
+        overlay.open_with(vec![entry]);
+
+        let backend = ratatui::backend::TestBackend::new(80, 20);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_tui_needs_you_overlay_for_locale(frame, frame.area(), &overlay, Locale::En);
+            })
+            .expect("draw overlay");
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("From Alice"));
+        assert!(rendered.contains("Reply will be sent to Alice"));
+        assert!(rendered.contains("Possible secret masked"));
+        assert!(rendered.contains("Schema v2 is frozen."));
     }
 }

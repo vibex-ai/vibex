@@ -586,6 +586,13 @@ fn map_bot_row(row: &Row<'_>) -> rusqlite::Result<BotRecord> {
         accepted_offers: json_from_db_sql(row.get("accepted_offers_json")?)?,
         memory_config: config.memory_config,
         look_around: config.look_around,
+        peer_link_preset: row
+            .get::<_, Option<String>>("peer_link_preset")
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(vibex_core::BotPeerLinkPreset::parse)
+            .unwrap_or_default(),
         created_at_ms: row.get("created_at_ms")?,
         updated_at_ms: row.get("updated_at_ms")?,
         archived_at_ms: row.get("archived_at_ms")?,
@@ -620,12 +627,12 @@ impl BotRepository {
                 id, slug, name, description, template_id, avatar_json, reply_style,
                 soul, soul_sha256, paused, first_look_completed, config_json,
                 accepted_offers_json, home_workspace_id, home_session_id,
-                created_at_ms, updated_at_ms, archived_at_ms
+                peer_link_preset, created_at_ms, updated_at_ms, archived_at_ms
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15,
-                ?16, ?17, ?18
+                ?16, ?17, ?18, ?19
             )",
             params![
                 bot.id.as_str(),
@@ -643,6 +650,7 @@ impl BotRepository {
                 accepted_offers_json,
                 bot.home_workspace_id.as_str(),
                 bot.home_session_id.as_ref().map(VibexSessionId::as_str),
+                bot.peer_link_preset.as_str(),
                 bot.created_at_ms,
                 bot.updated_at_ms,
                 bot.archived_at_ms,
@@ -678,8 +686,9 @@ impl BotRepository {
                     accepted_offers_json = ?13,
                     home_workspace_id = ?14,
                     home_session_id = ?15,
-                    updated_at_ms = ?16,
-                    archived_at_ms = ?17
+                    peer_link_preset = ?16,
+                    updated_at_ms = ?17,
+                    archived_at_ms = ?18
                  WHERE id = ?1",
                 params![
                     bot.id.as_str(),
@@ -697,6 +706,7 @@ impl BotRepository {
                     accepted_offers_json,
                     bot.home_workspace_id.as_str(),
                     bot.home_session_id.as_ref().map(VibexSessionId::as_str),
+                    bot.peer_link_preset.as_str(),
                     bot.updated_at_ms,
                     bot.archived_at_ms,
                 ],
@@ -751,6 +761,28 @@ impl BotRepository {
             out.push(row.map_err(storage_err("bot_list_failed", "failed to map bot row"))?);
         }
         Ok(out)
+    }
+
+    pub fn set_peer_link_preset(
+        conn: &Connection,
+        bot_id: &BotId,
+        preset: vibex_core::BotPeerLinkPreset,
+    ) -> VibexResult<BotRecord> {
+        let now = unix_timestamp_ms();
+        let updated = conn
+            .execute(
+                "UPDATE bots SET peer_link_preset = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                params![bot_id.as_str(), preset.as_str(), now],
+            )
+            .map_err(storage_err(
+                "bot_peer_link_preset_update_failed",
+                "failed to update bot peer link preset",
+            ))?;
+        if updated == 0 {
+            return Err(VibexError::storage("bot_not_found", "bot not found"));
+        }
+        Self::get(conn, bot_id)?
+            .ok_or_else(|| VibexError::storage("bot_not_found", "bot not found"))
     }
 
     pub fn set_paused(conn: &Connection, bot_id: &BotId, paused: bool) -> VibexResult<BotRecord> {
@@ -3600,6 +3632,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: vibex_core::BotPeerLinkPreset::Off,
             created_at_ms: now,
             updated_at_ms: now,
             archived_at_ms: None,

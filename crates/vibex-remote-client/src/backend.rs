@@ -10786,6 +10786,120 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::RemoveRemoteGrant { grant_id })
     }
 
+    fn set_bot_peer_link_preset(
+        &self,
+        bot_id: vibex_core::BotId,
+        preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SetBotPeerLinkPreset { bot_id, preset })
+    }
+
+    fn list_bot_peer_link_overrides(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerLinkOverride>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotPeerLinkOverrides { bot_id })
+    }
+
+    fn upsert_bot_peer_link_override(
+        &self,
+        request: vibex_core::UpsertBotPeerLinkOverrideRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerLinkOverride> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpsertBotPeerLinkOverride(
+            request,
+        ))
+    }
+
+    fn remove_bot_peer_link_override(
+        &self,
+        bot_id: vibex_core::BotId,
+        instance_id: String,
+    ) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RemoveBotPeerLinkOverride {
+            bot_id,
+            instance_id,
+        })
+    }
+
+    fn list_peer_inbound_collaborations(
+        &self,
+        bot_id: vibex_core::BotId,
+        include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerInboundCollaborationRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListPeerInboundCollaborations {
+            bot_id,
+            include_terminal,
+        })
+    }
+
+    fn resolve_peer_inbound_collaboration(
+        &self,
+        collaboration_id: String,
+        action: vibex_core::ResolvePeerInboundAction,
+    ) -> BackendFuture<'_, vibex_core::BotPeerInboundCollaborationRecord> {
+        self.bot_rpc(
+            vibex_core::RemoteBotAction::ResolvePeerInboundCollaboration {
+                collaboration_id,
+                action,
+            },
+        )
+    }
+
+    fn cancel_peer_collaboration(
+        &self,
+        delegation_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CancelPeerCollaboration { delegation_id })
+    }
+
+    fn approve_outbound_peer_consensus(
+        &self,
+        delegation_id: String,
+        approved: bool,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ApproveOutboundPeerConsensus {
+            delegation_id,
+            approved,
+        })
+    }
+
+    fn promote_peer_collaboration_to_room(
+        &self,
+        delegation_id: String,
+        title: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        self.bot_rpc(
+            vibex_core::RemoteBotAction::PromotePeerCollaborationToRoom {
+                delegation_id,
+                title,
+            },
+        )
+    }
+
+    fn list_bot_room_shared_items(
+        &self,
+        room_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomSharedItemRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotRoomSharedItems { room_id })
+    }
+
+    fn upsert_bot_room_shared_item(
+        &self,
+        request: vibex_core::UpsertBotRoomSharedItemRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomSharedItemRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpsertBotRoomSharedItem(
+            request,
+        ))
+    }
+
+    fn delete_bot_room_shared_item(
+        &self,
+        room_id: String,
+        item_id: String,
+    ) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DeleteBotRoomSharedItem { room_id, item_id })
+    }
+
     fn list_remote_delegations(
         &self,
         bot_id: Option<vibex_core::BotId>,
@@ -14162,6 +14276,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: vibex_core::BotMemoryConfig::default(),
             look_around: vibex_core::BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
             archived_at_ms: None,

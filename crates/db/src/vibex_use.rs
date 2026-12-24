@@ -5038,6 +5038,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: vibex_core::BotMemoryConfig::default(),
             look_around: vibex_core::BotLookAroundConfig::default(),
+            peer_link_preset: vibex_core::BotPeerLinkPreset::Off,
             created_at_ms: now,
             updated_at_ms: now,
             archived_at_ms: None,

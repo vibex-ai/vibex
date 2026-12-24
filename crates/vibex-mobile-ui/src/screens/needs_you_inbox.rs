@@ -25,6 +25,25 @@ pub struct SnoozePresetView {
     pub until_ms: i64,
 }
 
+/// Colleague peer decision variant surfaced inside Mobile's `Needs you` bottom sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerNeedsYouCardKind {
+    ReviewOutboundDraft,
+    AnswerColleagueQuestion,
+    ApproveConsensus,
+    ClaimHandoffTask,
+}
+
+/// Resolution emitted by a peer-collaboration `Needs you` card on Mobile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerNeedsYouResolution {
+    SendReply(String),
+    KeepInternalOnly(String),
+    ApproveConsensus,
+    ClaimHandoff { run_immediately: bool },
+    Decline,
+}
+
 /// One attention card surfaced in the mobile `Needs you` inbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeedsYouCardView {
@@ -40,11 +59,17 @@ pub struct NeedsYouCardView {
     pub can_snooze: bool,
     pub can_dismiss: bool,
     pub snooze_presets: Vec<SnoozePresetView>,
+    pub peer_collaboration_id: Option<String>,
+    pub peer_action_kind: Option<PeerNeedsYouCardKind>,
+    pub peer_recipient_label: Option<String>,
+    pub peer_reply_draft: Option<String>,
+    pub peer_redaction_warning: Option<String>,
 }
 
 /// Callbacks and reactive state for the mobile `Needs you` inbox sheet.
 pub type SnoozeUntilCallback = Rc<dyn Fn(&str, i64)>;
 pub type ReplyOptionCallback = Rc<dyn Fn(&str, &str)>;
+pub type PeerResolveCallback = Rc<dyn Fn(&str, PeerNeedsYouResolution)>;
 
 #[derive(Clone)]
 pub struct NeedsYouInboxHost {
@@ -56,6 +81,7 @@ pub struct NeedsYouInboxHost {
     pub on_open: Rc<dyn Fn(&str)>,
     pub on_approve: Rc<dyn Fn(&str)>,
     pub on_reply_option: Option<ReplyOptionCallback>,
+    pub on_resolve_peer: Option<PeerResolveCallback>,
     pub on_snooze: Rc<dyn Fn(&str)>,
     pub on_snooze_until: Option<SnoozeUntilCallback>,
     pub on_dismiss: Rc<dyn Fn(&str)>,
@@ -162,6 +188,7 @@ pub fn needs_you_inbox(host: NeedsYouInboxHost) -> impl IntoElement {
                                 host.on_open.clone(),
                                 host.on_approve.clone(),
                                 host.on_reply_option.clone(),
+                                host.on_resolve_peer.clone(),
                                 host.on_snooze.clone(),
                                 host.on_snooze_until.clone(),
                                 host.on_dismiss.clone(),
@@ -179,6 +206,7 @@ fn needs_you_row(
     on_open: Rc<dyn Fn(&str)>,
     on_approve: Rc<dyn Fn(&str)>,
     on_reply_option: Option<ReplyOptionCallback>,
+    on_resolve_peer: Option<PeerResolveCallback>,
     on_snooze: Rc<dyn Fn(&str)>,
     on_snooze_until: Option<SnoozeUntilCallback>,
     on_dismiss: Rc<dyn Fn(&str)>,
@@ -186,10 +214,108 @@ fn needs_you_row(
     let card_id = item.with(|i| i.id.clone());
     let target_session = item.with(|i| i.target_session_id.clone());
     let avatar_svg = item.with(|i| i.avatar_svg.clone());
+    let peer_collab_id = item.with(|i| i.peer_collaboration_id.clone());
+    let peer_action_kind = item.with(|i| i.peer_action_kind);
+    let peer_recipient = item.with(|i| i.peer_recipient_label.clone());
+    let peer_draft = item.with(|i| i.peer_reply_draft.clone());
+    let peer_redaction = item.with(|i| i.peer_redaction_warning.clone());
 
     sheet_card()
         .p(px(surface::ROW_INSET))
         .gap(px(theme::SPACING_SM))
+        .child(when(
+            {
+                let has_peer = peer_collab_id.is_some();
+                move || has_peer
+            },
+            {
+                let recipient_name = peer_recipient
+                    .clone()
+                    .unwrap_or_else(|| copy::text("Peer Bot", "互联 Bot", "互聯 Bot").to_string());
+                let kind_label = match peer_action_kind
+                    .unwrap_or(PeerNeedsYouCardKind::AnswerColleagueQuestion)
+                {
+                    PeerNeedsYouCardKind::ReviewOutboundDraft => {
+                        copy::text("Review draft", "先审后发", "先審後發")
+                    }
+                    PeerNeedsYouCardKind::AnswerColleagueQuestion => {
+                        copy::text("Bot Link ask", "互联来问", "互聯來問")
+                    }
+                    PeerNeedsYouCardKind::ApproveConsensus => {
+                        copy::text("Consensus", "共识确认", "共識確認")
+                    }
+                    PeerNeedsYouCardKind::ClaimHandoffTask => {
+                        copy::text("Task handoff", "任务交接", "任務交接")
+                    }
+                };
+                move || {
+                    let banner = format!(
+                        "{} {recipient_name} · {} {recipient_name}",
+                        copy::text("From", "来自", "來自"),
+                        copy::text("Reply sends to", "回复将发给", "回覆將發給"),
+                    );
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            text(banner)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme::font_caption()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::accent_yellow),
+                        )
+                        .child(surface::badge(
+                            move || SharedString::from(kind_label),
+                            theme::text_secondary,
+                        ))
+                }
+            },
+        ))
+        .child(when(
+            {
+                let has_warn = peer_redaction
+                    .as_deref()
+                    .is_some_and(|w| !w.trim().is_empty());
+                move || has_warn
+            },
+            {
+                let warn = peer_redaction.clone().unwrap_or_default();
+                move || {
+                    text(format!(
+                        "{} ({warn})",
+                        copy::text(
+                            "Possible secret detected; masked and held for your review.",
+                            "检测到疑似密钥或令牌，已自动遮蔽并转为人工审发。",
+                            "偵測到疑似金鑰或權杖，已自動遮蔽並轉為人工審發。",
+                        )
+                    ))
+                    .text_size(px(theme::font_caption()))
+                    .text_color(theme::accent_red)
+                }
+            },
+        ))
+        .child(when(
+            {
+                let has_draft = peer_draft.as_deref().is_some_and(|d| !d.trim().is_empty());
+                move || has_draft
+            },
+            {
+                let draft_val = peer_draft.clone().unwrap_or_default();
+                move || {
+                    text(format!(
+                        "{}: {draft_val}",
+                        copy::text("Draft", "草稿", "草稿")
+                    ))
+                    .text_size(px(theme::font_caption()))
+                    .text_color(theme::text_secondary)
+                }
+            },
+        ))
         .child(
             view()
                 .flex_row()
@@ -260,6 +386,110 @@ fn needs_you_row(
                                 .disabled(move || busy.get())
                             },
                         ))
+                }
+            },
+        ))
+        .child(when(
+            {
+                let has_peer = peer_collab_id.is_some() && on_resolve_peer.is_some();
+                move || has_peer
+            },
+            {
+                let collab = peer_collab_id.clone().unwrap_or_default();
+                let on_resolve_peer = on_resolve_peer.clone();
+                let kind =
+                    peer_action_kind.unwrap_or(PeerNeedsYouCardKind::AnswerColleagueQuestion);
+                let recipient_name = peer_recipient
+                    .clone()
+                    .unwrap_or_else(|| copy::text("Peer Bot", "互联 Bot", "互聯 Bot").to_string());
+                let draft_text = peer_draft.clone().unwrap_or_default();
+                move || {
+                    let on_resolve = on_resolve_peer.clone();
+                    let cid_primary = collab.clone();
+                    let cid_secondary = collab.clone();
+                    let cid_decline = collab.clone();
+                    let draft_send = draft_text.clone();
+                    let (primary_label, secondary_label) = match kind {
+                        PeerNeedsYouCardKind::ReviewOutboundDraft
+                        | PeerNeedsYouCardKind::AnswerColleagueQuestion => (
+                            format!("{} {recipient_name}", copy::text("Send to", "发给", "發給")),
+                            copy::text("Keep for my Bot only", "仅告知我的 Bot", "僅告知我的 Bot")
+                                .to_string(),
+                        ),
+                        PeerNeedsYouCardKind::ApproveConsensus => (
+                            copy::text("Approve & start", "同意并开工", "同意並開工").to_string(),
+                            String::new(),
+                        ),
+                        PeerNeedsYouCardKind::ClaimHandoffTask => (
+                            copy::text(
+                                "Claim & run with my Bot",
+                                "接下并交给我的 Bot",
+                                "接下並交給我的 Bot",
+                            )
+                            .to_string(),
+                            copy::text("Save to backlog", "先收进待办", "先收進待辦").to_string(),
+                        ),
+                    };
+                    let mut row = view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(theme::SPACING_SM))
+                        .child({
+                            let cb = on_resolve.clone();
+                            action::solid(SharedString::from(primary_label), move || {
+                                if let Some(cb) = &cb {
+                                    let res = match kind {
+                                        PeerNeedsYouCardKind::ReviewOutboundDraft
+                                        | PeerNeedsYouCardKind::AnswerColleagueQuestion => {
+                                            PeerNeedsYouResolution::SendReply(draft_send.clone())
+                                        }
+                                        PeerNeedsYouCardKind::ApproveConsensus => {
+                                            PeerNeedsYouResolution::ApproveConsensus
+                                        }
+                                        PeerNeedsYouCardKind::ClaimHandoffTask => {
+                                            PeerNeedsYouResolution::ClaimHandoff {
+                                                run_immediately: true,
+                                            }
+                                        }
+                                    };
+                                    cb(&cid_primary, res);
+                                }
+                            })
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || busy.get())
+                        });
+                    if !secondary_label.is_empty() {
+                        let cb = on_resolve.clone();
+                        row = row.child(
+                            action::tonal(SharedString::from(secondary_label), move || {
+                                if let Some(cb) = &cb {
+                                    let res = match kind {
+                                        PeerNeedsYouCardKind::ClaimHandoffTask => {
+                                            PeerNeedsYouResolution::ClaimHandoff {
+                                                run_immediately: false,
+                                            }
+                                        }
+                                        _ => PeerNeedsYouResolution::KeepInternalOnly(
+                                            "Kept internal by owner.".to_string(),
+                                        ),
+                                    };
+                                    cb(&cid_secondary, res);
+                                }
+                            })
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || busy.get()),
+                        );
+                    }
+                    row.child({
+                        let cb = on_resolve;
+                        action::tonal(copy::text("Decline", "婉拒", "婉拒"), move || {
+                            if let Some(cb) = &cb {
+                                cb(&cid_decline, PeerNeedsYouResolution::Decline);
+                            }
+                        })
+                        .h(px(theme::SEGMENT_HEIGHT))
+                        .disabled(move || busy.get())
+                    })
                 }
             },
         ))
@@ -409,10 +639,16 @@ mod tests {
                     until_ms: 1_800_050_000_000,
                 },
             ],
+            peer_collaboration_id: Some("collab-1".to_string()),
+            peer_action_kind: Some(PeerNeedsYouCardKind::ReviewOutboundDraft),
+            peer_recipient_label: Some("Zhang".to_string()),
+            peer_reply_draft: Some("Auth v2 schema is frozen.".to_string()),
+            peer_redaction_warning: None,
         };
         assert_eq!(card.bot_name, "Nova");
         assert!(card.can_approve);
         assert_eq!(card.snooze_presets.len(), 2);
         assert_eq!(card.snooze_presets[0].label, "Today 18:00");
+        assert_eq!(card.peer_recipient_label.as_deref(), Some("Zhang"));
     }
 }

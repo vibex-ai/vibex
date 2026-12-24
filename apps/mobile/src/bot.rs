@@ -52,7 +52,10 @@ use vibex_mobile_ui::{
             BotRoomReplyModeView, BotRoomSenderKindView, BotRoomSidebarRowView,
             BotRoomStreamingReplyView,
         },
-        needs_you_inbox::{NeedsYouCardView, NeedsYouInboxHost, SnoozePresetView},
+        needs_you_inbox::{
+            NeedsYouCardView, NeedsYouInboxHost, PeerNeedsYouCardKind, PeerNeedsYouResolution,
+            SnoozePresetView,
+        },
         new_session::{
             NewBotAutonomy, NewBotColorChoice, NewBotHost, NewBotPresetView, NewBotReplyStyle,
             NewBotRoomHost,
@@ -3664,6 +3667,57 @@ impl BotController {
         });
     }
 
+    fn resolve_peer_needs_you(&self, collaboration_id: &str, resolution: PeerNeedsYouResolution) {
+        let collab_id = collaboration_id.to_owned();
+        let action = match resolution {
+            PeerNeedsYouResolution::SendReply(text) => {
+                vibex_core::ResolvePeerInboundAction::SendReply { text }
+            }
+            PeerNeedsYouResolution::KeepInternalOnly(note) => {
+                vibex_core::ResolvePeerInboundAction::KeepInternalOnly { note }
+            }
+            PeerNeedsYouResolution::ApproveConsensus => {
+                vibex_core::ResolvePeerInboundAction::ApproveConsensus
+            }
+            PeerNeedsYouResolution::ClaimHandoff { run_immediately } => {
+                vibex_core::ResolvePeerInboundAction::ClaimHandoff {
+                    run_immediately,
+                    target_project_id: None,
+                }
+            }
+            PeerNeedsYouResolution::Decline => {
+                vibex_core::ResolvePeerInboundAction::Decline { polite_note: None }
+            }
+        };
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.inbox_busy.set(true);
+        self.inbox_error.set(None);
+        let controller = self.clone();
+        let bot_backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    bot_backend
+                        .resolve_peer_inbound_collaboration(collab_id, action)
+                        .await
+                        .map(|_| ())
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.inbox_busy.set(false);
+            match result {
+                Ok(Ok(())) => {
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
+                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
     fn dismiss_needs_you(&self, entry_id: &str) {
         let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
             return;
@@ -4350,6 +4404,14 @@ impl BotController {
                     Rc::new(move |entry_id: &str, option: &str| {
                         controller.reply_needs_you_option(entry_id, option)
                     })
+                }),
+                on_resolve_peer: Some({
+                    let controller = self.clone();
+                    Rc::new(
+                        move |collaboration_id: &str, resolution: PeerNeedsYouResolution| {
+                            controller.resolve_peer_needs_you(collaboration_id, resolution)
+                        },
+                    )
                 }),
                 on_snooze: {
                     let controller = self.clone();
@@ -6337,6 +6399,20 @@ fn project_needs_you_cards(
                 Some(label) => format!("@{label} · {}", entry.title),
                 None => entry.title.clone(),
             };
+            let peer_action_kind = entry.peer_action_kind.map(|k| match k {
+                vibex_core::PeerNeedsYouActionKind::ReviewOutboundDraft => {
+                    PeerNeedsYouCardKind::ReviewOutboundDraft
+                }
+                vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion => {
+                    PeerNeedsYouCardKind::AnswerColleagueQuestion
+                }
+                vibex_core::PeerNeedsYouActionKind::ApproveConsensus => {
+                    PeerNeedsYouCardKind::ApproveConsensus
+                }
+                vibex_core::PeerNeedsYouActionKind::ClaimHandoffTask => {
+                    PeerNeedsYouCardKind::ClaimHandoffTask
+                }
+            });
             NeedsYouCardView {
                 id: entry.id.clone(),
                 bot_id: entry.bot_id.as_str().to_owned(),
@@ -6347,13 +6423,19 @@ fn project_needs_you_cards(
                 options: entry.options.clone(),
                 target_session_id,
                 can_approve: entry.approval_request_id.is_some(),
-                can_snooze: entry.item_id.is_some(),
-                can_dismiss: true,
-                snooze_presets: if entry.item_id.is_some() {
+                can_snooze: entry.item_id.is_some() && entry.peer_collaboration_id.is_none(),
+                can_dismiss: entry.peer_collaboration_id.is_none(),
+                snooze_presets: if entry.item_id.is_some() && entry.peer_collaboration_id.is_none()
+                {
                     presets.to_vec()
                 } else {
                     Vec::new()
                 },
+                peer_collaboration_id: entry.peer_collaboration_id.clone(),
+                peer_action_kind,
+                peer_recipient_label: entry.peer_recipient_label.clone(),
+                peer_reply_draft: entry.peer_reply_draft.clone(),
+                peer_redaction_warning: entry.peer_redaction_warning.clone(),
             }
         })
         .collect()
@@ -6402,6 +6484,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 0,
             updated_at_ms: 0,
             archived_at_ms: None,
@@ -7068,6 +7151,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 100,
         };
@@ -7087,6 +7175,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 200,
         };

@@ -333,6 +333,132 @@ pub trait BotBackend: BackendBound {
 
     fn remove_remote_grant(&self, grant_id: String) -> BackendFuture<'_, bool>;
 
+    fn set_bot_peer_link_preset(
+        &self,
+        _bot_id: BotId,
+        _preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, BotRecord> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "bot_peer_link_unsupported",
+                "Bot peer link preset is not supported by this backend",
+            ))
+        })
+    }
+
+    fn list_bot_peer_link_overrides(
+        &self,
+        _bot_id: BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerLinkOverride>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_bot_peer_link_override(
+        &self,
+        _request: vibex_core::UpsertBotPeerLinkOverrideRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerLinkOverride> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "bot_peer_link_unsupported",
+                "Bot peer link overrides are not supported by this backend",
+            ))
+        })
+    }
+
+    fn remove_bot_peer_link_override(
+        &self,
+        _bot_id: BotId,
+        _instance_id: String,
+    ) -> BackendFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn list_peer_inbound_collaborations(
+        &self,
+        _bot_id: BotId,
+        _include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerInboundCollaborationRecord>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn resolve_peer_inbound_collaboration(
+        &self,
+        _collaboration_id: String,
+        _action: vibex_core::ResolvePeerInboundAction,
+    ) -> BackendFuture<'_, vibex_core::BotPeerInboundCollaborationRecord> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "bot_peer_link_unsupported",
+                "Resolving inbound peer collaborations is not supported by this backend",
+            ))
+        })
+    }
+
+    fn cancel_peer_collaboration(
+        &self,
+        _delegation_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "bot_peer_link_unsupported",
+                "Canceling peer collaborations is not supported by this backend",
+            ))
+        })
+    }
+
+    fn approve_outbound_peer_consensus(
+        &self,
+        _delegation_id: String,
+        _approved: bool,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "bot_peer_link_unsupported",
+                "Approving outbound peer consensus is not supported by this backend",
+            ))
+        })
+    }
+
+    fn promote_peer_collaboration_to_room(
+        &self,
+        _delegation_id: String,
+        _title: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "bot_peer_link_unsupported",
+                "Promoting peer collaborations to a room is not supported by this backend",
+            ))
+        })
+    }
+
+    fn list_bot_room_shared_items(
+        &self,
+        _room_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomSharedItemRecord>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_bot_room_shared_item(
+        &self,
+        _request: vibex_core::UpsertBotRoomSharedItemRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomSharedItemRecord> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "bot_peer_link_unsupported",
+                "Managing room shared checklist items is not supported by this backend",
+            ))
+        })
+    }
+
+    fn delete_bot_room_shared_item(
+        &self,
+        _room_id: String,
+        _item_id: String,
+    ) -> BackendFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn list_remote_delegations(
         &self,
         bot_id: Option<BotId>,

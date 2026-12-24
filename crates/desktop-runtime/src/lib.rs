@@ -170,8 +170,9 @@ pub use home_owner::{
     wait_for_home_lock_free, wait_for_successor_owner,
 };
 pub use lan_pairing::{
-    LAN_PAIRING_SERVICE_TYPE, LanPairingAdvertiser, MdnsLanPairingAdvertiser,
-    MdnsZeroConfigLanPairingAdvertiser, ZeroConfigLanPairingAdvertiser,
+    LAN_PAIRING_SERVICE_TYPE, LanDiscoveredColleague, LanPairingAdvertiser,
+    MdnsLanPairingAdvertiser, MdnsZeroConfigLanPairingAdvertiser, ZeroConfigLanPairingAdvertiser,
+    discover_lan_colleagues,
 };
 
 const TIMELINE_COMPACTION_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(15);

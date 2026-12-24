@@ -4016,6 +4016,21 @@ enum DirectStreamEntry {
         summary: Box<BotLiveSummary>,
         ts_ms: i64,
     },
+    PeerCollaborationCard {
+        item_id: String,
+        delegation_id: Option<String>,
+        title: String,
+        local_bot_name: String,
+        peer_label: String,
+        phase: vibex_core::PeerCollaborationPhase,
+        round_index: u8,
+        max_rounds: u8,
+        summary: Option<String>,
+        linked_pr_url: Option<String>,
+        turns: Vec<vibex_core::PeerCollaborationTurnRecord>,
+        consensus: Option<vibex_core::PeerConsensusProposal>,
+        ts_ms: i64,
+    },
     Elicitation {
         request: ElicitationRequest,
         resolution: Option<ElicitationResolution>,
@@ -4045,6 +4060,7 @@ impl DirectStreamEntry {
             Self::BotEvent { item_id, .. } => format!("event:{item_id}"),
             Self::AvatarUpdated { item_id, .. } => format!("avatar:{item_id}"),
             Self::LiveCoPilotSummary { item_id, .. } => format!("live:{item_id}"),
+            Self::PeerCollaborationCard { item_id, .. } => format!("peer-collab:{item_id}"),
             Self::Elicitation { request, .. } => format!("elicit:{}", request.id),
             Self::Error { item_id, .. } => format!("err:{item_id}"),
         }
@@ -4063,6 +4079,7 @@ impl DirectStreamEntry {
             Self::BotEvent { .. }
             | Self::AvatarUpdated { .. }
             | Self::LiveCoPilotSummary { .. }
+            | Self::PeerCollaborationCard { .. }
             | Self::Error { .. } => DirectEntryKind::System,
         }
     }
@@ -4077,6 +4094,7 @@ impl DirectStreamEntry {
             | Self::BotEvent { ts_ms, .. }
             | Self::AvatarUpdated { ts_ms, .. }
             | Self::LiveCoPilotSummary { ts_ms, .. }
+            | Self::PeerCollaborationCard { ts_ms, .. }
             | Self::Elicitation { ts_ms, .. }
             | Self::Error { ts_ms, .. } => *ts_ms,
         }
@@ -4428,6 +4446,52 @@ fn direct_stream_memo(
                                     target_visual,
                                     ts_ms,
                                 });
+                            } else if event.kind == BotTimelineEventKind::PeerCollaborationCard {
+                                let matched_del = snap.remote_delegations.iter().find(|d| {
+                                    d.delegation_kind.is_peer_collaboration()
+                                        && d.bot_id == bot.id
+                                        && event
+                                            .title
+                                            .as_deref()
+                                            .is_some_and(|t| d.title.as_deref() == Some(t))
+                                });
+                                let peer_label = matched_del
+                                    .and_then(|d| {
+                                        snap.peer_instances
+                                            .iter()
+                                            .find(|p| p.instance_id == d.instance_id)
+                                            .map(|p| p.display_name.clone())
+                                            .or_else(|| Some(d.instance_id.clone()))
+                                    })
+                                    .or_else(|| event.bot_name.clone())
+                                    .unwrap_or_else(|| "Peer Bot".to_string());
+                                let summary_text = matched_del
+                                    .and_then(|d| d.summary.clone())
+                                    .or_else(|| event.detail.clone());
+                                let linked_pr_url =
+                                    summary_text.as_deref().and_then(extract_first_http_url);
+                                let phase = matched_del
+                                    .and_then(|d| d.collab_phase)
+                                    .unwrap_or(vibex_core::PeerCollaborationPhase::Completed);
+                                entries.push(DirectStreamEntry::PeerCollaborationCard {
+                                    item_id: item.id.as_str().to_string(),
+                                    delegation_id: matched_del.map(|d| d.id.clone()),
+                                    title: event
+                                        .title
+                                        .clone()
+                                        .or_else(|| matched_del.and_then(|d| d.title.clone()))
+                                        .unwrap_or_else(|| peer_label.clone()),
+                                    local_bot_name: bot.name.clone(),
+                                    peer_label,
+                                    phase,
+                                    round_index: matched_del.map(|d| d.round_index).unwrap_or(1),
+                                    max_rounds: matched_del.map(|d| d.max_rounds).unwrap_or(5),
+                                    summary: summary_text,
+                                    linked_pr_url,
+                                    turns: matched_del.map(|d| d.turns.clone()).unwrap_or_default(),
+                                    consensus: matched_del.and_then(|d| d.consensus.clone()),
+                                    ts_ms,
+                                });
                             } else {
                                 entries.push(DirectStreamEntry::BotEvent {
                                     item_id: item.id.as_str().to_string(),
@@ -4467,6 +4531,51 @@ fn direct_stream_memo(
                 }
             }
         }
+    }
+
+    // Surface active in-progress peer collaborations inline as live collapsible
+    // Collaboration Cards even before terminal settlement writes a timeline notice.
+    let rendered_peer_del_ids: HashSet<String> = entries
+        .iter()
+        .filter_map(|e| match e {
+            DirectStreamEntry::PeerCollaborationCard {
+                delegation_id: Some(id),
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    for del in snap
+        .remote_delegations
+        .iter()
+        .filter(|d| d.bot_id == bot.id && d.delegation_kind.is_peer_collaboration())
+        .filter(|d| !d.status.is_terminal() && !rendered_peer_del_ids.contains(&d.id))
+    {
+        let peer_label = snap
+            .peer_instances
+            .iter()
+            .find(|p| p.instance_id == del.instance_id)
+            .map(|p| p.display_name.clone())
+            .unwrap_or_else(|| del.instance_id.clone());
+        let phase = del
+            .collab_phase
+            .unwrap_or(vibex_core::PeerCollaborationPhase::Running);
+        let linked_pr_url = del.summary.as_deref().and_then(extract_first_http_url);
+        entries.push(DirectStreamEntry::PeerCollaborationCard {
+            item_id: format!("live-del-{}", del.id),
+            delegation_id: Some(del.id.clone()),
+            title: del.title.clone().unwrap_or_else(|| peer_label.clone()),
+            local_bot_name: bot.name.clone(),
+            peer_label,
+            phase,
+            round_index: del.round_index,
+            max_rounds: del.max_rounds,
+            summary: del.summary.clone(),
+            linked_pr_url,
+            turns: del.turns.clone(),
+            consensus: del.consensus.clone(),
+            ts_ms: del.updated_at_ms,
+        });
     }
 
     let btw = snap
@@ -7014,6 +7123,45 @@ fn render_direct_persisted_row(
                 live_summary_collapsed,
             ))
             .into_element(),
+        DirectStreamEntry::PeerCollaborationCard {
+            item_id,
+            delegation_id,
+            title,
+            local_bot_name,
+            peer_label,
+            phase,
+            round_index,
+            max_rounds,
+            summary,
+            linked_pr_url,
+            turns,
+            consensus,
+            ..
+        } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(px(10.0))
+            .child(render_inline_peer_collaboration_card(
+                item_id,
+                delegation_id.as_deref(),
+                title,
+                local_bot_name,
+                peer_label,
+                *phase,
+                *round_index,
+                *max_rounds,
+                summary.as_deref(),
+                linked_pr_url.as_deref(),
+                turns,
+                consensus.as_ref(),
+                &body.bot_id,
+                bot_max_w,
+                locale,
+                theme,
+                bridge,
+                live_summary_collapsed,
+            ))
+            .into_element(),
         DirectStreamEntry::BotEvent {
             event,
             target_visual,
@@ -7143,6 +7291,10 @@ pub fn render_direct_chat_stage(
     let reply_quote_item = signal(Option::<(BotId, BotItemId, VibexSessionId)>::None);
     let needs_you_work_expanded = signal(Option::<bool>::None);
     let expanded_needs_you_more = signal(Option::<String>::None);
+    let peer_needs_you_drafts = signal(HashMap::<String, String>::new());
+    let peer_handoff_projects = signal(HashMap::<String, Option<ProjectId>>::new());
+    let peer_consensus_feedback = signal(HashMap::<String, String>::new());
+    let peer_consensus_edit_open = signal(HashSet::<String>::new());
     let needs_you_tray_height = signal(0.0f32);
     let composer_history = stored(ComposerHistoryState::default());
     let inline_attachments = stored(BotComposerInlineAttachmentState::default());
@@ -10617,7 +10769,592 @@ pub fn render_direct_chat_stage(
                         let quote_bridge = bridge.clone();
                         let quote_input_ref = composer_input_ref;
 
-                        if !entry.options.is_empty()
+                        if let Some(peer_collab_id) = entry.peer_collaboration_id.clone() {
+                            let recipient = entry
+                                .peer_recipient_label
+                                .clone()
+                                .or_else(|| entry.source_instance_label.clone())
+                                .or_else(|| entry.source_instance_id.clone())
+                                .unwrap_or_else(|| {
+                                    locale.tr("Peer Bot", "互联 Bot", "互聯 Bot").to_string()
+                                });
+                            let action_kind = entry.peer_action_kind.unwrap_or(
+                                vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion,
+                            );
+                            if !peer_needs_you_drafts
+                                .with_untracked(|m| m.contains_key(&peer_collab_id))
+                            {
+                                let seed = entry.peer_reply_draft.clone().unwrap_or_default();
+                                peer_needs_you_drafts.update(|m| {
+                                    m.insert(peer_collab_id.clone(), seed);
+                                });
+                            }
+
+                            let context_banner = locale.tr_fmt(
+                                "From {name} · Reply will be sent to {name}",
+                                "来自 {name} · 回复将发给 {name}",
+                                "來自 {name} · 回覆將發給 {name}",
+                                &[("name", recipient.clone())],
+                            );
+                            item_box = item_box.child(
+                                view()
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(8.0))
+                                    .bg(with_alpha(theme.warning, 0.13))
+                                    .border_1()
+                                    .border_color(with_alpha(theme.warning, 0.28))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        text(context_banner)
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.warning)
+                                            .truncate(),
+                                    )
+                                    .child(badge_pill(
+                                        crate::colleague_link::peer_needs_you_kind_label(
+                                            action_kind,
+                                            locale,
+                                        ),
+                                        theme.surface_card,
+                                        theme.fg_secondary,
+                                    )),
+                            );
+
+                            if let Some(warning) = entry
+                                .peer_redaction_warning
+                                .as_deref()
+                                .filter(|w| !w.trim().is_empty())
+                            {
+                                item_box = item_box.child(
+                                    view()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(8.0))
+                                        .bg(with_alpha(theme.danger, 0.12))
+                                        .border_1()
+                                        .border_color(with_alpha(theme.danger, 0.28))
+                                        .child(
+                                            text(format!(
+                                                "{} ({warning})",
+                                                locale.tr(
+                                                    "Possible secret detected; masked and held for your review.",
+                                                    "检测到疑似密钥或令牌，已自动遮蔽并转为人工审发。",
+                                                    "偵測到疑似金鑰或權杖，已自動遮蔽並轉為人工審發。",
+                                                )
+                                            ))
+                                            .text_size(px(11.0))
+                                            .text_color(theme.danger),
+                                        ),
+                                );
+                            }
+
+                            match action_kind {
+                                vibex_core::PeerNeedsYouActionKind::ReviewOutboundDraft
+                                | vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion => {
+                                    let cid_val = peer_collab_id.clone();
+                                    let cid_chg = peer_collab_id.clone();
+                                    let cid_sub = peer_collab_id.clone();
+                                    let b_sub = bridge.clone();
+                                    let bid_sub = memo.bot_id.clone();
+                                    item_box = item_box
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .px(px(9.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(theme.surface_subtle)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .child(
+                                                    input()
+                                                        .w_full()
+                                                        .min_w(px(0.0))
+                                                        .min_h(px(48.0))
+                                                        .multiline(true)
+                                                        .submit_behavior(|| SubmitBehavior::Newline)
+                                                        .value(move || {
+                                                            peer_needs_you_drafts.with(|m| {
+                                                                m.get(&cid_val)
+                                                                    .cloned()
+                                                                    .unwrap_or_default()
+                                                            })
+                                                        })
+                                                        .placeholder(locale.tr_fmt(
+                                                            "Write reply to {name}",
+                                                            "编辑回复并发送给 {name}",
+                                                            "編輯回覆並傳送給 {name}",
+                                                            &[("name", recipient.clone())],
+                                                        ))
+                                                        .placeholder_color(theme.fg_muted)
+                                                        .caret_color(theme.primary)
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.fg)
+                                                        .on_change(move |v: &str| {
+                                                            peer_needs_you_drafts.update(|m| {
+                                                                m.insert(
+                                                                    cid_chg.clone(),
+                                                                    v.to_string(),
+                                                                );
+                                                            });
+                                                        })
+                                                        .on_submit(move |v: &str| {
+                                                            let reply = v.trim().to_string();
+                                                            if !reply.is_empty() {
+                                                                b_sub.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                                    bot_id: bid_sub.clone(),
+                                                                    collaboration_id: cid_sub.clone(),
+                                                                    action: vibex_core::ResolvePeerInboundAction::SendReply {
+                                                                        text: reply,
+                                                                    },
+                                                                });
+                                                            }
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            text(locale.tr(
+                                                "Enter for newline · Cmd/Ctrl + Enter to send",
+                                                "Enter 换行 · Cmd/Ctrl + Enter 发送",
+                                                "Enter 換行 · Cmd/Ctrl + Enter 傳送",
+                                            ))
+                                            .text_size(px(10.0))
+                                            .text_color(theme.fg_muted),
+                                        );
+
+                                    let b_send = bridge.clone();
+                                    let bid_send = memo.bot_id.clone();
+                                    let cid_send = peer_collab_id.clone();
+                                    let b_keep = bridge.clone();
+                                    let bid_keep = memo.bot_id.clone();
+                                    let cid_keep = peer_collab_id.clone();
+                                    let b_dec = bridge.clone();
+                                    let bid_dec = memo.bot_id.clone();
+                                    let cid_dec = peer_collab_id;
+                                    let send_lbl = locale.tr_fmt(
+                                        "Send to {name}",
+                                        "发给 {name}",
+                                        "發給 {name}",
+                                        &[("name", recipient)],
+                                    );
+                                    primary_group = primary_group
+                                        .child(pill_button(
+                                            send_lbl,
+                                            Some(icons::check()),
+                                            theme.primary,
+                                            theme.primary_hover,
+                                            theme.primary_fg,
+                                            None,
+                                            move || {
+                                                let reply = peer_needs_you_drafts
+                                                    .with_untracked(|m| {
+                                                        m.get(&cid_send).cloned().unwrap_or_default()
+                                                    })
+                                                    .trim()
+                                                    .to_string();
+                                                if !reply.is_empty() {
+                                                    b_send.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                        bot_id: bid_send.clone(),
+                                                        collaboration_id: cid_send.clone(),
+                                                        action: vibex_core::ResolvePeerInboundAction::SendReply {
+                                                            text: reply,
+                                                        },
+                                                    });
+                                                }
+                                            },
+                                        ))
+                                        .child(pill_button(
+                                            locale.tr(
+                                                "Keep for my Bot only",
+                                                "仅告知我的 Bot",
+                                                "僅告知我的 Bot",
+                                            ),
+                                            None,
+                                            theme.surface_subtle,
+                                            theme.surface_hover,
+                                            theme.fg,
+                                            None,
+                                            move || {
+                                                let note = peer_needs_you_drafts
+                                                    .with_untracked(|m| {
+                                                        m.get(&cid_keep).cloned().unwrap_or_default()
+                                                    })
+                                                    .trim()
+                                                    .to_string();
+                                                b_keep.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_keep.clone(),
+                                                    collaboration_id: cid_keep.clone(),
+                                                    action: vibex_core::ResolvePeerInboundAction::KeepInternalOnly {
+                                                        note: if note.is_empty() {
+                                                            "Kept internal by owner.".to_string()
+                                                        } else {
+                                                            note
+                                                        },
+                                                    },
+                                                });
+                                            },
+                                        ))
+                                        .child(pill_button(
+                                            locale.tr("Decline", "婉拒", "婉拒"),
+                                            None,
+                                            theme.surface_subtle,
+                                            theme.surface_hover,
+                                            theme.fg_secondary,
+                                            None,
+                                            move || {
+                                                b_dec.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_dec.clone(),
+                                                    collaboration_id: cid_dec.clone(),
+                                                    action: vibex_core::ResolvePeerInboundAction::Decline {
+                                                        polite_note: None,
+                                                    },
+                                                });
+                                            },
+                                        ));
+                                }
+                                vibex_core::PeerNeedsYouActionKind::ApproveConsensus => {
+                                    let edit_open = peer_consensus_edit_open
+                                        .with(|set| set.contains(&peer_collab_id));
+                                    if edit_open {
+                                        let cid_fb_val = peer_collab_id.clone();
+                                        let cid_fb_chg = peer_collab_id.clone();
+                                        let cid_fb_sub = peer_collab_id.clone();
+                                        let cid_fb_btn = peer_collab_id.clone();
+                                        let b_fb_sub = bridge.clone();
+                                        let bid_fb_sub = memo.bot_id.clone();
+                                        let b_fb_btn = bridge.clone();
+                                        let bid_fb_btn = memo.bot_id.clone();
+                                        item_box = item_box.child(
+                                            view()
+                                                .w_full()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    view()
+                                                        .w_full()
+                                                        .px(px(9.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(theme.surface_subtle)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .child(
+                                                            input()
+                                                                .w_full()
+                                                                .min_w(px(0.0))
+                                                                .min_h(px(38.0))
+                                                                .multiline(true)
+                                                                .submit_behavior(|| {
+                                                                    SubmitBehavior::Newline
+                                                                })
+                                                                .value(move || {
+                                                                    peer_consensus_feedback.with(
+                                                                        |m| {
+                                                                            m.get(&cid_fb_val)
+                                                                                .cloned()
+                                                                                .unwrap_or_default()
+                                                                        },
+                                                                    )
+                                                                })
+                                                                .placeholder(locale.tr(
+                                                                    "Describe what should be revised",
+                                                                    "填写退回修改意见，发回双方继续对齐",
+                                                                    "填寫退回修改意見，發回雙方繼續對齊",
+                                                                ))
+                                                                .placeholder_color(theme.fg_muted)
+                                                                .caret_color(theme.primary)
+                                                                .text_size(px(12.0))
+                                                                .text_color(theme.fg)
+                                                                .on_change(move |v: &str| {
+                                                                    peer_consensus_feedback.update(
+                                                                        |m| {
+                                                                            m.insert(
+                                                                                cid_fb_chg.clone(),
+                                                                                v.to_string(),
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .on_submit(move |v: &str| {
+                                                                    let fb = v.trim().to_string();
+                                                                    if !fb.is_empty() {
+                                                                        b_fb_sub.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                                            bot_id: bid_fb_sub.clone(),
+                                                                            collaboration_id: cid_fb_sub.clone(),
+                                                                            action: vibex_core::ResolvePeerInboundAction::RequestConsensusChanges {
+                                                                                feedback: fb,
+                                                                            },
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(pill_button(
+                                                    locale.tr(
+                                                        "Send revision",
+                                                        "发送修改意见",
+                                                        "傳送修改意見",
+                                                    ),
+                                                    None,
+                                                    theme.primary,
+                                                    theme.primary_hover,
+                                                    theme.primary_fg,
+                                                    None,
+                                                    move || {
+                                                        let fb = peer_consensus_feedback
+                                                            .with_untracked(|m| {
+                                                                m.get(&cid_fb_btn)
+                                                                    .cloned()
+                                                                    .unwrap_or_default()
+                                                            })
+                                                            .trim()
+                                                            .to_string();
+                                                        if !fb.is_empty() {
+                                                            b_fb_btn.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                                bot_id: bid_fb_btn.clone(),
+                                                                collaboration_id: cid_fb_btn.clone(),
+                                                                action: vibex_core::ResolvePeerInboundAction::RequestConsensusChanges {
+                                                                    feedback: fb,
+                                                                },
+                                                            });
+                                                        }
+                                                    },
+                                                )),
+                                        );
+                                    }
+
+                                    let b_ok = bridge.clone();
+                                    let bid_ok = memo.bot_id.clone();
+                                    let cid_ok = peer_collab_id.clone();
+                                    let b_plan = bridge.clone();
+                                    let bid_plan = memo.bot_id.clone();
+                                    let cid_plan = peer_collab_id.clone();
+                                    let cid_toggle = peer_collab_id.clone();
+                                    let b_dec = bridge.clone();
+                                    let bid_dec = memo.bot_id.clone();
+                                    let cid_dec = peer_collab_id;
+                                    primary_group = primary_group
+                                        .child(pill_button(
+                                            locale.tr("Approve & start", "同意并开工", "同意並開工"),
+                                            Some(icons::check()),
+                                            theme.primary,
+                                            theme.primary_hover,
+                                            theme.primary_fg,
+                                            None,
+                                            move || {
+                                                b_ok.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_ok.clone(),
+                                                    collaboration_id: cid_ok.clone(),
+                                                    action: vibex_core::ResolvePeerInboundAction::ApproveConsensus,
+                                                });
+                                            },
+                                        ))
+                                        .child(pill_button(
+                                            locale.tr(
+                                                "Approve plan only",
+                                                "仅同意方案",
+                                                "僅同意方案",
+                                            ),
+                                            None,
+                                            theme.surface_subtle,
+                                            theme.surface_hover,
+                                            theme.fg,
+                                            None,
+                                            move || {
+                                                b_plan.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_plan.clone(),
+                                                    collaboration_id: cid_plan.clone(),
+                                                    action: vibex_core::ResolvePeerInboundAction::ApproveConsensusPlanOnly,
+                                                });
+                                            },
+                                        ))
+                                        .child(pill_button(
+                                            locale.tr("Request changes", "退回修改", "退回修改"),
+                                            None,
+                                            theme.surface_subtle,
+                                            theme.surface_hover,
+                                            theme.fg,
+                                            None,
+                                            move || {
+                                                peer_consensus_edit_open.update(|set| {
+                                                    if !set.remove(&cid_toggle) {
+                                                        set.insert(cid_toggle.clone());
+                                                    }
+                                                });
+                                            },
+                                        ))
+                                        .child(pill_button(
+                                            locale.tr("Decline", "婉拒", "婉拒"),
+                                            None,
+                                            theme.surface_subtle,
+                                            theme.surface_hover,
+                                            theme.fg_secondary,
+                                            None,
+                                            move || {
+                                                b_dec.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_dec.clone(),
+                                                    collaboration_id: cid_dec.clone(),
+                                                    action: vibex_core::ResolvePeerInboundAction::Decline {
+                                                        polite_note: None,
+                                                    },
+                                                });
+                                            },
+                                        ));
+                                }
+                                vibex_core::PeerNeedsYouActionKind::ClaimHandoffTask => {
+                                    let local_projects =
+                                        snapshot.with_untracked(|s| s.projects.clone());
+                                    if !local_projects.is_empty() {
+                                        let selected_proj = peer_handoff_projects
+                                            .with(|m| m.get(&peer_collab_id).cloned().flatten());
+                                        let mut proj_chips = view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(4.0));
+                                        {
+                                            let cid_def = peer_collab_id.clone();
+                                            proj_chips =
+                                                proj_chips.child(crate::controls::choice_pill(
+                                                    locale.tr(
+                                                        "Default workspace",
+                                                        "默认工作区",
+                                                        "預設工作區",
+                                                    ),
+                                                    selected_proj.is_none(),
+                                                    theme.primary,
+                                                    with_alpha(theme.primary, 0.14),
+                                                    theme,
+                                                    move || {
+                                                        peer_handoff_projects.update(|m| {
+                                                            m.insert(cid_def.clone(), None);
+                                                        });
+                                                    },
+                                                ));
+                                        }
+                                        for project in &local_projects {
+                                            let pid = project.id.clone();
+                                            let cid_p = peer_collab_id.clone();
+                                            let is_picked = selected_proj.as_ref() == Some(&pid);
+                                            proj_chips =
+                                                proj_chips.child(crate::controls::choice_pill(
+                                                    project.name.clone(),
+                                                    is_picked,
+                                                    theme.primary,
+                                                    with_alpha(theme.primary, 0.14),
+                                                    theme,
+                                                    move || {
+                                                        peer_handoff_projects.update(|m| {
+                                                            m.insert(
+                                                                cid_p.clone(),
+                                                                Some(pid.clone()),
+                                                            );
+                                                        });
+                                                    },
+                                                ));
+                                        }
+                                        item_box = item_box.child(
+                                            view()
+                                                .w_full()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    text(locale.tr(
+                                                        "Target local project (optional)",
+                                                        "目标本地项目（可选）",
+                                                        "目標本機專案（可選）",
+                                                    ))
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.fg_muted),
+                                                )
+                                                .child(proj_chips),
+                                        );
+                                    }
+                                    let b_run = bridge.clone();
+                                    let bid_run = memo.bot_id.clone();
+                                    let cid_run = peer_collab_id.clone();
+                                    let b_queue = bridge.clone();
+                                    let bid_queue = memo.bot_id.clone();
+                                    let cid_queue = peer_collab_id.clone();
+                                    let b_dec = bridge.clone();
+                                    let bid_dec = memo.bot_id.clone();
+                                    let cid_dec = peer_collab_id;
+                                    primary_group = primary_group
+                                        .child(pill_button(
+                                            locale.tr(
+                                                "Claim & run with my Bot",
+                                                "接下并交给我的 Bot",
+                                                "接下並交給我的 Bot",
+                                            ),
+                                            Some(icons::play()),
+                                            theme.primary,
+                                            theme.primary_hover,
+                                            theme.primary_fg,
+                                            None,
+                                            move || {
+                                                let target_project_id = peer_handoff_projects
+                                                    .with_untracked(|m| {
+                                                        m.get(&cid_run).cloned().flatten()
+                                                    });
+                                                b_run.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_run.clone(),
+                                                    collaboration_id: cid_run.clone(),
+                                                    action: vibex_core::ResolvePeerInboundAction::ClaimHandoff {
+                                                        run_immediately: true,
+                                                        target_project_id,
+                                                    },
+                                                });
+                                            },
+                                        ))
+                                        .child(pill_button(
+                                            locale.tr("Save to backlog", "先收进待办", "先收進待辦"),
+                                            None,
+                                            theme.surface_subtle,
+                                            theme.surface_hover,
+                                            theme.fg,
+                                            None,
+                                            move || {
+                                                let target_project_id = peer_handoff_projects
+                                                    .with_untracked(|m| {
+                                                        m.get(&cid_queue).cloned().flatten()
+                                                    });
+                                                b_queue.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_queue.clone(),
+                                                    collaboration_id: cid_queue.clone(),
+                                                    action: vibex_core::ResolvePeerInboundAction::ClaimHandoff {
+                                                        run_immediately: false,
+                                                        target_project_id,
+                                                    },
+                                                });
+                                            },
+                                        ))
+                                        .child(pill_button(
+                                            locale.tr("Decline", "婉拒", "婉拒"),
+                                            None,
+                                            theme.surface_subtle,
+                                            theme.surface_hover,
+                                            theme.fg_secondary,
+                                            None,
+                                            move || {
+                                                b_dec.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_dec.clone(),
+                                                    collaboration_id: cid_dec.clone(),
+                                                    action: vibex_core::ResolvePeerInboundAction::Decline {
+                                                        polite_note: None,
+                                                    },
+                                                });
+                                            },
+                                        ));
+                                }
+                            }
+                        } else if !entry.options.is_empty()
                             && let Some(ref iid) = item_id
                         {
                             for (opt_idx, opt) in entry.options.iter().take(4).enumerate() {
@@ -17496,6 +18233,325 @@ fn render_time_divider(ts_ms: i64, theme: SpaceTheme) -> impl IntoElement {
         )
 }
 
+fn extract_first_http_url(text: &str) -> Option<String> {
+    text.split_whitespace().find_map(|tok| {
+        let cleaned =
+            tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ';'));
+        if cleaned.starts_with("https://") || cleaned.starts_with("http://") {
+            Some(cleaned.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_peer_collaboration_card(
+    item_id: &str,
+    delegation_id: Option<&str>,
+    title: &str,
+    local_bot_name: &str,
+    peer_label: &str,
+    phase: vibex_core::PeerCollaborationPhase,
+    round_index: u8,
+    max_rounds: u8,
+    summary: Option<&str>,
+    linked_pr_url: Option<&str>,
+    turns: &[vibex_core::PeerCollaborationTurnRecord],
+    consensus: Option<&vibex_core::PeerConsensusProposal>,
+    bot_id: &BotId,
+    max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    expand_state: Signal<HashSet<String>>,
+) -> impl IntoElement {
+    let trace_key = format!("peer_trace:{item_id}");
+    let trace_expanded = expand_state.with(|set| set.contains(&trace_key));
+    let (status_label, tone) = crate::colleague_link::peer_collaboration_phase_badge(
+        phase,
+        round_index,
+        max_rounds,
+        peer_label,
+        locale,
+    );
+    let (badge_bg, badge_fg) = crate::colleague_link::phase_tone_colors(tone, theme);
+    let participants = format!("{local_bot_name} ↔ {peer_label}");
+
+    let mut card = view()
+        .w_full()
+        .max_w(max_w)
+        .p(px(12.0))
+        .rounded(px(14.0))
+        .bg(theme.surface_card)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    svg(icons::link_chain())
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.primary),
+                                )
+                                .child(
+                                    text(title.to_string())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            text(participants)
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(badge_pill(&status_label, badge_bg, badge_fg)),
+        );
+
+    if let Some(summary_text) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        card = card.child(
+            text(summary_text.to_string())
+                .text_size(px(12.0))
+                .text_color(theme.fg_secondary),
+        );
+    }
+
+    if let Some(pr_url) = linked_pr_url {
+        let b_url = bridge.clone();
+        let url_owned = pr_url.to_string();
+        card = card.child(
+            button()
+                .on_press(move || b_url.send(BotSpaceCommand::OpenExternalUrl(url_owned.clone())))
+                .self_start()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .child(
+                    svg(icons::external_link())
+                        .size(px(11.5))
+                        .text_color(theme.primary),
+                )
+                .child(
+                    text(pr_url.to_string())
+                        .text_size(px(11.5))
+                        .text_color(theme.primary)
+                        .truncate(),
+                ),
+        );
+    }
+
+    if let Some(prop) = consensus {
+        let mut cons_box = view()
+            .w_full()
+            .p(px(9.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_subtle)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .gap(px(5.0))
+            .child(
+                text(prop.summary.clone())
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
+            );
+        if !prop.initiator_actions.is_empty() {
+            cons_box = cons_box.child(
+                text(format!(
+                    "{}: {}",
+                    locale.tr("Your side", "我方拟执行", "我方擬執行"),
+                    prop.initiator_actions.join(" · ")
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_secondary),
+            );
+        }
+        if !prop.responder_actions.is_empty() {
+            cons_box = cons_box.child(
+                text(format!(
+                    "{}: {}",
+                    locale.tr("Peer side", "对方拟执行", "對方擬執行"),
+                    prop.responder_actions.join(" · ")
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_secondary),
+            );
+        }
+        card = card.child(cons_box);
+    }
+
+    if !turns.is_empty() {
+        let key_toggle = trace_key;
+        let toggle_lbl = if trace_expanded {
+            locale.tr("Hide transcript", "收起协商过程", "收起協商過程")
+        } else {
+            locale.tr("Show transcript", "展开协商过程", "展開協商過程")
+        };
+        card = card.child(
+            button()
+                .on_press(move || {
+                    expand_state.update(|set| {
+                        if !set.remove(&key_toggle) {
+                            set.insert(key_toggle.clone());
+                        }
+                    });
+                })
+                .self_start()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    svg(if trace_expanded {
+                        icons::chevron_up()
+                    } else {
+                        icons::chevron_down()
+                    })
+                    .size(px(11.0))
+                    .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(format!("{toggle_lbl} ({})", turns.len()))
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted),
+                ),
+        );
+
+        if trace_expanded {
+            let mut trace_col = view()
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(9.0))
+                .bg(theme.surface_subtle)
+                .gap(px(6.0));
+            for turn in turns {
+                trace_col = trace_col.child(
+                    view()
+                        .w_full()
+                        .gap(px(2.0))
+                        .child(
+                            text(format!("R{} · {}", turn.round_index, turn.sender_label))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(turn.summary.clone())
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_secondary),
+                        ),
+                );
+            }
+            card = card.child(trace_col);
+        }
+    }
+
+    if let Some(del_id) = delegation_id {
+        let mut actions = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+        let mut has_action = false;
+
+        if phase == vibex_core::PeerCollaborationPhase::AwaitingConsensusApproval
+            && !consensus.is_some_and(|c| c.initiator_approved)
+        {
+            has_action = true;
+            let b_ok = bridge.clone();
+            let bid_ok = bot_id.clone();
+            let did_ok = del_id.to_string();
+            actions = actions.child(pill_button(
+                locale.tr("Start my part", "按共识开工", "按共識開工"),
+                Some(icons::check()),
+                theme.primary,
+                theme.primary_hover,
+                theme.primary_fg,
+                None,
+                move || {
+                    b_ok.send(BotSpaceCommand::ApproveOutboundPeerConsensus {
+                        bot_id: bid_ok.clone(),
+                        delegation_id: did_ok.clone(),
+                        approved: true,
+                    });
+                },
+            ));
+        }
+
+        if matches!(
+            phase,
+            vibex_core::PeerCollaborationPhase::AwaitingConsensusApproval
+                | vibex_core::PeerCollaborationPhase::Completed
+        ) {
+            has_action = true;
+            let b_room = bridge.clone();
+            let bid_room = bot_id.clone();
+            let did_room = del_id.to_string();
+            let room_title = title.to_string();
+            actions = actions.child(pill_button(
+                locale.tr("Open as room", "升级为协作群", "升級為協作群"),
+                Some(icons::users()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg,
+                None,
+                move || {
+                    b_room.send(BotSpaceCommand::PromotePeerCollaborationToRoom {
+                        bot_id: bid_room.clone(),
+                        delegation_id: did_room.clone(),
+                        title: Some(room_title.clone()),
+                    });
+                },
+            ));
+        }
+
+        if !phase.is_terminal() {
+            has_action = true;
+            let b_cancel = bridge.clone();
+            let bid_cancel = bot_id.clone();
+            let did_cancel = del_id.to_string();
+            actions = actions.child(pill_button(
+                locale.tr("Cancel", "取消协作", "取消協作"),
+                None,
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg_secondary,
+                None,
+                move || {
+                    b_cancel.send(BotSpaceCommand::CancelPeerCollaboration {
+                        bot_id: bid_cancel.clone(),
+                        delegation_id: did_cancel.clone(),
+                    });
+                },
+            ));
+        }
+
+        if has_action {
+            card = card.child(actions);
+        }
+    }
+
+    view().w_full().flex_row().justify_start().child(card)
+}
+
 fn render_inline_bot_event_pill(
     event: &BotTimelineEventPayload,
     target_visual: Option<&BotVisualRef>,
@@ -17584,6 +18640,16 @@ fn render_inline_bot_event_pill(
                 .tr("Context reset", "上下文已重置", "上下文已重設")
                 .to_string(),
             false,
+        ),
+        BotTimelineEventKind::PeerCollaborationCard => (
+            icons::link_chain(),
+            locale.tr_fmt(
+                "Bot Link collaboration · {name}",
+                "Bot 互联协作 · {name}",
+                "Bot 互聯協作 · {name}",
+                &[("name", bot_name.to_string())],
+            ),
+            true,
         ),
     };
 
@@ -18885,6 +19951,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -19654,6 +20721,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -19806,6 +20874,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -20151,6 +21220,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -20450,6 +21520,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -20783,6 +21854,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -21017,6 +22089,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -21232,6 +22305,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -21464,6 +22538,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -21680,6 +22755,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -21854,6 +22930,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -22349,6 +23426,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -22604,6 +23682,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -22830,6 +23909,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -23297,6 +24377,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -24313,6 +25394,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 100,
                 updated_at_ms: 200,
                 archived_at_ms: None,
@@ -24521,6 +25603,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -24658,6 +25741,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 2_250,
         });
@@ -24732,6 +25820,11 @@ mod tests {
             approval_request_id: Some("req-1".into()),
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 2_700,
         });
@@ -24799,6 +25892,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -24965,6 +26059,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -25146,6 +26241,7 @@ mod tests {
                     accepted_offers: Vec::new(),
                     memory_config: BotMemoryConfig::default(),
                     look_around: BotLookAroundConfig::default(),
+                    peer_link_preset: Default::default(),
                     created_at_ms: 1_000,
                     updated_at_ms: 1_000,
                     archived_at_ms: None,
@@ -25504,6 +26600,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -26007,6 +27104,7 @@ mod tests {
                     accepted_offers: Vec::new(),
                     memory_config: BotMemoryConfig::default(),
                     look_around: BotLookAroundConfig::default(),
+                    peer_link_preset: Default::default(),
                     created_at_ms: 1_000,
                     updated_at_ms: 1_000,
                     archived_at_ms: None,
@@ -26530,6 +27628,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -26819,6 +27918,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -27077,6 +28177,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -27308,6 +28409,7 @@ mod tests {
                     accepted_offers: Vec::new(),
                     memory_config: BotMemoryConfig::default(),
                     look_around: BotLookAroundConfig::default(),
+                    peer_link_preset: Default::default(),
                     created_at_ms: 1_000,
                     updated_at_ms: 1_000,
                     archived_at_ms: None,
@@ -27571,6 +28673,11 @@ mod tests {
             approval_request_id: Some("req-worker-1".into()),
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 8_500,
         });
@@ -27590,6 +28697,11 @@ mod tests {
             approval_request_id: Some("req-side-1".into()),
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 8_600,
         });
@@ -27799,6 +28911,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -28024,6 +29137,11 @@ mod tests {
                                                 approval_request_id: Some("req-mounted-1".into()),
                                                 source_instance_id: None,
                                                 source_instance_label: None,
+                                                peer_collaboration_id: None,
+                                                peer_action_kind: None,
+                                                peer_recipient_label: None,
+                                                peer_reply_draft: None,
+                                                peer_redaction_warning: None,
                                                 unread: true,
                                                 created_at_ms: 7_000,
                                             },
@@ -28043,6 +29161,11 @@ mod tests {
                                                 approval_request_id: None,
                                                 source_instance_id: None,
                                                 source_instance_label: None,
+                                                peer_collaboration_id: None,
+                                                peer_action_kind: None,
+                                                peer_recipient_label: None,
+                                                peer_reply_draft: None,
+                                                peer_redaction_warning: None,
                                                 unread: true,
                                                 created_at_ms: 7_100,
                                             },
@@ -28664,6 +29787,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -28688,6 +29812,11 @@ mod tests {
                     approval_request_id: Some("req-push".into()),
                     source_instance_id: None,
                     source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
                     unread: false,
                     created_at_ms: 3_000,
                 },
@@ -28707,6 +29836,11 @@ mod tests {
                     approval_request_id: None,
                     source_instance_id: None,
                     source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
                     unread: false,
                     created_at_ms: 2_000,
                 },
@@ -28726,6 +29860,11 @@ mod tests {
                     approval_request_id: None,
                     source_instance_id: None,
                     source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
                     unread: false,
                     created_at_ms: 1_500,
                 },
@@ -29041,6 +30180,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -29382,6 +30522,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -29406,6 +30547,11 @@ mod tests {
                     approval_request_id: None,
                     source_instance_id: None,
                     source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
                     unread: false,
                     created_at_ms: 2_000,
                 },
@@ -29425,6 +30571,11 @@ mod tests {
                     approval_request_id: None,
                     source_instance_id: None,
                     source_instance_label: None,
+                    peer_collaboration_id: None,
+                    peer_action_kind: None,
+                    peer_recipient_label: None,
+                    peer_reply_draft: None,
+                    peer_redaction_warning: None,
                     unread: false,
                     created_at_ms: 1_000,
                 },
@@ -29695,6 +30846,7 @@ mod tests {
                         accepted_offers: Vec::new(),
                         memory_config: BotMemoryConfig::default(),
                         look_around: BotLookAroundConfig::default(),
+                        peer_link_preset: Default::default(),
                         created_at_ms: 1_000,
                         updated_at_ms: 1_000,
                         archived_at_ms: None,
@@ -29971,6 +31123,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,
@@ -30549,6 +31702,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: BotMemoryConfig::default(),
                 look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
                 archived_at_ms: None,

@@ -1308,6 +1308,11 @@ pub const REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX: &str = "compute_exec.";
 /// `PeerInstance` and `Client` connections (never `ComputeWorker`).
 pub const REMOTE_CAPABILITY_PEER_FEDERATION_V1: &str = "peer_federation.v1";
 
+/// Peer collaboration v2 capability negotiated between runtimes supporting
+/// 4-tier colleague presets, two-stage ask-owner, multi-turn negotiation,
+/// handoff claims, and tenant-filtered `PeerCollaborationUpdated` bot events.
+pub const REMOTE_CAPABILITY_PEER_COLLAB_V2: &str = "peer_collab.v2";
+
 /// Prefix shared by peer federation capabilities.
 pub const REMOTE_CAPABILITY_PEER_FEDERATION_PREFIX: &str = "peer_federation.";
 
@@ -3026,6 +3031,9 @@ impl fmt::Debug for RemoteWsTicketResponse {
 pub fn remote_permissions_for_level(
     permission_level: RemoteDevicePermissionLevel,
 ) -> Vec<RemoteActionClass> {
+    if permission_level == RemoteDevicePermissionLevel::PeerBotOnly {
+        return vec![RemoteActionClass::PeerBotCollaborate];
+    }
     let mut permissions = vec![
         RemoteActionClass::ReadProject,
         RemoteActionClass::ReadAgentSession,
@@ -3067,12 +3075,16 @@ pub fn remote_permissions_for_level(
 /// Returns whether a device with `(role, permission_level)` is permitted to
 /// invoke `action`.
 ///
-/// - `Client`: follows `permission_level` (`FullControl` grants all actions).
-/// - `PeerInstance`: strictly scoped to workspace/session read, approval
-///   resolution (when `ApproveOnly`+), session mutation / worker delegation
-///   (when `FullControl`), and `PeerBotCollaborate`. Never grants provider
-///   settings, device management, agent auth, or direct file/git/terminal
-///   mutations.
+/// - `Client`: follows `permission_level` (`PeerBotOnly` grants only
+///   `PeerBotCollaborate`; `FullControl` grants all actions).
+/// - `PeerInstance`:
+///   - `PeerBotOnly`: strictly scoped to `PeerBotCollaborate` only (colleague
+///     Bot link; zero project, file, session, or approval reads/mutations).
+///   - `ReadOnly` / `ApproveOnly` / `FullControl`: scoped to same-owner peer
+///     orchestration (`ReadProject`, `ReadAgentSession`, optional approvals,
+///     worker delegation) plus `PeerBotCollaborate`. Never grants provider
+///     settings, device management, agent auth, or direct file/git/terminal
+///     mutations.
 /// - `ComputeWorker` and `Unknown`: hold no business actions at any level.
 pub fn remote_device_action_allowed(
     role: RemoteDeviceRole,
@@ -3081,6 +3093,9 @@ pub fn remote_device_action_allowed(
 ) -> bool {
     match role {
         RemoteDeviceRole::Client => match permission_level {
+            RemoteDevicePermissionLevel::PeerBotOnly => {
+                matches!(action, RemoteActionClass::PeerBotCollaborate)
+            }
             RemoteDevicePermissionLevel::ReadOnly => matches!(
                 action,
                 RemoteActionClass::ReadProject
@@ -3098,6 +3113,9 @@ pub fn remote_device_action_allowed(
             RemoteDevicePermissionLevel::FullControl => true,
         },
         RemoteDeviceRole::PeerInstance => match permission_level {
+            RemoteDevicePermissionLevel::PeerBotOnly => {
+                matches!(action, RemoteActionClass::PeerBotCollaborate)
+            }
             RemoteDevicePermissionLevel::ReadOnly => matches!(
                 action,
                 RemoteActionClass::ReadProject
@@ -3137,6 +3155,9 @@ pub fn remote_permissions_for_device(
     match role {
         RemoteDeviceRole::Client => remote_permissions_for_level(permission_level),
         RemoteDeviceRole::PeerInstance => {
+            if permission_level == RemoteDevicePermissionLevel::PeerBotOnly {
+                return vec![RemoteActionClass::PeerBotCollaborate];
+            }
             let mut permissions = vec![
                 RemoteActionClass::ReadProject,
                 RemoteActionClass::ReadAgentSession,
@@ -4432,6 +4453,50 @@ mod tests {
             RemoteDevicePermissionLevel::FullControl,
             RemoteActionClass::MutateDeviceManagement
         ));
+
+        // Colleague PeerBotOnly: strictly PeerBotCollaborate only — zero
+        // project, session, file, approval, or admin permissions.
+        let colleague_perms = remote_permissions_for_device(
+            RemoteDevicePermissionLevel::PeerBotOnly,
+            RemoteDeviceRole::PeerInstance,
+        );
+        assert_eq!(colleague_perms, vec![RemoteActionClass::PeerBotCollaborate]);
+        assert!(remote_device_action_allowed(
+            RemoteDeviceRole::PeerInstance,
+            RemoteDevicePermissionLevel::PeerBotOnly,
+            RemoteActionClass::PeerBotCollaborate
+        ));
+        for forbidden in [
+            RemoteActionClass::ReadProject,
+            RemoteActionClass::ReadAgentSession,
+            RemoteActionClass::ReadProviderSettings,
+            RemoteActionClass::ResolvePermission,
+            RemoteActionClass::ResolveElicitation,
+            RemoteActionClass::MutateAgentSession,
+            RemoteActionClass::MutateFile,
+            RemoteActionClass::MutateGit,
+            RemoteActionClass::MutateTerminal,
+            RemoteActionClass::PeerDelegation,
+            RemoteActionClass::ReadDeviceManagement,
+            RemoteActionClass::MutateDeviceManagement,
+        ] {
+            assert!(
+                !remote_device_action_allowed(
+                    RemoteDeviceRole::PeerInstance,
+                    RemoteDevicePermissionLevel::PeerBotOnly,
+                    forbidden
+                ),
+                "PeerBotOnly must deny {forbidden:?}"
+            );
+            assert!(
+                !remote_device_action_allowed(
+                    RemoteDeviceRole::Client,
+                    RemoteDevicePermissionLevel::PeerBotOnly,
+                    forbidden
+                ),
+                "Client PeerBotOnly must deny {forbidden:?}"
+            );
+        }
 
         let peer_caps = remote_device_capabilities_for_role(
             RemoteDeviceRole::PeerInstance,

@@ -7517,6 +7517,179 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn set_bot_peer_link_preset(
+        &self,
+        bot_id: vibex_core::BotId,
+        preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .set_bot_peer_link_preset(&bot_id, preset)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_bot_peer_link_overrides(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerLinkOverride>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .bots()
+                .list_bot_peer_link_overrides(&bot_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn upsert_bot_peer_link_override(
+        &self,
+        request: vibex_core::UpsertBotPeerLinkOverrideRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerLinkOverride> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .upsert_bot_peer_link_override(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn remove_bot_peer_link_override(
+        &self,
+        bot_id: vibex_core::BotId,
+        instance_id: String,
+    ) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .remove_bot_peer_link_override(&bot_id, &instance_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_peer_inbound_collaborations(
+        &self,
+        bot_id: vibex_core::BotId,
+        include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerInboundCollaborationRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .bots()
+                .list_peer_inbound_collaborations(&bot_id, include_terminal)
+                .map_err(Into::into)
+        })
+    }
+
+    fn resolve_peer_inbound_collaboration(
+        &self,
+        collaboration_id: String,
+        action: vibex_core::ResolvePeerInboundAction,
+    ) -> BackendFuture<'_, vibex_core::BotPeerInboundCollaborationRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .resolve_peer_inbound_collaboration(&collaboration_id, action)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn cancel_peer_collaboration(
+        &self,
+        delegation_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .cancel_peer_collaboration(&delegation_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn approve_outbound_peer_consensus(
+        &self,
+        delegation_id: String,
+        approved: bool,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .approve_outbound_peer_consensus(&delegation_id, approved)
+                .map_err(Into::into)
+        })
+    }
+
+    fn promote_peer_collaboration_to_room(
+        &self,
+        delegation_id: String,
+        title: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .promote_peer_collaboration_to_room(&delegation_id, title)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_bot_room_shared_items(
+        &self,
+        room_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomSharedItemRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .bots()
+                .list_bot_room_shared_items(&room_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn upsert_bot_room_shared_item(
+        &self,
+        request: vibex_core::UpsertBotRoomSharedItemRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomSharedItemRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .upsert_bot_room_shared_item(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn delete_bot_room_shared_item(
+        &self,
+        room_id: String,
+        item_id: String,
+    ) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .delete_bot_room_shared_item(&room_id, &item_id)
+                .map_err(Into::into)
+        })
+    }
+
     fn list_remote_delegations(
         &self,
         bot_id: Option<vibex_core::BotId>,

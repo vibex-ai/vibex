@@ -692,210 +692,920 @@ pub(crate) fn render_bot_item_detail_view(
         body = body.child(chip_row);
     }
 
-    // 4. Highlighted Needs You Q&A / Approval card
-    let question_prompt = item
-        .question
-        .as_ref()
-        .map(|q| q.prompt.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            linked_needs_you
-                .and_then(|e| e.question_detail.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        });
-    let question_detail = item
-        .question
-        .as_ref()
-        .and_then(|q| q.detail.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            linked_needs_you
-                .map(|e| e.detail.trim())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        });
-    let quick_options: Vec<String> = item
-        .question
-        .as_ref()
-        .filter(|q| !q.options.is_empty())
-        .map(|q| q.options.clone())
-        .or_else(|| {
-            linked_needs_you
-                .filter(|e| !e.options.is_empty())
-                .map(|e| e.options.clone())
-        })
-        .unwrap_or_default();
-    let approval_request_id = item
-        .question
-        .as_ref()
-        .and_then(|q| q.approval_request_id.clone())
-        .or_else(|| linked_needs_you.and_then(|e| e.approval_request_id.clone()));
+    // 4. Highlighted Needs You Q&A / Approval / Colleague Peer Decision card
+    if let Some(peer_entry) = linked_needs_you
+        && let Some(collab_id) = peer_entry.peer_collaboration_id.clone()
+    {
+        let recipient = peer_entry
+            .peer_recipient_label
+            .clone()
+            .or_else(|| peer_entry.source_instance_label.clone())
+            .or_else(|| peer_entry.source_instance_id.clone())
+            .unwrap_or_else(|| locale.tr("Peer Bot", "互联 Bot", "互聯 Bot").to_string());
+        let action_kind = peer_entry
+            .peer_action_kind
+            .unwrap_or(vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion);
+        let inbound_record = snap
+            .peer_inbound_collaborations
+            .iter()
+            .find(|r| r.id == collab_id);
+        let initial_draft = peer_entry
+            .peer_reply_draft
+            .clone()
+            .or_else(|| inbound_record.and_then(|r| r.draft_reply.clone()))
+            .unwrap_or_default();
+        if !sig
+            .peer_reply_drafts
+            .with_untracked(|m| m.contains_key(&collab_id))
+        {
+            sig.peer_reply_drafts.update(|m| {
+                m.insert(collab_id.clone(), initial_draft.clone());
+            });
+        }
 
-    if question_prompt.is_some() || !quick_options.is_empty() || approval_request_id.is_some() {
-        let mut qa_card = view()
+        let context_banner = locale.tr_fmt(
+            "From {name} · Reply will be sent to {name}",
+            "来自 {name} · 回复将发给 {name}",
+            "來自 {name} · 回覆將發給 {name}",
+            &[("name", recipient.clone())],
+        );
+
+        let mut peer_card = view()
             .w_full()
-            .p(px(10.0))
-            .rounded(px(10.0))
+            .p(px(11.0))
+            .rounded(px(11.0))
             .bg(with_alpha(
                 theme.warning,
                 if theme.dark { 0.13 } else { 0.08 },
             ))
             .border_1()
-            .border_color(with_alpha(theme.warning, 0.28))
-            .gap(px(6.0))
+            .border_color(with_alpha(theme.warning, 0.30))
+            .gap(px(8.0))
             .child(
                 view()
+                    .w_full()
                     .flex_row()
                     .items_center()
-                    .gap(px(5.0))
+                    .justify_between()
+                    .gap(px(6.0))
                     .child(
-                        svg(icons::alert_triangle())
-                            .size(px(12.5))
-                            .text_color(theme.warning),
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                svg(icons::link_chain())
+                                    .size(px(12.5))
+                                    .flex_shrink_0()
+                                    .text_color(theme.warning),
+                            )
+                            .child(
+                                text(context_banner)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.warning)
+                                    .truncate(),
+                            ),
                     )
-                    .child(
-                        text(locale.tr("Waiting on your decision", "等待你的确认", "等待你的確認"))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.warning),
-                    ),
+                    .child(badge_pill(
+                        crate::colleague_link::peer_needs_you_kind_label(action_kind, locale),
+                        theme.surface_card,
+                        theme.fg_secondary,
+                    )),
             );
 
-        if let Some(prompt) = question_prompt {
-            qa_card = qa_card.child(
-                text(prompt)
+        if let Some(warning) = peer_entry
+            .peer_redaction_warning
+            .as_deref()
+            .filter(|w| !w.trim().is_empty())
+        {
+            peer_card = peer_card.child(
+                view()
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(with_alpha(theme.danger, 0.12))
+                    .border_1()
+                    .border_color(with_alpha(theme.danger, 0.30))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(6.0))
+                    .child(
+                        svg(icons::shield_alert())
+                            .size(px(12.5))
+                            .mt(px(1.5))
+                            .flex_shrink_0()
+                            .text_color(theme.danger),
+                    )
+                    .child(
+                        text(format!(
+                            "{} ({})",
+                            locale.tr(
+                                "Possible secret detected; masked and held for your review.",
+                                "检测到疑似密钥或令牌，已自动遮蔽并转为人工审发。",
+                                "偵測到疑似金鑰或權杖，已自動遮蔽並轉為人工審發。",
+                            ),
+                            warning
+                        ))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.danger),
+                    ),
+            );
+        }
+
+        if let Some(prompt) = item
+            .question
+            .as_ref()
+            .map(|q| q.prompt.trim())
+            .filter(|s| !s.is_empty())
+        {
+            peer_card = peer_card.child(
+                text(prompt.to_string())
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg),
             );
         }
-        if let Some(detail_txt) = question_detail {
-            qa_card = qa_card.child(
-                text(detail_txt)
-                    .text_size(px(11.5))
-                    .text_color(theme.fg_secondary),
-            );
+
+        match action_kind {
+            vibex_core::PeerNeedsYouActionKind::ReviewOutboundDraft
+            | vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion => {
+                let cid_val = collab_id.clone();
+                let cid_chg = collab_id.clone();
+                let cid_sub = collab_id.clone();
+                let b_sub = bridge.clone();
+                let bid_sub = bot.id.clone();
+
+                peer_card = peer_card
+                    .child(
+                        view()
+                            .w_full()
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_card)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                input()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .min_h(px(54.0))
+                                    .multiline(true)
+                                    .submit_behavior(|| SubmitBehavior::Newline)
+                                    .value(move || {
+                                        sig.peer_reply_drafts
+                                            .with(|m| m.get(&cid_val).cloned().unwrap_or_default())
+                                    })
+                                    .placeholder(locale.tr_fmt(
+                                        "Write reply to {name}",
+                                        "填写回复内容并发送给 {name}",
+                                        "填寫回覆內容並傳送給 {name}",
+                                        &[("name", recipient.clone())],
+                                    ))
+                                    .placeholder_color(theme.fg_muted)
+                                    .caret_color(theme.primary)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg)
+                                    .on_change(move |v: &str| {
+                                        sig.peer_reply_drafts.update(|m| {
+                                            m.insert(cid_chg.clone(), v.to_string());
+                                        });
+                                    })
+                                    .on_submit(move |v: &str| {
+                                        let reply = v.trim().to_string();
+                                        if !reply.is_empty() {
+                                            b_sub.send(
+                                                BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                    bot_id: bid_sub.clone(),
+                                                    collaboration_id: cid_sub.clone(),
+                                                    action:
+                                                        vibex_core::ResolvePeerInboundAction::SendReply {
+                                                            text: reply,
+                                                        },
+                                                },
+                                            );
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        text(locale.tr(
+                            "Enter for newline · Cmd/Ctrl + Enter to send",
+                            "Enter 换行 · Cmd/Ctrl + Enter 发送",
+                            "Enter 換行 · Cmd/Ctrl + Enter 傳送",
+                        ))
+                        .text_size(px(10.0))
+                        .text_color(theme.fg_muted),
+                    );
+
+                let b_send = bridge.clone();
+                let bid_send = bot.id.clone();
+                let cid_send = collab_id.clone();
+                let b_keep = bridge.clone();
+                let bid_keep = bot.id.clone();
+                let cid_keep = collab_id.clone();
+                let b_dec = bridge.clone();
+                let bid_dec = bot.id.clone();
+                let cid_dec = collab_id.clone();
+                let send_lbl = locale.tr_fmt(
+                    "Send to {name}",
+                    "发给 {name}",
+                    "發給 {name}",
+                    &[("name", recipient.clone())],
+                );
+
+                peer_card = peer_card.child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(pill_button(
+                            send_lbl,
+                            Some(icons::check()),
+                            theme.primary,
+                            theme.primary_hover,
+                            theme.primary_fg,
+                            None,
+                            move || {
+                                let reply = sig
+                                    .peer_reply_drafts
+                                    .with_untracked(|m| {
+                                        m.get(&cid_send).cloned().unwrap_or_default()
+                                    })
+                                    .trim()
+                                    .to_string();
+                                if !reply.is_empty() {
+                                    b_send.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                        bot_id: bid_send.clone(),
+                                        collaboration_id: cid_send.clone(),
+                                        action: vibex_core::ResolvePeerInboundAction::SendReply {
+                                            text: reply,
+                                        },
+                                    });
+                                }
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Keep for my Bot only", "仅告知我的 Bot", "僅告知我的 Bot"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg,
+                            None,
+                            move || {
+                                let note = sig
+                                    .peer_reply_drafts
+                                    .with_untracked(|m| {
+                                        m.get(&cid_keep).cloned().unwrap_or_default()
+                                    })
+                                    .trim()
+                                    .to_string();
+                                b_keep.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                    bot_id: bid_keep.clone(),
+                                    collaboration_id: cid_keep.clone(),
+                                    action:
+                                        vibex_core::ResolvePeerInboundAction::KeepInternalOnly {
+                                            note: if note.is_empty() {
+                                                "Kept internal by owner.".to_string()
+                                            } else {
+                                                note
+                                            },
+                                        },
+                                });
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Decline", "婉拒", "婉拒"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                b_dec.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                    bot_id: bid_dec.clone(),
+                                    collaboration_id: cid_dec.clone(),
+                                    action: vibex_core::ResolvePeerInboundAction::Decline {
+                                        polite_note: None,
+                                    },
+                                });
+                            },
+                        )),
+                );
+            }
+            vibex_core::PeerNeedsYouActionKind::ApproveConsensus => {
+                if let Some(prop) = inbound_record.and_then(|r| r.consensus.as_ref()) {
+                    let mut prop_box = view()
+                        .w_full()
+                        .p(px(9.0))
+                        .rounded(px(8.0))
+                        .bg(theme.surface_card)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .gap(px(5.0))
+                        .child(
+                            text(prop.summary.clone())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg),
+                        );
+                    if !prop.responder_actions.is_empty() {
+                        prop_box = prop_box.child(
+                            text(format!(
+                                "{}: {}",
+                                locale.tr("Your side", "我方拟执行", "我方擬執行"),
+                                prop.responder_actions.join(" · ")
+                            ))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_secondary),
+                        );
+                    }
+                    if !prop.initiator_actions.is_empty() {
+                        prop_box = prop_box.child(
+                            text(format!(
+                                "{}: {}",
+                                locale.tr_fmt(
+                                    "{name}'s side",
+                                    "{name} 拟执行",
+                                    "{name} 擬執行",
+                                    &[("name", recipient.clone())],
+                                ),
+                                prop.initiator_actions.join(" · ")
+                            ))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_secondary),
+                        );
+                    }
+                    peer_card = peer_card.child(prop_box);
+                }
+
+                let edit_open = sig
+                    .peer_consensus_edit_open
+                    .with(|set| set.contains(&collab_id));
+                if edit_open {
+                    let cid_fb_val = collab_id.clone();
+                    let cid_fb_chg = collab_id.clone();
+                    let cid_fb_sub = collab_id.clone();
+                    let cid_fb_btn = collab_id.clone();
+                    let b_fb_sub = bridge.clone();
+                    let bid_fb_sub = bot.id.clone();
+                    let b_fb_btn = bridge.clone();
+                    let bid_fb_btn = bot.id.clone();
+                    peer_card = peer_card.child(
+                        view()
+                            .w_full()
+                            .gap(px(6.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface_card)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        input()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .min_h(px(40.0))
+                                            .multiline(true)
+                                            .submit_behavior(|| SubmitBehavior::Newline)
+                                            .value(move || {
+                                                sig.peer_consensus_feedback.with(|m| {
+                                                    m.get(&cid_fb_val)
+                                                        .cloned()
+                                                        .unwrap_or_default()
+                                                })
+                                            })
+                                            .placeholder(locale.tr(
+                                                "Describe what should be revised before approving",
+                                                "填写退回修改意见，发回双方继续对齐",
+                                                "填寫退回修改意見，發回雙方繼續對齊",
+                                            ))
+                                            .placeholder_color(theme.fg_muted)
+                                            .caret_color(theme.primary)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.fg)
+                                            .on_change(move |v: &str| {
+                                                sig.peer_consensus_feedback.update(|m| {
+                                                    m.insert(cid_fb_chg.clone(), v.to_string());
+                                                });
+                                            })
+                                            .on_submit(move |v: &str| {
+                                                let fb = v.trim().to_string();
+                                                if !fb.is_empty() {
+                                                    b_fb_sub.send(
+                                                        BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                            bot_id: bid_fb_sub.clone(),
+                                                            collaboration_id: cid_fb_sub.clone(),
+                                                            action: vibex_core::ResolvePeerInboundAction::RequestConsensusChanges {
+                                                                feedback: fb,
+                                                            },
+                                                        },
+                                                    );
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        text(locale.tr(
+                                            "Enter for newline · Cmd/Ctrl + Enter to return",
+                                            "Enter 换行 · Cmd/Ctrl + Enter 退回",
+                                            "Enter 換行 · Cmd/Ctrl + Enter 退回",
+                                        ))
+                                        .text_size(px(10.0))
+                                        .text_color(theme.fg_muted),
+                                    )
+                                    .child(pill_button(
+                                        locale.tr("Send revision", "发送修改意见", "傳送修改意見"),
+                                        None,
+                                        theme.primary,
+                                        theme.primary_hover,
+                                        theme.primary_fg,
+                                        None,
+                                        move || {
+                                            let fb = sig
+                                                .peer_consensus_feedback
+                                                .with_untracked(|m| {
+                                                    m.get(&cid_fb_btn)
+                                                        .cloned()
+                                                        .unwrap_or_default()
+                                                })
+                                                .trim()
+                                                .to_string();
+                                            if !fb.is_empty() {
+                                                b_fb_btn.send(
+                                                    BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                                        bot_id: bid_fb_btn.clone(),
+                                                        collaboration_id: cid_fb_btn.clone(),
+                                                        action: vibex_core::ResolvePeerInboundAction::RequestConsensusChanges {
+                                                            feedback: fb,
+                                                        },
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    )),
+                            ),
+                    );
+                }
+
+                let b_ok = bridge.clone();
+                let bid_ok = bot.id.clone();
+                let cid_ok = collab_id.clone();
+                let b_plan = bridge.clone();
+                let bid_plan = bot.id.clone();
+                let cid_plan = collab_id.clone();
+                let cid_toggle = collab_id.clone();
+                let b_dec = bridge.clone();
+                let bid_dec = bot.id.clone();
+                let cid_dec = collab_id.clone();
+                peer_card = peer_card.child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(pill_button(
+                            locale.tr("Approve & start", "同意并开工", "同意並開工"),
+                            Some(icons::check()),
+                            theme.primary,
+                            theme.primary_hover,
+                            theme.primary_fg,
+                            None,
+                            move || {
+                                b_ok.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                    bot_id: bid_ok.clone(),
+                                    collaboration_id: cid_ok.clone(),
+                                    action: vibex_core::ResolvePeerInboundAction::ApproveConsensus,
+                                });
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Approve plan only", "仅同意方案", "僅同意方案"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg,
+                            None,
+                            move || {
+                                b_plan.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                    bot_id: bid_plan.clone(),
+                                    collaboration_id: cid_plan.clone(),
+                                    action:
+                                        vibex_core::ResolvePeerInboundAction::ApproveConsensusPlanOnly,
+                                });
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Request changes", "退回修改", "退回修改"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg,
+                            None,
+                            move || {
+                                sig.peer_consensus_edit_open.update(|set| {
+                                    if !set.remove(&cid_toggle) {
+                                        set.insert(cid_toggle.clone());
+                                    }
+                                });
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Decline", "婉拒", "婉拒"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                b_dec.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                    bot_id: bid_dec.clone(),
+                                    collaboration_id: cid_dec.clone(),
+                                    action: vibex_core::ResolvePeerInboundAction::Decline {
+                                        polite_note: None,
+                                    },
+                                });
+                            },
+                        )),
+                );
+            }
+            vibex_core::PeerNeedsYouActionKind::ClaimHandoffTask => {
+                peer_card = peer_card.child(
+                    text(locale.tr(
+                        "Claiming runs locally under your Bot's authority only. Linked peers never gain local file access.",
+                        "接下后仅由你本机的 Bot 在你的权限内执行，不会向对方开放本地文件访问。",
+                        "接下後僅由你本機的 Bot 在你的權限內執行，不會向對方開放本機檔案存取。",
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted),
+                );
+                if !snap.projects.is_empty() {
+                    let selected_proj = sig
+                        .peer_handoff_projects
+                        .with(|m| m.get(&collab_id).cloned().flatten());
+                    let mut proj_chips = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+                    {
+                        let cid_def = collab_id.clone();
+                        proj_chips = proj_chips.child(crate::controls::choice_pill(
+                            locale.tr("Default workspace", "默认工作区", "預設工作區"),
+                            selected_proj.is_none(),
+                            theme.primary,
+                            with_alpha(theme.primary, 0.14),
+                            theme,
+                            move || {
+                                sig.peer_handoff_projects.update(|m| {
+                                    m.insert(cid_def.clone(), None);
+                                });
+                            },
+                        ));
+                    }
+                    for project in &snap.projects {
+                        let pid = project.id.clone();
+                        let cid_p = collab_id.clone();
+                        let is_picked = selected_proj.as_ref() == Some(&pid);
+                        proj_chips = proj_chips.child(crate::controls::choice_pill(
+                            project.name.clone(),
+                            is_picked,
+                            theme.primary,
+                            with_alpha(theme.primary, 0.14),
+                            theme,
+                            move || {
+                                sig.peer_handoff_projects.update(|m| {
+                                    m.insert(cid_p.clone(), Some(pid.clone()));
+                                });
+                            },
+                        ));
+                    }
+                    peer_card = peer_card.child(
+                        view()
+                            .w_full()
+                            .gap(px(4.0))
+                            .child(
+                                text(locale.tr(
+                                    "Target local project (optional)",
+                                    "目标本地项目（可选）",
+                                    "目標本機專案（可選）",
+                                ))
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_muted),
+                            )
+                            .child(proj_chips),
+                    );
+                }
+                let b_run = bridge.clone();
+                let bid_run = bot.id.clone();
+                let cid_run = collab_id.clone();
+                let b_queue = bridge.clone();
+                let bid_queue = bot.id.clone();
+                let cid_queue = collab_id.clone();
+                let b_dec = bridge.clone();
+                let bid_dec = bot.id.clone();
+                let cid_dec = collab_id.clone();
+                peer_card = peer_card.child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(pill_button(
+                            locale.tr(
+                                "Claim & run with my Bot",
+                                "接下并交给我的 Bot",
+                                "接下並交給我的 Bot",
+                            ),
+                            Some(icons::play()),
+                            theme.primary,
+                            theme.primary_hover,
+                            theme.primary_fg,
+                            None,
+                            move || {
+                                let target_project_id = sig
+                                    .peer_handoff_projects
+                                    .with_untracked(|m| m.get(&cid_run).cloned().flatten());
+                                b_run.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                    bot_id: bid_run.clone(),
+                                    collaboration_id: cid_run.clone(),
+                                    action: vibex_core::ResolvePeerInboundAction::ClaimHandoff {
+                                        run_immediately: true,
+                                        target_project_id,
+                                    },
+                                });
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Save to backlog", "先收进待办", "先收進待辦"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg,
+                            None,
+                            move || {
+                                let target_project_id = sig
+                                    .peer_handoff_projects
+                                    .with_untracked(|m| m.get(&cid_queue).cloned().flatten());
+                                b_queue.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                    bot_id: bid_queue.clone(),
+                                    collaboration_id: cid_queue.clone(),
+                                    action: vibex_core::ResolvePeerInboundAction::ClaimHandoff {
+                                        run_immediately: false,
+                                        target_project_id,
+                                    },
+                                });
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Decline", "婉拒", "婉拒"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                b_dec.send(BotSpaceCommand::ResolvePeerInboundCollaboration {
+                                    bot_id: bid_dec.clone(),
+                                    collaboration_id: cid_dec.clone(),
+                                    action: vibex_core::ResolvePeerInboundAction::Decline {
+                                        polite_note: None,
+                                    },
+                                });
+                            },
+                        )),
+                );
+            }
         }
 
-        if let Some(req_id) = approval_request_id
-            && let Some(sid) = reply_session_id.clone()
-        {
-            let is_remote = linked_needs_you.is_some_and(|e| e.source_instance_id.is_some());
-            let b_deny = bridge.clone();
-            let bid_deny = bot.id.clone();
-            let sid_deny = sid.clone();
-            let rid_deny = req_id.clone();
-            let b_allow = bridge.clone();
-            let bid_allow = bot.id.clone();
-            let sid_allow = sid;
-            let rid_allow = req_id;
-            qa_card = qa_card.child(
-                view()
+        body = body.child(peer_card);
+    } else {
+        // 4. Standard Highlighted Needs You Q&A / Approval card
+        let question_prompt = item
+            .question
+            .as_ref()
+            .map(|q| q.prompt.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                linked_needs_you
+                    .and_then(|e| e.question_detail.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let question_detail = item
+            .question
+            .as_ref()
+            .and_then(|q| q.detail.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                linked_needs_you
+                    .map(|e| e.detail.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let quick_options: Vec<String> = item
+            .question
+            .as_ref()
+            .filter(|q| !q.options.is_empty())
+            .map(|q| q.options.clone())
+            .or_else(|| {
+                linked_needs_you
+                    .filter(|e| !e.options.is_empty())
+                    .map(|e| e.options.clone())
+            })
+            .unwrap_or_default();
+        let approval_request_id = item
+            .question
+            .as_ref()
+            .and_then(|q| q.approval_request_id.clone())
+            .or_else(|| linked_needs_you.and_then(|e| e.approval_request_id.clone()));
+
+        if question_prompt.is_some() || !quick_options.is_empty() || approval_request_id.is_some() {
+            let mut qa_card = view()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(with_alpha(
+                    theme.warning,
+                    if theme.dark { 0.13 } else { 0.08 },
+                ))
+                .border_1()
+                .border_color(with_alpha(theme.warning, 0.28))
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            svg(icons::alert_triangle())
+                                .size(px(12.5))
+                                .text_color(theme.warning),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Waiting on your decision",
+                                "等待你的确认",
+                                "等待你的確認",
+                            ))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.warning),
+                        ),
+                );
+
+            if let Some(prompt) = question_prompt {
+                qa_card = qa_card.child(
+                    text(prompt)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                );
+            }
+            if let Some(detail_txt) = question_detail {
+                qa_card = qa_card.child(
+                    text(detail_txt)
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_secondary),
+                );
+            }
+
+            if let Some(req_id) = approval_request_id
+                && let Some(sid) = reply_session_id.clone()
+            {
+                let is_remote = linked_needs_you.is_some_and(|e| e.source_instance_id.is_some());
+                let b_deny = bridge.clone();
+                let bid_deny = bot.id.clone();
+                let sid_deny = sid.clone();
+                let rid_deny = req_id.clone();
+                let b_allow = bridge.clone();
+                let bid_allow = bot.id.clone();
+                let sid_allow = sid;
+                let rid_allow = req_id;
+                qa_card = qa_card.child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(pill_button(
+                            locale.tr("Deny", "拒绝", "拒絕"),
+                            None,
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                if is_remote {
+                                    b_deny.send(BotSpaceCommand::ResolveRemoteApproval {
+                                        bot_id: bid_deny.clone(),
+                                        local_approval_id: rid_deny.clone(),
+                                        response: PermissionResponseKind::Deny,
+                                    });
+                                } else {
+                                    b_deny.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_deny.clone(),
+                                        session_id: sid_deny.clone(),
+                                        request_id: rid_deny.clone(),
+                                        response: PermissionResponseKind::Deny,
+                                    });
+                                }
+                            },
+                        ))
+                        .child(gradient_button(
+                            locale.tr("Allow", "允许执行", "允許執行"),
+                            Some(icons::check()),
+                            pal.grad_from,
+                            pal.grad_to,
+                            pal.bubble_fg,
+                            false,
+                            move || {
+                                if is_remote {
+                                    b_allow.send(BotSpaceCommand::ResolveRemoteApproval {
+                                        bot_id: bid_allow.clone(),
+                                        local_approval_id: rid_allow.clone(),
+                                        response: PermissionResponseKind::Approve,
+                                    });
+                                } else {
+                                    b_allow.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_allow.clone(),
+                                        session_id: sid_allow.clone(),
+                                        request_id: rid_allow.clone(),
+                                        response: PermissionResponseKind::Approve,
+                                    });
+                                }
+                            },
+                        )),
+                );
+            } else if !quick_options.is_empty()
+                && let Some(sid) = reply_session_id.clone()
+            {
+                let mut opts_row = view()
                     .w_full()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(5.0))
-                    .child(pill_button(
-                        locale.tr("Deny", "拒绝", "拒絕"),
+                    .gap(px(5.0));
+                for (idx, opt) in quick_options.iter().enumerate() {
+                    let b_opt = bridge.clone();
+                    let bid_opt = bot.id.clone();
+                    let iid_opt = item.id.clone();
+                    let sid_opt = sid.clone();
+                    let title_opt = item.title.clone();
+                    let reply_opt = opt.clone();
+                    let is_recommended = idx == 0;
+                    opts_row = opts_row.child(pill_button(
+                        opt.clone(),
                         None,
-                        theme.surface_card,
+                        if is_recommended {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_card
+                        },
                         theme.surface_hover,
-                        theme.fg_secondary,
+                        if is_recommended {
+                            pal.accent
+                        } else {
+                            theme.fg_secondary
+                        },
                         None,
                         move || {
-                            if is_remote {
-                                b_deny.send(BotSpaceCommand::ResolveRemoteApproval {
-                                    bot_id: bid_deny.clone(),
-                                    local_approval_id: rid_deny.clone(),
-                                    response: PermissionResponseKind::Deny,
-                                });
-                            } else {
-                                b_deny.send(BotSpaceCommand::ResolvePermission {
-                                    bot_id: bid_deny.clone(),
-                                    session_id: sid_deny.clone(),
-                                    request_id: rid_deny.clone(),
-                                    response: PermissionResponseKind::Deny,
-                                });
-                            }
+                            b_opt.send(BotSpaceCommand::ReplyNeedsYouItem {
+                                bot_id: bid_opt.clone(),
+                                item_id: iid_opt.clone(),
+                                session_id: sid_opt.clone(),
+                                item_title: title_opt.clone(),
+                                reply_text: reply_opt.clone(),
+                            });
                         },
-                    ))
-                    .child(gradient_button(
-                        locale.tr("Allow", "允许执行", "允許執行"),
-                        Some(icons::check()),
-                        pal.grad_from,
-                        pal.grad_to,
-                        pal.bubble_fg,
-                        false,
-                        move || {
-                            if is_remote {
-                                b_allow.send(BotSpaceCommand::ResolveRemoteApproval {
-                                    bot_id: bid_allow.clone(),
-                                    local_approval_id: rid_allow.clone(),
-                                    response: PermissionResponseKind::Approve,
-                                });
-                            } else {
-                                b_allow.send(BotSpaceCommand::ResolvePermission {
-                                    bot_id: bid_allow.clone(),
-                                    session_id: sid_allow.clone(),
-                                    request_id: rid_allow.clone(),
-                                    response: PermissionResponseKind::Approve,
-                                });
-                            }
-                        },
-                    )),
-            );
-        } else if !quick_options.is_empty()
-            && let Some(sid) = reply_session_id.clone()
-        {
-            let mut opts_row = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(5.0));
-            for (idx, opt) in quick_options.iter().enumerate() {
-                let b_opt = bridge.clone();
-                let bid_opt = bot.id.clone();
-                let iid_opt = item.id.clone();
-                let sid_opt = sid.clone();
-                let title_opt = item.title.clone();
-                let reply_opt = opt.clone();
-                let is_recommended = idx == 0;
-                opts_row = opts_row.child(pill_button(
-                    opt.clone(),
-                    None,
-                    if is_recommended {
-                        pal.soft_tint
-                    } else {
-                        theme.surface_card
-                    },
-                    theme.surface_hover,
-                    if is_recommended {
-                        pal.accent
-                    } else {
-                        theme.fg_secondary
-                    },
-                    None,
-                    move || {
-                        b_opt.send(BotSpaceCommand::ReplyNeedsYouItem {
-                            bot_id: bid_opt.clone(),
-                            item_id: iid_opt.clone(),
-                            session_id: sid_opt.clone(),
-                            item_title: title_opt.clone(),
-                            reply_text: reply_opt.clone(),
-                        });
-                    },
-                ));
+                    ));
+                }
+                qa_card = qa_card.child(opts_row);
             }
-            qa_card = qa_card.child(opts_row);
-        }
 
-        body = body.child(qa_card);
+            body = body.child(qa_card);
+        }
     }
 
     // 5. Full summary & context card

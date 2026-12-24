@@ -50,6 +50,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 - [Embedded Browser](runtime/embedded-browser.md) — CDP browser tool panel, tabs, refs, screencast frames, policy
 - [Computer Use](runtime/computer-use.md) — desktop automation engine, accessibility observations, approvals, emergency stop
 - [Vibex Bot SayGo](runtime/bot-live-copilot.md) — proposal: vendor-agnostic full-duplex voice/vision Bot desktop collaboration (`LiveCortexBackend`: OpenAI-compatible Realtime/local Omni + Gemini/Qwen + Model Gateway composed pipeline), `cua-driver 0.79.x` persistent transport upgrade, deictic pointer grounding, polite yielding, dual-cortex Worker delegation
+- [Vibex Bot Peer Link & Collaboration](runtime/bot-peer-collaboration.md) — Bot-to-Bot peer link and collaboration (`Bot 互联`) over LAN TLS / E2EE Relay, 4-tier plain-language presets (`Off` / `RelayOnly` / `ReviewBeforeSend` / `TrustedAuto`), `PeerBotOnly` bilateral zero-trust security, isolated `PeerConsult` threads, two-stage ask-owner, bounded multi-turn negotiation, zero-escalation task handoff, and host-anchored room shared checklists
 
 ### Remote, Relay & SSH Runtime
 - [Remote Protocol](runtime/remote-protocol.md) — Remote v2 framing, capabilities, idempotency, resync semantics
@@ -94,6 +95,7 @@ Client presentation, state reconciliation, and surface-specific contracts:
 - [Pixel Arena](surfaces/pixel-arena.md) — Pixel Arena surface state and rendering rules
 - [Vibex Bot SayGo Surface](surfaces/bot-live-copilot.md) — proposal: Floating Bot Companion Pill (3D avatar gaze), Click-Through Overlay, Target-Anchored Confirm Pill, main Bot workbench & Mobile/TUI projections
 - [Vibex Bot Live Stage Surface](surfaces/bot-live-stage.md) — proposal: Conversation-first unified right companion stage (`Bot Live Stage`) on Desktop (Embedded Browser, Computer Use, Phone Control, Agent Canvas) and Agent Canvas-only support on Mobile (no TUI stage)
+- [Vibex Bot Peer Link & Collaboration Surface](surfaces/bot-peer-collaboration.md) — 1-step Bot Link pairing dialog (LAN one-click handshake + invite code), inline `@PeerBot` collapsible Collaboration Card, unified `Needs you` draft review / ask-owner / consensus / handoff claim cards, 4-chip preset control (`不互联` / `只传话` / `先审后发` / `信任互联`), isolated visit log, federated room checklist, and Desktop/Mobile/TUI/IM parity
 - [Usage View](surfaces/usage-view.md) — live token snapshots and aggregated usage presentation
 
 ### Terminal & Mobile Clients

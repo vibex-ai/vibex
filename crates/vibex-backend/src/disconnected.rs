@@ -2399,6 +2399,97 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn set_bot_peer_link_preset(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn list_bot_peer_link_overrides(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerLinkOverride>> {
+        disconnected_future!()
+    }
+
+    fn upsert_bot_peer_link_override(
+        &self,
+        _request: vibex_core::UpsertBotPeerLinkOverrideRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerLinkOverride> {
+        disconnected_future!()
+    }
+
+    fn remove_bot_peer_link_override(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _instance_id: String,
+    ) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn list_peer_inbound_collaborations(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerInboundCollaborationRecord>> {
+        disconnected_future!()
+    }
+
+    fn resolve_peer_inbound_collaboration(
+        &self,
+        _collaboration_id: String,
+        _action: vibex_core::ResolvePeerInboundAction,
+    ) -> BackendFuture<'_, vibex_core::BotPeerInboundCollaborationRecord> {
+        disconnected_future!()
+    }
+
+    fn cancel_peer_collaboration(
+        &self,
+        _delegation_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        disconnected_future!()
+    }
+
+    fn approve_outbound_peer_consensus(
+        &self,
+        _delegation_id: String,
+        _approved: bool,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        disconnected_future!()
+    }
+
+    fn promote_peer_collaboration_to_room(
+        &self,
+        _delegation_id: String,
+        _title: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        disconnected_future!()
+    }
+
+    fn list_bot_room_shared_items(
+        &self,
+        _room_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomSharedItemRecord>> {
+        disconnected_future!()
+    }
+
+    fn upsert_bot_room_shared_item(
+        &self,
+        _request: vibex_core::UpsertBotRoomSharedItemRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomSharedItemRecord> {
+        disconnected_future!()
+    }
+
+    fn delete_bot_room_shared_item(
+        &self,
+        _room_id: String,
+        _item_id: String,
+    ) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
     fn list_remote_delegations(
         &self,
         _bot_id: Option<vibex_core::BotId>,

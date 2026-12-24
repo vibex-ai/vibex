@@ -247,8 +247,21 @@ pub(crate) fn render_create_menu_overlay(
         ));
     }
 
-    // 3. New Sidebar Group & Import from Disk (local/focal mode)
+    // 3. Link Colleague, New Sidebar Group & Import from Disk (local/focal mode)
     if non_focal_section.is_none() {
+        let b_colleague = bridge.clone();
+        menu = menu.child(render_menu_row(
+            locale.tr("Bot Link", "Bot 互联", "Bot 互聯"),
+            Some(icons::link_chain()),
+            false,
+            false,
+            theme,
+            move || {
+                signals.create_menu_open.set(false);
+                b_colleague.send(BotSpaceCommand::OpenColleagueLinkDialog);
+            },
+        ));
+
         let supports_custom_groups = snap.runtime_sections.is_empty()
             || snap.multi_instance_mode != BotSidebarMultiInstanceMode::Grouped;
         if supports_custom_groups {

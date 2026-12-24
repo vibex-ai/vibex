@@ -8,11 +8,14 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use vibex_core::{
-    BotId, BotItemId, BotRemoteApprovalKind, BotRemoteApprovalRecord, BotRemoteApprovalStatus,
+    BotId, BotItemId, BotPeerInboundCollaborationRecord, BotPeerLinkOverride, BotPeerLinkPreset,
+    BotRemoteApprovalKind, BotRemoteApprovalRecord, BotRemoteApprovalStatus,
     BotRemoteDelegationKind, BotRemoteDelegationRecord, BotRemoteDelegationStatus, BotRemoteGrant,
-    BotRemoteGrantKind, PeerInstanceRecord, PeerTransportKind, PeerTrustTier,
-    SetBotRemoteGrantRequest, UpsertPeerInstanceRequest, VibexError, VibexResult, VibexSessionId,
-    WorkspaceId, normalize_peer_instance_id, unix_timestamp_ms,
+    BotRemoteGrantKind, BotRoomSharedItemRecord, BotRoomSharedItemStatus, PeerCollaborationMode,
+    PeerCollaborationPhase, PeerCollaborationTurnRecord, PeerConsensusProposal, PeerInstanceRecord,
+    PeerTransportKind, PeerTrustTier, ProjectId, SetBotRemoteGrantRequest,
+    UpsertBotPeerLinkOverrideRequest, UpsertPeerInstanceRequest, VibexError, VibexResult,
+    VibexSessionId, WorkspaceId, normalize_peer_instance_id, unix_timestamp_ms,
 };
 
 use crate::{migration_applied, parse_id_sql, parse_optional_id_sql, storage_err};
@@ -206,6 +209,172 @@ pub(crate) fn apply_bot_cross_instance_orchestration(
     Ok(())
 }
 
+const PEER_LINK_COLLABORATION_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS bot_peer_link_overrides (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL REFERENCES peer_instances(instance_id) ON DELETE CASCADE,
+    preset TEXT NOT NULL,
+    allowed_project_ids_json TEXT,
+    allowed_memory_topics_json TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (bot_id, instance_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_peer_link_overrides_bot
+    ON bot_peer_link_overrides(bot_id, instance_id);
+
+CREATE TABLE IF NOT EXISTS bot_peer_inbound_collaborations (
+    id TEXT PRIMARY KEY,
+    origin_instance_id TEXT NOT NULL,
+    origin_bot_id TEXT NOT NULL,
+    origin_bot_name TEXT NOT NULL,
+    target_bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    peer_consult_session_id TEXT REFERENCES agent_sessions(session_id) ON DELETE SET NULL,
+    linked_item_id TEXT REFERENCES bot_items(id) ON DELETE SET NULL,
+    trace_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    effective_preset TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    round_index INTEGER NOT NULL DEFAULT 1,
+    max_rounds INTEGER NOT NULL DEFAULT 5,
+    title TEXT NOT NULL,
+    request_body TEXT NOT NULL,
+    draft_reply TEXT,
+    final_reply TEXT,
+    redaction_warning TEXT,
+    turns_json TEXT NOT NULL DEFAULT '[]',
+    consensus_json TEXT,
+    expires_at_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (origin_instance_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_peer_inbound_target_phase
+    ON bot_peer_inbound_collaborations(target_bot_id, phase, updated_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_peer_inbound_origin_trace
+    ON bot_peer_inbound_collaborations(origin_instance_id, trace_id);
+
+CREATE TABLE IF NOT EXISTS bot_room_shared_items (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL REFERENCES bot_rooms(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    assignee_instance_id TEXT,
+    assignee_bot_id TEXT,
+    assignee_label TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    linked_pr_url TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_room_shared_items_room
+    ON bot_room_shared_items(room_id, updated_at_ms DESC);
+"#;
+
+fn ensure_peer_link_collaboration_columns(conn: &Connection) -> VibexResult<()> {
+    let additions = [
+        (
+            "bots",
+            "peer_link_preset",
+            "ALTER TABLE bots ADD COLUMN peer_link_preset TEXT NOT NULL DEFAULT 'off'",
+        ),
+        (
+            "peer_instances",
+            "default_peer_link_preset",
+            "ALTER TABLE peer_instances ADD COLUMN default_peer_link_preset TEXT NOT NULL DEFAULT 'review_before_send'",
+        ),
+        (
+            "peer_instances",
+            "confirm_before_autonomous_ask",
+            "ALTER TABLE peer_instances ADD COLUMN confirm_before_autonomous_ask INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "bot_remote_delegations",
+            "collab_phase",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN collab_phase TEXT",
+        ),
+        (
+            "bot_remote_delegations",
+            "round_index",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN round_index INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "bot_remote_delegations",
+            "max_rounds",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN max_rounds INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "bot_remote_delegations",
+            "turns_json",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN turns_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "bot_remote_delegations",
+            "consensus_json",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN consensus_json TEXT",
+        ),
+        (
+            "bot_remote_delegations",
+            "expires_at_ms",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN expires_at_ms INTEGER",
+        ),
+    ];
+    for (table, col, ddl) in additions {
+        if !table_has_column(conn, table, col)? {
+            conn.execute(ddl, []).map_err(storage_err(
+                "migration_apply_failed",
+                "failed to add bot peer link collaboration column",
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_bot_peer_link_collaboration(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 111;
+    const NAME: &str = "bot_peer_link_collaboration";
+    if migration_applied(conn, VERSION)? {
+        ensure_peer_link_collaboration_columns(conn)?;
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start bot peer link collaboration migration transaction",
+    ))?;
+
+    ensure_peer_link_collaboration_columns(&tx)?;
+    tx.execute_batch(PEER_LINK_COLLABORATION_SCHEMA_SQL)
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to create bot peer link collaboration tables",
+        ))?;
+
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record bot peer link collaboration migration",
+    ))?;
+
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit bot peer link collaboration migration",
+    ))?;
+
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // PeerInstanceRepository
 // ---------------------------------------------------------------------------
@@ -260,9 +429,10 @@ impl PeerInstanceRepository {
         conn.execute(
             "INSERT INTO peer_instances (
                 instance_id, server_id, display_name, transport_kind,
-                endpoint_json, credential_ref, trust_tier, enabled,
-                created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                endpoint_json, credential_ref, trust_tier,
+                default_peer_link_preset, confirm_before_autonomous_ask,
+                enabled, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(instance_id) DO UPDATE SET
                 server_id = excluded.server_id,
                 display_name = excluded.display_name,
@@ -270,6 +440,8 @@ impl PeerInstanceRepository {
                 endpoint_json = excluded.endpoint_json,
                 credential_ref = excluded.credential_ref,
                 trust_tier = excluded.trust_tier,
+                default_peer_link_preset = excluded.default_peer_link_preset,
+                confirm_before_autonomous_ask = excluded.confirm_before_autonomous_ask,
                 enabled = excluded.enabled,
                 updated_at_ms = excluded.updated_at_ms",
             params![
@@ -280,6 +452,12 @@ impl PeerInstanceRepository {
                 endpoint_json,
                 request.credential_ref.trim(),
                 request.trust_tier.as_str(),
+                request.default_peer_link_preset.as_str(),
+                if request.confirm_before_autonomous_ask {
+                    1i64
+                } else {
+                    0i64
+                },
                 if request.enabled { 1i64 } else { 0i64 },
                 created_at_ms,
                 now,
@@ -302,7 +480,8 @@ impl PeerInstanceRepository {
         conn.query_row(
             "SELECT instance_id, server_id, display_name, transport_kind,
                     endpoint_json, credential_ref, trust_tier, enabled,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms,
+                    default_peer_link_preset, confirm_before_autonomous_ask
              FROM peer_instances WHERE instance_id = ?1",
             params![instance_id],
             peer_instance_from_row,
@@ -318,12 +497,14 @@ impl PeerInstanceRepository {
         let sql = if enabled_only {
             "SELECT instance_id, server_id, display_name, transport_kind,
                     endpoint_json, credential_ref, trust_tier, enabled,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms,
+                    default_peer_link_preset, confirm_before_autonomous_ask
              FROM peer_instances WHERE enabled = 1 ORDER BY updated_at_ms DESC, instance_id ASC"
         } else {
             "SELECT instance_id, server_id, display_name, transport_kind,
                     endpoint_json, credential_ref, trust_tier, enabled,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms,
+                    default_peer_link_preset, confirm_before_autonomous_ask
              FROM peer_instances ORDER BY updated_at_ms DESC, instance_id ASC"
         };
         let mut stmt = conn.prepare(sql).map_err(storage_err(
@@ -365,6 +546,8 @@ fn peer_instance_from_row(row: &Row<'_>) -> rusqlite::Result<PeerInstanceRecord>
     let endpoint_raw: String = row.get(4)?;
     let trust_raw: String = row.get(6)?;
     let enabled: i64 = row.get(7)?;
+    let default_preset_raw: Option<String> = row.get(10)?;
+    let confirm_auto: Option<i64> = row.get(11)?;
     Ok(PeerInstanceRecord {
         instance_id: row.get(0)?,
         server_id: row.get(1)?,
@@ -373,6 +556,11 @@ fn peer_instance_from_row(row: &Row<'_>) -> rusqlite::Result<PeerInstanceRecord>
         endpoint_json: serde_json::from_str(&endpoint_raw).unwrap_or(serde_json::Value::Null),
         credential_ref: row.get(5)?,
         trust_tier: PeerTrustTier::parse(&trust_raw).unwrap_or_default(),
+        default_peer_link_preset: default_preset_raw
+            .as_deref()
+            .and_then(BotPeerLinkPreset::parse)
+            .unwrap_or(BotPeerLinkPreset::ReviewBeforeSend),
+        confirm_before_autonomous_ask: confirm_auto.unwrap_or(1) != 0,
         enabled: enabled != 0,
         created_at_ms: row.get(8)?,
         updated_at_ms: row.get(9)?,
@@ -610,7 +798,8 @@ const REMOTE_DELEGATION_SELECT_COLS: &str =
     remote_workspace_id, remote_session_id, remote_last_sequence,
     idempotency_key, status, title, summary, last_error,
     last_synced_at_ms, created_at_ms, updated_at_ms,
-    delegation_kind, trace_id, target_bot_id, target_bot_label";
+    delegation_kind, trace_id, target_bot_id, target_bot_label,
+    collab_phase, round_index, max_rounds, turns_json, consensus_json, expires_at_ms";
 
 pub struct CreateBotRemoteDelegationInput<'a> {
     pub id: &'a str,
@@ -700,6 +889,7 @@ impl BotRemoteDelegationRepository {
             return Ok((existing, false));
         }
         let now = unix_timestamp_ms();
+        let default_expires_at_ms = now.saturating_add(24 * 60 * 60 * 1000);
         let placeholder_workspace_id =
             WorkspaceId::parse("workspace_peer_collab").unwrap_or_else(|_| WorkspaceId::new());
         conn.execute(
@@ -708,8 +898,9 @@ impl BotRemoteDelegationRepository {
                 remote_workspace_id, remote_session_id, remote_last_sequence,
                 idempotency_key, status, title, summary, last_error,
                 last_synced_at_ms, created_at_ms, updated_at_ms,
-                delegation_kind, trace_id, target_bot_id, target_bot_label
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, NULL, NULL, ?11, ?11, ?11, ?12, ?13, ?14, ?15)",
+                delegation_kind, trace_id, target_bot_id, target_bot_label,
+                collab_phase, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, NULL, NULL, ?11, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 input.id,
                 input.bot_id.as_str(),
@@ -726,6 +917,8 @@ impl BotRemoteDelegationRepository {
                 input.trace_id,
                 input.target_bot_id.as_str(),
                 input.target_bot_label,
+                PeerCollaborationPhase::Dispatching.as_str(),
+                default_expires_at_ms,
             ],
         )
         .map_err(storage_err(
@@ -965,6 +1158,248 @@ impl BotRemoteDelegationRepository {
         })
     }
 
+    /// Updates durable peer-collaboration progress (status, typed phase, round,
+    /// summary, and error) for an outbound collaboration ticket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_collaboration_progress(
+        conn: &Connection,
+        id: &str,
+        status: BotRemoteDelegationStatus,
+        collab_phase: Option<PeerCollaborationPhase>,
+        round_index: Option<u8>,
+        summary: Option<&str>,
+        last_error: Option<&str>,
+    ) -> VibexResult<BotRemoteDelegationRecord> {
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "UPDATE bot_remote_delegations
+             SET status = ?1,
+                 collab_phase = COALESCE(?2, collab_phase),
+                 round_index = COALESCE(?3, round_index),
+                 summary = COALESCE(?4, summary),
+                 last_error = ?5,
+                 last_synced_at_ms = ?6,
+                 updated_at_ms = ?6
+             WHERE id = ?7",
+            params![
+                status.as_str(),
+                collab_phase.map(PeerCollaborationPhase::as_str),
+                round_index.map(i64::from),
+                summary,
+                last_error,
+                now,
+                id,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_remote_delegation_update_failed",
+            "failed to update peer collaboration delegation progress",
+        ))?;
+        Self::get(conn, id)?.ok_or_else(|| {
+            VibexError::storage(
+                "bot_remote_delegation_not_found",
+                format!("remote delegation {id} not found"),
+            )
+        })
+    }
+
+    /// Configures multi-turn negotiation metadata (`max_rounds` and optional initial turns)
+    /// on a reserved peer collaboration ticket.
+    pub fn configure_negotiation(
+        conn: &Connection,
+        id: &str,
+        max_rounds: u8,
+        turns: Option<&[PeerCollaborationTurnRecord]>,
+    ) -> VibexResult<BotRemoteDelegationRecord> {
+        let now = unix_timestamp_ms();
+        let turns_json = turns
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| {
+                VibexError::validation(
+                    "bot_remote_delegation_turns_invalid",
+                    format!("failed to serialize delegation turns: {err}"),
+                )
+            })?;
+        conn.execute(
+            "UPDATE bot_remote_delegations
+             SET max_rounds = ?1,
+                 turns_json = COALESCE(?2, turns_json),
+                 updated_at_ms = ?3
+             WHERE id = ?4",
+            params![i64::from(max_rounds.max(1)), turns_json, now, id],
+        )
+        .map_err(storage_err(
+            "bot_remote_delegation_update_failed",
+            "failed to configure peer negotiation metadata",
+        ))?;
+        Self::get(conn, id)?.ok_or_else(|| {
+            VibexError::storage(
+                "bot_remote_delegation_not_found",
+                format!("remote delegation {id} not found"),
+            )
+        })
+    }
+
+    /// Persists multi-turn negotiation transcript (`turns`), `consensus`, phase,
+    /// round index, and summary on an initiator-side peer collaboration ticket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_collaboration_negotiation(
+        conn: &Connection,
+        id: &str,
+        status: BotRemoteDelegationStatus,
+        collab_phase: Option<PeerCollaborationPhase>,
+        round_index: Option<u8>,
+        turns: Option<&[PeerCollaborationTurnRecord]>,
+        consensus: Option<&PeerConsensusProposal>,
+        summary: Option<&str>,
+        last_error: Option<&str>,
+    ) -> VibexResult<BotRemoteDelegationRecord> {
+        let now = unix_timestamp_ms();
+        let turns_json = turns
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| {
+                VibexError::validation(
+                    "bot_remote_delegation_turns_invalid",
+                    format!("failed to serialize delegation turns: {err}"),
+                )
+            })?;
+        let consensus_json = consensus
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| {
+                VibexError::validation(
+                    "bot_remote_delegation_consensus_invalid",
+                    format!("failed to serialize delegation consensus: {err}"),
+                )
+            })?;
+        conn.execute(
+            "UPDATE bot_remote_delegations
+             SET status = ?1,
+                 collab_phase = COALESCE(?2, collab_phase),
+                 round_index = COALESCE(?3, round_index),
+                 turns_json = COALESCE(?4, turns_json),
+                 consensus_json = COALESCE(?5, consensus_json),
+                 summary = COALESCE(?6, summary),
+                 last_error = ?7,
+                 last_synced_at_ms = ?8,
+                 updated_at_ms = ?8
+             WHERE id = ?9",
+            params![
+                status.as_str(),
+                collab_phase.map(PeerCollaborationPhase::as_str),
+                round_index.map(i64::from),
+                turns_json,
+                consensus_json,
+                summary,
+                last_error,
+                now,
+                id,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_remote_delegation_update_failed",
+            "failed to update peer collaboration negotiation state",
+        ))?;
+        Self::get(conn, id)?.ok_or_else(|| {
+            VibexError::storage(
+                "bot_remote_delegation_not_found",
+                format!("remote delegation {id} not found"),
+            )
+        })
+    }
+
+    /// Atomically transitions a non-terminal outbound peer collaboration ticket
+    /// to a terminal state. Returns `Ok(Some(updated))` strictly for the winning
+    /// caller and `Ok(None)` if the ticket was already terminal (single-wake CAS
+    /// guard across concurrent `bot_events.v1`, callback, and reconcile paths).
+    #[allow(clippy::too_many_arguments)]
+    pub fn redeem_peer_collaboration_if_active(
+        conn: &Connection,
+        id: &str,
+        status: BotRemoteDelegationStatus,
+        collab_phase: PeerCollaborationPhase,
+        round_index: Option<u8>,
+        summary: Option<&str>,
+        last_error: Option<&str>,
+    ) -> VibexResult<Option<BotRemoteDelegationRecord>> {
+        let now = unix_timestamp_ms();
+        let changed = conn
+            .execute(
+                "UPDATE bot_remote_delegations
+                 SET status = ?1,
+                     collab_phase = ?2,
+                     round_index = COALESCE(?3, round_index),
+                     summary = COALESCE(?4, summary),
+                     last_error = ?5,
+                     last_synced_at_ms = ?6,
+                     updated_at_ms = ?6
+                 WHERE id = ?7
+                   AND status NOT IN ('completed', 'failed', 'canceled')",
+                params![
+                    status.as_str(),
+                    collab_phase.as_str(),
+                    round_index.map(i64::from),
+                    summary,
+                    last_error,
+                    now,
+                    id,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_remote_delegation_redeem_failed",
+                "failed to atomically redeem peer collaboration ticket",
+            ))?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Self::get(conn, id)
+    }
+
+    /// Expires non-terminal outbound peer collaboration tickets whose `expires_at_ms`
+    /// has passed, returning the newly expired rows.
+    pub fn expire_stale_peer_collaborations(
+        conn: &Connection,
+        now_ms: i64,
+    ) -> VibexResult<Vec<BotRemoteDelegationRecord>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM bot_remote_delegations
+                 WHERE delegation_kind IN ('peer_consult', 'peer_handoff', 'peer_status')
+                   AND status NOT IN ('completed', 'failed', 'canceled')
+                   AND expires_at_ms IS NOT NULL
+                   AND expires_at_ms <= ?1",
+            )
+            .map_err(storage_err(
+                "bot_remote_delegation_expire_query_failed",
+                "failed to query expired peer collaboration tickets",
+            ))?;
+        let ids: Vec<String> = stmt
+            .query_map(params![now_ms], |row| row.get::<_, String>(0))
+            .map_err(storage_err(
+                "bot_remote_delegation_expire_query_failed",
+                "failed to read expired peer collaboration ticket ids",
+            ))?
+            .filter_map(Result::ok)
+            .collect();
+        let mut expired = Vec::new();
+        for id in ids {
+            if let Some(updated) = Self::redeem_peer_collaboration_if_active(
+                conn,
+                &id,
+                BotRemoteDelegationStatus::Failed,
+                PeerCollaborationPhase::Expired,
+                None,
+                None,
+                Some("Peer collaboration timed out before receiving a final reply."),
+            )? {
+                expired.push(updated);
+            }
+        }
+        Ok(expired)
+    }
+
     /// Marks all non-terminal delegations targeting `instance_id` as
     /// `Disconnected` when the peer transport drops, preserving their
     /// `remote_session_id` and `remote_last_sequence` for reconciliation.
@@ -991,11 +1426,79 @@ impl BotRemoteDelegationRepository {
             ))?;
         Ok(changed)
     }
+
+    /// Cancels all non-terminal delegations targeting `instance_id` (used when
+    /// disconnecting a Bot peer link), returning the newly canceled rows.
+    pub fn cancel_active_for_instance(
+        conn: &Connection,
+        instance_id: &str,
+        reason: &str,
+    ) -> VibexResult<Vec<BotRemoteDelegationRecord>> {
+        let now = unix_timestamp_ms();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM bot_remote_delegations
+                 WHERE instance_id = ?1
+                   AND status NOT IN ('completed', 'failed', 'canceled')",
+            )
+            .map_err(storage_err(
+                "bot_remote_delegation_cancel_query_failed",
+                "failed to query active remote delegations for instance",
+            ))?;
+        let ids: Vec<String> = stmt
+            .query_map(params![instance_id], |row| row.get::<_, String>(0))
+            .map_err(storage_err(
+                "bot_remote_delegation_cancel_query_failed",
+                "failed to decode active remote delegation ids",
+            ))?
+            .filter_map(Result::ok)
+            .collect();
+        let mut canceled = Vec::new();
+        for id in ids {
+            let changed = conn
+                .execute(
+                    "UPDATE bot_remote_delegations
+                     SET status = ?2,
+                         collab_phase = CASE
+                             WHEN collab_phase IS NOT NULL THEN ?3
+                             ELSE NULL
+                         END,
+                         last_error = ?4,
+                         last_synced_at_ms = ?5,
+                         updated_at_ms = ?5
+                     WHERE id = ?1
+                       AND status NOT IN ('completed', 'failed', 'canceled')",
+                    params![
+                        id,
+                        BotRemoteDelegationStatus::Canceled.as_str(),
+                        PeerCollaborationPhase::Canceled.as_str(),
+                        reason,
+                        now,
+                    ],
+                )
+                .map_err(storage_err(
+                    "bot_remote_delegation_cancel_failed",
+                    "failed to cancel active remote delegation",
+                ))?;
+            if changed > 0
+                && let Some(rec) = Self::get(conn, &id)?
+            {
+                canceled.push(rec);
+            }
+        }
+        Ok(canceled)
+    }
 }
 
 fn bot_remote_delegation_from_row(row: &Row<'_>) -> rusqlite::Result<BotRemoteDelegationRecord> {
     let status_raw: String = row.get(10)?;
     let kind_raw: Option<String> = row.get(17)?;
+    let collab_phase_raw: Option<String> = row.get(21)?;
+    let round_index_i64: Option<i64> = row.get(22)?;
+    let max_rounds_i64: Option<i64> = row.get(23)?;
+    let turns_raw: Option<String> = row.get(24)?;
+    let consensus_raw: Option<String> = row.get(25)?;
+    let expires_at_ms: Option<i64> = row.get(26)?;
     Ok(BotRemoteDelegationRecord {
         id: row.get(0)?,
         bot_id: parse_id_sql(row.get::<_, String>(1)?, BotId::parse)?,
@@ -1024,6 +1527,19 @@ fn bot_remote_delegation_from_row(row: &Row<'_>) -> rusqlite::Result<BotRemoteDe
         trace_id: row.get(18)?,
         target_bot_id: parse_optional_id_sql(row.get::<_, Option<String>>(19)?, BotId::parse)?,
         target_bot_label: row.get(20)?,
+        collab_phase: collab_phase_raw
+            .as_deref()
+            .and_then(PeerCollaborationPhase::parse),
+        round_index: u8::try_from(round_index_i64.unwrap_or(1).clamp(1, 255)).unwrap_or(1),
+        max_rounds: u8::try_from(max_rounds_i64.unwrap_or(1).clamp(1, 255)).unwrap_or(1),
+        turns: turns_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<PeerCollaborationTurnRecord>>(raw).ok())
+            .unwrap_or_default(),
+        consensus: consensus_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<PeerConsensusProposal>(raw).ok()),
+        expires_at_ms,
     })
 }
 
@@ -1236,6 +1752,29 @@ impl BotRemoteApprovalRepository {
             ))?;
         Ok(changed > 0)
     }
+
+    pub fn mark_remote_gone_for_instance(
+        conn: &Connection,
+        instance_id: &str,
+    ) -> VibexResult<usize> {
+        let now = unix_timestamp_ms();
+        let changed = conn
+            .execute(
+                "UPDATE bot_remote_approvals
+                 SET status = ?1, updated_at_ms = ?2
+                 WHERE instance_id = ?3 AND status = 'pending'",
+                params![
+                    BotRemoteApprovalStatus::RemoteGone.as_str(),
+                    now,
+                    instance_id
+                ],
+            )
+            .map_err(storage_err(
+                "bot_remote_approval_remote_gone_failed",
+                "failed to mark pending remote approvals as remote_gone",
+            ))?;
+        Ok(changed)
+    }
 }
 
 fn bot_remote_approval_from_row(row: &Row<'_>) -> rusqlite::Result<BotRemoteApprovalRecord> {
@@ -1254,6 +1793,817 @@ fn bot_remote_approval_from_row(row: &Row<'_>) -> rusqlite::Result<BotRemoteAppr
         status: BotRemoteApprovalStatus::parse(&status_raw).unwrap_or_default(),
         created_at_ms: row.get(9)?,
         updated_at_ms: row.get(10)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// BotPeerLinkOverrideRepository (Migration 111)
+// ---------------------------------------------------------------------------
+
+pub struct BotPeerLinkOverrideRepository;
+
+impl BotPeerLinkOverrideRepository {
+    pub fn upsert(
+        conn: &Connection,
+        request: &UpsertBotPeerLinkOverrideRequest,
+    ) -> VibexResult<BotPeerLinkOverride> {
+        let instance_id = normalize_peer_instance_id(&request.instance_id)
+            .map_err(|msg| VibexError::validation("peer_instance_id_invalid", msg))?
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "peer_instance_id_invalid",
+                    "local authority does not use peer link overrides",
+                )
+            })?;
+        let now = unix_timestamp_ms();
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM bot_peer_link_overrides WHERE bot_id = ?1 AND instance_id = ?2",
+                params![request.bot_id.as_str(), instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "peer_link_override_lookup_failed",
+                "failed to query existing bot peer link override",
+            ))?;
+        let id = existing_id.unwrap_or_else(|| format!("bplo_{}", uuid::Uuid::new_v4().simple()));
+        let allowed_projects_json = request
+            .allowed_project_ids
+            .as_ref()
+            .map(|ids| {
+                serde_json::to_string(
+                    &ids.iter()
+                        .map(|id| id.as_str().to_string())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .transpose()
+            .map_err(|err| {
+                VibexError::validation(
+                    "peer_link_override_invalid",
+                    format!("failed to encode allowed_project_ids: {err}"),
+                )
+            })?;
+        let allowed_topics_json = request
+            .allowed_memory_topics
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| {
+                VibexError::validation(
+                    "peer_link_override_invalid",
+                    format!("failed to encode allowed_memory_topics: {err}"),
+                )
+            })?;
+        conn.execute(
+            "INSERT INTO bot_peer_link_overrides (
+                id, bot_id, instance_id, preset,
+                allowed_project_ids_json, allowed_memory_topics_json, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(bot_id, instance_id) DO UPDATE SET
+                preset = excluded.preset,
+                allowed_project_ids_json = excluded.allowed_project_ids_json,
+                allowed_memory_topics_json = excluded.allowed_memory_topics_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                id,
+                request.bot_id.as_str(),
+                instance_id,
+                request.preset.as_str(),
+                allowed_projects_json,
+                allowed_topics_json,
+                now,
+            ],
+        )
+        .map_err(storage_err(
+            "peer_link_override_upsert_failed",
+            "failed to upsert bot peer link override",
+        ))?;
+        Self::get(conn, &request.bot_id, &instance_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "peer_link_override_missing",
+                "bot peer link override disappeared after upsert",
+            )
+        })
+    }
+
+    pub fn get(
+        conn: &Connection,
+        bot_id: &BotId,
+        instance_id: &str,
+    ) -> VibexResult<Option<BotPeerLinkOverride>> {
+        conn.query_row(
+            "SELECT id, bot_id, instance_id, preset,
+                    allowed_project_ids_json, allowed_memory_topics_json, updated_at_ms
+             FROM bot_peer_link_overrides
+             WHERE bot_id = ?1 AND instance_id = ?2",
+            params![bot_id.as_str(), instance_id],
+            bot_peer_link_override_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "peer_link_override_get_failed",
+            "failed to load bot peer link override",
+        ))
+    }
+
+    pub fn list_for_bot(
+        conn: &Connection,
+        bot_id: &BotId,
+    ) -> VibexResult<Vec<BotPeerLinkOverride>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, instance_id, preset,
+                        allowed_project_ids_json, allowed_memory_topics_json, updated_at_ms
+                 FROM bot_peer_link_overrides
+                 WHERE bot_id = ?1
+                 ORDER BY updated_at_ms DESC, instance_id ASC",
+            )
+            .map_err(storage_err(
+                "peer_link_override_list_failed",
+                "failed to prepare bot peer link overrides query",
+            ))?;
+        let rows = stmt
+            .query_map(params![bot_id.as_str()], bot_peer_link_override_from_row)
+            .map_err(storage_err(
+                "peer_link_override_list_failed",
+                "failed to query bot peer link overrides",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "peer_link_override_decode_failed",
+                "failed to decode bot peer link override row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove(conn: &Connection, bot_id: &BotId, instance_id: &str) -> VibexResult<bool> {
+        let changed = conn
+            .execute(
+                "DELETE FROM bot_peer_link_overrides WHERE bot_id = ?1 AND instance_id = ?2",
+                params![bot_id.as_str(), instance_id],
+            )
+            .map_err(storage_err(
+                "peer_link_override_delete_failed",
+                "failed to delete bot peer link override",
+            ))?;
+        Ok(changed > 0)
+    }
+}
+
+fn bot_peer_link_override_from_row(row: &Row<'_>) -> rusqlite::Result<BotPeerLinkOverride> {
+    let preset_raw: String = row.get(3)?;
+    let projects_raw: Option<String> = row.get(4)?;
+    let topics_raw: Option<String> = row.get(5)?;
+    let allowed_project_ids = projects_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|s| ProjectId::parse(s).ok())
+                .collect::<Vec<_>>()
+        });
+    let allowed_memory_topics = topics_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok());
+    Ok(BotPeerLinkOverride {
+        id: row.get(0)?,
+        bot_id: parse_id_sql(row.get::<_, String>(1)?, BotId::parse)?,
+        instance_id: row.get(2)?,
+        preset: BotPeerLinkPreset::parse(&preset_raw).unwrap_or(BotPeerLinkPreset::Off),
+        allowed_project_ids,
+        allowed_memory_topics,
+        updated_at_ms: row.get(6)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// BotPeerInboundCollaborationRepository (Migration 111)
+// ---------------------------------------------------------------------------
+
+const PEER_INBOUND_COLLAB_SELECT_COLS: &str =
+    "id, origin_instance_id, origin_bot_id, origin_bot_name, target_bot_id,
+     peer_consult_session_id, linked_item_id, trace_id, idempotency_key,
+     mode, effective_preset, phase, round_index, max_rounds, title, request_body,
+     draft_reply, final_reply, redaction_warning, turns_json, consensus_json,
+     expires_at_ms, created_at_ms, updated_at_ms";
+
+pub struct CreatePeerInboundCollaborationInput<'a> {
+    pub id: &'a str,
+    pub origin_instance_id: &'a str,
+    pub origin_bot_id: &'a BotId,
+    pub origin_bot_name: &'a str,
+    pub target_bot_id: &'a BotId,
+    pub peer_consult_session_id: Option<&'a VibexSessionId>,
+    pub linked_item_id: Option<&'a BotItemId>,
+    pub trace_id: &'a str,
+    pub idempotency_key: &'a str,
+    pub mode: PeerCollaborationMode,
+    pub effective_preset: BotPeerLinkPreset,
+    pub phase: PeerCollaborationPhase,
+    pub round_index: u8,
+    pub max_rounds: u8,
+    pub title: &'a str,
+    pub request_body: &'a str,
+    pub expires_at_ms: i64,
+}
+
+pub struct BotPeerInboundCollaborationRepository;
+
+impl BotPeerInboundCollaborationRepository {
+    /// Atomically reserves an inbound peer collaboration keyed by
+    /// `(origin_instance_id, idempotency_key)`. Returns `(record, created)`.
+    pub fn reserve(
+        conn: &Connection,
+        input: &CreatePeerInboundCollaborationInput<'_>,
+    ) -> VibexResult<(BotPeerInboundCollaborationRecord, bool)> {
+        if let Some(existing) =
+            Self::get_by_origin_and_key(conn, input.origin_instance_id, input.idempotency_key)?
+        {
+            return Ok((existing, false));
+        }
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "INSERT INTO bot_peer_inbound_collaborations (
+                id, origin_instance_id, origin_bot_id, origin_bot_name, target_bot_id,
+                peer_consult_session_id, linked_item_id, trace_id, idempotency_key,
+                mode, effective_preset, phase, round_index, max_rounds, title, request_body,
+                draft_reply, final_reply, redaction_warning, turns_json, consensus_json,
+                expires_at_ms, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                NULL, NULL, NULL, '[]', NULL,
+                ?17, ?18, ?18
+             )",
+            params![
+                input.id,
+                input.origin_instance_id,
+                input.origin_bot_id.as_str(),
+                input.origin_bot_name,
+                input.target_bot_id.as_str(),
+                input.peer_consult_session_id.map(VibexSessionId::as_str),
+                input.linked_item_id.map(BotItemId::as_str),
+                input.trace_id,
+                input.idempotency_key,
+                input.mode.as_str(),
+                input.effective_preset.as_str(),
+                input.phase.as_str(),
+                i64::from(input.round_index.max(1)),
+                i64::from(input.max_rounds.max(1)),
+                input.title,
+                input.request_body,
+                input.expires_at_ms,
+                now,
+            ],
+        )
+        .map_err(storage_err(
+            "peer_inbound_collab_insert_failed",
+            "failed to reserve inbound peer collaboration",
+        ))?;
+        let record = Self::get(conn, input.id)?.ok_or_else(|| {
+            VibexError::storage(
+                "peer_inbound_collab_missing",
+                "inbound peer collaboration disappeared after insert",
+            )
+        })?;
+        Ok((record, true))
+    }
+
+    pub fn get(
+        conn: &Connection,
+        id: &str,
+    ) -> VibexResult<Option<BotPeerInboundCollaborationRecord>> {
+        let sql = format!(
+            "SELECT {PEER_INBOUND_COLLAB_SELECT_COLS}
+             FROM bot_peer_inbound_collaborations
+             WHERE id = ?1"
+        );
+        conn.query_row(&sql, params![id], peer_inbound_collab_from_row)
+            .optional()
+            .map_err(storage_err(
+                "peer_inbound_collab_get_failed",
+                "failed to load inbound peer collaboration",
+            ))
+    }
+
+    pub fn get_by_origin_and_key(
+        conn: &Connection,
+        origin_instance_id: &str,
+        idempotency_key: &str,
+    ) -> VibexResult<Option<BotPeerInboundCollaborationRecord>> {
+        let sql = format!(
+            "SELECT {PEER_INBOUND_COLLAB_SELECT_COLS}
+             FROM bot_peer_inbound_collaborations
+             WHERE origin_instance_id = ?1 AND idempotency_key = ?2"
+        );
+        conn.query_row(
+            &sql,
+            params![origin_instance_id, idempotency_key],
+            peer_inbound_collab_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "peer_inbound_collab_lookup_failed",
+            "failed to look up inbound peer collaboration by origin and idempotency key",
+        ))
+    }
+
+    pub fn get_by_origin_and_trace(
+        conn: &Connection,
+        origin_instance_id: &str,
+        trace_id: &str,
+    ) -> VibexResult<Option<BotPeerInboundCollaborationRecord>> {
+        let sql = format!(
+            "SELECT {PEER_INBOUND_COLLAB_SELECT_COLS}
+             FROM bot_peer_inbound_collaborations
+             WHERE origin_instance_id = ?1 AND trace_id = ?2
+             ORDER BY updated_at_ms DESC LIMIT 1"
+        );
+        conn.query_row(
+            &sql,
+            params![origin_instance_id, trace_id],
+            peer_inbound_collab_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "peer_inbound_collab_lookup_failed",
+            "failed to look up inbound peer collaboration by origin and trace_id",
+        ))
+    }
+
+    pub fn list_for_bot(
+        conn: &Connection,
+        target_bot_id: &BotId,
+        include_terminal: bool,
+    ) -> VibexResult<Vec<BotPeerInboundCollaborationRecord>> {
+        let sql = if include_terminal {
+            format!(
+                "SELECT {PEER_INBOUND_COLLAB_SELECT_COLS}
+                 FROM bot_peer_inbound_collaborations
+                 WHERE target_bot_id = ?1
+                 ORDER BY updated_at_ms DESC"
+            )
+        } else {
+            format!(
+                "SELECT {PEER_INBOUND_COLLAB_SELECT_COLS}
+                 FROM bot_peer_inbound_collaborations
+                 WHERE target_bot_id = ?1
+                   AND phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')
+                 ORDER BY updated_at_ms DESC"
+            )
+        };
+        let mut stmt = conn.prepare(&sql).map_err(storage_err(
+            "peer_inbound_collab_list_failed",
+            "failed to prepare inbound peer collaborations query",
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![target_bot_id.as_str()],
+                peer_inbound_collab_from_row,
+            )
+            .map_err(storage_err(
+                "peer_inbound_collab_list_failed",
+                "failed to query inbound peer collaborations",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "peer_inbound_collab_decode_failed",
+                "failed to decode inbound peer collaboration row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn attach_peer_consult_session(
+        conn: &Connection,
+        id: &str,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<BotPeerInboundCollaborationRecord> {
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "UPDATE bot_peer_inbound_collaborations
+             SET peer_consult_session_id = ?2, updated_at_ms = ?3
+             WHERE id = ?1",
+            params![id, session_id.as_str(), now],
+        )
+        .map_err(storage_err(
+            "peer_inbound_collab_update_failed",
+            "failed to attach peer consult session to inbound collaboration",
+        ))?;
+        Self::get(conn, id)?.ok_or_else(|| {
+            VibexError::storage(
+                "peer_inbound_collab_not_found",
+                format!("inbound peer collaboration {id} not found"),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_state(
+        conn: &Connection,
+        id: &str,
+        phase: PeerCollaborationPhase,
+        linked_item_id: Option<&BotItemId>,
+        draft_reply: Option<&str>,
+        final_reply: Option<&str>,
+        redaction_warning: Option<&str>,
+        round_index: Option<u8>,
+        turns: Option<&[PeerCollaborationTurnRecord]>,
+        consensus: Option<&PeerConsensusProposal>,
+    ) -> VibexResult<BotPeerInboundCollaborationRecord> {
+        let now = unix_timestamp_ms();
+        let turns_json = turns
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| {
+                VibexError::validation(
+                    "peer_inbound_turns_invalid",
+                    format!("failed to serialize collaboration turns: {err}"),
+                )
+            })?;
+        let consensus_json = consensus
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| {
+                VibexError::validation(
+                    "peer_inbound_consensus_invalid",
+                    format!("failed to serialize collaboration consensus: {err}"),
+                )
+            })?;
+        conn.execute(
+            "UPDATE bot_peer_inbound_collaborations
+             SET phase = ?2,
+                 linked_item_id = COALESCE(?3, linked_item_id),
+                 draft_reply = COALESCE(?4, draft_reply),
+                 final_reply = COALESCE(?5, final_reply),
+                 redaction_warning = CASE
+                     WHEN ?6 IS NOT NULL THEN NULLIF(?6, '')
+                     WHEN ?2 IN ('awaiting_consensus_approval', 'completed', 'declined', 'canceled', 'expired', 'failed') THEN NULL
+                     ELSE redaction_warning
+                 END,
+                 round_index = COALESCE(?7, round_index),
+                 turns_json = COALESCE(?8, turns_json),
+                 consensus_json = COALESCE(?9, consensus_json),
+                 updated_at_ms = ?10
+             WHERE id = ?1",
+            params![
+                id,
+                phase.as_str(),
+                linked_item_id.map(BotItemId::as_str),
+                draft_reply,
+                final_reply,
+                redaction_warning,
+                round_index.map(i64::from),
+                turns_json,
+                consensus_json,
+                now,
+            ],
+        )
+        .map_err(storage_err(
+            "peer_inbound_collab_update_failed",
+            "failed to update inbound peer collaboration state",
+        ))?;
+        Self::get(conn, id)?.ok_or_else(|| {
+            VibexError::storage(
+                "peer_inbound_collab_not_found",
+                format!("inbound peer collaboration {id} not found"),
+            )
+        })
+    }
+
+    pub fn get_by_peer_consult_session(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<BotPeerInboundCollaborationRecord>> {
+        let sql = format!(
+            "SELECT {PEER_INBOUND_COLLAB_SELECT_COLS}
+             FROM bot_peer_inbound_collaborations
+             WHERE peer_consult_session_id = ?1
+               AND phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')
+             ORDER BY updated_at_ms DESC LIMIT 1"
+        );
+        conn.query_row(
+            &sql,
+            params![session_id.as_str()],
+            peer_inbound_collab_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "peer_inbound_collab_lookup_failed",
+            "failed to look up inbound peer collaboration by peer consult session",
+        ))
+    }
+
+    pub fn get_by_linked_item(
+        conn: &Connection,
+        item_id: &BotItemId,
+    ) -> VibexResult<Option<BotPeerInboundCollaborationRecord>> {
+        let sql = format!(
+            "SELECT {PEER_INBOUND_COLLAB_SELECT_COLS}
+             FROM bot_peer_inbound_collaborations
+             WHERE linked_item_id = ?1
+             ORDER BY updated_at_ms DESC LIMIT 1"
+        );
+        conn.query_row(
+            &sql,
+            params![item_id.as_str()],
+            peer_inbound_collab_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "peer_inbound_collab_lookup_failed",
+            "failed to look up inbound peer collaboration by linked item",
+        ))
+    }
+
+    /// Marks non-terminal inbound peer collaborations whose `expires_at_ms <= now_ms`
+    /// as `Expired` and returns the newly expired records.
+    pub fn expire_stale(
+        conn: &Connection,
+        now_ms: i64,
+    ) -> VibexResult<Vec<BotPeerInboundCollaborationRecord>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM bot_peer_inbound_collaborations
+                 WHERE phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')
+                   AND expires_at_ms <= ?1",
+            )
+            .map_err(storage_err(
+                "peer_inbound_collab_expire_query_failed",
+                "failed to query expired inbound peer collaborations",
+            ))?;
+        let ids: Vec<String> = stmt
+            .query_map(params![now_ms], |row| row.get::<_, String>(0))
+            .map_err(storage_err(
+                "peer_inbound_collab_expire_query_failed",
+                "failed to read expired inbound peer collaboration ids",
+            ))?
+            .filter_map(Result::ok)
+            .collect();
+        let mut expired = Vec::new();
+        for id in ids {
+            let changed = conn
+                .execute(
+                    "UPDATE bot_peer_inbound_collaborations
+                     SET phase = ?2, updated_at_ms = ?3
+                     WHERE id = ?1
+                       AND phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')",
+                    params![id, PeerCollaborationPhase::Expired.as_str(), now_ms],
+                )
+                .map_err(storage_err(
+                    "peer_inbound_collab_expire_update_failed",
+                    "failed to expire inbound peer collaboration",
+                ))?;
+            if changed > 0
+                && let Some(rec) = Self::get(conn, &id)?
+            {
+                expired.push(rec);
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Cancels all non-terminal inbound peer collaborations originating from
+    /// `origin_instance_id` (used when disconnecting a Bot peer link),
+    /// returning the newly canceled records so linked `NeedsYou` items can be
+    /// canceled as well.
+    pub fn cancel_active_for_origin(
+        conn: &Connection,
+        origin_instance_id: &str,
+        reason: &str,
+    ) -> VibexResult<Vec<BotPeerInboundCollaborationRecord>> {
+        let now = unix_timestamp_ms();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM bot_peer_inbound_collaborations
+                 WHERE origin_instance_id = ?1
+                   AND phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')",
+            )
+            .map_err(storage_err(
+                "peer_inbound_collab_cancel_query_failed",
+                "failed to query active inbound peer collaborations for origin",
+            ))?;
+        let ids: Vec<String> = stmt
+            .query_map(params![origin_instance_id], |row| row.get::<_, String>(0))
+            .map_err(storage_err(
+                "peer_inbound_collab_cancel_query_failed",
+                "failed to decode active inbound peer collaboration ids",
+            ))?
+            .filter_map(Result::ok)
+            .collect();
+        let mut canceled = Vec::new();
+        for id in ids {
+            let changed = conn
+                .execute(
+                    "UPDATE bot_peer_inbound_collaborations
+                     SET phase = ?2,
+                         final_reply = ?3,
+                         updated_at_ms = ?4
+                     WHERE id = ?1
+                       AND phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')",
+                    params![id, PeerCollaborationPhase::Canceled.as_str(), reason, now,],
+                )
+                .map_err(storage_err(
+                    "peer_inbound_collab_cancel_failed",
+                    "failed to cancel active inbound peer collaboration",
+                ))?;
+            if changed > 0
+                && let Some(rec) = Self::get(conn, &id)?
+            {
+                canceled.push(rec);
+            }
+        }
+        Ok(canceled)
+    }
+}
+
+fn peer_inbound_collab_from_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<BotPeerInboundCollaborationRecord> {
+    let mode_raw: String = row.get(9)?;
+    let preset_raw: String = row.get(10)?;
+    let phase_raw: String = row.get(11)?;
+    let round_index_i64: i64 = row.get(12)?;
+    let max_rounds_i64: i64 = row.get(13)?;
+    let turns_raw: String = row.get(19)?;
+    let consensus_raw: Option<String> = row.get(20)?;
+    Ok(BotPeerInboundCollaborationRecord {
+        id: row.get(0)?,
+        origin_instance_id: row.get(1)?,
+        origin_bot_id: parse_id_sql(row.get::<_, String>(2)?, BotId::parse)?,
+        origin_bot_name: row.get(3)?,
+        target_bot_id: parse_id_sql(row.get::<_, String>(4)?, BotId::parse)?,
+        peer_consult_session_id: parse_optional_id_sql(
+            row.get::<_, Option<String>>(5)?,
+            VibexSessionId::parse,
+        )?,
+        linked_item_id: parse_optional_id_sql(row.get::<_, Option<String>>(6)?, BotItemId::parse)?,
+        trace_id: row.get(7)?,
+        idempotency_key: row.get(8)?,
+        mode: PeerCollaborationMode::parse(&mode_raw).unwrap_or_default(),
+        effective_preset: BotPeerLinkPreset::parse(&preset_raw).unwrap_or(BotPeerLinkPreset::Off),
+        phase: PeerCollaborationPhase::parse(&phase_raw).unwrap_or_default(),
+        round_index: u8::try_from(round_index_i64.clamp(1, 255)).unwrap_or(1),
+        max_rounds: u8::try_from(max_rounds_i64.clamp(1, 255)).unwrap_or(5),
+        title: row.get(14)?,
+        request_body: row.get(15)?,
+        draft_reply: row.get(16)?,
+        final_reply: row.get(17)?,
+        redaction_warning: row.get(18)?,
+        turns: serde_json::from_str::<Vec<PeerCollaborationTurnRecord>>(&turns_raw)
+            .unwrap_or_default(),
+        consensus: consensus_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<PeerConsensusProposal>(raw).ok()),
+        expires_at_ms: row.get(21)?,
+        created_at_ms: row.get(22)?,
+        updated_at_ms: row.get(23)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// BotRoomSharedItemRepository (Migration 111)
+// ---------------------------------------------------------------------------
+
+pub struct BotRoomSharedItemRepository;
+
+impl BotRoomSharedItemRepository {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert(
+        conn: &Connection,
+        id: Option<&str>,
+        room_id: &str,
+        title: &str,
+        assignee_instance_id: Option<&str>,
+        assignee_bot_id: Option<&BotId>,
+        assignee_label: Option<&str>,
+        status: BotRoomSharedItemStatus,
+        linked_pr_url: Option<&str>,
+    ) -> VibexResult<BotRoomSharedItemRecord> {
+        let now = unix_timestamp_ms();
+        let item_id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("brsi_{}", uuid::Uuid::new_v4().simple()));
+        conn.execute(
+            "INSERT INTO bot_room_shared_items (
+                id, room_id, title, assignee_instance_id, assignee_bot_id,
+                assignee_label, status, linked_pr_url, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                assignee_instance_id = excluded.assignee_instance_id,
+                assignee_bot_id = excluded.assignee_bot_id,
+                assignee_label = excluded.assignee_label,
+                status = excluded.status,
+                linked_pr_url = COALESCE(excluded.linked_pr_url, bot_room_shared_items.linked_pr_url),
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                item_id,
+                room_id,
+                title.trim(),
+                assignee_instance_id,
+                assignee_bot_id.map(BotId::as_str),
+                assignee_label,
+                status.as_str(),
+                linked_pr_url,
+                now,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_room_shared_item_upsert_failed",
+            "failed to upsert bot room shared checklist item",
+        ))?;
+        Self::get(conn, &item_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "bot_room_shared_item_missing",
+                "bot room shared item disappeared after upsert",
+            )
+        })
+    }
+
+    pub fn get(conn: &Connection, id: &str) -> VibexResult<Option<BotRoomSharedItemRecord>> {
+        conn.query_row(
+            "SELECT id, room_id, title, assignee_instance_id, assignee_bot_id,
+                    assignee_label, status, linked_pr_url, created_at_ms, updated_at_ms
+             FROM bot_room_shared_items WHERE id = ?1",
+            params![id],
+            bot_room_shared_item_from_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_room_shared_item_get_failed",
+            "failed to load bot room shared item",
+        ))
+    }
+
+    pub fn list_for_room(
+        conn: &Connection,
+        room_id: &str,
+    ) -> VibexResult<Vec<BotRoomSharedItemRecord>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, room_id, title, assignee_instance_id, assignee_bot_id,
+                        assignee_label, status, linked_pr_url, created_at_ms, updated_at_ms
+                 FROM bot_room_shared_items
+                 WHERE room_id = ?1
+                 ORDER BY updated_at_ms DESC, id ASC",
+            )
+            .map_err(storage_err(
+                "bot_room_shared_item_list_failed",
+                "failed to prepare bot room shared items query",
+            ))?;
+        let rows = stmt
+            .query_map(params![room_id], bot_room_shared_item_from_row)
+            .map_err(storage_err(
+                "bot_room_shared_item_list_failed",
+                "failed to query bot room shared items",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_room_shared_item_decode_failed",
+                "failed to decode bot room shared item row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete(conn: &Connection, id: &str) -> VibexResult<bool> {
+        let changed = conn
+            .execute(
+                "DELETE FROM bot_room_shared_items WHERE id = ?1",
+                params![id],
+            )
+            .map_err(storage_err(
+                "bot_room_shared_item_delete_failed",
+                "failed to delete bot room shared item",
+            ))?;
+        Ok(changed > 0)
+    }
+}
+
+fn bot_room_shared_item_from_row(row: &Row<'_>) -> rusqlite::Result<BotRoomSharedItemRecord> {
+    let status_raw: String = row.get(6)?;
+    Ok(BotRoomSharedItemRecord {
+        id: row.get(0)?,
+        room_id: row.get(1)?,
+        title: row.get(2)?,
+        assignee_instance_id: row.get(3)?,
+        assignee_bot_id: parse_optional_id_sql(row.get::<_, Option<String>>(4)?, BotId::parse)?,
+        assignee_label: row.get(5)?,
+        status: BotRoomSharedItemStatus::parse(&status_raw).unwrap_or_default(),
+        linked_pr_url: row.get(7)?,
+        created_at_ms: row.get(8)?,
+        updated_at_ms: row.get(9)?,
     })
 }
 
@@ -1329,6 +2679,7 @@ mod tests {
             accepted_offers: vec![],
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: BotPeerLinkPreset::Off,
             created_at_ms: now,
             updated_at_ms: now,
             archived_at_ms: None,
@@ -1352,6 +2703,8 @@ mod tests {
                 endpoint_json: serde_json::json!({"host": "gpu.internal"}),
                 credential_ref: "cred_gpu".to_string(),
                 trust_tier: PeerTrustTier::SameOwner,
+                default_peer_link_preset: BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
                 enabled: true,
             },
         )
@@ -1481,5 +2834,217 @@ mod tests {
             BotRemoteDelegationStatus::Disconnected
         );
         assert!(BotRemoteGrantRepository::remove(&conn, &grant.id).unwrap());
+    }
+
+    #[test]
+    fn peer_link_presets_overrides_inbound_collabs_and_room_items_round_trip() {
+        let mut conn = test_db();
+        let (bot, session_id) = seed_bot_and_session(&mut conn);
+
+        // Default Bot peer_link_preset is Off and updates durably.
+        assert_eq!(bot.peer_link_preset, BotPeerLinkPreset::Off);
+        let updated_bot = BotRepository::set_peer_link_preset(
+            &conn,
+            &bot.id,
+            BotPeerLinkPreset::ReviewBeforeSend,
+        )
+        .expect("set peer link preset");
+        assert_eq!(
+            updated_bot.peer_link_preset,
+            BotPeerLinkPreset::ReviewBeforeSend
+        );
+
+        let peer = PeerInstanceRepository::upsert(
+            &conn,
+            &UpsertPeerInstanceRequest {
+                instance_id: "colleague-wang".to_string(),
+                server_id: "srv_wang_1".to_string(),
+                display_name: "Wang".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::json!({"url": "https://192.168.1.50:9443"}),
+                credential_ref: "dev_wang".to_string(),
+                trust_tier: PeerTrustTier::RestrictedPeer,
+                default_peer_link_preset: BotPeerLinkPreset::RelayOnly,
+                confirm_before_autonomous_ask: true,
+                enabled: true,
+            },
+        )
+        .expect("upsert colleague peer");
+        assert_eq!(peer.trust_tier, PeerTrustTier::RestrictedPeer);
+        assert_eq!(peer.default_peer_link_preset, BotPeerLinkPreset::RelayOnly);
+        assert!(peer.confirm_before_autonomous_ask);
+
+        // Per-colleague override round trip.
+        let ov = BotPeerLinkOverrideRepository::upsert(
+            &conn,
+            &UpsertBotPeerLinkOverrideRequest {
+                bot_id: bot.id.clone(),
+                instance_id: "colleague-wang".to_string(),
+                preset: BotPeerLinkPreset::TrustedAuto,
+                allowed_project_ids: None,
+                allowed_memory_topics: Some(vec!["auth-v2".to_string()]),
+            },
+        )
+        .expect("upsert override");
+        assert_eq!(ov.preset, BotPeerLinkPreset::TrustedAuto);
+        assert_eq!(ov.allowed_memory_topics, Some(vec!["auth-v2".to_string()]));
+        assert_eq!(
+            BotPeerLinkOverrideRepository::list_for_bot(&conn, &bot.id)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Inbound collaboration durable state machine + idempotency + origin isolation.
+        let origin_bot = BotId::new();
+        let (inbound, created) = BotPeerInboundCollaborationRepository::reserve(
+            &conn,
+            &CreatePeerInboundCollaborationInput {
+                id: "pic_1",
+                origin_instance_id: "colleague-wang",
+                origin_bot_id: &origin_bot,
+                origin_bot_name: "WangBot",
+                target_bot_id: &bot.id,
+                peer_consult_session_id: Some(&session_id),
+                linked_item_id: None,
+                trace_id: "trace-colleague-1",
+                idempotency_key: "idem-colleague-1",
+                mode: PeerCollaborationMode::Consult,
+                effective_preset: BotPeerLinkPreset::ReviewBeforeSend,
+                phase: PeerCollaborationPhase::Running,
+                round_index: 1,
+                max_rounds: 5,
+                title: "Auth v2 schema freeze",
+                request_body: "Is refresh_token finalized?",
+                expires_at_ms: unix_timestamp_ms() + 86_400_000,
+            },
+        )
+        .expect("reserve inbound");
+        assert!(created);
+        assert_eq!(inbound.phase, PeerCollaborationPhase::Running);
+
+        // Duplicate idempotency_key returns same row.
+        let (dup, created_again) = BotPeerInboundCollaborationRepository::reserve(
+            &conn,
+            &CreatePeerInboundCollaborationInput {
+                id: "pic_2",
+                origin_instance_id: "colleague-wang",
+                origin_bot_id: &origin_bot,
+                origin_bot_name: "WangBot",
+                target_bot_id: &bot.id,
+                peer_consult_session_id: None,
+                linked_item_id: None,
+                trace_id: "trace-colleague-1",
+                idempotency_key: "idem-colleague-1",
+                mode: PeerCollaborationMode::Consult,
+                effective_preset: BotPeerLinkPreset::ReviewBeforeSend,
+                phase: PeerCollaborationPhase::Running,
+                round_index: 1,
+                max_rounds: 5,
+                title: "Auth v2 schema freeze",
+                request_body: "Is refresh_token finalized?",
+                expires_at_ms: unix_timestamp_ms() + 86_400_000,
+            },
+        )
+        .expect("reserve dup");
+        assert!(!created_again);
+        assert_eq!(dup.id, inbound.id);
+
+        // Tenant lookup isolation: another peer cannot see colleague-wang's trace.
+        assert!(
+            BotPeerInboundCollaborationRepository::get_by_origin_and_trace(
+                &conn,
+                "other-colleague",
+                "trace-colleague-1",
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            BotPeerInboundCollaborationRepository::get_by_origin_and_trace(
+                &conn,
+                "colleague-wang",
+                "trace-colleague-1",
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        let drafted = BotPeerInboundCollaborationRepository::update_state(
+            &conn,
+            &inbound.id,
+            PeerCollaborationPhase::DraftReady,
+            None,
+            Some("Draft reply with [REDACTED 20 chars]"),
+            None,
+            Some("Possible secret detected"),
+            Some(1),
+            None,
+            None,
+        )
+        .expect("update state");
+        assert_eq!(drafted.phase, PeerCollaborationPhase::DraftReady);
+        assert_eq!(
+            drafted.redaction_warning.as_deref(),
+            Some("Possible secret detected")
+        );
+
+        // M2: expiry sweep transitions stale inbound row cleanly.
+        let expired =
+            BotPeerInboundCollaborationRepository::expire_stale(&conn, drafted.expires_at_ms + 1)
+                .expect("expire stale inbound");
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, inbound.id);
+        assert_eq!(expired[0].phase, PeerCollaborationPhase::Expired);
+
+        // M2: atomic single-redemption CAS on outbound peer collaboration tickets.
+        let (ticket, created) = BotRemoteDelegationRepository::reserve_peer_collaboration(
+            &conn,
+            &CreatePeerCollaborationLedgerInput {
+                id: "brc_cas_1",
+                bot_id: &bot.id,
+                parent_session_id: &session_id,
+                item_id: None,
+                instance_id: "colleague-wang",
+                instance_label: Some("Wang"),
+                delegation_kind: BotRemoteDelegationKind::PeerConsult,
+                trace_id: "trace-cas-1",
+                idempotency_key: "idem-cas-1",
+                target_bot_id: &origin_bot,
+                target_bot_label: Some("WangBot"),
+                title: Some("CAS ticket"),
+                initial_status: BotRemoteDelegationStatus::Running,
+            },
+        )
+        .expect("reserve cas ticket");
+        assert!(created);
+        assert!(ticket.expires_at_ms.is_some());
+        let first_redeem = BotRemoteDelegationRepository::redeem_peer_collaboration_if_active(
+            &conn,
+            &ticket.id,
+            BotRemoteDelegationStatus::Completed,
+            PeerCollaborationPhase::Completed,
+            Some(1),
+            Some("Final answer"),
+            None,
+        )
+        .expect("first redeem");
+        assert!(first_redeem.is_some());
+        let second_redeem = BotRemoteDelegationRepository::redeem_peer_collaboration_if_active(
+            &conn,
+            &ticket.id,
+            BotRemoteDelegationStatus::Completed,
+            PeerCollaborationPhase::Completed,
+            Some(1),
+            Some("Duplicate callback"),
+            None,
+        )
+        .expect("second redeem");
+        assert!(
+            second_redeem.is_none(),
+            "second redemption must be rejected atomically"
+        );
+
+        assert!(BotPeerLinkOverrideRepository::remove(&conn, &bot.id, "colleague-wang").unwrap());
     }
 }

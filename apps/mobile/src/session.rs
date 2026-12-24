@@ -20366,6 +20366,12 @@ fn format_bot_timeline_event_label(event: &vibex_core::BotTimelineEventPayload) 
         vibex_core::BotTimelineEventKind::ContextReset => {
             copy::text("Context reset", "上下文已重置", "上下文已重設").to_string()
         }
+        vibex_core::BotTimelineEventKind::PeerCollaborationCard => copy::text(
+            "Bot Link collaboration · {name}",
+            "Bot 互联协作 · {name}",
+            "Bot 互聯協作 · {name}",
+        )
+        .replace("{name}", bot_name),
     }
 }
 

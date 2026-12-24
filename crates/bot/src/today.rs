@@ -301,6 +301,11 @@ mod tests {
             approval_request_id: Some("apr_1".to_string()),
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: now - 600 * 1000,
         };

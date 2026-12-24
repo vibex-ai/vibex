@@ -7806,6 +7806,9 @@ impl App {
             approval_request_id: entry.approval_request_id,
             source_instance_id: entry.source_instance_id,
             session_id: target_session,
+            peer_collaboration_id: entry.peer_collaboration_id,
+            peer_action_kind: entry.peer_action_kind,
+            peer_reply_draft: entry.peer_reply_draft,
         }])
     }
 
@@ -7843,6 +7846,7 @@ impl App {
             approval_request_id: entry.approval_request_id,
             source_instance_id: entry.source_instance_id,
             session_id: target_session,
+            peer_collaboration_id: entry.peer_collaboration_id,
         }])
     }
 
@@ -13988,6 +13992,11 @@ mod tests {
                 approval_request_id: None,
                 source_instance_id: None,
                 source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
                 unread: true,
                 created_at_ms: 200,
             },
@@ -14007,6 +14016,11 @@ mod tests {
                 approval_request_id: None,
                 source_instance_id: None,
                 source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
                 unread: true,
                 created_at_ms: 100,
             },

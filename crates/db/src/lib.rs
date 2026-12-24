@@ -13860,6 +13860,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // Recorded last; a new table keyed by the timeline rows it extends,
     // which nothing earlier in this list reads.
     timeline_detail::apply_timeline_item_details(conn, &mut applied)?;
+    apply_bot_peer_link_collaboration(conn, &mut applied)?;
     plugin::apply_plugin_system(conn, &mut applied)?;
     Ok(applied)
 }

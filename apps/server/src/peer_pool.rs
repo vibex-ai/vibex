@@ -472,6 +472,8 @@ impl PeerRuntimePool for ServerPeerPool {
                     display_name: slot.record.display_name.clone(),
                     transport_kind: slot.record.transport_kind,
                     trust_tier: slot.record.trust_tier,
+                    default_peer_link_preset: slot.record.default_peer_link_preset,
+                    confirm_before_autonomous_ask: slot.record.confirm_before_autonomous_ask,
                     online,
                     capabilities,
                     last_seen_at_ms: slot.last_seen_at_ms,

@@ -938,6 +938,10 @@ pub struct VibexUseCapabilitySnapshot {
     /// persistent Bot and may manage parallel direct topics (`vibex_bot_topic_*`).
     #[serde(default)]
     pub bot_home_tools_available: bool,
+    /// Whether this session is an isolated colleague peer consultation session
+    /// (`BotSessionKind::PeerConsult`) and may invoke `vibex_bot_peer_escalate_owner`.
+    #[serde(default)]
+    pub bot_peer_consult_tools_available: bool,
     /// Whether this session has authorized Forge/GitHub repository access and
     /// may invoke `vibex_forge_*` read/draft/write tools.
     #[serde(default)]
@@ -1034,6 +1038,8 @@ pub enum VibexUseTool {
     BotOffer,
     BotCreate,
     BotMessagePeer,
+    BotPeerEscalateOwner,
+    BotPeerProposeConsensus,
     BotRoutineList,
     BotRoutineCreate,
     BotRoutineUpdate,
@@ -1076,7 +1082,7 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 81] = [
+    pub const ALL: [Self; 83] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1119,6 +1125,8 @@ impl VibexUseTool {
         Self::BotOffer,
         Self::BotCreate,
         Self::BotMessagePeer,
+        Self::BotPeerEscalateOwner,
+        Self::BotPeerProposeConsensus,
         Self::BotRoutineList,
         Self::BotRoutineCreate,
         Self::BotRoutineUpdate,
@@ -1204,6 +1212,8 @@ impl VibexUseTool {
             Self::BotOffer => "vibex_bot_offer",
             Self::BotCreate => "vibex_bot_create",
             Self::BotMessagePeer => "vibex_bot_message_peer",
+            Self::BotPeerEscalateOwner => "vibex_bot_peer_escalate_owner",
+            Self::BotPeerProposeConsensus => "vibex_bot_peer_propose_consensus",
             Self::BotRoutineList => "vibex_bot_routine_list",
             Self::BotRoutineCreate => "vibex_bot_routine_create",
             Self::BotRoutineUpdate => "vibex_bot_routine_update",
@@ -1265,6 +1275,8 @@ impl VibexUseTool {
                 | Self::BotOffer
                 | Self::BotCreate
                 | Self::BotMessagePeer
+                | Self::BotPeerEscalateOwner
+                | Self::BotPeerProposeConsensus
                 | Self::BotRoutineList
                 | Self::BotRoutineCreate
                 | Self::BotRoutineUpdate
@@ -1286,6 +1298,15 @@ impl VibexUseTool {
                 | Self::BotTopicCreate
                 | Self::BotTopicRename
                 | Self::BotTopicArchive
+        )
+    }
+
+    /// Whether the tool is restricted to an isolated colleague peer consult
+    /// session (`BotSessionKind::PeerConsult`).
+    pub const fn is_bot_peer_consult_only(self) -> bool {
+        matches!(
+            self,
+            Self::BotPeerEscalateOwner | Self::BotPeerProposeConsensus
         )
     }
 
@@ -1441,6 +1462,10 @@ pub fn vibex_use_tool_definitions(
         .filter(|tool| {
             if tool.is_bot_home_only() {
                 return capability.bot_tools_available && capability.bot_home_tools_available;
+            }
+            if tool.is_bot_peer_consult_only() {
+                return capability.bot_tools_available
+                    && capability.bot_peer_consult_tools_available;
             }
             if tool.is_bot_only() {
                 return capability.bot_tools_available;
@@ -1710,6 +1735,16 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              slug, or display name, recording a visible inline peer-message notice in both \
              conversations."
         }
+        VibexUseTool::BotPeerEscalateOwner => {
+            "Escalate the current isolated colleague peer consultation to your human owner via \
+             Needs you when you are uncertain, lack read-only scope, or need explicit owner \
+             confirmation before replying to the colleague."
+        }
+        VibexUseTool::BotPeerProposeConsensus => {
+            "Emit a structured consensus proposal (summary, initiatorActions, responderActions) \
+             during an isolated colleague peer negotiation to converge multi-turn alignment and \
+             surface approval cards to both owners."
+        }
         VibexUseTool::BotRoutineList => {
             "List scheduled Routines for this Bot (or another named Bot on direct owner turns), \
              including status, paused state, schedule, next/last run timestamps, prompt, execution \
@@ -1928,7 +1963,9 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
         | VibexUseTool::BotNoop
         | VibexUseTool::BotOffer
         | VibexUseTool::BotCreate
-        | VibexUseTool::BotMessagePeer => tool_input_schema_part_3(tool),
+        | VibexUseTool::BotMessagePeer
+        | VibexUseTool::BotPeerEscalateOwner
+        | VibexUseTool::BotPeerProposeConsensus => tool_input_schema_part_3(tool),
         VibexUseTool::BotRoutineList
         | VibexUseTool::BotRoutineCreate
         | VibexUseTool::BotRoutineUpdate
@@ -2694,16 +2731,60 @@ fn tool_input_schema_part_3(tool: VibexUseTool) -> Value {
         VibexUseTool::BotMessagePeer => json!({
             "type": "object",
             "properties": {
-                "targetBot": string("Target Bot ID, slug, or display name."),
+                "targetBot": string("Target Bot ID, slug, or display name (or vibex://@<peer>/bot/<bot> for a linked colleague)."),
+                "instanceId": string("Optional linked peer instance ID when targetBot is a local slug or display name on that peer."),
                 "message": string("Message or instructions to deliver to the target Bot."),
                 "title": string("Optional short subject line for the collaboration."),
                 "kind": {
                     "type": "string",
                     "enum": ["handoff", "consult", "status"],
                     "description": "Message intent: handoff (delegate work), consult (read-only question), or status (log without waking). Defaults to handoff."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["consult", "negotiate", "handoff", "status"],
+                    "description": "Optional colleague collaboration mode. Use 'negotiate' for bounded multi-turn read-only alignment with consensus proposal."
+                },
+                "maxRounds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "Optional maximum rounds for 'negotiate' mode (default 5, hard cap 8)."
                 }
             },
             "required": ["targetBot", "message"]
+        }),
+        VibexUseTool::BotPeerEscalateOwner => json!({
+            "type": "object",
+            "properties": {
+                "reason": string("Brief explanation of why your human owner needs to answer or confirm (e.g. uncertain, out of scope, requires policy decision)."),
+                "questionPrompt": string("Clear, concise question shown to your owner in Needs you."),
+                "questionOptions": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 4,
+                    "description": "Optional 2-4 concise one-click answer choices for your owner."
+                },
+                "draftReply": string("Optional sanitized partial draft your owner can edit before sending back to the colleague.")
+            },
+            "required": ["reason", "questionPrompt"]
+        }),
+        VibexUseTool::BotPeerProposeConsensus => json!({
+            "type": "object",
+            "properties": {
+                "summary": string("Concise converged summary of the multi-turn alignment."),
+                "initiatorActions": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Concrete follow-up actions proposed for the initiating colleague's side."
+                },
+                "responderActions": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Concrete follow-up actions proposed for your owner's side."
+                }
+            },
+            "required": ["summary"]
         }),
         _ => unreachable!("tool_input_schema routed an unexpected variant"),
     }
@@ -4861,6 +4942,7 @@ mod tests {
             intelligent_ui_html_available: true,
             bot_tools_available: false,
             bot_home_tools_available: false,
+            bot_peer_consult_tools_available: false,
             forge_tools_available: false,
             remote_exec_available: false,
             remote_jobs_available: false,
@@ -4990,6 +5072,38 @@ mod tests {
             !home_flag_only_names
                 .iter()
                 .any(|n| n == "vibex_bot_topic_list")
+        );
+
+        // `vibex_bot_peer_escalate_owner` is strictly scoped to isolated
+        // `BotSessionKind::PeerConsult` sessions.
+        assert!(
+            !bot_home_names
+                .iter()
+                .any(|n| n == "vibex_bot_peer_escalate_owner")
+        );
+        let mut peer_consult_on = bot_on.clone();
+        peer_consult_on.bot_peer_consult_tools_available = true;
+        let peer_consult_names: Vec<String> = vibex_use_tool_definitions(&peer_consult_on)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(
+            peer_consult_names
+                .iter()
+                .any(|n| n == "vibex_bot_peer_escalate_owner")
+        );
+        assert!(
+            peer_consult_names
+                .iter()
+                .any(|n| n == "vibex_bot_peer_propose_consensus")
+        );
+        let mut peer_flag_only = capability.clone();
+        peer_flag_only.bot_peer_consult_tools_available = true;
+        assert!(
+            !vibex_use_tool_definitions(&peer_flag_only)
+                .into_iter()
+                .any(|t| t.name == "vibex_bot_peer_escalate_owner"
+                    || t.name == "vibex_bot_peer_propose_consensus")
         );
 
         let mut reactions_off = capability.clone();

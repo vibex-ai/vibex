@@ -7,6 +7,7 @@ pub mod avatar;
 pub mod bridge;
 pub mod carousel;
 pub mod chat;
+pub mod colleague_link;
 pub mod color_picker;
 pub mod composer_extras;
 pub mod controls;
@@ -372,6 +373,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let new_group_title_focused = signal(false);
     let new_group_reply_mode = signal(BotRoomReplyMode::DefaultBot);
     let selected_idle_bots = signal(Vec::<BotId>::new());
+    let colleague_dialog_signals = colleague_link::ColleagueLinkDialogSignals::new();
     let avatar_clock = avatar::use_avatar_clock();
 
     let mut dismiss_rx = bridge.subscribe_dismiss_overlays();
@@ -648,6 +650,8 @@ pub fn BotMainRoot() -> impl IntoElement {
     });
     let has_idle_modal =
         computed(move || snapshot.with(|snap| snap.idle_review_open && !snap.idle_bots.is_empty()));
+    let has_colleague_link_dialog =
+        computed(move || snapshot.with(|snap| snap.colleague_link_dialog.open));
 
     let bridge_stage = bridge.clone();
     let bridge_inspector_rt = bridge.clone();
@@ -655,6 +659,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let bridge_escape = bridge.clone();
     let bridge_toast = bridge.clone();
     let bridge_idle = bridge.clone();
+    let bridge_colleague_dlg = bridge.clone();
     let bridge_bubble_menu = bridge.clone();
     let bridge_dismiss_press = bridge.clone();
     let bridge_dismiss_ctx = bridge;
@@ -926,7 +931,8 @@ pub fn BotMainRoot() -> impl IntoElement {
     let escape_action_memo = computed(move || {
         let (has_doc_editor, has_file_preview) =
             snapshot.with(|snap| (snap.doc_editor.is_some(), snap.file_preview.is_some()));
-        let has_floating_overlay = bubble_context_menu.with(|m| m.is_some())
+        let has_floating_overlay = has_colleague_link_dialog.get()
+            || bubble_context_menu.with(|m| m.is_some())
             || history_menu_open.get()
             || renaming_topic.get()
             || inspector_signals.runtime_edit_open.get()
@@ -969,6 +975,10 @@ pub fn BotMainRoot() -> impl IntoElement {
                     };
                     match action {
                         BotSpaceEscapeAction::CloseFloatingOverlay => {
+                            if has_colleague_link_dialog.get_untracked() {
+                                b_esc.send(BotSpaceCommand::CloseColleagueLinkDialog);
+                                return;
+                            }
                             if bubble_context_menu.get_untracked().is_some() {
                                 bubble_context_menu.set(None);
                             }
@@ -1207,6 +1217,28 @@ pub fn BotMainRoot() -> impl IntoElement {
                             move || b_btn.send(BotSpaceCommand::ClearNotice),
                         ))
                         .into_element()
+                })
+            },
+        ))
+        // Compact 1-step `Bot 互联` (`Bot Link`) pairing dialog
+        .child(when(
+            move || has_colleague_link_dialog.get(),
+            move || {
+                let b_dlg = bridge_colleague_dlg.clone();
+                dynamic(move || {
+                    let snap = snapshot.get();
+                    if snap.colleague_link_dialog.open {
+                        let theme = SpaceTheme::from_snapshot(&snap);
+                        colleague_link::render_colleague_link_dialog(
+                            &snap,
+                            theme,
+                            b_dlg.clone(),
+                            colleague_dialog_signals,
+                        )
+                        .into_element()
+                    } else {
+                        view().into_element()
+                    }
                 })
             },
         ))

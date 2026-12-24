@@ -5376,6 +5376,11 @@ fn BotShell() -> impl IntoElement {
                 label: "Today 18:00".to_owned(),
                 until_ms: 1_900_000_000_000,
             }],
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
         }]);
         inbox_open.set(true);
     });

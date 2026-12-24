@@ -51,6 +51,13 @@ pub enum BotMentionCandidate {
         avatar: BotAvatar,
         is_room_member: bool,
     },
+    ColleagueBot {
+        instance_id: String,
+        instance_label: String,
+        bot_id: BotId,
+        bot_name: String,
+        online: bool,
+    },
     Session {
         id: VibexSessionId,
         title: String,
@@ -242,6 +249,34 @@ pub fn filter_mention_candidates(
         }
     }
 
+    // Discoverable Colleague Bots (`Linked Colleagues` quiet second group)
+    for peer in &snap.peer_instances {
+        if peer.trust_tier != vibex_core::PeerTrustTier::RestrictedPeer {
+            continue;
+        }
+        if let Some(peer_bots) = snap.remote_peer_bots.get(&peer.instance_id) {
+            for rbot in peer_bots {
+                if matches_query(
+                    &needle,
+                    &[
+                        &rbot.name,
+                        &rbot.slug,
+                        &peer.display_name,
+                        &peer.instance_id,
+                    ],
+                ) {
+                    out.push(BotMentionCandidate::ColleagueBot {
+                        instance_id: peer.instance_id.clone(),
+                        instance_label: peer.display_name.clone(),
+                        bot_id: rbot.bot_id.clone(),
+                        bot_name: rbot.name.clone(),
+                        online: peer.online,
+                    });
+                }
+            }
+        }
+    }
+
     // Non-Bot Project Sessions
     for sess in &snap.mention_sessions {
         if matches_query(
@@ -394,6 +429,7 @@ pub fn apply_mention_insertion(
     let inserted = match candidate {
         BotMentionCandidate::Everyone => "@everyone ".to_string(),
         BotMentionCandidate::Bot { name, .. } => format!("@{name} "),
+        BotMentionCandidate::ColleagueBot { bot_name, .. } => format!("@{bot_name} "),
         BotMentionCandidate::Session { id, .. } => format!("vibex://session/{} ", id.as_str()),
     };
     format!("{prefix}{inserted}")
@@ -2130,7 +2166,26 @@ pub fn render_mention_popover_card(
     on_pick: impl Fn(BotMentionCandidate) + Clone + 'static,
 ) -> impl IntoElement {
     let mut rows = view().w_full().gap(px(2.0));
+    let mut rendered_colleague_header = false;
     for (idx, cand) in candidates.iter().enumerate() {
+        if matches!(cand, BotMentionCandidate::ColleagueBot { .. }) && !rendered_colleague_header {
+            rendered_colleague_header = true;
+            rows = rows.child(
+                view()
+                    .w_full()
+                    .px(px(8.0))
+                    .pt(px(5.0))
+                    .pb(px(2.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        text(locale.tr("Linked Bots", "互联 Bot", "互聯 Bot"))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                    ),
+            );
+        }
         let is_selected = idx == selected_idx;
         let pick_fn = on_pick.clone();
         let cand_clone = cand.clone();
@@ -2211,6 +2266,65 @@ pub fn render_mention_popover_card(
                     .text_color(theme.fg_muted),
                 );
                 inner.into_element()
+            }
+            BotMentionCandidate::ColleagueBot {
+                instance_label,
+                bot_name,
+                online,
+                ..
+            } => {
+                let status_label = if *online {
+                    locale.tr("Online", "在线", "在線")
+                } else {
+                    locale.tr("Offline", "离线", "離線")
+                };
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .size(px(22.0))
+                            .rounded_full()
+                            .bg(theme.surface_subtle)
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(
+                                svg(icons::link_chain())
+                                    .size(px(11.5))
+                                    .text_color(theme.primary),
+                            ),
+                    )
+                    .child(
+                        text(format!("@{instance_label} · {bot_name}"))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    )
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(view().size(px(5.5)).rounded_full().bg(if *online {
+                                theme.success
+                            } else {
+                                theme.fg_muted
+                            }))
+                            .child(
+                                text(status_label)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.fg_muted),
+                            ),
+                    )
+                    .into_element()
             }
             BotMentionCandidate::Session {
                 title,
@@ -2884,5 +2998,54 @@ mod tests {
             scrolled_out.is_empty(),
             "chip scrolled completely above viewport must hide"
         );
+    }
+
+    #[test]
+    fn colleague_bots_surface_in_at_mentions_and_insert_bot_name() {
+        let mut snap = BotSpaceSnapshot::default();
+        snap.peer_instances.push(vibex_core::PeerInstanceSummary {
+            instance_id: "colleague-wang".to_string(),
+            server_id: "srv-wang".to_string(),
+            display_name: "老王".to_string(),
+            transport_kind: vibex_core::PeerTransportKind::Direct,
+            trust_tier: vibex_core::PeerTrustTier::RestrictedPeer,
+            default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+            confirm_before_autonomous_ask: true,
+            online: true,
+            capabilities: Vec::new(),
+            last_seen_at_ms: None,
+        });
+        snap.remote_peer_bots.insert(
+            "colleague-wang".to_string(),
+            vec![vibex_core::DiscoverablePeerBotSummary {
+                bot_id: BotId::parse("bot_wang_be").unwrap(),
+                slug: "backend-helper".to_string(),
+                name: "后端助手".to_string(),
+                description: "Backend API owner".to_string(),
+                avatar_id: None,
+                avatar_color: None,
+                paused: false,
+                autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::default(),
+            }],
+        );
+
+        let hits = filter_mention_candidates(&snap, None, "老王");
+        assert_eq!(hits.len(), 1);
+        match &hits[0] {
+            BotMentionCandidate::ColleagueBot {
+                instance_label,
+                bot_name,
+                online,
+                ..
+            } => {
+                assert_eq!(instance_label, "老王");
+                assert_eq!(bot_name, "后端助手");
+                assert!(*online);
+            }
+            other => panic!("expected ColleagueBot, got {other:?}"),
+        }
+        let inserted = apply_mention_insertion("帮我问下 @老王", 13, &hits[0]);
+        assert_eq!(inserted, "帮我问下 @后端助手 ");
     }
 }

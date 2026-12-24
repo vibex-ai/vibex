@@ -35852,15 +35852,29 @@ impl VibexWorkbench {
                 }
             }
         }
+        let (trust_tier, default_peer_link_preset) = self
+            .runtime_registry
+            .remote(&runtime_id)
+            .map(|r| (r.trust_tier, r.default_peer_link_preset))
+            .unwrap_or((
+                vibex_core::PeerTrustTier::SameOwner,
+                vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+            ));
         let route = self.runtime_route_badge_for(&runtime_id, &client);
-        self.runtime_pool.install_online_client(
+        self.runtime_pool.install_online_client_with_trust(
             &runtime_id,
             kind,
             route,
             client.clone(),
+            trust_tier,
+            default_peer_link_preset,
             unix_timestamp_ms(),
         );
-        self.ensure_pooled_sidebar_pump(runtime_id.clone(), client, cx);
+        if trust_tier == vibex_core::PeerTrustTier::RestrictedPeer {
+            self.refresh_peer_catalog(cx);
+        } else {
+            self.ensure_pooled_sidebar_pump(runtime_id.clone(), client, cx);
+        }
         if self.resolve_config_target_runtime_id() == runtime_id {
             self.config_bound_runtime_id = None;
             self.sync_config_target_views(cx);
@@ -187033,6 +187047,8 @@ mod route_picker_tests {
             added_at_ms: 100,
             last_connected_at_ms: None,
             auto_connect: false,
+            trust_tier: vibex_core::PeerTrustTier::SameOwner,
+            default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
         }
     }
 
@@ -190639,6 +190655,7 @@ mod route_picker_tests {
                     accepted_offers: Vec::new(),
                     memory_config: Default::default(),
                     look_around: Default::default(),
+                    peer_link_preset: Default::default(),
                     created_at_ms: 100,
                     updated_at_ms: 200,
                     archived_at_ms: None,
@@ -190863,6 +190880,7 @@ mod route_picker_tests {
                     accepted_offers: Vec::new(),
                     memory_config: Default::default(),
                     look_around: Default::default(),
+                    peer_link_preset: Default::default(),
                     created_at_ms: 100,
                     updated_at_ms: 200,
                     archived_at_ms: None,

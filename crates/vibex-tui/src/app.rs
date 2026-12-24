@@ -10037,7 +10037,7 @@ pub enum Effect {
     /// Fetch all Bot statuses so pending `Needs you` items and approval offers
     /// stay fresh in the TUI status band and approval overlay.
     RefreshBotNeedsYou,
-    /// Approve a pending Bot `Needs you` entry or offer card (`a`).
+    /// Approve a pending Bot `Needs you` entry, offer card, or colleague peer decision (`a`).
     ApproveBotNeedsYou {
         bot_id: vibex_core::BotId,
         entry_id: String,
@@ -10045,8 +10045,11 @@ pub enum Effect {
         approval_request_id: Option<String>,
         source_instance_id: Option<String>,
         session_id: VibexSessionId,
+        peer_collaboration_id: Option<String>,
+        peer_action_kind: Option<vibex_core::PeerNeedsYouActionKind>,
+        peer_reply_draft: Option<String>,
     },
-    /// Dismiss/deny a pending Bot `Needs you` entry or offer card (`d`).
+    /// Dismiss/deny a pending Bot `Needs you` entry, offer card, or colleague peer request (`d`).
     DismissBotNeedsYou {
         bot_id: vibex_core::BotId,
         entry_id: String,
@@ -10054,6 +10057,7 @@ pub enum Effect {
         approval_request_id: Option<String>,
         source_instance_id: Option<String>,
         session_id: VibexSessionId,
+        peer_collaboration_id: Option<String>,
     },
     /// Read one page of the session ownership tree.
     ///

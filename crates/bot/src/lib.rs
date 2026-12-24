@@ -17,6 +17,7 @@ pub mod items;
 pub mod look_around;
 pub mod memory;
 pub mod offers;
+pub mod peer_link;
 pub mod precheck;
 pub mod prompt;
 pub mod provenance;
@@ -67,6 +68,18 @@ pub use look_around::{
 };
 pub use memory::{BotMemoryService, MemoryDelta, MemorySaveRequest, MemoryTurnBaseline};
 pub use offers::{BotOfferSpec, is_offer_accepted, record_accepted_offer};
+pub use peer_link::{
+    PEER_INBOUND_RATE_LIMIT_BURST_MAX, PEER_INBOUND_RATE_LIMIT_BURST_WINDOW_MS,
+    PEER_INBOUND_RATE_LIMIT_MAX_PER_HOUR, PEER_INBOUND_RATE_LIMIT_WINDOW_MS,
+    PEER_NEGOTIATION_DEFAULT_MAX_ROUNDS, PEER_NEGOTIATION_HARD_MAX_ROUNDS,
+    PEER_NEGOTIATION_TRANSCRIPT_MAX_BYTES, PEER_NEGOTIATION_TURN_MAX_BYTES,
+    PEER_RETURN_PAYLOAD_MAX_BYTES, PeerEgressRedactionDecision, PeerInboundRateLimiter,
+    PeerNegotiationGuardDecision, PeerRateLimitExceeded, append_bounded_negotiation_turn,
+    build_isolated_peer_consult_prompt, clamp_peer_negotiation_max_rounds,
+    evaluate_peer_egress_redaction, evaluate_peer_negotiation_round,
+    extract_room_shared_item_updates, format_peer_return_wake_prompt,
+    resolve_effective_peer_link_preset,
+};
 pub use precheck::{BotPrecheckSpec, PrecheckDecision, evaluate_precheck};
 pub use prompt::{
     AssembledBotPrompt, BotPromptBuilder, BotPromptContext, LiveCoPilotPromptOptions,

@@ -523,6 +523,173 @@ pub async fn claim_desktop_pairing_offer(
     Ok(credential)
 }
 
+/// Runs a one-click LAN Bot Link handshake directly against a nearby Vibex
+/// instance discovered via mDNS (supporting both zero-config application-
+/// encrypted LAN bootstrap and direct HTTPS LAN pairing).
+///
+/// Sends the 6-digit verification code over `code_tx` as soon as the remote
+/// instance accepts the pairing request, then polls until the remote owner
+/// approves, rejects, or the window expires.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_desktop_lan_peer(
+    direct_origin: String,
+    zero_config: bool,
+    server_id: Option<String>,
+    server_identity_public_key: Option<String>,
+    peer_display_name: String,
+    local_display_name: String,
+    allow_insecure_local_dev: bool,
+    code_tx: tokio::sync::oneshot::Sender<String>,
+) -> BackendResult<DesktopRemoteCredential> {
+    use vibex_core::{RemoteLanPairingRequestState, unix_timestamp_ms};
+    use vibex_remote_client::{LanPairingSession, ZeroConfigLanPairingSession};
+
+    let clean_peer_name = peer_display_name.trim().to_string();
+    let display_name = (!clean_peer_name.is_empty()).then_some(clean_peer_name);
+    let local_name = if local_display_name.trim().is_empty() {
+        "Vibex Desktop".to_string()
+    } else {
+        local_display_name.trim().to_string()
+    };
+
+    if zero_config {
+        let sid = server_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BackendError::failed(
+                    "remote_lan_peer_server_id_missing",
+                    "discovered LAN peer did not advertise server_id",
+                )
+            })?;
+        let pubkey = server_identity_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BackendError::failed(
+                    "remote_lan_peer_pubkey_missing",
+                    "discovered LAN peer did not advertise server_identity_public_key",
+                )
+            })?;
+        let mut session =
+            ZeroConfigLanPairingSession::start(&direct_origin, sid, pubkey, &local_name).await?;
+        let _ = code_tx.send(session.verification_code().to_string());
+        let approved_status = loop {
+            let status = session.poll().await?;
+            match status.state {
+                RemoteLanPairingRequestState::Approved => break status,
+                RemoteLanPairingRequestState::Rejected => {
+                    return Err(BackendError::permission(
+                        "remote_lan_pairing_rejected",
+                        "the peer owner declined the Bot Link request",
+                    ));
+                }
+                RemoteLanPairingRequestState::Expired
+                | RemoteLanPairingRequestState::Claimed
+                | RemoteLanPairingRequestState::Unknown => {
+                    return Err(BackendError::failed(
+                        "remote_lan_pairing_expired",
+                        "the Bot Link verification window expired before approval",
+                    ));
+                }
+                RemoteLanPairingRequestState::Pending => {
+                    if unix_timestamp_ms() >= session.expires_at_ms() {
+                        return Err(BackendError::failed(
+                            "remote_lan_pairing_expired",
+                            "the Bot Link verification window expired before approval",
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                }
+            }
+        };
+        let claim = session.claim_approved(approved_status).await?;
+        let relay = DesktopRemoteRelay::from_offer(&claim.offer);
+        let credential = DesktopRemoteCredential {
+            schema_version: DESKTOP_CREDENTIAL_SCHEMA_VERSION.to_string(),
+            record: RemoteCredentialRecord {
+                server_url: claim.local_network_url,
+                auth: vibex_core::RemoteAuthProof {
+                    device_id: claim.response.device.device_id,
+                    auth_token: claim.response.device_grant_token,
+                },
+                device_identity_public_key: claim.identity.public_key_base64(),
+                server_identity_public_key: Some(
+                    claim.offer.summary.server_identity_public_key.clone(),
+                ),
+            },
+            identity_private_key: claim.identity.private_key_base64(),
+            expected_server_id: claim.offer.summary.server_id.clone(),
+            allow_insecure_local_dev,
+            display_name,
+            server_kind: vibex_core::RemoteServerKind::Unknown,
+            pinned_tls_certificate_der: Some(claim.lan_gateway_tls_certificate),
+            relay,
+        };
+        credential.validate()?;
+        Ok(credential)
+    } else {
+        let session = LanPairingSession::start(&direct_origin, &local_name).await?;
+        let _ = code_tx.send(session.verification_code().to_string());
+        let approved_status = loop {
+            let status = session.poll().await?;
+            match status.state {
+                RemoteLanPairingRequestState::Approved => break status,
+                RemoteLanPairingRequestState::Rejected => {
+                    return Err(BackendError::permission(
+                        "remote_lan_pairing_rejected",
+                        "the peer owner declined the Bot Link request",
+                    ));
+                }
+                RemoteLanPairingRequestState::Expired
+                | RemoteLanPairingRequestState::Claimed
+                | RemoteLanPairingRequestState::Unknown => {
+                    return Err(BackendError::failed(
+                        "remote_lan_pairing_expired",
+                        "the Bot Link verification window expired before approval",
+                    ));
+                }
+                RemoteLanPairingRequestState::Pending => {
+                    if unix_timestamp_ms() >= session.expires_at_ms() {
+                        return Err(BackendError::failed(
+                            "remote_lan_pairing_expired",
+                            "the Bot Link verification window expired before approval",
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                }
+            }
+        };
+        let claim = session.claim_approved(approved_status).await?;
+        let relay = DesktopRemoteRelay::from_offer(&claim.offer);
+        let credential = DesktopRemoteCredential {
+            schema_version: DESKTOP_CREDENTIAL_SCHEMA_VERSION.to_string(),
+            record: RemoteCredentialRecord {
+                server_url: claim.origin,
+                auth: vibex_core::RemoteAuthProof {
+                    device_id: claim.response.device.device_id,
+                    auth_token: claim.response.device_grant_token,
+                },
+                device_identity_public_key: claim.identity.public_key_base64(),
+                server_identity_public_key: Some(
+                    claim.offer.summary.server_identity_public_key.clone(),
+                ),
+            },
+            identity_private_key: claim.identity.private_key_base64(),
+            expected_server_id: claim.offer.summary.server_id.clone(),
+            allow_insecure_local_dev,
+            display_name,
+            server_kind: vibex_core::RemoteServerKind::Unknown,
+            pinned_tls_certificate_der: None,
+            relay,
+        };
+        credential.validate()?;
+        Ok(credential)
+    }
+}
+
 /// The route a bare `#/pair/` fragment is claimed through: Direct, then
 /// Tailnet, then the Relay, matching the phone's preference.
 fn preferred_offer_transport(
@@ -583,6 +750,13 @@ pub struct RegisteredRuntime {
     /// entries.
     #[serde(default = "default_auto_connect")]
     pub auto_connect: bool,
+    /// Trust boundary for this paired runtime (`SameOwner` for personal servers,
+    /// `RestrictedPeer` for colleague Bot Peer Link pairings).
+    #[serde(default)]
+    pub trust_tier: vibex_core::PeerTrustTier,
+    /// Default Bot Peer Link preset applied when this runtime is a linked colleague.
+    #[serde(default)]
+    pub default_peer_link_preset: vibex_core::BotPeerLinkPreset,
 }
 
 impl std::fmt::Debug for RegisteredRuntime {
@@ -731,6 +905,38 @@ impl DesktopRuntimeRegistry {
                 added_at_ms: now_ms,
                 last_connected_at_ms: None,
                 auto_connect: true,
+                trust_tier: vibex_core::PeerTrustTier::SameOwner,
+                default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+            }),
+        }
+        id
+    }
+
+    /// Registers or refreshes a colleague Bot Peer Link runtime pinned strictly
+    /// to [`vibex_core::PeerTrustTier::RestrictedPeer`].
+    pub fn upsert_colleague(
+        &mut self,
+        credential: DesktopRemoteCredential,
+        default_preset: vibex_core::BotPeerLinkPreset,
+        now_ms: i64,
+    ) -> String {
+        let id = credential.expected_server_id.clone();
+        match self.remote_mut(&id) {
+            Some(existing) => {
+                existing.credential = credential;
+                existing.trust_tier = vibex_core::PeerTrustTier::RestrictedPeer;
+                existing.default_peer_link_preset = default_preset;
+                existing.auto_connect = true;
+            }
+            None => self.runtimes.push(RegisteredRuntime {
+                id: id.clone(),
+                display_name: None,
+                credential,
+                added_at_ms: now_ms,
+                last_connected_at_ms: None,
+                auto_connect: true,
+                trust_tier: vibex_core::PeerTrustTier::RestrictedPeer,
+                default_peer_link_preset: default_preset,
             }),
         }
         id
@@ -920,6 +1126,8 @@ impl DesktopRuntimeRegistryStore {
             added_at_ms: 0,
             last_connected_at_ms: None,
             auto_connect: true,
+            trust_tier: vibex_core::PeerTrustTier::SameOwner,
+            default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
         });
         registry.active_runtime_id = id;
         if self.save(&registry).is_err() {
@@ -1620,6 +1828,8 @@ mod tests {
             added_at_ms: 0,
             last_connected_at_ms: None,
             auto_connect: true,
+            trust_tier: vibex_core::PeerTrustTier::SameOwner,
+            default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
         };
         assert_eq!(runtime.display_label(), "server-test");
 

@@ -35,11 +35,11 @@ use vibex_core::{
     REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_CATALOG_DELTA_V1,
     REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1, REMOTE_CAPABILITY_CONNECTION_AUTH_V1,
     REMOTE_CAPABILITY_EVENT_BATCH_V1, REMOTE_CAPABILITY_EVENT_REPLAY_V1,
-    REMOTE_CAPABILITY_FRAME_DEFLATE_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1,
-    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
-    REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES, REMOTE_CHUNKED_RESPONSE_MAX_BYTES,
-    REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH, REMOTE_EVENT_BATCH_MAX_BYTES,
-    REMOTE_EVENT_BATCH_MAX_EVENTS, REMOTE_EVENT_BATCH_WINDOW_MS,
+    REMOTE_CAPABILITY_FRAME_DEFLATE_V1, REMOTE_CAPABILITY_PEER_COLLAB_V2,
+    REMOTE_CAPABILITY_PEER_FEDERATION_V1, REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
+    REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1, REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES,
+    REMOTE_CHUNKED_RESPONSE_MAX_BYTES, REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+    REMOTE_EVENT_BATCH_MAX_BYTES, REMOTE_EVENT_BATCH_MAX_EVENTS, REMOTE_EVENT_BATCH_WINDOW_MS,
     REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES, REMOTE_FRAME_DEFLATE_MIN_BYTES,
     REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH,
     REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
@@ -6005,7 +6005,12 @@ fn update_device_subscriptions(
         request.topics.clear();
         request.cursors.clear();
     }
-    update_subscriptions(subscriptions, request, auth.permission_level)
+    update_subscriptions(
+        subscriptions,
+        request,
+        auth.device_role,
+        auth.permission_level,
+    )
 }
 
 /// Applies a subscription and answers what its `replay` cursors ask for
@@ -6138,6 +6143,7 @@ async fn subscribe_with_replay(
 fn update_subscriptions(
     subscriptions: &Arc<Mutex<GatewaySubscriptions>>,
     request: RemoteSubscribeRequestV2,
+    device_role: RemoteDeviceRole,
     permission_level: RemoteDevicePermissionLevel,
 ) -> RemoteSubscriptionAcceptedV2 {
     let supported = gateway_topics();
@@ -6151,7 +6157,7 @@ fn update_subscriptions(
         active.timeline_sessions = timeline_sessions;
         for topic in request.topics {
             if supported.contains(&topic.as_str()) {
-                if !subscription_topic_permitted(permission_level, &topic) {
+                if !subscription_topic_permitted(device_role, permission_level, &topic) {
                     continue;
                 }
                 if let Some(cursor) = request.cursors.iter().find(|cursor| cursor.domain == topic)
@@ -6252,21 +6258,46 @@ fn spawn_gateway_events(
             relay_cleanup: None,
         };
     }
+    let device_role = auth.device_role;
     let permission_level = auth.permission_level;
+    let db_path = state
+        .dispatcher
+        .state
+        .agent_manager
+        .as_ref()
+        .map(|mgr| mgr.database_path());
+    let colleague_bot_event_origin =
+        if crate::peer_requires_colleague_event_isolation(db_path, auth) {
+            Some(match db_path {
+                Some(path) => crate::resolve_verified_peer_origin_from_db(path, auth),
+                None => format!("peer:device:{}", auth.device_id.as_str()),
+            })
+        } else {
+            None
+        };
     GatewayEventTasks {
         timeline: spawn_timeline_events(
             state,
             outbound.clone(),
             subscriptions.clone(),
+            device_role,
             permission_level,
         ),
         notifications: spawn_notification_events(
             state,
             outbound.clone(),
             subscriptions.clone(),
+            device_role,
             permission_level,
         ),
-        domains: spawn_domain_events(state, outbound, subscriptions, permission_level),
+        domains: spawn_domain_events(
+            state,
+            outbound,
+            subscriptions,
+            device_role,
+            permission_level,
+            colleague_bot_event_origin,
+        ),
         relay_cleanup: None,
     }
 }
@@ -6275,9 +6306,14 @@ fn spawn_notification_events(
     state: &GatewayState,
     outbound: mpsc::Sender<OutboundFrame>,
     subscriptions: Arc<Mutex<GatewaySubscriptions>>,
+    device_role: RemoteDeviceRole,
     permission_level: RemoteDevicePermissionLevel,
 ) -> JoinHandle<()> {
-    if !permission_allows(permission_level, RemoteActionClass::ReadAgentSession) {
+    if !permission_allows(
+        device_role,
+        permission_level,
+        RemoteActionClass::ReadAgentSession,
+    ) {
         return tokio::spawn(async {});
     }
     let Some(agent_manager) = state.dispatcher.state.agent_manager.clone() else {
@@ -6329,9 +6365,14 @@ fn spawn_timeline_events(
     state: &GatewayState,
     outbound: mpsc::Sender<OutboundFrame>,
     subscriptions: Arc<Mutex<GatewaySubscriptions>>,
+    device_role: RemoteDeviceRole,
     permission_level: RemoteDevicePermissionLevel,
 ) -> JoinHandle<()> {
-    if !permission_allows(permission_level, RemoteActionClass::ReadAgentSession) {
+    if !permission_allows(
+        device_role,
+        permission_level,
+        RemoteActionClass::ReadAgentSession,
+    ) {
         return tokio::spawn(async {});
     }
     let Some(agent_manager) = state.dispatcher.state.agent_manager.clone() else {
@@ -6513,11 +6554,37 @@ fn timeline_domain_event(
     }
 }
 
+/// Enforces tenant isolation for `PeerBotOnly` / `RestrictedPeer` subscribers
+/// on the `"bot"` domain event channel: forwards only `peer_collaboration_updated`
+/// frames explicitly addressed to `verified_origin`, dropping all private local
+/// Bot events (`needs_you_updated`, `bot_updated`, `memory_changed`, other peers).
+fn bot_event_allowed_for_colleague_peer(event: &RemoteEventV2, verified_origin: &str) -> bool {
+    if event.channel != "bot" {
+        return true;
+    }
+    let Some(payload) = event.payload.as_ref() else {
+        return false;
+    };
+    let Some(kind) = payload.get("type").and_then(JsonValue::as_str) else {
+        return false;
+    };
+    if kind != "peer_collaboration_updated" {
+        return false;
+    }
+    payload
+        .get("event")
+        .and_then(|inner| inner.get("targetOriginInstanceId"))
+        .and_then(JsonValue::as_str)
+        .is_some_and(|target| target == verified_origin)
+}
+
 fn spawn_domain_events(
     state: &GatewayState,
     outbound: mpsc::Sender<OutboundFrame>,
     subscriptions: Arc<Mutex<GatewaySubscriptions>>,
+    device_role: RemoteDeviceRole,
     permission_level: RemoteDevicePermissionLevel,
+    colleague_bot_event_origin: Option<String>,
 ) -> JoinHandle<()> {
     let mut events = state.domain_events.subscribe();
     tokio::spawn(async move {
@@ -6530,7 +6597,10 @@ fn spawn_domain_events(
                             .then(|| subscriptions.shape_event(event))
                     });
                     if let Some(event) = event
-                        && domain_event_permitted(permission_level, &event.channel)
+                        && domain_event_permitted(device_role, permission_level, &event.channel)
+                        && colleague_bot_event_origin.as_deref().is_none_or(|origin| {
+                            bot_event_allowed_for_colleague_peer(&event, origin)
+                        })
                         && send_json(&outbound, RemoteJsonMessageV2::Event(event))
                             .await
                             .is_err()
@@ -6548,7 +6618,7 @@ fn spawn_domain_events(
                             .into_iter()
                             .filter(|topic| {
                                 subscriptions.wants_domain_event(topic)
-                                    && domain_event_permitted(permission_level, topic)
+                                    && domain_event_permitted(device_role, permission_level, topic)
                             })
                             .collect::<Vec<_>>()
                         })
@@ -6579,18 +6649,31 @@ fn spawn_domain_events(
 }
 
 fn permission_allows(
+    device_role: RemoteDeviceRole,
     permission_level: RemoteDevicePermissionLevel,
     action: RemoteActionClass,
 ) -> bool {
-    remote_device_action_allowed(RemoteDeviceRole::Client, permission_level, action)
+    remote_device_action_allowed(device_role, permission_level, action)
 }
 
 fn subscription_topic_permitted(
+    device_role: RemoteDeviceRole,
     permission_level: RemoteDevicePermissionLevel,
     topic: &str,
 ) -> bool {
+    if topic == "bot" {
+        return permission_allows(
+            device_role,
+            permission_level,
+            RemoteActionClass::ReadAgentSession,
+        ) || permission_allows(
+            device_role,
+            permission_level,
+            RemoteActionClass::PeerBotCollaborate,
+        );
+    }
     let action = match topic {
-        "agent_session" | "agent_notification" | "runtime" | "sidebar" | "bot" => {
+        "agent_session" | "agent_notification" | "runtime" | "sidebar" => {
             RemoteActionClass::ReadAgentSession
         }
         "terminal" | "file" | "git" => RemoteActionClass::ReadProject,
@@ -6598,18 +6681,33 @@ fn subscription_topic_permitted(
         "device" => RemoteActionClass::ReadDeviceManagement,
         _ => return false,
     };
-    permission_allows(permission_level, action)
+    permission_allows(device_role, permission_level, action)
 }
 
-fn domain_event_permitted(permission_level: RemoteDevicePermissionLevel, channel: &str) -> bool {
+fn domain_event_permitted(
+    device_role: RemoteDeviceRole,
+    permission_level: RemoteDevicePermissionLevel,
+    channel: &str,
+) -> bool {
+    if channel == "bot" {
+        return permission_allows(
+            device_role,
+            permission_level,
+            RemoteActionClass::ReadAgentSession,
+        ) || permission_allows(
+            device_role,
+            permission_level,
+            RemoteActionClass::PeerBotCollaborate,
+        );
+    }
     let action = match channel {
         "file" | "git" => RemoteActionClass::ReadProject,
-        "sidebar" | "bot" | "runtime" => RemoteActionClass::ReadAgentSession,
+        "sidebar" | "runtime" => RemoteActionClass::ReadAgentSession,
         "provider" | "scheduled" | "automation" => RemoteActionClass::ReadProviderSettings,
         "device" => RemoteActionClass::ReadDeviceManagement,
         _ => return false,
     };
-    permission_allows(permission_level, action)
+    permission_allows(device_role, permission_level, action)
 }
 
 fn spawn_terminal_stream(
@@ -8857,6 +8955,7 @@ fn gateway_capabilities() -> Vec<String> {
         REMOTE_CAPABILITY_EVENT_REPLAY_V1,
         REMOTE_CAPABILITY_BOT_EVENTS_V1,
         REMOTE_CAPABILITY_PEER_FEDERATION_V1,
+        REMOTE_CAPABILITY_PEER_COLLAB_V2,
         vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_V1,
         // Requests may leave their per-request proof out: every RPC is
         // answered under the connection's authentication.
@@ -9305,6 +9404,7 @@ mod tests {
                 cursors: Vec::new(),
                 replay: None,
             },
+            RemoteDeviceRole::Client,
             RemoteDevicePermissionLevel::ReadOnly,
         );
         assert!(accepted.topics.contains(&"agent_session".to_string()));
@@ -9330,6 +9430,7 @@ mod tests {
                 cursors: Vec::new(),
                 replay: None,
             },
+            RemoteDeviceRole::Client,
             RemoteDevicePermissionLevel::FullControl,
         );
         assert!(accepted.topics.contains(&"device".to_string()));
@@ -9350,6 +9451,7 @@ mod tests {
                 cursors: Vec::new(),
                 replay: None,
             },
+            RemoteDeviceRole::Client,
             RemoteDevicePermissionLevel::FullControl,
         );
         let active = subscriptions.lock().unwrap();
@@ -9368,6 +9470,7 @@ mod tests {
                 cursors: Vec::new(),
                 replay: None,
             },
+            RemoteDeviceRole::Client,
             RemoteDevicePermissionLevel::FullControl,
         );
         let active = subscriptions.lock().unwrap();
@@ -16947,5 +17050,155 @@ mod tests {
             vibex_core::BotEvent::NeedsYouUpdated { ref bot_id, pending_count: 2 }
                 if bot_id.as_str() == "bot_test_1"
         ));
+    }
+
+    #[tokio::test]
+    async fn peer_bot_only_enforces_topic_restriction_and_bot_event_tenant_isolation() {
+        // 1. Topic gating: PeerBotOnly PeerInstance can subscribe ONLY to "bot".
+        assert!(subscription_topic_permitted(
+            RemoteDeviceRole::PeerInstance,
+            RemoteDevicePermissionLevel::PeerBotOnly,
+            "bot",
+        ));
+        for forbidden in [
+            "agent_session",
+            "agent_notification",
+            "runtime",
+            "sidebar",
+            "terminal",
+            "file",
+            "git",
+            "provider",
+            "scheduled",
+            "automation",
+            "device",
+        ] {
+            assert!(
+                !subscription_topic_permitted(
+                    RemoteDeviceRole::PeerInstance,
+                    RemoteDevicePermissionLevel::PeerBotOnly,
+                    forbidden,
+                ),
+                "PeerBotOnly must deny subscribing to topic '{forbidden}'"
+            );
+        }
+
+        // 2. Live domain-event tenant filter: PeerBotOnly connection receives ONLY
+        //    PeerCollaborationUpdated addressed to its verified peer origin.
+        let fixture = ReplayFixture::new(0, 0).await;
+        let peer_device_id = DeviceId::new();
+        let peer_origin = format!("peer:device:{}", peer_device_id.as_str());
+        let peer_auth = RemoteAuthContext {
+            device_id: peer_device_id,
+            display_name: "Colleague Wang".to_string(),
+            permission_level: RemoteDevicePermissionLevel::PeerBotOnly,
+            device_role: RemoteDeviceRole::PeerInstance,
+            authenticated_at_ms: 0,
+        };
+        let peer_subs = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        peer_subs
+            .lock()
+            .unwrap()
+            .apply_hello_capabilities(&[REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string()]);
+        let accepted = update_device_subscriptions(
+            &peer_subs,
+            RemoteSubscribeRequestV2 {
+                subscription_id: "peer-sub".to_string(),
+                topics: vec![
+                    "bot".to_string(),
+                    "agent_session".to_string(),
+                    "file".to_string(),
+                    "sidebar".to_string(),
+                ],
+                session_ids: None,
+                cursors: Vec::new(),
+                replay: None,
+            },
+            &peer_auth,
+        );
+        assert_eq!(accepted.topics, vec!["bot".to_string()]);
+
+        let (tx, mut rx) = mpsc::channel::<OutboundFrame>(16);
+        let state = gateway_state_for_test(&fixture.gateway);
+        let tasks = spawn_gateway_events(&state, tx, peer_subs, &peer_auth);
+
+        // Publish private local Bot event + another colleague's event -> MUST BE DROPPED.
+        fixture
+            .gateway
+            .publish_bot_event(&vibex_core::BotEvent::NeedsYouUpdated {
+                bot_id: vibex_core::BotId::parse("bot_private_1").unwrap(),
+                pending_count: 3,
+            })
+            .unwrap();
+        fixture
+            .gateway
+            .publish_bot_event(&vibex_core::BotEvent::PeerCollaborationUpdated {
+                event: Box::new(vibex_core::PeerCollaborationUpdatedEvent {
+                    target_origin_instance_id: "peer:device:someone-else".to_string(),
+                    trace_id: "trace-other".to_string(),
+                    idempotency_key: "idem-other".to_string(),
+                    from_bot_id: vibex_core::BotId::parse("bot_local_1").unwrap(),
+                    phase: vibex_core::PeerCollaborationPhase::Completed,
+                    round_index: 1,
+                    latest_turn: None,
+                    consensus: None,
+                    summary: Some("Confidential to someone else".to_string()),
+                    linked_pr_url: None,
+                    owner_confirmed: true,
+                    updated_at_ms: 100,
+                }),
+            })
+            .unwrap();
+
+        // Publish event targeted specifically to this colleague -> MUST ARRIVE.
+        fixture
+            .gateway
+            .publish_bot_event(&vibex_core::BotEvent::PeerCollaborationUpdated {
+                event: Box::new(vibex_core::PeerCollaborationUpdatedEvent {
+                    target_origin_instance_id: peer_origin.clone(),
+                    trace_id: "trace-for-wang".to_string(),
+                    idempotency_key: "idem-for-wang".to_string(),
+                    from_bot_id: vibex_core::BotId::parse("bot_local_1").unwrap(),
+                    phase: vibex_core::PeerCollaborationPhase::AwaitingOwnerReply,
+                    round_index: 1,
+                    latest_turn: None,
+                    consensus: None,
+                    summary: Some("Forwarded to owner".to_string()),
+                    linked_pr_url: None,
+                    owner_confirmed: false,
+                    updated_at_ms: 200,
+                }),
+            })
+            .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("peer collaboration event should arrive")
+            .expect("channel open");
+        let frame_json = first.into_json_text().expect("expected JSON event frame");
+        let parsed: RemoteJsonMessageV2 = serde_json::from_str(&frame_json).unwrap();
+        match parsed {
+            RemoteJsonMessageV2::Event(ev) => {
+                assert_eq!(ev.channel, "bot");
+                let decoded: vibex_core::BotEvent =
+                    serde_json::from_value(ev.payload.expect("payload")).unwrap();
+                match decoded {
+                    vibex_core::BotEvent::PeerCollaborationUpdated { event } => {
+                        assert_eq!(event.target_origin_instance_id, peer_origin);
+                        assert_eq!(event.trace_id, "trace-for-wang");
+                    }
+                    other => panic!("unexpected private event leaked to colleague: {other:?}"),
+                }
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // No additional frames should have leaked.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.recv())
+                .await
+                .is_err()
+        );
+        tasks.abort();
     }
 }

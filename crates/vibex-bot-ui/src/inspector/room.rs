@@ -223,12 +223,15 @@ pub fn render_room_inspector(
     }
 
     let locale = snap.locale;
-    let active_tab = sig.tab.get().min(1);
+    let effective_refs = room.effective_member_refs();
+    let has_shared_checklist_tab = !snap.room_shared_items.is_empty()
+        || effective_refs.iter().any(|r| r.instance_id.is_some());
+    let max_tab = if has_shared_checklist_tab { 2 } else { 1 };
+    let active_tab = sig.tab.get().min(max_tab);
     let now_ms = unix_timestamp_ms();
     let code_family = SharedString::from(snap.appearance.code_font_family_or_default().to_string());
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-    let effective_refs = room.effective_member_refs();
     let total_member_count = effective_refs.len();
 
     let (hero_troupe_members, hero_troupe_states) =
@@ -614,18 +617,31 @@ pub fn render_room_inspector(
         ));
     }
 
-    hero = hero.child(segmented_tabs(
-        &[
-            (locale.tr("Activity", "协作动态", "協作動態"), 0),
-            (locale.tr("Library", "成员知识库", "成員知識庫"), 1),
-        ],
-        active_tab,
-        theme,
-        move |idx| sig.tab.set(idx),
-    ));
+    if has_shared_checklist_tab {
+        hero = hero.child(segmented_tabs(
+            &[
+                (locale.tr("Activity", "协作动态", "協作動態"), 0),
+                (locale.tr("Shared Checklist", "协作清单", "協作清單"), 1),
+                (locale.tr("Library", "成员知识库", "成員知識庫"), 2),
+            ],
+            active_tab,
+            theme,
+            move |idx| sig.tab.set(idx),
+        ));
+    } else {
+        hero = hero.child(segmented_tabs(
+            &[
+                (locale.tr("Activity", "协作动态", "協作動態"), 0),
+                (locale.tr("Library", "成员知识库", "成員知識庫"), 1),
+            ],
+            active_tab,
+            theme,
+            move |idx| sig.tab.set(idx),
+        ));
+    }
 
-    let body = match active_tab {
-        0 => render_room_activity_tab(
+    let body = match (has_shared_checklist_tab, active_tab) {
+        (_, 0) => render_room_activity_tab(
             room,
             &status_by_id,
             &activity,
@@ -639,6 +655,10 @@ pub fn render_room_inspector(
             sig,
         )
         .into_element(),
+        (true, 1) => {
+            render_room_shared_checklist_tab(snap, room, &status_by_id, locale, theme, bridge, sig)
+                .into_element()
+        }
         _ => render_room_library_tab(room, &status_by_id, locale, theme, bridge).into_element(),
     };
 
@@ -652,6 +672,299 @@ pub fn render_room_inspector(
         .child(hero)
         .child(scroll().flex_1().min_h(px(0.0)).child(body))
         .into_element()
+}
+
+fn render_room_shared_checklist_tab(
+    snap: &BotSpaceSnapshot,
+    room: &BotRoomRecord,
+    status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
+) -> impl IntoElement {
+    let mut col = view().w_full().p(px(14.0)).gap(px(10.0));
+
+    // Quick-add input row for Host-anchored shared checklist items
+    let rid_submit = room.id.clone();
+    let rid_btn = room.id.clone();
+    let lead_bot_submit = room.lead_bot_id.clone();
+    let lead_bot_btn = room.lead_bot_id.clone();
+    let b_submit = bridge.clone();
+    let b_btn = bridge.clone();
+
+    col = col.child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_subtle)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .justify_center()
+                    .child(
+                        input()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .value(move || sig.room_checklist_title.get())
+                            .placeholder(locale.tr(
+                                "Add shared checklist item",
+                                "添加协作清单任务",
+                                "新增協作清單任務",
+                            ))
+                            .placeholder_color(theme.fg_muted)
+                            .caret_color(theme.primary)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg)
+                            .on_change(move |v: &str| sig.room_checklist_title.set(v.to_string()))
+                            .on_submit(move |v: &str| {
+                                let title = v.trim().to_string();
+                                if !title.is_empty() {
+                                    sig.room_checklist_title.set(String::new());
+                                    b_submit.send(BotSpaceCommand::UpsertBotRoomSharedItem {
+                                        room_id: rid_submit.clone(),
+                                        request: vibex_core::UpsertBotRoomSharedItemRequest {
+                                            id: None,
+                                            room_id: rid_submit.clone(),
+                                            title,
+                                            assignee_instance_id: None,
+                                            assignee_bot_id: Some(lead_bot_submit.clone()),
+                                            assignee_label: None,
+                                            status: vibex_core::BotRoomSharedItemStatus::Open,
+                                            linked_pr_url: None,
+                                        },
+                                    });
+                                }
+                            }),
+                    ),
+            )
+            .child(pill_button(
+                locale.tr("Add", "添加", "新增"),
+                Some(icons::plus()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg,
+                None,
+                move || {
+                    let title = sig.room_checklist_title.get_untracked().trim().to_string();
+                    if !title.is_empty() {
+                        sig.room_checklist_title.set(String::new());
+                        b_btn.send(BotSpaceCommand::UpsertBotRoomSharedItem {
+                            room_id: rid_btn.clone(),
+                            request: vibex_core::UpsertBotRoomSharedItemRequest {
+                                id: None,
+                                room_id: rid_btn.clone(),
+                                title,
+                                assignee_instance_id: None,
+                                assignee_bot_id: Some(lead_bot_btn.clone()),
+                                assignee_label: None,
+                                status: vibex_core::BotRoomSharedItemStatus::Open,
+                                linked_pr_url: None,
+                            },
+                        });
+                    }
+                },
+            )),
+    );
+
+    if snap.room_shared_items.is_empty() {
+        return col.child(
+            card_box(theme).gap(px(4.0)).child(
+                text(locale.tr(
+                    "No shared checklist items yet. Items converged from Bot Link collaboration or added above will sync here.",
+                    "暂无协作清单任务。Bot 互联达成共识的行动项或手动添加的任务都会同步显示在这里。",
+                    "暫無協作清單任務。Bot 互聯達成共識的行動項或手動新增的任務都會同步顯示在這裡。",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            ),
+        );
+    }
+
+    for item in &snap.room_shared_items {
+        let (status_lbl, badge_bg, badge_fg) = match item.status {
+            vibex_core::BotRoomSharedItemStatus::Open => (
+                locale.tr("Unclaimed", "待认领", "待認領"),
+                theme.surface_subtle,
+                theme.fg_secondary,
+            ),
+            vibex_core::BotRoomSharedItemStatus::Claimed => (
+                locale.tr("Working", "进行中", "進行中"),
+                with_alpha(theme.primary, 0.13),
+                theme.primary,
+            ),
+            vibex_core::BotRoomSharedItemStatus::AwaitingOwner => (
+                locale.tr("Needs owner", "待本人确认", "待本人確認"),
+                with_alpha(theme.warning, 0.15),
+                theme.warning,
+            ),
+            vibex_core::BotRoomSharedItemStatus::Done => (
+                locale.tr("Done", "已完成", "已完成"),
+                with_alpha(theme.success, 0.14),
+                theme.success,
+            ),
+            vibex_core::BotRoomSharedItemStatus::Declined => (
+                locale.tr("Declined", "已婉拒", "已婉拒"),
+                theme.surface_subtle,
+                theme.fg_muted,
+            ),
+        };
+        let assignee_bot_name = item
+            .assignee_label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                item.assignee_bot_id.as_ref().and_then(|bid| {
+                    status_by_id
+                        .get(bid)
+                        .map(|s| s.bot.name.clone())
+                        .or_else(|| {
+                            item.assignee_instance_id.as_deref().and_then(|iid| {
+                                snap.remote_peer_bots
+                                    .get(iid)
+                                    .and_then(|bots| bots.iter().find(|b| &b.bot_id == bid))
+                                    .map(|b| b.name.clone())
+                            })
+                        })
+                })
+            })
+            .or_else(|| {
+                item.assignee_bot_id
+                    .as_ref()
+                    .map(|b| b.as_str().to_string())
+            })
+            .unwrap_or_else(|| locale.tr("Unassigned", "未指派", "未指派").to_string());
+        let assignee_label = match item.assignee_instance_id.as_deref() {
+            Some(iid) => {
+                let peer_name = snap
+                    .peer_instances
+                    .iter()
+                    .find(|p| p.instance_id == iid)
+                    .map(|p| p.display_name.as_str())
+                    .unwrap_or(iid);
+                format!("{peer_name} · {assignee_bot_name}")
+            }
+            None => assignee_bot_name,
+        };
+
+        let next_status = match item.status {
+            vibex_core::BotRoomSharedItemStatus::Open => Some((
+                vibex_core::BotRoomSharedItemStatus::Claimed,
+                locale.tr("Claim", "认领", "認領"),
+            )),
+            vibex_core::BotRoomSharedItemStatus::Claimed
+            | vibex_core::BotRoomSharedItemStatus::AwaitingOwner => Some((
+                vibex_core::BotRoomSharedItemStatus::Done,
+                locale.tr("Mark done", "标记完成", "標記完成"),
+            )),
+            _ => None,
+        };
+
+        let mut card = card_box(theme).gap(px(6.0)).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    text(item.title.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                )
+                .child(badge_pill(status_lbl, badge_bg, badge_fg)),
+        );
+
+        card = card.child(
+            text(assignee_label)
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+
+        let mut actions = view().flex_row().flex_wrap().items_center().gap(px(5.0));
+        if let Some(pr_url) = item
+            .linked_pr_url
+            .as_deref()
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        {
+            let b_url = bridge.clone();
+            let u_owned = pr_url.to_string();
+            actions = actions.child(pill_button(
+                locale.tr("Open PR", "查看 PR", "檢視 PR"),
+                Some(icons::external_link()),
+                with_alpha(theme.primary, 0.12),
+                with_alpha(theme.primary, 0.22),
+                theme.primary,
+                None,
+                move || b_url.send(BotSpaceCommand::OpenExternalUrl(u_owned.clone())),
+            ));
+        }
+        if let Some((target_status, btn_label)) = next_status {
+            let b_upd = bridge.clone();
+            let req = vibex_core::UpsertBotRoomSharedItemRequest {
+                id: Some(item.id.clone()),
+                room_id: room.id.clone(),
+                title: item.title.clone(),
+                assignee_instance_id: item.assignee_instance_id.clone(),
+                assignee_bot_id: item.assignee_bot_id.clone(),
+                assignee_label: item.assignee_label.clone(),
+                status: target_status,
+                linked_pr_url: item.linked_pr_url.clone(),
+            };
+            let rid = room.id.clone();
+            actions = actions.child(pill_button(
+                btn_label,
+                Some(icons::check()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg,
+                None,
+                move || {
+                    b_upd.send(BotSpaceCommand::UpsertBotRoomSharedItem {
+                        room_id: rid.clone(),
+                        request: req.clone(),
+                    });
+                },
+            ));
+        }
+        {
+            let b_del = bridge.clone();
+            let rid = room.id.clone();
+            let iid = item.id.clone();
+            actions = actions.child(pill_button(
+                locale.tr("Remove", "移除", "移除"),
+                None,
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg_muted,
+                None,
+                move || {
+                    b_del.send(BotSpaceCommand::DeleteBotRoomSharedItem {
+                        room_id: rid.clone(),
+                        item_id: iid.clone(),
+                    });
+                },
+            ));
+        }
+
+        card = card.child(actions);
+        col = col.child(card);
+    }
+
+    col
 }
 
 fn render_member_status_dropdown(

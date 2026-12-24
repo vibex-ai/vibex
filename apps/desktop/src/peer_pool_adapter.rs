@@ -10,11 +10,11 @@ use vibex_backend::{
     BotBackend, BotEventSubscription, MutationRequest, WorkspaceBackend,
 };
 use vibex_core::{
-    AgentSession, BotEvent, CreateAgentSessionRequest, ErrorCategory, FetchTimelineRequest,
-    PeerInstanceSummary, PeerTransportKind, PeerTrustTier, PeerWorkspaceSummary,
-    ResolvePermissionRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog,
-    SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem, TimelinePage, VibexError,
-    VibexSessionId, normalize_peer_instance_id,
+    AgentSession, BotEvent, BotPeerLinkPreset, CreateAgentSessionRequest, ErrorCategory,
+    FetchTimelineRequest, PeerInstanceSummary, PeerTransportKind, PeerTrustTier,
+    PeerWorkspaceSummary, ResolvePermissionRequest, SendAgentMessageRequest,
+    SessionRuntimeOptionCatalog, SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem,
+    TimelinePage, VibexError, VibexSessionId, normalize_peer_instance_id,
 };
 use vibex_desktop_runtime::{
     PeerBotEventSubscription, PeerEventSubscription, PeerFuture, PeerLiveEvent, PeerRuntimeClient,
@@ -300,6 +300,9 @@ struct DesktopPeerSlot {
     server_id: String,
     display_name: String,
     transport_kind: PeerTransportKind,
+    trust_tier: PeerTrustTier,
+    default_peer_link_preset: BotPeerLinkPreset,
+    confirm_before_autonomous_ask: bool,
     online: bool,
     last_seen_at_ms: Option<i64>,
     client: Option<Arc<dyn PeerRuntimeClient>>,
@@ -357,6 +360,30 @@ impl DesktopPeerPool {
         client: &DesktopRemoteClient,
         now_ms: i64,
     ) {
+        self.mark_online_with_trust(
+            runtime_id,
+            kind,
+            route,
+            client,
+            PeerTrustTier::SameOwner,
+            BotPeerLinkPreset::ReviewBeforeSend,
+            true,
+            now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_online_with_trust(
+        &self,
+        runtime_id: &str,
+        kind: RemoteRuntimeKind,
+        route: RuntimeRouteBadge,
+        client: &DesktopRemoteClient,
+        trust_tier: PeerTrustTier,
+        default_peer_link_preset: BotPeerLinkPreset,
+        confirm_before_autonomous_ask: bool,
+        now_ms: i64,
+    ) {
         let instance_id = Self::normalize_slot_id(runtime_id);
         let display_name = client
             .credential
@@ -371,6 +398,19 @@ impl DesktopPeerPool {
             Arc::clone(&client.backend),
         ));
         if let Ok(mut guard) = self.slots.write() {
+            let (effective_trust, effective_preset, effective_confirm) =
+                match guard.get(&instance_id) {
+                    Some(existing) if existing.trust_tier == PeerTrustTier::RestrictedPeer => (
+                        existing.trust_tier,
+                        existing.default_peer_link_preset,
+                        existing.confirm_before_autonomous_ask,
+                    ),
+                    _ => (
+                        trust_tier,
+                        default_peer_link_preset,
+                        confirm_before_autonomous_ask,
+                    ),
+                };
             guard.insert(
                 instance_id.clone(),
                 DesktopPeerSlot {
@@ -378,6 +418,9 @@ impl DesktopPeerPool {
                     server_id,
                     display_name,
                     transport_kind: Self::transport_for(kind, Some(route)),
+                    trust_tier: effective_trust,
+                    default_peer_link_preset: effective_preset,
+                    confirm_before_autonomous_ask: effective_confirm,
                     online: true,
                     last_seen_at_ms: Some(now_ms),
                     client: Some(peer_client),
@@ -439,7 +482,9 @@ impl PeerRuntimePool for DesktopPeerPool {
                     server_id: slot.server_id.clone(),
                     display_name: slot.display_name.clone(),
                     transport_kind: slot.transport_kind,
-                    trust_tier: PeerTrustTier::SameOwner,
+                    trust_tier: slot.trust_tier,
+                    default_peer_link_preset: slot.default_peer_link_preset,
+                    confirm_before_autonomous_ask: slot.confirm_before_autonomous_ask,
                     online,
                     capabilities,
                     last_seen_at_ms: slot.last_seen_at_ms,

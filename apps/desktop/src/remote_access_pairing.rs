@@ -3300,7 +3300,9 @@ fn from_nsh_entry_kind(kind: MobileConnectionEntryKind) -> RemoteAccessEntry {
 
 fn to_nsh_permission(permission: RemoteDevicePermissionLevel) -> MobilePairingPermission {
     match permission {
-        RemoteDevicePermissionLevel::ReadOnly => MobilePairingPermission::ReadOnly,
+        RemoteDevicePermissionLevel::PeerBotOnly | RemoteDevicePermissionLevel::ReadOnly => {
+            MobilePairingPermission::ReadOnly
+        }
         RemoteDevicePermissionLevel::ApproveOnly => MobilePairingPermission::ApproveOnly,
         RemoteDevicePermissionLevel::FullControl => MobilePairingPermission::FullControl,
     }
@@ -3520,6 +3522,9 @@ fn method_short_label(method: RemoteConnectivityMethod) -> &'static str {
 
 pub(crate) fn permission_label(permission: RemoteDevicePermissionLevel) -> &'static str {
     match permission {
+        RemoteDevicePermissionLevel::PeerBotOnly => {
+            locale::text("Bot link only", "仅 Bot 互联", "僅 Bot 互聯")
+        }
         RemoteDevicePermissionLevel::ReadOnly => locale::text("Read only", "只读", "唯讀"),
         RemoteDevicePermissionLevel::ApproveOnly => {
             locale::text("Approve only", "仅审批", "僅核准")

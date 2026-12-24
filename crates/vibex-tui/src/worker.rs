@@ -1320,10 +1320,38 @@ impl Dispatch {
                 approval_request_id,
                 source_instance_id,
                 session_id,
+                peer_collaboration_id,
+                peer_action_kind,
+                peer_reply_draft,
             } => {
-                let outcome: BackendResult<()> = if let Some(offer_id) =
-                    entry_id.strip_prefix("offer:")
-                {
+                let outcome: BackendResult<()> = if let Some(collab_id) = peer_collaboration_id {
+                    let action = match peer_action_kind
+                        .unwrap_or(vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion)
+                    {
+                        vibex_core::PeerNeedsYouActionKind::ApproveConsensus => {
+                            vibex_core::ResolvePeerInboundAction::ApproveConsensus
+                        }
+                        vibex_core::PeerNeedsYouActionKind::ClaimHandoffTask => {
+                            vibex_core::ResolvePeerInboundAction::ClaimHandoff {
+                                run_immediately: true,
+                                target_project_id: None,
+                            }
+                        }
+                        vibex_core::PeerNeedsYouActionKind::ReviewOutboundDraft
+                        | vibex_core::PeerNeedsYouActionKind::AnswerColleagueQuestion => {
+                            vibex_core::ResolvePeerInboundAction::SendReply {
+                                text: peer_reply_draft
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "Approved.".to_string()),
+                            }
+                        }
+                    };
+                    self.facade
+                        .bot()
+                        .resolve_peer_inbound_collaboration(collab_id, action)
+                        .await
+                        .map(|_| ())
+                } else if let Some(offer_id) = entry_id.strip_prefix("offer:") {
                     self.facade
                         .bot()
                         .accept_offer(bot_id, offer_id.to_string(), None)
@@ -1389,8 +1417,18 @@ impl Dispatch {
                 approval_request_id,
                 source_instance_id,
                 session_id,
+                peer_collaboration_id,
             } => {
-                let outcome: BackendResult<()> = if source_instance_id.is_some()
+                let outcome: BackendResult<()> = if let Some(collab_id) = peer_collaboration_id {
+                    self.facade
+                        .bot()
+                        .resolve_peer_inbound_collaboration(
+                            collab_id,
+                            vibex_core::ResolvePeerInboundAction::Decline { polite_note: None },
+                        )
+                        .await
+                        .map(|_| ())
+                } else if source_instance_id.is_some()
                     && let Some(local_approval_id) = approval_request_id
                 {
                     self.facade

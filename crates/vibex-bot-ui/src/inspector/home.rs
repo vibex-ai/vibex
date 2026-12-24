@@ -22,8 +22,8 @@ use crate::{
     },
     controls::{
         badge_pill, choice_pill, direct_topic_display_title, format_message_count,
-        format_schedule_label, format_session_timestamp, gradient_button,
-        home_session_display_label, icon_btn, pill_button, toggle_switch,
+        format_schedule_label, format_session_timestamp, format_short_relative_time,
+        gradient_button, home_session_display_label, icon_btn, pill_button, toggle_switch,
     },
     icons,
     theme::{BotPalette, SpaceTheme, bot_palette, with_alpha},
@@ -226,6 +226,12 @@ pub(crate) fn render_bot_activity_tab(
         );
     }
 
+    // Isolated Colleague Visits drawer (`来访记录`) — strictly separated from main chat history
+    if !snap.peer_inbound_collaborations.is_empty() {
+        sections
+            .push(render_colleague_visits_section(snap, now_ms, locale, theme, sig).into_element());
+    }
+
     // Topics quick section (collapsible)
     sections.push(
         render_topics_quick_section(
@@ -254,6 +260,178 @@ pub(crate) fn render_bot_activity_tab(
         col = col.child(sec);
     }
     col
+}
+
+/// Renders the dedicated collapsible `来访记录` (`Colleague Visits`) audit drawer
+/// inside the Bot Right Inspector Activity tab so external colleague `PeerConsult`
+/// interactions remain cleanly separated from the Bot's main chat history.
+fn render_colleague_visits_section(
+    snap: &BotSpaceSnapshot,
+    now_ms: i64,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    sig: BotInspectorSignals,
+) -> impl IntoElement {
+    let collapsed = sig.section_collapsed.get().contains("colleague_visits");
+    let expanded_ids = sig.expanded_visit_ids.get();
+    let count = snap.peer_inbound_collaborations.len();
+    let header_title = locale.tr_fmt(
+        "Bot Link Visits ({count})",
+        "来访记录（{count}）",
+        "來訪紀錄（{count}）",
+        &[("count", count.to_string())],
+    );
+
+    let mut sec = card_box(theme).gap(px(8.0)).child(
+        button()
+            .on_press(move || sig.toggle_section_collapsed("colleague_visits"))
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        svg(icons::link_chain())
+                            .size(px(12.5))
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(header_title)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                    ),
+            )
+            .child(
+                svg(if collapsed {
+                    icons::chevron_right()
+                } else {
+                    icons::chevron_down()
+                })
+                .size(px(12.0))
+                .text_color(theme.fg_muted),
+            ),
+    );
+
+    if !collapsed {
+        let mut visits: Vec<&vibex_core::BotPeerInboundCollaborationRecord> =
+            snap.peer_inbound_collaborations.iter().collect();
+        visits.sort_by_key(|v| std::cmp::Reverse(v.updated_at_ms));
+        for visit in visits.into_iter().take(12) {
+            let (status_lbl, tone) =
+                crate::colleague_link::inbound_visit_status_label(visit.phase, locale);
+            let (bg, fg) = crate::colleague_link::phase_tone_colors(tone, theme);
+            let peer_name = snap
+                .peer_instances
+                .iter()
+                .find(|p| p.instance_id == visit.origin_instance_id)
+                .map(|p| p.display_name.as_str())
+                .unwrap_or(visit.origin_instance_id.as_str());
+            let rel_time = format_short_relative_time(visit.updated_at_ms, now_ms, locale);
+            let is_open = expanded_ids.contains(&visit.id);
+            let vid_toggle = visit.id.clone();
+
+            let mut row = view()
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(9.0))
+                .bg(theme.surface_subtle)
+                .gap(px(5.0))
+                .child(
+                    button()
+                        .on_press(move || {
+                            sig.expanded_visit_ids.update(|set| {
+                                if !set.remove(&vid_toggle) {
+                                    set.insert(vid_toggle.clone());
+                                }
+                            });
+                        })
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(1.5))
+                                .child(
+                                    text(if visit.title.trim().is_empty() {
+                                        visit.origin_bot_name.clone()
+                                    } else {
+                                        visit.title.clone()
+                                    })
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                                )
+                                .child(
+                                    text(format!("@{peer_name} · {rel_time}"))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.fg_muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(badge_pill(status_lbl, bg, fg)),
+                );
+
+            if is_open {
+                row = row.child(
+                    view()
+                        .w_full()
+                        .pt(px(5.0))
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .gap(px(4.0))
+                        .child(
+                            text(format!(
+                                "{}: {}",
+                                locale.tr("Question", "来访提问", "來訪提問"),
+                                visit.request_body
+                            ))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_secondary),
+                        )
+                        .child(when(
+                            {
+                                let has_out = visit
+                                    .final_reply
+                                    .as_deref()
+                                    .or(visit.draft_reply.as_deref())
+                                    .is_some_and(|s| !s.trim().is_empty());
+                                move || has_out
+                            },
+                            {
+                                let reply_text = visit
+                                    .final_reply
+                                    .clone()
+                                    .or_else(|| visit.draft_reply.clone())
+                                    .unwrap_or_default();
+                                let prefix = if visit.final_reply.is_some() {
+                                    locale.tr("Sent reply", "已发回复", "已發回覆")
+                                } else {
+                                    locale.tr("Held draft", "待审草稿", "待審草稿")
+                                };
+                                move || {
+                                    text(format!("{prefix}: {reply_text}"))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.fg_muted)
+                                }
+                            },
+                        )),
+                );
+            }
+            sec = sec.child(row);
+        }
+    }
+    sec
 }
 
 /// Active Work section promoted from the old Computer tab: Managed Project

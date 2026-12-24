@@ -526,6 +526,10 @@ impl VibexUseService {
             }
             _ => false,
         };
+        let bot_peer_consult_tools_available = matches!(
+            &bot_session_link,
+            Some(link) if link.kind == vibex_core::BotSessionKind::PeerConsult
+        );
         let mut capability = VibexUseCapabilitySnapshot {
             delivery: VibexUseDelivery::Mcp,
             delivery_reason: None,
@@ -565,6 +569,7 @@ impl VibexUseService {
             intelligent_ui_html_available: self.manager.intelligent_ui_mode().is_tier2_enabled(),
             bot_tools_available,
             bot_home_tools_available,
+            bot_peer_consult_tools_available,
             forge_tools_available: self.forge_tools_available_for_actor(conn, actor),
             remote_exec_available: false,
             remote_jobs_available: false,
@@ -6743,6 +6748,12 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotMessagePeer => {
                     Box::pin(self.bot_message_peer(&actor, &arguments)).await
                 }
+                VibexUseTool::BotPeerEscalateOwner => {
+                    self.bot_peer_escalate_owner(&actor, &arguments)
+                }
+                VibexUseTool::BotPeerProposeConsensus => {
+                    self.bot_peer_propose_consensus(&actor, &arguments)
+                }
                 VibexUseTool::BotRoutineList => self.bot_routine_list(&actor, &arguments),
                 VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
                 VibexUseTool::BotRoutineUpdate => self.bot_routine_update(&actor, &arguments),
@@ -7653,10 +7664,29 @@ impl VibexUseService {
         let message = required_string(arguments, "message", 8192)?;
         let title = optional_string(arguments, "title", 200)
             .unwrap_or_else(|| format!("Message from {}", caller_bot.name));
-        let kind = match optional_string(arguments, "kind", 32).as_deref() {
-            Some("consult") => vibex_core::BotPeerMessageKind::Consult,
-            Some("status") => vibex_core::BotPeerMessageKind::Status,
-            _ => vibex_core::BotPeerMessageKind::Handoff,
+        let mode_override = optional_string(arguments, "mode", 32)
+            .as_deref()
+            .and_then(vibex_core::PeerCollaborationMode::parse);
+        let max_rounds = arguments
+            .get("maxRounds")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u8::try_from(v.clamp(1, 8)).ok());
+        let kind = match mode_override {
+            Some(vibex_core::PeerCollaborationMode::Consult)
+            | Some(vibex_core::PeerCollaborationMode::Negotiate) => {
+                vibex_core::BotPeerMessageKind::Consult
+            }
+            Some(vibex_core::PeerCollaborationMode::Status) => {
+                vibex_core::BotPeerMessageKind::Status
+            }
+            Some(vibex_core::PeerCollaborationMode::Handoff) => {
+                vibex_core::BotPeerMessageKind::Handoff
+            }
+            None => match optional_string(arguments, "kind", 32).as_deref() {
+                Some("consult") => vibex_core::BotPeerMessageKind::Consult,
+                Some("status") => vibex_core::BotPeerMessageKind::Status,
+                _ => vibex_core::BotPeerMessageKind::Handoff,
+            },
         };
 
         let remote_target = if let Some(parsed) = vibex_core::VibexUseRef::parse(&target_ref)
@@ -7702,6 +7732,18 @@ impl VibexUseService {
             let (requested_authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
             let callback_session_ref =
                 Some(vibex_core::VibexUseRef::session(&actor.session_id).to_string());
+            let initial_envelope = mode_override.map(|mode| {
+                vibex_core::PeerCollaborationEnvelope::new_root(
+                    format!("trace-{}", vibex_core::BotWaitId::new().as_str()),
+                    format!("idemp-{}", vibex_core::BotWaitId::new().as_str()),
+                    String::new(),
+                    caller_bot.id.clone(),
+                    caller_bot.name.clone(),
+                    requested_authority,
+                    callback_session_ref.clone(),
+                )
+                .with_mode(mode, max_rounds)
+            });
             let outcome = bots
                 .send_peer_collaboration_to_remote(
                     vibex_core::BotPeerCollaborationRequest {
@@ -7715,7 +7757,7 @@ impl VibexUseService {
                         prefer_steer: true,
                         from_instance_id: None,
                         to_instance_id: Some(target_instance_id),
-                        envelope: None,
+                        envelope: initial_envelope,
                     },
                     requested_authority,
                     callback_session_ref,
@@ -7776,6 +7818,82 @@ impl VibexUseService {
         }
 
         serde_json::to_value(&outcome).map_err(internal_encode_error)
+    }
+
+    fn bot_peer_escalate_owner(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, _caller_bot) = self.require_bot_context(actor)?;
+        let reason = required_string(arguments, "reason", 2048)?;
+        let question_prompt = required_string(arguments, "questionPrompt", 2048)?;
+        let question_options = arguments
+            .get("questionOptions")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(4)
+                    .map(|s| s.chars().take(120).collect::<String>())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let draft_reply = optional_string(arguments, "draftReply", 8192);
+        let updated = bots.escalate_peer_consult_to_owner(
+            &actor.session_id,
+            reason,
+            question_prompt,
+            question_options,
+            draft_reply,
+        )?;
+        Ok(serde_json::json!({
+            "escalated": true,
+            "collaborationId": updated.id,
+            "itemId": updated.linked_item_id,
+            "phase": updated.phase.as_str(),
+        }))
+    }
+
+    fn bot_peer_propose_consensus(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, _caller_bot) = self.require_bot_context(actor)?;
+        let summary = required_string(arguments, "summary", 4096)?;
+        let parse_actions = |key: &str| -> Vec<String> {
+            arguments
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(12)
+                        .map(|s| s.chars().take(240).collect::<String>())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let initiator_actions = parse_actions("initiatorActions");
+        let responder_actions = parse_actions("responderActions");
+        let updated = bots.propose_peer_consult_consensus(
+            &actor.session_id,
+            summary,
+            initiator_actions,
+            responder_actions,
+        )?;
+        Ok(serde_json::json!({
+            "proposed": true,
+            "collaborationId": updated.id,
+            "itemId": updated.linked_item_id,
+            "phase": updated.phase.as_str(),
+            "heldForRedaction": updated.redaction_warning.is_some(),
+        }))
     }
 
     fn resolve_routine_target_bot(

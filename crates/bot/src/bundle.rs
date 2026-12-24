@@ -428,6 +428,7 @@ mod tests {
             accepted_offers: vec!["authorize_project:proj_1".to_string()],
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: vibex_core::BotPeerLinkPreset::Off,
             created_at_ms: 1_750_000_000_000,
             updated_at_ms: 1_750_000_000_000,
             archived_at_ms: None,

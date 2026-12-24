@@ -227,6 +227,9 @@ impl RemoteCapabilitySummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteDevicePermissionLevel {
+    /// Colleague Bot-only link: permits only `PeerBotCollaborate` and
+    /// tenant-filtered `bot_events.v1` frames (zero project/file/session reads).
+    PeerBotOnly,
     ReadOnly,
     ApproveOnly,
     FullControl,

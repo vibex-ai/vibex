@@ -58,9 +58,7 @@ pub(crate) fn settings_page_title(page: BotSettingsPage, locale: BotSpaceLocale)
         BotSettingsPage::SayGoHost => {
             locale.tr("SayGo & Host", "SayGo 与本机环境", "SayGo 與本機環境")
         }
-        BotSettingsPage::RemoteAccess => {
-            locale.tr("Remote Devices", "远程设备权限", "遠端裝置權限")
-        }
+        BotSettingsPage::RemoteAccess => locale.tr("Links & Remote", "互联与远程", "互聯與遠端"),
     }
 }
 
@@ -381,29 +379,25 @@ fn render_settings_root(
             ));
         },
     ));
-    if !snap.peer_instances.is_empty() || !snap.remote_grants.is_empty() {
-        let peer_val = locale.tr_fmt(
-            "{count} devices",
-            "{count} 台设备",
-            "{count} 台裝置",
-            &[("count", snap.peer_instances.len().to_string())],
-        );
-        env_rows = env_rows
-            .child(inset_divider(true, theme))
-            .child(inset_nav_row(
-                Some(icons::server()),
-                locale.tr("Remote Devices", "远程设备权限", "遠端裝置權限"),
-                None,
-                Some(peer_val),
-                None,
-                theme,
-                move || {
-                    sig.route.set(BotInspectorRoute::SettingsSubpage(
-                        BotSettingsPage::RemoteAccess,
-                    ));
-                },
-            ));
-    }
+    // Always expose Links & Remote so users can configure the 4-chip Colleague Link preset
+    // and pair colleagues directly from Bot Settings.
+    let link_value =
+        crate::colleague_link::peer_link_preset_label(bot.peer_link_preset, locale).to_string();
+    env_rows = env_rows
+        .child(inset_divider(true, theme))
+        .child(inset_nav_row(
+            Some(icons::link_chain()),
+            locale.tr("Links & Remote", "互联与远程", "互聯與遠端"),
+            None,
+            (!is_narrow).then_some(link_value),
+            None,
+            theme,
+            move || {
+                sig.route.set(BotInspectorRoute::SettingsSubpage(
+                    BotSettingsPage::RemoteAccess,
+                ));
+            },
+        ));
 
     // Group 4: Backup & Workspace path
     let b_export = bridge.clone();
@@ -3271,7 +3265,7 @@ fn render_saygo_host_subpage(
 }
 
 // ---------------------------------------------------------------------------
-// Subpage 7: Remote Devices & Grants
+// Subpage 7: Colleague Link & My Remote Devices
 // ---------------------------------------------------------------------------
 
 fn render_remote_access_subpage(
@@ -3284,16 +3278,366 @@ fn render_remote_access_subpage(
     let locale = snap.locale;
     let bot = &status.bot;
     let expanded_peers = sig.expanded_remote_peers.get();
+    let current_preset = bot.peer_link_preset;
 
-    if snap.peer_instances.is_empty() {
-        return view().w_full().child(inset_group(
-            Some(locale.tr("Remote Devices", "远程设备权限", "遠端裝置權限")),
+    let colleagues: Vec<&vibex_core::PeerInstanceSummary> = snap
+        .peer_instances
+        .iter()
+        .filter(|p| p.trust_tier == vibex_core::PeerTrustTier::RestrictedPeer)
+        .collect();
+    let own_devices: Vec<&vibex_core::PeerInstanceSummary> = snap
+        .peer_instances
+        .iter()
+        .filter(|p| p.trust_tier == vibex_core::PeerTrustTier::SameOwner)
+        .collect();
+
+    let mut col = view().w_full().gap(px(16.0));
+
+    // Section 1: Bot Link (`Bot 互联`) — 4-chip preset control + dynamic explanation + per-peer overrides
+    let mut preset_chips = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for preset in crate::colleague_link::ALL_PEER_LINK_PRESETS {
+        let b_preset = bridge.clone();
+        let bid_preset = bot.id.clone();
+        let is_active = current_preset == preset;
+        preset_chips = preset_chips.child(choice_pill(
+            crate::colleague_link::peer_link_preset_label(preset, locale),
+            is_active,
+            theme.primary,
+            with_alpha(theme.primary, 0.14),
+            theme,
+            move || {
+                if !is_active {
+                    b_preset.send(BotSpaceCommand::SetBotPeerLinkPreset {
+                        bot_id: bid_preset.clone(),
+                        preset,
+                    });
+                }
+            },
+        ));
+    }
+
+    let b_open_link = bridge.clone();
+    let mut colleague_body = view()
+        .w_full()
+        .p(px(12.0))
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr("Link permission", "互联权限", "互聯權限"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                )
+                .child(pill_button(
+                    locale.tr("Add Bot Link", "添加 Bot 互联", "新增 Bot 互聯"),
+                    Some(icons::link_chain()),
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    theme.fg,
+                    None,
+                    move || b_open_link.send(BotSpaceCommand::OpenColleagueLinkDialog),
+                )),
+        )
+        .child(preset_chips)
+        .child(
+            text(crate::colleague_link::peer_link_preset_description(
+                current_preset,
+                locale,
+            ))
+            .text_size(px(11.5))
+            .text_color(theme.fg_secondary),
+        )
+        .child(
+            text(locale.tr(
+                "Local files, code writes, and your main chat history are never shared externally under any preset.",
+                "任何档位下，本机文件、代码写入与主聊天记录都不会对外开放。",
+                "任何檔位下，本機檔案、程式碼寫入與主聊天紀錄都不會對外開放。",
+            ))
+            .text_size(px(10.5))
+            .text_color(theme.fg_muted),
+        );
+
+    // Collapsed disclosure: Per-colleague overrides (`按联系人单独调整`)
+    if !colleagues.is_empty() {
+        let overrides_key = "peer_colleague_overrides";
+        let overrides_open =
+            !sig.section_collapsed.get().contains(overrides_key) && sig.collab_open.get();
+        let mut override_section = view()
+            .w_full()
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .pt(px(8.0))
+            .gap(px(8.0))
+            .child(
+                button()
+                    .on_press(move || {
+                        sig.collab_open.set(!sig.collab_open.get_untracked());
+                    })
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(locale.tr_fmt(
+                            "Per-peer overrides ({count})",
+                            "按互联对象单独调整（{count}）",
+                            "按互聯對象單獨調整（{count}）",
+                            &[("count", colleagues.len().to_string())],
+                        ))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                    )
+                    .child(
+                        svg(if overrides_open {
+                            icons::chevron_up()
+                        } else {
+                            icons::chevron_down()
+                        })
+                        .size(px(12.0))
+                        .text_color(theme.fg_muted),
+                    ),
+            );
+
+        if overrides_open {
+            for colleague in &colleagues {
+                let existing_override = snap
+                    .bot_peer_link_overrides
+                    .iter()
+                    .find(|o| o.bot_id == bot.id && o.instance_id == colleague.instance_id);
+                let active_override_preset = existing_override.map(|o| o.preset);
+                let status_text = if colleague.online {
+                    locale.tr("Online", "在线", "在線")
+                } else {
+                    locale.tr("Offline", "离线", "離線")
+                };
+
+                let mut chips = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+                // Follow default option
+                {
+                    let b_def = bridge.clone();
+                    let bid_def = bot.id.clone();
+                    let iid_def = colleague.instance_id.clone();
+                    let is_default = active_override_preset.is_none();
+                    chips = chips.child(choice_pill(
+                        locale.tr("Follow default", "跟随默认", "跟隨預設"),
+                        is_default,
+                        theme.primary,
+                        with_alpha(theme.primary, 0.14),
+                        theme,
+                        move || {
+                            if !is_default {
+                                b_def.send(BotSpaceCommand::RemoveBotPeerLinkOverride {
+                                    bot_id: bid_def.clone(),
+                                    instance_id: iid_def.clone(),
+                                });
+                            }
+                        },
+                    ));
+                }
+                for preset in crate::colleague_link::ALL_PEER_LINK_PRESETS {
+                    let b_ov = bridge.clone();
+                    let bid_ov = bot.id.clone();
+                    let iid_ov = colleague.instance_id.clone();
+                    let existing_projects =
+                        existing_override.and_then(|o| o.allowed_project_ids.clone());
+                    let is_sel = active_override_preset == Some(preset);
+                    chips = chips.child(choice_pill(
+                        crate::colleague_link::peer_link_preset_label(preset, locale),
+                        is_sel,
+                        theme.primary,
+                        with_alpha(theme.primary, 0.14),
+                        theme,
+                        move || {
+                            if !is_sel {
+                                b_ov.send(BotSpaceCommand::SetBotPeerLinkOverride {
+                                    bot_id: bid_ov.clone(),
+                                    instance_id: iid_ov.clone(),
+                                    preset,
+                                    allowed_project_ids: existing_projects.clone(),
+                                });
+                            }
+                        },
+                    ));
+                }
+
+                let b_disc = bridge.clone();
+                let iid_disc = colleague.instance_id.clone();
+
+                // UI-1: Per-peer readable project scope picker (`allowed_project_ids`)
+                let effective_override_preset = active_override_preset.unwrap_or(current_preset);
+                let current_allowed_projects =
+                    existing_override.and_then(|o| o.allowed_project_ids.clone());
+                let mut project_scope_block: Option<AnyElement> = None;
+                if !snap.projects.is_empty() {
+                    let mut project_chips =
+                        view().flex_row().flex_wrap().items_center().gap(px(4.0));
+                    let all_selected = current_allowed_projects.is_none();
+                    {
+                        let b_all = bridge.clone();
+                        let bid_all = bot.id.clone();
+                        let iid_all = colleague.instance_id.clone();
+                        project_chips = project_chips.child(choice_pill(
+                            locale.tr("All work projects", "全部工作项目", "全部工作專案"),
+                            all_selected,
+                            theme.primary,
+                            with_alpha(theme.primary, 0.14),
+                            theme,
+                            move || {
+                                if !all_selected {
+                                    b_all.send(BotSpaceCommand::SetBotPeerLinkOverride {
+                                        bot_id: bid_all.clone(),
+                                        instance_id: iid_all.clone(),
+                                        preset: effective_override_preset,
+                                        allowed_project_ids: None,
+                                    });
+                                }
+                            },
+                        ));
+                    }
+                    for project in &snap.projects {
+                        let pid = project.id.clone();
+                        let is_picked = current_allowed_projects
+                            .as_ref()
+                            .is_some_and(|list| list.contains(&pid));
+                        let b_proj = bridge.clone();
+                        let bid_proj = bot.id.clone();
+                        let iid_proj = colleague.instance_id.clone();
+                        let next_list_base = current_allowed_projects.clone();
+                        project_chips = project_chips.child(choice_pill(
+                            project.name.clone(),
+                            is_picked,
+                            theme.primary,
+                            with_alpha(theme.primary, 0.14),
+                            theme,
+                            move || {
+                                let mut next = next_list_base.clone().unwrap_or_default();
+                                if let Some(pos) = next.iter().position(|x| x == &pid) {
+                                    next.remove(pos);
+                                } else {
+                                    next.push(pid.clone());
+                                }
+                                let next_opt = (!next.is_empty()).then_some(next);
+                                b_proj.send(BotSpaceCommand::SetBotPeerLinkOverride {
+                                    bot_id: bid_proj.clone(),
+                                    instance_id: iid_proj.clone(),
+                                    preset: effective_override_preset,
+                                    allowed_project_ids: next_opt,
+                                });
+                            },
+                        ));
+                    }
+                    project_scope_block = Some(
+                        view()
+                            .w_full()
+                            .pt(px(2.0))
+                            .gap(px(4.0))
+                            .child(
+                                text(locale.tr(
+                                    "Readable project scope",
+                                    "限定可查项目范围",
+                                    "限定可查專案範圍",
+                                ))
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_muted),
+                            )
+                            .child(project_chips)
+                            .into_element(),
+                    );
+                }
+
+                let mut peer_row = view()
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_subtle)
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(view().size(px(6.0)).rounded_full().bg(
+                                        if colleague.online {
+                                            theme.success
+                                        } else {
+                                            theme.fg_muted
+                                        },
+                                    ))
+                                    .child(
+                                        text(colleague.display_name.clone())
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(status_text)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.fg_muted),
+                                    ),
+                            )
+                            .child(pill_button(
+                                locale.tr("Disconnect", "断开互联", "中斷互聯"),
+                                None,
+                                with_alpha(theme.danger, 0.11),
+                                with_alpha(theme.danger, 0.20),
+                                theme.danger,
+                                None,
+                                move || {
+                                    b_disc.send(BotSpaceCommand::DisconnectColleague {
+                                        instance_id: iid_disc.clone(),
+                                    });
+                                },
+                            )),
+                    )
+                    .child(chips);
+                if let Some(scope_el) = project_scope_block {
+                    peer_row = peer_row.child(scope_el);
+                }
+                override_section = override_section.child(peer_row);
+            }
+        }
+        colleague_body = colleague_body.child(override_section);
+    }
+
+    col = col.child(inset_group(
+        Some(locale.tr("Bot Link", "Bot 互联", "Bot 互聯")),
+        None,
+        colleague_body,
+        theme,
+    ));
+
+    // Section 2: My Remote Devices (`我的远程设备` — strictly SameOwner personal servers)
+    if own_devices.is_empty() {
+        return col.child(inset_group(
+            Some(locale.tr("My Remote Devices", "我的远程设备", "我的遠端裝置")),
             None,
             view().p(px(12.0)).child(
                 text(locale.tr(
-                    "No remote devices connected.",
-                    "暂无已连接的远程设备。",
-                    "暫無已連線的遠端裝置。",
+                    "No personal remote devices connected.",
+                    "暂无已连接的个人远程设备。",
+                    "暫無已連線的個人遠端裝置。",
                 ))
                 .text_size(px(11.5))
                 .text_color(theme.fg_muted),
@@ -3302,9 +3646,7 @@ fn render_remote_access_subpage(
         ));
     }
 
-    let mut col = view().w_full().gap(px(14.0));
-
-    for peer in &snap.peer_instances {
+    for peer in own_devices {
         let peer_expanded =
             expanded_peers.contains(&peer.instance_id) || snap.peer_instances.len() == 1;
         let peer_grant_count = snap

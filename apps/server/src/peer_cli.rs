@@ -293,6 +293,8 @@ async fn run_peer_add(
             endpoint_json: serde_json::json!({ "url": bundle.credential.server_url }),
             credential_ref,
             trust_tier,
+            default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+            confirm_before_autonomous_ask: true,
             enabled: true,
         },
     )?;
@@ -552,12 +554,15 @@ fn option_value(args: &[String], name: &str) -> Option<String> {
 
 fn parse_permission(value: &str) -> Result<RemoteDevicePermissionLevel, VibexError> {
     match value {
+        "peer-bot-only" | "peer_bot_only" | "colleague" => {
+            Ok(RemoteDevicePermissionLevel::PeerBotOnly)
+        }
         "read-only" | "read_only" | "readonly" => Ok(RemoteDevicePermissionLevel::ReadOnly),
         "approve-only" | "approve_only" | "approve" => Ok(RemoteDevicePermissionLevel::ApproveOnly),
         "full-control" | "full_control" | "full" => Ok(RemoteDevicePermissionLevel::FullControl),
         _ => Err(VibexError::validation(
             "server_permission_invalid",
-            "permission must be one of read-only, approve-only, or full-control",
+            "permission must be one of peer-bot-only, read-only, approve-only, or full-control",
         )),
     }
 }
@@ -660,6 +665,8 @@ mod tests {
                 endpoint_json: serde_json::json!({ "url": "https://peer-b.local:4242" }),
                 credential_ref: "peer-gpu-box".to_string(),
                 trust_tier: PeerTrustTier::SameOwner,
+                default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
                 enabled: true,
             },
         )

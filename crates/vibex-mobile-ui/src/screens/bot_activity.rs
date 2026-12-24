@@ -2888,6 +2888,11 @@ mod tests {
                 can_snooze: true,
                 can_dismiss: true,
                 snooze_presets: Vec::new(),
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
             }]),
             today: signal(BotTodaySummaryView {
                 delivered: vec!["Merged **PR #142** with `clippy` green".to_owned()],

@@ -1077,6 +1077,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: now,
             updated_at_ms: now,
             archived_at_ms: None,

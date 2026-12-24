@@ -201,6 +201,8 @@ pub struct BotSidebarSignals {
     pub hovered_row: Signal<Option<SidebarHoveredRow>>,
     pub sidebar_size: Signal<(f32, f32)>,
     pub hover_seq: Signal<u64>,
+    pub colleagues_collapsed: Signal<bool>,
+    pub colleague_disconnect_armed: Signal<Option<String>>,
 }
 
 impl Default for BotSidebarSignals {
@@ -254,6 +256,8 @@ impl BotSidebarSignals {
             hovered_row: signal(None),
             sidebar_size: signal((260.0_f32, 680.0_f32)),
             hover_seq: signal(0u64),
+            colleagues_collapsed: signal(false),
+            colleague_disconnect_armed: signal(None),
         }
     }
 
@@ -1665,7 +1669,7 @@ fn render_single_instance_body(
 
     if !has_any_visible {
         let b_empty_create = bridge.clone();
-        let b_empty_group = bridge;
+        let b_empty_group = bridge.clone();
         let filtered_empty = !query.is_empty() || has_extra_filters;
         list_col = list_col.child(
             view()
@@ -2012,7 +2016,365 @@ fn render_single_instance_body(
         }
     }
 
-    view().w_full().child(favorites_section).child(list_col)
+    let colleagues_section = render_linked_colleagues_section(snap, locale, theme, bridge, signals);
+
+    view()
+        .w_full()
+        .child(favorites_section)
+        .child(list_col)
+        .child(colleagues_section)
+}
+
+/// Renders the collapsible `互联联系人` (`Linked Colleagues`) section at the
+/// bottom of `BotSidebarRoot`. Hidden completely when zero colleagues are linked
+/// (Surface Spec §1.2 zero clutter before opt-in).
+fn render_linked_colleagues_section(
+    snap: &BotSpaceSnapshot,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+) -> AnyElement {
+    let colleagues: Vec<&vibex_core::PeerInstanceSummary> = snap
+        .peer_instances
+        .iter()
+        .filter(|peer| peer.trust_tier == vibex_core::PeerTrustTier::RestrictedPeer)
+        .collect();
+    if colleagues.is_empty() {
+        return view().into_element();
+    }
+
+    let online_count = colleagues.iter().filter(|p| p.online).count();
+    let collapsed = signals.colleagues_collapsed.get();
+    let armed_disconnect = signals.colleague_disconnect_armed.get();
+    let active_bot_id = match &snap.target {
+        crate::bridge::BotSpaceViewTarget::Bot(id) => Some(id.clone()),
+        _ => snap.statuses.first().map(|s| s.bot.id.clone()),
+    };
+
+    let header_title = locale.tr_fmt(
+        "Linked Bots · {online} online",
+        "Bot 互联 · {online} 在线",
+        "Bot 互聯 · {online} 在線",
+        &[("online", online_count.to_string())],
+    );
+
+    let b_add = bridge.clone();
+    let mut section = view()
+        .w_full()
+        .px(px(6.0))
+        .pt(px(10.0))
+        .pb(px(6.0))
+        .gap(px(4.0))
+        .child(
+            view()
+                .w_full()
+                .px(px(6.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(
+                    button()
+                        .on_press(move || {
+                            signals.colleagues_collapsed.set(!collapsed);
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(24.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            svg(if collapsed {
+                                icons::chevron_right()
+                            } else {
+                                icons::chevron_down()
+                            })
+                            .size(px(11.0))
+                            .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(header_title)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            b_add.send(BotSpaceCommand::OpenColleagueLinkDialog);
+                        })
+                        .size(px(20.0))
+                        .rounded(px(5.0))
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(svg(icons::plus()).size(px(11.0)).text_color(theme.fg_muted)),
+                ),
+        );
+
+    if !collapsed {
+        for peer in colleagues {
+            let bots = snap
+                .remote_peer_bots
+                .get(&peer.instance_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let status_text = if peer.online {
+                locale.tr("Online", "在线", "在線")
+            } else {
+                locale.tr("Offline", "离线", "離線")
+            };
+            let meta_line = if !bots.is_empty() {
+                format!(
+                    "{status_text} · {}",
+                    locale.tr_fmt(
+                        "{count} bots",
+                        "{count} 个 Bot",
+                        "{count} 個 Bot",
+                        &[("count", bots.len().to_string())],
+                    )
+                )
+            } else {
+                status_text.to_string()
+            };
+            let is_armed = armed_disconnect.as_deref() == Some(peer.instance_id.as_str());
+            let initial_char = peer
+                .display_name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+
+            let iid_arm = peer.instance_id.clone();
+            let mut peer_card = view()
+                .w_full()
+                .px(px(8.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(theme.surface_subtle)
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(7.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    view()
+                                        .size(px(24.0))
+                                        .rounded_full()
+                                        .bg(theme.surface_card)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            text(initial_char)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg_secondary),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(1.0))
+                                        .child(
+                                            text(peer.display_name.clone())
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(view().size(px(5.5)).rounded_full().bg(
+                                                    if peer.online {
+                                                        theme.success
+                                                    } else {
+                                                        theme.fg_muted
+                                                    },
+                                                ))
+                                                .child(
+                                                    text(meta_line)
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.fg_muted)
+                                                        .truncate(),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    signals.colleague_disconnect_armed.set(if is_armed {
+                                        None
+                                    } else {
+                                        Some(iid_arm.clone())
+                                    });
+                                })
+                                .size(px(20.0))
+                                .rounded(px(5.0))
+                                .items_center()
+                                .justify_center()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .child(
+                                    svg(icons::more_horizontal())
+                                        .size(px(11.5))
+                                        .text_color(theme.fg_muted),
+                                ),
+                        ),
+                );
+
+            if is_armed {
+                let b_disc = bridge.clone();
+                let iid_disc = peer.instance_id.clone();
+                let prompt = locale.tr_fmt(
+                    "Disconnect from \"{name}\"?",
+                    "断开与「{name}」的互联？",
+                    "中斷與「{name}」的互聯？",
+                    &[("name", peer.display_name.clone())],
+                );
+                peer_card = peer_card.child(
+                    view()
+                        .w_full()
+                        .p(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(with_alpha(theme.danger, 0.09))
+                        .border_1()
+                        .border_color(with_alpha(theme.danger, 0.28))
+                        .gap(px(5.0))
+                        .child(
+                            text(prompt)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Active Bot Link collaborations will cancel and this peer will lose access to your Bots.",
+                                "正在进行的 Bot 互联协作将被取消，对方将无法再访问你的 Bot。",
+                                "正在進行的 Bot 互聯協作將被取消，對方將無法再存取你的 Bot。",
+                            ))
+                            .text_size(px(10.0))
+                            .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(5.0))
+                                .child(pill_button(
+                                    locale.tr("Cancel", "取消", "取消"),
+                                    None,
+                                    theme.surface_card,
+                                    theme.surface_hover,
+                                    theme.fg_secondary,
+                                    None,
+                                    move || signals.colleague_disconnect_armed.set(None),
+                                ))
+                                .child(pill_button(
+                                    locale.tr("Disconnect", "断开互联", "中斷互聯"),
+                                    None,
+                                    theme.danger,
+                                    with_alpha(theme.danger, 0.85),
+                                    theme.danger_fg,
+                                    None,
+                                    move || {
+                                        signals.colleague_disconnect_armed.set(None);
+                                        b_disc.send(BotSpaceCommand::DisconnectColleague {
+                                            instance_id: iid_disc.clone(),
+                                        });
+                                    },
+                                )),
+                        ),
+                );
+            } else if !bots.is_empty() {
+                for remote_bot in bots.iter().take(4) {
+                    let b_ask = bridge.clone();
+                    let b_room = bridge.clone();
+                    let bid_opt = active_bot_id.clone();
+                    let prefill_draft = format!("@{} ", remote_bot.name);
+                    peer_card = peer_card.child(
+                        view()
+                            .w_full()
+                            .pl(px(4.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                text(remote_bot.name.clone())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_secondary)
+                                    .truncate(),
+                            )
+                            .child(
+                                view()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(pill_button(
+                                        locale.tr("Ask", "提问", "提問"),
+                                        None,
+                                        theme.surface_card,
+                                        theme.surface_hover,
+                                        theme.fg,
+                                        None,
+                                        move || {
+                                            if let Some(bid) = bid_opt.clone() {
+                                                b_ask.send(BotSpaceCommand::SelectBot(bid.clone()));
+                                                b_ask.prefill_composer(
+                                                    crate::bridge::PrefillComposerRequest {
+                                                        bot_id: bid,
+                                                        draft: prefill_draft.clone(),
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .child(pill_button(
+                                        locale.tr("Room", "拉群", "拉群"),
+                                        None,
+                                        theme.surface_card,
+                                        theme.surface_hover,
+                                        theme.fg_secondary,
+                                        None,
+                                        move || {
+                                            b_room.send(BotSpaceCommand::OpenNewGroup);
+                                        },
+                                    )),
+                            ),
+                    );
+                }
+            }
+
+            section = section.child(peer_card);
+        }
+    }
+
+    section.into_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2826,6 +3188,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: updated_at_ms,
             updated_at_ms,
             archived_at_ms: None,
@@ -3205,6 +3568,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 2_000,
         });
@@ -3329,6 +3697,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 1_000,
         });
@@ -3388,6 +3761,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 2_000,
         });

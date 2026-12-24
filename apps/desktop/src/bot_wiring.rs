@@ -384,6 +384,13 @@ pub(super) struct BotShellState {
     pub remote_peer_bots: HashMap<String, Vec<vibex_core::DiscoverablePeerBotSummary>>,
     pub remote_peer_workspaces: HashMap<String, Vec<vibex_core::PeerWorkspaceSummary>>,
     pub room_unreachable_members: HashMap<String, Vec<vibex_core::QualifiedBotRef>>,
+    pub selected_peer_inbound_collaborations: Vec<vibex_core::BotPeerInboundCollaborationRecord>,
+    pub selected_peer_link_overrides: Vec<vibex_core::BotPeerLinkOverride>,
+    pub selected_room_shared_items: Vec<vibex_core::BotRoomSharedItemRecord>,
+    pub colleague_link_dialog: vibex_bot_ui::bridge::BotColleagueLinkDialogState,
+    pub colleague_link_task: Option<Task<()>>,
+    pub colleague_lan_scan_task: Option<Task<()>>,
+    pub colleague_lan_window_task: Option<Task<()>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (synced from `BackendFacade`).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
     /// Latest measured `(main_stage_bounds, main_window_bounds)` captured from
@@ -1235,6 +1242,13 @@ impl BotShellState {
         self.remote_peer_bots.clear();
         self.remote_peer_workspaces.clear();
         self.room_unreachable_members.clear();
+        self.selected_peer_inbound_collaborations.clear();
+        self.selected_peer_link_overrides.clear();
+        self.selected_room_shared_items.clear();
+        self.colleague_link_dialog = Default::default();
+        self.colleague_link_task = None;
+        self.colleague_lan_scan_task = None;
+        self.colleague_lan_window_task = None;
         self.nsh_workspace_bot_id = None;
         self.nsh_workspace_dir.clear();
         self.nsh_workspace_files.clear();
@@ -2701,6 +2715,8 @@ impl VibexWorkbench {
                 peer_instances,
                 remote_grants,
                 remote_delegations,
+                peer_inbound_collaborations,
+                peer_link_overrides,
             ) = tokio::join!(
                 bot_api.memory_snapshot(bot_id.clone()),
                 bot_api.list_bot_sessions(bot_id.clone()),
@@ -2710,7 +2726,9 @@ impl VibexWorkbench {
                 bot_api.get_today_digest(Some(bot_id.clone()), Some(24)),
                 bot_api.list_peer_instances(),
                 bot_api.list_remote_grants(bot_id.clone()),
-                bot_api.list_remote_delegations(Some(bot_id), true),
+                bot_api.list_remote_delegations(Some(bot_id.clone()), true),
+                bot_api.list_peer_inbound_collaborations(bot_id.clone(), true),
+                bot_api.list_bot_peer_link_overrides(bot_id),
             );
             let routines = routines.unwrap_or_default();
             let mgmt_api = backend.management();
@@ -2757,6 +2775,8 @@ impl VibexWorkbench {
                 peer_instances,
                 remote_grants.unwrap_or_default(),
                 remote_delegations.unwrap_or_default(),
+                peer_inbound_collaborations.unwrap_or_default(),
+                peer_link_overrides.unwrap_or_default(),
                 remote_peer_bots,
                 remote_peer_workspaces,
             )
@@ -2773,6 +2793,8 @@ impl VibexWorkbench {
                 peer_instances,
                 remote_grants,
                 remote_delegations,
+                peer_inbound_collaborations,
+                peer_link_overrides,
                 remote_peer_bots,
                 remote_peer_workspaces,
             )) = runner.await
@@ -2807,6 +2829,9 @@ impl VibexWorkbench {
                     this.bot_shell.selected_today_digest = today_digest;
                     this.bot_shell.selected_remote_grants = remote_grants;
                     this.bot_shell.selected_remote_delegations = remote_delegations;
+                    this.bot_shell.selected_peer_inbound_collaborations =
+                        peer_inbound_collaborations;
+                    this.bot_shell.selected_peer_link_overrides = peer_link_overrides;
                     cx.notify();
                 }
             });
@@ -5392,16 +5417,24 @@ impl VibexWorkbench {
         };
         let requested_id = room_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .bot()
-                .list_bot_room_messages(room_id, Some(200))
-                .await
+            let bot_api = backend.bot();
+            let (messages, shared_items) = tokio::join!(
+                bot_api.list_bot_room_messages(room_id.clone(), Some(200)),
+                bot_api.list_bot_room_shared_items(room_id),
+            );
+            (messages, shared_items.unwrap_or_default())
         });
         self.bot_shell.room_detail_task = Some(cx.spawn(async move |this, cx| {
-            let fetched = runner.await.ok().and_then(Result::ok);
+            let (fetched, shared_items) = match runner.await {
+                Ok((msgs, items)) => (msgs.ok(), Some(items)),
+                Err(_) => (None, None),
+            };
             let _ = this.update(cx, |this, cx| {
                 let viewing_room = this.bot_shell.space_target.as_ref()
                     == Some(&BotSpaceTarget::Room(requested_id.clone()));
+                if viewing_room && let Some(items) = shared_items {
+                    this.bot_shell.selected_room_shared_items = items;
+                }
                 if let Some(messages) = fetched {
                     let last_visible = messages.iter().rev().find_map(|msg| {
                         if msg.sender_kind == BotRoomSenderKind::System {
@@ -7367,6 +7400,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -7394,6 +7428,11 @@ mod tests {
             approval_request_id: Some(request_id.to_string()),
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms,
         }
@@ -7420,6 +7459,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms,
         }

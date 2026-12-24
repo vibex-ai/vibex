@@ -907,6 +907,8 @@ pub struct BotRecord {
     pub memory_config: BotMemoryConfig,
     #[serde(default)]
     pub look_around: BotLookAroundConfig,
+    #[serde(default)]
+    pub peer_link_preset: crate::BotPeerLinkPreset,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     #[serde(default)]
@@ -924,6 +926,9 @@ pub enum BotSessionKind {
     LookAroundRun,
     TidyUpRun,
     StandbyTopic,
+    /// Isolated read-only session created for inbound colleague peer consults
+    /// and negotiations so external requests never bleed into `home_session_id`.
+    PeerConsult,
 }
 
 /// Association between a Bot and an underlying `AgentSession`.
@@ -1281,6 +1286,16 @@ pub struct BotNeedsYouEntry {
     pub source_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_instance_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_collaboration_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_action_kind: Option<crate::PeerNeedsYouActionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_recipient_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_reply_draft: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_redaction_warning: Option<String>,
     pub unread: bool,
     pub created_at_ms: i64,
 }
@@ -1592,6 +1607,11 @@ pub enum BotEvent {
     /// (never carries raw audio) for Remote v2 mobile/TUI status & approval sync.
     LiveCoPilotEvent {
         event: Box<crate::BotLiveCoPilotEvent>,
+    },
+    /// Tenant-scoped peer collaboration milestone/result emitted over
+    /// `bot_events.v1` and filtered by `target_origin_instance_id` at the gateway.
+    PeerCollaborationUpdated {
+        event: Box<crate::PeerCollaborationUpdatedEvent>,
     },
 }
 
@@ -1966,6 +1986,8 @@ pub struct BotPeerCollaborationOutcome {
     pub delegation_id: Option<AgentDelegationId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<BotItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<crate::PeerCollaborationPhase>,
     pub note: String,
 }
 
@@ -2151,6 +2173,7 @@ pub enum BotTimelineEventKind {
     RunningRoutine,
     UpdatedAvatar,
     ContextReset,
+    PeerCollaborationCard,
 }
 
 /// Structured JSON payload carried by `SystemNoticePayload.message` when the
@@ -2548,6 +2571,80 @@ pub enum RemoteBotAction {
         trace_id: String,
         idempotency_key: String,
     },
+    /// Updates a local Bot's 4-tier colleague peer link preset (local owner RPC only).
+    SetBotPeerLinkPreset {
+        bot_id: BotId,
+        preset: crate::BotPeerLinkPreset,
+    },
+    /// Lists per-colleague peer link overrides for a local Bot (local owner RPC only).
+    ListBotPeerLinkOverrides {
+        bot_id: BotId,
+    },
+    /// Creates or updates a per-colleague peer link override (local owner RPC only).
+    UpsertBotPeerLinkOverride(crate::UpsertBotPeerLinkOverrideRequest),
+    /// Removes a per-colleague peer link override (local owner RPC only).
+    RemoveBotPeerLinkOverride {
+        bot_id: BotId,
+        instance_id: crate::PeerInstanceId,
+    },
+    /// Lists durable inbound peer collaboration records for a local Bot (local owner RPC only).
+    ListPeerInboundCollaborations {
+        bot_id: BotId,
+        #[serde(default)]
+        include_terminal: bool,
+    },
+    /// Resolves a pending inbound peer collaboration card from owner's `Needs you`
+    /// (`SendReply`, `KeepInternalOnly`, `ApproveConsensus`, `ClaimHandoff`, or `Decline`;
+    /// local owner RPC only).
+    ResolvePeerInboundCollaboration {
+        collaboration_id: String,
+        action: crate::ResolvePeerInboundAction,
+    },
+    /// Cancels an active outbound peer collaboration ticket initiated by this runtime
+    /// (local owner RPC only).
+    CancelPeerCollaboration {
+        delegation_id: String,
+    },
+    /// Delivers the next bounded turn (or consensus proposal) inside an active
+    /// multi-turn peer negotiation (`PeerBotCollaborate` federation RPC).
+    SendPeerNegotiationTurn {
+        trace_id: String,
+        idempotency_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_instance_id: Option<crate::PeerInstanceId>,
+        from_bot_id: BotId,
+        to_bot_id: BotId,
+        round_index: u8,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consensus_proposal: Option<crate::PeerConsensusProposal>,
+    },
+    /// Approves or declines a converged consensus proposal on an initiator-side
+    /// peer collaboration ticket (local owner RPC only).
+    ApproveOutboundPeerConsensus {
+        delegation_id: String,
+        approved: bool,
+    },
+    /// Promotes an active or settled peer collaboration into a Host-Anchored
+    /// cross-colleague `BotRoom` seeded with prior summary and checklist items
+    /// (local owner RPC only).
+    PromotePeerCollaborationToRoom {
+        delegation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Lists host-anchored shared checklist items for a `BotRoom` (local owner RPC only).
+    ListBotRoomSharedItems {
+        room_id: String,
+    },
+    /// Creates or updates a host-anchored shared checklist item for a `BotRoom`
+    /// (local owner RPC only).
+    UpsertBotRoomSharedItem(crate::UpsertBotRoomSharedItemRequest),
+    /// Deletes a host-anchored shared checklist item from a `BotRoom` (local owner RPC only).
+    DeleteBotRoomSharedItem {
+        room_id: String,
+        item_id: String,
+    },
     /// Probes the host's conservative Live Co-Pilot capabilities.
     LiveCoPilotProbeCapabilities,
     /// Reads the currently active host-wide Live Co-Pilot session snapshot (if any).
@@ -2643,6 +2740,9 @@ impl RemoteBotAction {
                 | Self::ReadRemoteDelegationTimeline { .. }
                 | Self::ListDiscoverablePeerBots
                 | Self::GetPeerCollaborationStatus { .. }
+                | Self::ListBotPeerLinkOverrides { .. }
+                | Self::ListPeerInboundCollaborations { .. }
+                | Self::ListBotRoomSharedItems { .. }
                 | Self::LiveCoPilotProbeCapabilities
                 | Self::LiveCoPilotGetSnapshot
                 | Self::RunDreamDistillation {
@@ -2684,6 +2784,9 @@ impl RemoteBotAction {
                 | Self::ReadRemoteDelegationTimeline { .. }
                 | Self::ListDiscoverablePeerBots
                 | Self::GetPeerCollaborationStatus { .. }
+                | Self::ListBotPeerLinkOverrides { .. }
+                | Self::ListPeerInboundCollaborations { .. }
+                | Self::ListBotRoomSharedItems { .. }
                 | Self::LiveCoPilotProbeCapabilities
                 | Self::LiveCoPilotGetSnapshot
         )
@@ -2697,6 +2800,7 @@ impl RemoteBotAction {
             Self::ListDiscoverablePeerBots
                 | Self::ReceivePeerCollaboration { .. }
                 | Self::ReceivePeerCollaborationResult { .. }
+                | Self::SendPeerNegotiationTurn { .. }
                 | Self::ExecuteRemoteRoomTurn { .. }
                 | Self::GetPeerCollaborationStatus { .. }
         )
@@ -2806,6 +2910,7 @@ mod tests {
             accepted_offers: vec!["grant-repo:1".to_string()],
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: crate::BotPeerLinkPreset::Off,
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
             archived_at_ms: None,

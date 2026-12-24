@@ -459,8 +459,38 @@ impl RuntimeConnectionPool {
         client: DesktopRemoteClient,
         now_ms: i64,
     ) {
-        self.peer_pool
-            .mark_online(runtime_id, kind, route, &client, now_ms);
+        self.install_online_client_with_trust(
+            runtime_id,
+            kind,
+            route,
+            client,
+            vibex_core::PeerTrustTier::SameOwner,
+            vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+            now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_online_client_with_trust(
+        &mut self,
+        runtime_id: &str,
+        kind: RemoteRuntimeKind,
+        route: RuntimeRouteBadge,
+        client: DesktopRemoteClient,
+        trust_tier: vibex_core::PeerTrustTier,
+        default_peer_link_preset: vibex_core::BotPeerLinkPreset,
+        now_ms: i64,
+    ) {
+        self.peer_pool.mark_online_with_trust(
+            runtime_id,
+            kind,
+            route,
+            &client,
+            trust_tier,
+            default_peer_link_preset,
+            true,
+            now_ms,
+        );
         let slot = self.ensure_slot(runtime_id, kind);
         slot.client = Some(client);
         slot.state = RuntimeConnectionState::Online { route };
@@ -705,6 +735,8 @@ mod tests {
             added_at_ms: 100,
             last_connected_at_ms: last_connected,
             auto_connect,
+            trust_tier: vibex_core::PeerTrustTier::SameOwner,
+            default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
         }
     }
 

@@ -7212,6 +7212,7 @@ fn push_offer_panel(
         }
     }
     let permission = match offer.permission {
+        vibex_core::RemoteDevicePermissionLevel::PeerBotOnly => "Bot link",
         vibex_core::RemoteDevicePermissionLevel::ReadOnly => strings.permission_read_only(),
         vibex_core::RemoteDevicePermissionLevel::ApproveOnly => strings.permission_approve_only(),
         vibex_core::RemoteDevicePermissionLevel::FullControl => strings.permission_full_control(),
@@ -7799,6 +7800,7 @@ fn render_paired_devices(
                 theme.base()
             };
             let permission = match device.permission_level {
+                vibex_core::RemoteDevicePermissionLevel::PeerBotOnly => "Bot link",
                 vibex_core::RemoteDevicePermissionLevel::ReadOnly => strings.permission_read_only(),
                 vibex_core::RemoteDevicePermissionLevel::ApproveOnly => {
                     strings.permission_approve_only()
@@ -13740,6 +13742,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms: 100,
         }];

@@ -10,6 +10,113 @@ use vibex_core::{
 
 pub const LAN_PAIRING_SERVICE_TYPE: &str = "_vibex._tcp.local.";
 
+/// One peer Vibex instance discovered on the local network via mDNS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanDiscoveredColleague {
+    pub advertisement_id: String,
+    pub display_name: String,
+    pub server_id: Option<String>,
+    pub server_identity_public_key: Option<String>,
+    pub direct_origin: Option<String>,
+    pub port: u16,
+    pub zero_config: bool,
+}
+
+/// Runs a bounded, non-panicking mDNS browse on `_vibex._tcp.local.` to locate
+/// nearby colleagues advertising pairing availability on the office LAN.
+pub fn discover_lan_colleagues(
+    timeout: std::time::Duration,
+    exclude_server_id: Option<&str>,
+) -> Vec<LanDiscoveredColleague> {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    let Ok(daemon) = ServiceDaemon::new() else {
+        return Vec::new();
+    };
+    let Ok(receiver) = daemon.browse(LAN_PAIRING_SERVICE_TYPE) else {
+        let _ = daemon.shutdown();
+        return Vec::new();
+    };
+    let deadline = Instant::now()
+        + timeout.clamp(
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(3),
+        );
+    let mut found: BTreeMap<String, LanDiscoveredColleague> = BTreeMap::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match receiver.recv_timeout(remaining) {
+            Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
+                let props = info.get_properties();
+                let pairing = props.get_property_val_str("pairing").unwrap_or_default();
+                if pairing != "available" {
+                    continue;
+                }
+                let server_id = props
+                    .get_property_val_str("server_id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let (Some(excl), Some(sid)) = (exclude_server_id, server_id.as_deref())
+                    && excl == sid
+                {
+                    continue;
+                }
+                let advertisement_id = props
+                    .get_property_val_str("advertisement_id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| info.get_fullname().to_string());
+                let display_name = props
+                    .get_property_val_str("display_name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| info.get_hostname().trim_end_matches('.').to_string());
+                let port = info.get_port();
+                let zero_config = props.get_property_val_str("mode") == Some("zero_config");
+                let server_identity_public_key = props
+                    .get_property_val_str("server_identity_public_key")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let scheme = if zero_config { "http" } else { "https" };
+                let direct_origin = info
+                    .get_addresses_v4()
+                    .into_iter()
+                    .next()
+                    .map(|ip| format!("{scheme}://{ip}:{port}"));
+                let dedup_key = server_id
+                    .clone()
+                    .unwrap_or_else(|| advertisement_id.clone());
+                found.insert(
+                    dedup_key,
+                    LanDiscoveredColleague {
+                        advertisement_id,
+                        display_name,
+                        server_id,
+                        server_identity_public_key,
+                        direct_origin,
+                        port,
+                        zero_config,
+                    },
+                );
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = daemon.stop_browse(LAN_PAIRING_SERVICE_TYPE);
+    let _ = daemon.shutdown();
+    found.into_values().collect()
+}
+
 pub trait LanPairingAdvertiser: Send + Sync {
     fn start(&self, advertisement: &RemoteLanPairingAdvertisement) -> VibexResult<()>;
     fn stop(&self) -> VibexResult<()>;

@@ -14,16 +14,18 @@ use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, AgentSessionState, BotAutonomyPreset, BotAvatar,
     BotAvatarColor, BotBtwResponse, BotDreamReport, BotExpressionState, BotHomeSessionSummary,
     BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotMemoryScope, BotMemorySnapshot,
-    BotOfferCard, BotPeerMessageKind, BotRemoteDelegationRecord, BotRemoteGrant,
-    BotRemoteGrantKind, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
+    BotOfferCard, BotPeerInboundCollaborationRecord, BotPeerLinkOverride, BotPeerLinkPreset,
+    BotPeerMessageKind, BotRemoteDelegationRecord, BotRemoteGrant, BotRemoteGrantKind,
+    BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSharedItemRecord,
     BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
     BotTodayDigest, BotUpNextSuggestion, BotWaitId, DiscoverablePeerBotSummary,
     DismissUiSurfaceRequest, MessageAttachment, PeerInstanceSummary, PeerWorkspaceSummary,
     PermissionResponseKind, ProjectId, QualifiedBotRef, ResolveElicitationRequest,
-    RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
-    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
-    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
-    UiSurfacePayload, VibexSessionId, WorkspaceId,
+    ResolvePeerInboundAction, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
+    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
+    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
+    SubmitUiSurfaceRequest, TimelineItem, UiSurfacePayload, UpsertBotRoomSharedItemRequest,
+    VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -768,6 +770,16 @@ pub struct BotSpaceSnapshot {
     /// Remote federated room members that were unreachable on the latest send,
     /// keyed by `room_id`.
     pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
+    /// Inbound peer collaborations (active + recent visits) for the active Bot,
+    /// backing the isolated `来访记录` drawer and rich `Needs you` decision cards.
+    pub peer_inbound_collaborations: Vec<BotPeerInboundCollaborationRecord>,
+    /// Per-colleague peer link preset/project overrides for the active Bot.
+    pub bot_peer_link_overrides: Vec<BotPeerLinkOverride>,
+    /// Host-anchored shared checklist items for the currently open Room.
+    pub room_shared_items: Vec<BotRoomSharedItemRecord>,
+    /// Compact 1-step `Bot 互联` (`Bot Link`) dialog state hosted inside
+    /// `BotMainRoot` and driven by the desktop runtime.
+    pub colleague_link_dialog: BotColleagueLinkDialogState,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
     /// Bot whose SayGo Companion Pill is still waiting for its first configured
@@ -829,6 +841,45 @@ pub struct BotSpaceSnapshot {
     pub selected_runtime_id: Option<String>,
     /// Ordered runtime sections when `multi_instance_mode != BotSidebarMultiInstanceMode::Single`.
     pub runtime_sections: Vec<BotRuntimeSectionSnapshot>,
+}
+
+/// One nearby peer discovered on the local network via mDNS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotLanNearbyColleague {
+    pub advertisement_id: String,
+    pub display_name: String,
+    pub server_id: Option<String>,
+    pub server_identity_public_key: Option<String>,
+    pub direct_origin: Option<String>,
+    pub port: u16,
+    pub zero_config: bool,
+}
+
+/// One incoming LAN Bot Link request waiting for local owner approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotIncomingLanLinkRequest {
+    pub request_id: String,
+    pub display_name: String,
+    pub verification_code: String,
+    pub expires_at_ms: i64,
+}
+
+/// Snapshot for the compact 1-step `Bot 互联` (`Link Bot`) dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BotColleagueLinkDialogState {
+    pub open: bool,
+    pub invite_code: Option<String>,
+    pub invite_qr_rows: Vec<Vec<bool>>,
+    pub invite_expires_at_ms: Option<i64>,
+    pub invite_busy: bool,
+    pub invite_error: Option<String>,
+    pub connect_busy: bool,
+    pub connect_error: Option<String>,
+    pub active_lan_peer_name: Option<String>,
+    pub active_lan_verification_code: Option<String>,
+    pub lan_scanning: bool,
+    pub lan_colleagues: Vec<BotLanNearbyColleague>,
+    pub incoming_lan_requests: Vec<BotIncomingLanLinkRequest>,
 }
 
 /// Remote instance grant drafted during Bot creation before a `BotId` exists.
@@ -1118,6 +1169,10 @@ impl BotSpaceSnapshot {
             remote_peer_bots: self.remote_peer_bots.clone(),
             remote_peer_workspaces: self.remote_peer_workspaces.clone(),
             room_unreachable_members: self.room_unreachable_members.clone(),
+            peer_inbound_collaborations: self.peer_inbound_collaborations.clone(),
+            bot_peer_link_overrides: self.bot_peer_link_overrides.clone(),
+            room_shared_items: self.room_shared_items.clone(),
+            colleague_link_dialog: self.colleague_link_dialog.clone(),
             active_live_copilot: self.active_live_copilot.clone(),
             takeoff_pending_live_bot_id: self.takeoff_pending_live_bot_id.clone(),
             returning_live_bot_id: self.returning_live_bot_id.clone(),
@@ -1646,6 +1701,92 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         local_approval_id: String,
         response: PermissionResponseKind,
+    },
+    /// Opens the compact 1-step `Bot 互联` (`Bot Link`) pairing dialog.
+    OpenColleagueLinkDialog,
+    /// Closes the `Bot 互联` pairing dialog.
+    CloseColleagueLinkDialog,
+    /// Scans the office LAN via mDNS for colleagues advertising pairing.
+    RefreshLanNearbyColleagues,
+    /// Generates a fresh 10-minute `PeerBotOnly` colleague pairing code + QR.
+    GenerateColleagueInvite,
+    /// Pairs with a peer using their pairing code/link and assigns the
+    /// selected default `BotPeerLinkPreset`.
+    ConnectColleagueByCode {
+        code: String,
+        default_preset: BotPeerLinkPreset,
+    },
+    /// Initiates a one-click LAN Bot Link handshake directly with a discovered
+    /// peer on the local network (displaying a 6-digit verification code until
+    /// the peer owner approves).
+    ConnectLanPeer {
+        display_name: String,
+        direct_origin: String,
+        zero_config: bool,
+        server_id: Option<String>,
+        server_identity_public_key: Option<String>,
+        default_preset: BotPeerLinkPreset,
+    },
+    /// Approves or rejects an incoming LAN Bot Link request waiting on the
+    /// local `PeerBotOnly` pairing window.
+    DecideIncomingLanLink {
+        request_id: String,
+        approve: bool,
+    },
+    /// Disconnects and revokes a linked colleague instance.
+    DisconnectColleague {
+        instance_id: String,
+    },
+    /// Updates one Bot's default 4-tier colleague link preset.
+    SetBotPeerLinkPreset {
+        bot_id: BotId,
+        preset: BotPeerLinkPreset,
+    },
+    /// Upserts a per-colleague preset or readable-project override for a Bot.
+    SetBotPeerLinkOverride {
+        bot_id: BotId,
+        instance_id: String,
+        preset: BotPeerLinkPreset,
+        allowed_project_ids: Option<Vec<ProjectId>>,
+    },
+    /// Removes a per-colleague override so the Bot falls back to its default preset.
+    RemoveBotPeerLinkOverride {
+        bot_id: BotId,
+        instance_id: String,
+    },
+    /// Resolves a colleague `Needs you` decision card (send reply, keep internal,
+    /// approve consensus, claim handoff, or decline).
+    ResolvePeerInboundCollaboration {
+        bot_id: BotId,
+        collaboration_id: String,
+        action: ResolvePeerInboundAction,
+    },
+    /// Approves or rejects a converged consensus proposal on the initiator side.
+    ApproveOutboundPeerConsensus {
+        bot_id: BotId,
+        delegation_id: String,
+        approved: bool,
+    },
+    /// Cancels an active or offline-queued outbound colleague collaboration.
+    CancelPeerCollaboration {
+        bot_id: BotId,
+        delegation_id: String,
+    },
+    /// Promotes a 1:1 colleague collaboration into a Host-anchored `BotRoom`.
+    PromotePeerCollaborationToRoom {
+        bot_id: BotId,
+        delegation_id: String,
+        title: Option<String>,
+    },
+    /// Creates or updates a Host-anchored shared checklist item inside a Room.
+    UpsertBotRoomSharedItem {
+        room_id: String,
+        request: UpsertBotRoomSharedItemRequest,
+    },
+    /// Deletes a shared checklist item inside a Room.
+    DeleteBotRoomSharedItem {
+        room_id: String,
+        item_id: String,
     },
     HandOverWorkspace {
         bot_id: BotId,
@@ -2238,6 +2379,7 @@ mod tests {
                 accepted_offers: Vec::new(),
                 memory_config: vibex_core::BotMemoryConfig::default(),
                 look_around: vibex_core::BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
                 created_at_ms: 100,
                 updated_at_ms: 200,
                 archived_at_ms: None,
