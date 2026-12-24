@@ -98789,7 +98789,7 @@ impl VibexWorkbench {
                                 )
                             })
                             .child(
-                                div()
+                                v_flex()
                                     .relative()
                                     .w_full()
                                     .min_w_0()
@@ -118230,7 +118230,7 @@ impl VibexWorkbench {
                         this.child(approval)
                     })
                     .child(
-                        div()
+                        v_flex()
                             .relative()
                             .w_full()
                             .min_w_0()
