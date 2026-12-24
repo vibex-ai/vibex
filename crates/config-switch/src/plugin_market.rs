@@ -46,6 +46,7 @@ const MAX_SIGNATURE_BYTES: usize = 1024;
 const MAX_README_FETCH_BYTES: usize = 256 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const ARCHIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SEARCH_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,7 +305,17 @@ impl PluginConfigService {
         {
             return Ok(cached);
         }
-        let bytes = self.fetch_public_bytes(download_url, max_bytes)?;
+        let bytes = match self.fetch_public_bytes_with_timeout(
+            download_url,
+            max_bytes,
+            ARCHIVE_REQUEST_TIMEOUT,
+        ) {
+            Ok(bytes) => bytes,
+            Err(first_err) if first_err.category == vibex_core::ErrorCategory::Remote => self
+                .fetch_public_bytes_with_timeout(download_url, max_bytes, ARCHIVE_REQUEST_TIMEOUT)
+                .map_err(|_| first_err)?,
+            Err(err) => return Err(err),
+        };
         if sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256)
             && let Some(parent) = archive_cache.parent()
             && fs::create_dir_all(parent).is_ok()
@@ -324,7 +335,7 @@ impl PluginConfigService {
             .join(item.entry.plugin_id.as_str())
             .join(&version_info.version);
         let marker_path = preview_dir.join(".vibex-preview-sha256");
-        let manifest_path = preview_dir.join("plugin.json");
+        let manifest_path = preview_dir.join("vibex-plugin.json");
         if let Ok(marker) = fs::read_to_string(&marker_path)
             && marker.trim().eq_ignore_ascii_case(&version_info.sha256)
             && let Ok(raw_manifest) = fs::read_to_string(&manifest_path)
@@ -367,6 +378,90 @@ impl PluginConfigService {
         Ok((preview_dir, manifest))
     }
 
+    fn fetch_raw_preview_asset(
+        &self,
+        raw_bases: &[String],
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        if !is_safe_plugin_relative_path(rel_path) {
+            return None;
+        }
+        for base in raw_bases {
+            let url = format!("{base}/{rel_path}");
+            if let Ok(bytes) = self.fetch_public_bytes(&url, max_bytes) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    /// Stages Theme Pack v2 visual assets (wallpapers, SVG icon overrides, and
+    /// decorations) referenced by `contribution` from raw repository mirrors
+    /// into `plugins/preview-cache/<plugin_id>/<version>-raw/` when the full
+    /// `.vbxpkg` release archive could not be fetched.
+    fn stage_raw_theme_v2_assets(
+        &self,
+        plugin_id: &PluginId,
+        version: &str,
+        raw_bases: &[String],
+        contribution: &vibex_core::PluginThemeContribution,
+    ) -> Option<PathBuf> {
+        let mut asset_paths: Vec<(&str, bool)> = Vec::new();
+        if let Some(wp) = &contribution.wallpaper {
+            if let Some(light) = wp.light.as_deref() {
+                asset_paths.push((light, false));
+            }
+            if let Some(dark) = wp.dark.as_deref() {
+                asset_paths.push((dark, false));
+            }
+        }
+        for rel in contribution.icon_overrides.values() {
+            asset_paths.push((rel.as_str(), true));
+        }
+        for deco in &contribution.decorations {
+            let is_svg = deco.asset.to_ascii_lowercase().ends_with(".svg");
+            asset_paths.push((deco.asset.as_str(), is_svg));
+        }
+        if asset_paths.is_empty() {
+            return None;
+        }
+
+        let cache_dir = self
+            .preview_cache_root()
+            .join(plugin_id.as_str())
+            .join(format!("{version}-raw"));
+        let mut staged_any = false;
+        for (rel, require_safe_svg) in asset_paths {
+            if !is_safe_plugin_relative_path(rel) {
+                continue;
+            }
+            let dest = cache_dir.join(rel);
+            if dest.is_file() {
+                staged_any = true;
+                continue;
+            }
+            let max_bytes = if require_safe_svg {
+                vibex_core::PLUGIN_THEME_MAX_SVG_BYTES
+            } else {
+                vibex_core::PLUGIN_MAX_SINGLE_FILE_BYTES as usize
+            };
+            let Some(bytes) = self.fetch_raw_preview_asset(raw_bases, rel, max_bytes) else {
+                continue;
+            };
+            if require_safe_svg && !vibex_core::is_safe_plugin_svg_bytes(&bytes) {
+                continue;
+            }
+            if let Some(parent) = dest.parent()
+                && fs::create_dir_all(parent).is_ok()
+                && fs::write(&dest, &bytes).is_ok()
+            {
+                staged_any = true;
+            }
+        }
+        staged_any.then_some(cache_dir)
+    }
+
     pub(crate) fn preview_marketplace_theme(
         &self,
         req: PluginThemePreviewRequest,
@@ -394,7 +489,8 @@ impl PluginConfigService {
         // Pack v2 wallpapers, decorations, effects, and icon overrides before
         // installation (and warms the verified archive cache for instant
         // "Install & apply").
-        if let Ok(version_info) = select_market_version(&item.versions, req.version.as_deref())
+        let selected_version = select_market_version(&item.versions, req.version.as_deref()).ok();
+        if let Some(version_info) = selected_version
             && !version_info.download_url.trim().is_empty()
             && !version_info.sha256.trim().is_empty()
             && let Ok((preview_dir, manifest)) =
@@ -410,8 +506,10 @@ impl PluginConfigService {
             return Ok(payload);
         }
 
-        // Fallback path when no archive is reachable: fetch raw theme JSON next
-        // to `readme_url` so palette-only preview still works.
+        // Fallback path when the `.vbxpkg` archive is unreachable: fetch the
+        // theme JSON and declared Theme Pack v2 visual assets from raw
+        // repository mirrors next to `readme_url` so live try-on still renders
+        // full wallpapers, decorations, effects, and SVG icon overrides.
         let raw_base = item
             .readme_url
             .as_deref()
@@ -422,17 +520,19 @@ impl PluginConfigService {
                     "marketplace entry does not expose theme preview files",
                 )
             })?;
+        let raw_bases = raw_preview_mirror_bases(&raw_base);
+        let fallback_version = selected_version
+            .map(|v| v.version.as_str())
+            .unwrap_or(item.entry.latest_version.as_str());
 
         let allow_default_fallback = requested_slug.is_empty() || requested_slug == item.entry.slug;
         let mut fallback_candidate: Option<(vibex_core::PluginThemeContribution, String, String)> =
             None;
 
         for contribution in &item.manifest.contributes.themes {
-            if !is_safe_plugin_relative_path(&contribution.path) {
-                continue;
-            }
-            let theme_url = format!("{raw_base}/{}", contribution.path);
-            let Ok(bytes) = self.fetch_public_bytes(&theme_url, 512 * 1024) else {
+            let Some(bytes) =
+                self.fetch_raw_preview_asset(&raw_bases, &contribution.path, 512 * 1024)
+            else {
                 continue;
             };
             let raw = String::from_utf8_lossy(&bytes).into_owned();
@@ -448,11 +548,19 @@ impl PluginConfigService {
                         "marketplace theme preview failed validation",
                     ));
                 }
+                let asset_dir = self
+                    .stage_raw_theme_v2_assets(
+                        &req.plugin_id,
+                        fallback_version,
+                        &raw_bases,
+                        contribution,
+                    )
+                    .map(|p| p.to_string_lossy().into_owned());
                 return Ok(PluginThemePreviewPayload {
                     plugin_id: req.plugin_id,
                     theme_id: format!("{}--{}", item.entry.slug, requested_slug),
                     theme_json: raw,
-                    asset_dir: None,
+                    asset_dir,
                     contribution: Some(contribution.clone()),
                 });
             }
@@ -475,11 +583,19 @@ impl PluginConfigService {
                     "marketplace theme preview failed validation",
                 ));
             }
+            let asset_dir = self
+                .stage_raw_theme_v2_assets(
+                    &req.plugin_id,
+                    fallback_version,
+                    &raw_bases,
+                    &contribution,
+                )
+                .map(|p| p.to_string_lossy().into_owned());
             return Ok(PluginThemePreviewPayload {
                 plugin_id: req.plugin_id,
                 theme_id: format!("{}--{}", item.entry.slug, resolved_slug),
                 theme_json: raw,
-                asset_dir: None,
+                asset_dir,
                 contribution: Some(contribution),
             });
         }
@@ -1315,10 +1431,19 @@ impl PluginConfigService {
         raw_url: &str,
         max_bytes: usize,
     ) -> VibexResult<Vec<u8>> {
+        self.fetch_public_bytes_with_timeout(raw_url, max_bytes, REQUEST_TIMEOUT)
+    }
+
+    fn fetch_public_bytes_with_timeout(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> VibexResult<Vec<u8>> {
         self.validate_outbound_url(raw_url)?;
         let client = Client::builder()
             .redirect(Policy::none())
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(timeout)
             .user_agent("vibex-plugin-client/1.0")
             .build()
             .map_err(|err| {
@@ -1451,6 +1576,47 @@ pub fn verify_ed25519_signature(
                 "catalog Ed25519 signature verification failed",
             )
         })
+}
+
+fn raw_preview_mirror_bases(raw_base: &str) -> Vec<String> {
+    let trimmed = raw_base.trim_end_matches('/');
+    let mut bases = vec![trimmed.to_owned()];
+    if let Some(rest) = trimmed.strip_prefix("https://raw.githubusercontent.com/") {
+        let mut parts = rest.splitn(4, '/');
+        if let (Some(owner), Some(repo), Some(git_ref), tail) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && !git_ref.is_empty()
+        {
+            let mut mirror = format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{git_ref}");
+            if let Some(subdir) = tail
+                && !subdir.is_empty()
+            {
+                mirror.push('/');
+                mirror.push_str(subdir);
+            }
+            bases.push(mirror);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("https://cdn.jsdelivr.net/gh/") {
+        let mut parts = rest.splitn(3, '/');
+        if let (Some(owner), Some(repo_at_ref), tail) = (parts.next(), parts.next(), parts.next())
+            && let Some((repo, git_ref)) = repo_at_ref.split_once('@')
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && !git_ref.is_empty()
+        {
+            let mut mirror = format!("https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}");
+            if let Some(subdir) = tail
+                && !subdir.is_empty()
+            {
+                mirror.push('/');
+                mirror.push_str(subdir);
+            }
+            bases.push(mirror);
+        }
+    }
+    bases
 }
 
 fn highest_compatible_version(versions: &[PluginMarketVersionInfo]) -> Option<String> {
@@ -2136,5 +2302,421 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.code, "plugin_theme_invalid");
+    }
+
+    fn write_sample_theme_v2_dir(root: &Path) -> (PluginManifest, Vec<u8>) {
+        fs::create_dir_all(root.join("themes")).unwrap();
+        fs::create_dir_all(root.join("assets/icons")).unwrap();
+        let theme_json = json!({
+            "schemaVersion": "vibex-theme-file.v1",
+            "name": "Holiday Pack",
+            "themes": [
+                {
+                    "id": "holiday-dark",
+                    "name": "Holiday Dark",
+                    "mode": "dark",
+                    "semanticColors": {
+                        "background": "#0c1410",
+                        "foreground": "#f4efe4",
+                        "primary": "#d64545"
+                    }
+                },
+                {
+                    "id": "holiday-light",
+                    "name": "Holiday Light",
+                    "mode": "light",
+                    "semanticColors": {
+                        "background": "#fcf9f2",
+                        "foreground": "#1a261f",
+                        "primary": "#b91c1c"
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let svg_send = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\"/></svg>";
+        let fake_png = b"\x89PNG\r\n\x1a\nfake-hat-png";
+        let fake_jpg_dark = b"\xff\xd8\xff\xe0fake-dark-jpg";
+        let fake_jpg_light = b"\xff\xd8\xff\xe0fake-light-jpg";
+
+        fs::write(root.join("themes/holiday.json"), &theme_json).unwrap();
+        fs::write(root.join("assets/wallpaper-dark.jpg"), fake_jpg_dark).unwrap();
+        fs::write(root.join("assets/wallpaper-light.jpg"), fake_jpg_light).unwrap();
+        fs::write(root.join("assets/hat.png"), fake_png).unwrap();
+        fs::write(root.join("assets/icons/send.svg"), svg_send).unwrap();
+        fs::write(root.join("README.md"), "# Holiday Pack\n").unwrap();
+
+        let contrib = PluginThemeContribution {
+            path: "themes/holiday.json".to_owned(),
+            wallpaper: Some(vibex_core::PluginThemeWallpaper {
+                light: Some("assets/wallpaper-light.jpg".to_owned()),
+                dark: Some("assets/wallpaper-dark.jpg".to_owned()),
+                fit: Some("cover".to_owned()),
+                default_opacity: None,
+                dim_percent: Some(36),
+                blur_percent: Some(0),
+            }),
+            icon_overrides: BTreeMap::from([(
+                "composer_send".to_owned(),
+                "assets/icons/send.svg".to_owned(),
+            )]),
+            decorations: vec![vibex_core::PluginThemeDecoration {
+                slot: vibex_core::PluginThemeDecorationSlot::ComposerTopLeft,
+                asset: "assets/hat.png".to_owned(),
+                width: 48.0,
+                height: 44.0,
+                offset_x: -10.0,
+                offset_y: -20.0,
+                opacity: Some(0.95),
+                mode: None,
+            }],
+            effects: Some(vibex_core::PluginThemeEffects {
+                composer_border: Some(vibex_core::PluginComposerBorderEffect {
+                    kind: "festive_shimmer".to_owned(),
+                    colors: vec!["#c7343a".to_owned(), "#e6b85c".to_owned()],
+                    intensity: Some(0.75),
+                    animated: true,
+                }),
+                ambient: Some(vibex_core::PluginAmbientEffect {
+                    kind: "snowfall".to_owned(),
+                    colors: vec!["#ffffff".to_owned()],
+                    density: Some(0.5),
+                    speed: Some(0.8),
+                    opacity: Some(0.45),
+                }),
+            }),
+        };
+
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: PluginId::parse("acme.holiday-pack").unwrap(),
+            slug: "holiday-pack".to_owned(),
+            name: "Holiday Pack".to_owned(),
+            version: "0.2.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: None,
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "Full Theme Pack v2 preview test".to_owned(),
+            description_locales: BTreeMap::new(),
+            category: PluginCategory::Theme,
+            tags: vec!["theme".to_owned()],
+            icon: None,
+            homepage: Some("https://example.org/holiday-pack".to_owned()),
+            repository: Some("https://github.com/acme/vibex-plugin-holiday-pack".to_owned()),
+            contributes: PluginContributes {
+                themes: vec![contrib],
+                ..Default::default()
+            },
+            capabilities: PluginCapabilities {
+                theme: vec!["provide".to_owned()],
+                ..Default::default()
+            },
+        };
+        fs::write(
+            root.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default();
+            for rel in [
+                "vibex-plugin.json",
+                "themes/holiday.json",
+                "assets/wallpaper-dark.jpg",
+                "assets/wallpaper-light.jpg",
+                "assets/hat.png",
+                "assets/icons/send.svg",
+                "README.md",
+            ] {
+                zip.start_file(rel, options).unwrap();
+                zip.write_all(&fs::read(root.join(rel)).unwrap()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        (manifest, buf.into_inner())
+    }
+
+    #[test]
+    fn marketplace_theme_v2_preview_stages_full_assets_and_hits_vibex_plugin_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let src_dir = home.path().join("src-holiday");
+        let (manifest, zip_bytes) = write_sample_theme_v2_dir(&src_dir);
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let now_ms = unix_timestamp_ms();
+
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            entries: vec![SignedCatalogItem {
+                entry: PluginMarketEntry {
+                    plugin_id: manifest.id.clone(),
+                    slug: manifest.slug.clone(),
+                    name: manifest.name.clone(),
+                    publisher: manifest.publisher.clone(),
+                    trust_tier: PluginTrustTier::Official,
+                    category: PluginCategory::Theme,
+                    description: manifest.description.clone(),
+                    description_locales: BTreeMap::new(),
+                    latest_version: "0.2.0".to_owned(),
+                    compatible_version: Some("0.2.0".to_owned()),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    repository_url: manifest.repository.clone(),
+                    homepage_url: manifest.homepage.clone(),
+                    license: Some("MIT".to_owned()),
+                    stars: 5,
+                    downloads: 10,
+                    has_native_ui: false,
+                    has_themes: true,
+                    has_mcp_servers: false,
+                    updated_at_ms: now_ms,
+                },
+                manifest: manifest.clone(),
+                icon_url: None,
+                readme_url: Some(format!("{base_url}/raw/README.md")),
+                versions: vec![PluginMarketVersionInfo {
+                    version: "0.2.0".to_owned(),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    download_url: format!("{base_url}/releases/holiday-0.2.0.vbxpkg"),
+                    sha256: zip_sha,
+                    size_bytes: zip_bytes.len() as u64,
+                    published_at_ms: now_ms,
+                    compatible: true,
+                    withdrawn: false,
+                    release_notes: None,
+                }],
+            }],
+        };
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let catalog_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&catalog_bytes).to_bytes())
+            .into_bytes();
+
+        let archive_hits = Arc::new(AtomicUsize::new(0));
+        let archive_hits_bg = archive_hits.clone();
+        let routes = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), catalog_bytes),
+            ("/catalog.v1.json.sig".to_owned(), catalog_sig),
+            ("/releases/holiday-0.2.0.vbxpkg".to_owned(), zip_bytes),
+        ]));
+        let routes_bg = routes.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/releases/holiday-0.2.0.vbxpkg" {
+                    archive_hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_url], pub_b64);
+
+        // First try-on downloads & extracts the `.vbxpkg` archive into preview-cache.
+        let first = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: manifest.id.clone(),
+                version: None,
+                theme_slug: "holiday-pack".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(first.theme_id, "holiday-pack--holiday-dark");
+        let asset_dir = PathBuf::from(
+            first
+                .asset_dir
+                .as_deref()
+                .expect("archive preview must expose staged asset_dir"),
+        );
+        assert!(asset_dir.join("vibex-plugin.json").is_file());
+        assert!(asset_dir.join("assets/wallpaper-dark.jpg").is_file());
+        assert!(asset_dir.join("assets/hat.png").is_file());
+        assert!(asset_dir.join("assets/icons/send.svg").is_file());
+        assert!(
+            first
+                .contribution
+                .as_ref()
+                .and_then(|c| c.wallpaper.as_ref())
+                .is_some()
+        );
+        assert_eq!(archive_hits.load(Ordering::SeqCst), 1);
+
+        // Second try-on hits the staged `vibex-plugin.json` preview cache without re-downloading.
+        let second = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: manifest.id,
+                version: None,
+                theme_slug: "holiday-pack".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(second.asset_dir, first.asset_dir);
+        assert_eq!(archive_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn marketplace_theme_v2_preview_raw_fallback_stages_assets_when_archive_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let src_dir = home.path().join("src-holiday-raw");
+        let (manifest, zip_bytes) = write_sample_theme_v2_dir(&src_dir);
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let signing_key = SigningKey::from_bytes(&[13u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let now_ms = unix_timestamp_ms();
+
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            entries: vec![SignedCatalogItem {
+                entry: PluginMarketEntry {
+                    plugin_id: manifest.id.clone(),
+                    slug: manifest.slug.clone(),
+                    name: manifest.name.clone(),
+                    publisher: manifest.publisher.clone(),
+                    trust_tier: PluginTrustTier::Official,
+                    category: PluginCategory::Theme,
+                    description: manifest.description.clone(),
+                    description_locales: BTreeMap::new(),
+                    latest_version: "0.2.0".to_owned(),
+                    compatible_version: Some("0.2.0".to_owned()),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    repository_url: manifest.repository.clone(),
+                    homepage_url: manifest.homepage.clone(),
+                    license: Some("MIT".to_owned()),
+                    stars: 5,
+                    downloads: 10,
+                    has_native_ui: false,
+                    has_themes: true,
+                    has_mcp_servers: false,
+                    updated_at_ms: now_ms,
+                },
+                manifest: manifest.clone(),
+                icon_url: None,
+                readme_url: Some(format!("{base_url}/raw/README.md")),
+                versions: vec![PluginMarketVersionInfo {
+                    version: "0.2.0".to_owned(),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    // Archive endpoint intentionally missing (404) to force raw fallback.
+                    download_url: format!("{base_url}/releases/unavailable.vbxpkg"),
+                    sha256: zip_sha,
+                    size_bytes: zip_bytes.len() as u64,
+                    published_at_ms: now_ms,
+                    compatible: true,
+                    withdrawn: false,
+                    release_notes: None,
+                }],
+            }],
+        };
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let catalog_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&catalog_bytes).to_bytes())
+            .into_bytes();
+
+        let routes = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), catalog_bytes),
+            ("/catalog.v1.json.sig".to_owned(), catalog_sig),
+            (
+                "/raw/themes/holiday.json".to_owned(),
+                fs::read(src_dir.join("themes/holiday.json")).unwrap(),
+            ),
+            (
+                "/raw/assets/wallpaper-dark.jpg".to_owned(),
+                fs::read(src_dir.join("assets/wallpaper-dark.jpg")).unwrap(),
+            ),
+            (
+                "/raw/assets/wallpaper-light.jpg".to_owned(),
+                fs::read(src_dir.join("assets/wallpaper-light.jpg")).unwrap(),
+            ),
+            (
+                "/raw/assets/hat.png".to_owned(),
+                fs::read(src_dir.join("assets/hat.png")).unwrap(),
+            ),
+            (
+                "/raw/assets/icons/send.svg".to_owned(),
+                fs::read(src_dir.join("assets/icons/send.svg")).unwrap(),
+            ),
+        ]));
+        let routes_bg = routes.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_url], pub_b64);
+
+        let payload = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: manifest.id,
+                version: None,
+                theme_slug: "holiday-pack".to_owned(),
+            })
+            .unwrap();
+        let asset_dir = PathBuf::from(
+            payload
+                .asset_dir
+                .as_deref()
+                .expect("raw fallback must still stage Theme Pack v2 visual assets"),
+        );
+        assert!(asset_dir.join("assets/wallpaper-dark.jpg").is_file());
+        assert!(asset_dir.join("assets/wallpaper-light.jpg").is_file());
+        assert!(asset_dir.join("assets/hat.png").is_file());
+        assert!(asset_dir.join("assets/icons/send.svg").is_file());
     }
 }

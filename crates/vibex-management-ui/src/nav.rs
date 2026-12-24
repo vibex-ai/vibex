@@ -362,7 +362,6 @@ pub fn render_top_nav_bar(
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .bg(theme.canvas_bg)
             .border_b_1()
             .border_color(theme.divider_border)
             .child(
@@ -384,7 +383,6 @@ pub fn render_top_nav_bar(
         .flex_row()
         .items_center()
         .gap(px(12.0))
-        .bg(theme.canvas_bg)
         .border_b_1()
         .border_color(theme.divider_border)
         .child(left)

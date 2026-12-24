@@ -464,6 +464,10 @@ struct AgentInstallTracker {
 
 pub struct ManagementCenter {
     runtime: Option<Arc<DesktopRuntime>>,
+    /// Local desktop home directory remembered across remote-instance switches
+    /// so live theme try-on previews can always stage Theme Pack v2 assets
+    /// locally for the desktop shell.
+    local_home_dir: Option<PathBuf>,
     /// Authority-agnostic handle for the sections whose Remote v2 contract is
     /// implemented. A paired runtime leaves `runtime` empty, so these sections
     /// are the only ones that can drive a headless authority.
@@ -1065,6 +1069,7 @@ impl ManagementCenter {
         ];
         Self {
             runtime: None,
+            local_home_dir: None,
             backend: None,
             terminal_transport: None,
             navigation: ManagementNavigation::default(),
@@ -1324,6 +1329,13 @@ impl ManagementCenter {
         cx.notify();
     }
 
+    /// Records the local desktop home directory so live theme try-on previews
+    /// can always stage Theme Pack v2 assets locally even when the active
+    /// management scope is bound to a paired remote authority.
+    pub fn set_local_home_dir(&mut self, home_dir: PathBuf) {
+        self.local_home_dir = Some(home_dir);
+    }
+
     /// Installs the authority-agnostic backend handle.
     ///
     /// A local authority also installs `runtime`; a paired remote authority
@@ -1483,6 +1495,7 @@ impl ManagementCenter {
         if runtime_changed {
             self.reset_for_instance_switch(cx);
         }
+        self.local_home_dir = Some(runtime.config().home_dir.clone());
         self.runtime = Some(runtime);
         self.error = None;
         self.notice = None;

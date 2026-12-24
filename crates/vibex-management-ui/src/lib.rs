@@ -336,7 +336,6 @@ impl Component for ManagementRoot {
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .bg(theme.canvas_bg)
                 .overflow_hidden()
                 .child(canvas_view);
 

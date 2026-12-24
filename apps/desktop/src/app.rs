@@ -18583,7 +18583,13 @@ impl VibexWorkbench {
         let code_active_side_chat_session_ids =
             code_workbench.read(cx).active_side_chat_session_ids();
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
-        let management_view = cx.new(|cx| ManagementCenter::new(window, cx));
+        let management_view = cx.new(|cx| {
+            let mut center = ManagementCenter::new(window, cx);
+            if let Some(cfg) = config.as_ref() {
+                center.set_local_home_dir(cfg.home_dir.clone());
+            }
+            center
+        });
         let usage_view = cx.new(|_| UsageView::new());
         let forge_hub_view = cx.new(|cx| {
             let mut hub = crate::forge_hub::ForgeHubView::new(window, cx);
@@ -19744,7 +19750,21 @@ impl VibexWorkbench {
             Some(cx.observe_window_appearance(window, |this, window, cx| {
                 if this.ui_state.appearance.theme == ModelThemeMode::System {
                     let backdrop = this.backdrop();
-                    theme::apply_appearance(&this.ui_state.appearance, backdrop, Some(window), cx);
+                    if theme::has_live_plugin_theme_preview() {
+                        theme::resync_live_plugin_theme_preview_system_appearance(
+                            &this.ui_state.appearance,
+                            backdrop,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        theme::apply_appearance(
+                            &this.ui_state.appearance,
+                            backdrop,
+                            Some(window),
+                            cx,
+                        );
+                    }
                     this.sync_workbench_window_backdrop(window, cx);
                     cx.notify();
                 }

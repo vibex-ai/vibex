@@ -344,9 +344,50 @@ static LAST_APPLIED_APPEARANCE: std::sync::LazyLock<
     std::sync::Mutex<Option<(AppearanceUiState, Backdrop)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
+static ACTIVE_LIVE_PREVIEW_PAIR: std::sync::LazyLock<std::sync::Mutex<Option<(String, String)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Returns `true` while a transient plugin theme try-on preview is active.
+pub fn has_live_plugin_theme_preview() -> bool {
+    ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
+/// Re-synchronizes system Light/Dark mode while keeping an active live plugin
+/// theme preview (and its staged Theme Pack v2 visuals) intact, while updating
+/// the remembered saved appearance so reverting later restores cleanly.
+pub fn resync_live_plugin_theme_preview_system_appearance(
+    saved_appearance: &AppearanceUiState,
+    backdrop: Backdrop,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    *LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((saved_appearance.clone(), backdrop));
+    let preview_pair = ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((light_id, dark_id)) = preview_pair {
+        let mut appearance = saved_appearance.clone();
+        appearance.theme_selection.light = Some(light_id);
+        appearance.theme_selection.dark = Some(dark_id);
+        apply_appearance_inner(&appearance, backdrop, Some(window), cx, false);
+    } else {
+        apply_appearance_inner(saved_appearance, backdrop, Some(window), cx, true);
+    }
+}
+
 /// Reloads user + enabled plugin themes from disk and immediately reapplies
 /// the active desktop appearance across GPUI and all mounted NSH views.
 pub fn reapply_installed_themes(home: &std::path::Path, window: Option<&mut Window>, cx: &mut App) {
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     let _ = reload_installed_themes(home);
     let saved = LAST_APPLIED_APPEARANCE
         .lock()
@@ -370,7 +411,10 @@ pub fn preview_live_plugin_theme(
     plugin_slug: &str,
     theme_id: &str,
     theme_json: &str,
-    visuals_source: Option<(&std::path::Path, &vibex_core::PluginThemeContribution)>,
+    visuals_source: Option<(
+        Option<&std::path::Path>,
+        &vibex_core::PluginThemeContribution,
+    )>,
     window: Option<&mut Window>,
     cx: &mut App,
 ) -> Result<(String, String), String> {
@@ -410,8 +454,11 @@ pub fn preview_live_plugin_theme(
         .unwrap_or_else(|| theme_id.to_owned());
 
     let (mut registrations, mut visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    // Replace any existing registrations from the same plugin so previewing a
+    // newer release never loses to an already-installed version in the catalog.
+    registrations.retain(|reg| reg.plugin_id != plugin_id.as_str());
     if let Some((asset_dir, contribution)) = visuals_source {
-        crate::plugin_theme_visuals::collect_visuals_for_source(
+        crate::plugin_theme_visuals::collect_visuals_for_optional_source(
             &mut visuals_batch,
             asset_dir,
             contribution,
@@ -421,6 +468,11 @@ pub fn preview_live_plugin_theme(
     crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
     registrations.extend(compiled);
     let _ = reload_user_and_plugin_themes(home, registrations);
+
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((light_id.clone(), dark_id.clone()));
 
     let (mut appearance, backdrop) = LAST_APPLIED_APPEARANCE
         .lock()
@@ -841,6 +893,9 @@ fn apply_appearance_inner(
     remember: bool,
 ) {
     if remember {
+        *ACTIVE_LIVE_PREVIEW_PAIR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         *LAST_APPLIED_APPEARANCE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
@@ -2141,6 +2196,156 @@ mod tests {
                 1.0,
                 "page background must return to full opacity after plugin uninstall"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn preview_live_plugin_theme_activates_full_v2_visuals_and_reverts_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        cx.update(gpui_component::init);
+
+        let home = tempfile::tempdir().unwrap();
+        let preview_assets = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(preview_assets.path().join("assets/icons")).unwrap();
+        std::fs::write(
+            preview_assets.path().join("assets/wallpaper-dark.jpg"),
+            b"fake-dark-wp",
+        )
+        .unwrap();
+        std::fs::write(
+            preview_assets.path().join("assets/hat.png"),
+            b"\x89PNG\r\n\x1a\nfake-hat",
+        )
+        .unwrap();
+        let svg_bytes =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"5\"/></svg>";
+        std::fs::write(
+            preview_assets.path().join("assets/icons/send.svg"),
+            svg_bytes,
+        )
+        .unwrap();
+
+        let theme_json = r##"{
+            "schemaVersion": "vibex-theme-file.v1",
+            "themes": [
+                {
+                    "id": "holiday-dark",
+                    "name": "Holiday Dark",
+                    "mode": "dark",
+                    "semanticColors": {
+                        "background": "#0d1612",
+                        "foreground": "#f4efe4",
+                        "primary": "#d64545"
+                    }
+                },
+                {
+                    "id": "holiday-light",
+                    "name": "Holiday Light",
+                    "mode": "light",
+                    "semanticColors": {
+                        "background": "#fcf9f2",
+                        "foreground": "#1a261f",
+                        "primary": "#b91c1c"
+                    }
+                }
+            ]
+        }"##;
+        let contrib = vibex_core::PluginThemeContribution {
+            path: "themes/holiday.json".to_owned(),
+            wallpaper: Some(vibex_core::PluginThemeWallpaper {
+                dark: Some("assets/wallpaper-dark.jpg".to_owned()),
+                dim_percent: Some(36),
+                ..Default::default()
+            }),
+            icon_overrides: std::collections::BTreeMap::from([(
+                "composer_send".to_owned(),
+                "assets/icons/send.svg".to_owned(),
+            )]),
+            decorations: vec![vibex_core::PluginThemeDecoration {
+                slot: vibex_core::PluginThemeDecorationSlot::ComposerTopLeft,
+                asset: "assets/hat.png".to_owned(),
+                width: 48.0,
+                height: 44.0,
+                offset_x: -10.0,
+                offset_y: -20.0,
+                opacity: Some(0.95),
+                mode: None,
+            }],
+            effects: Some(vibex_core::PluginThemeEffects {
+                composer_border: Some(vibex_core::PluginComposerBorderEffect {
+                    kind: "festive_shimmer".to_owned(),
+                    colors: vec!["#c7343a".to_owned(), "#e6b85c".to_owned()],
+                    intensity: Some(0.78),
+                    animated: true,
+                }),
+                ambient: Some(vibex_core::PluginAmbientEffect {
+                    kind: "snowfall".to_owned(),
+                    colors: vec!["#ffffff".to_owned()],
+                    density: Some(0.55),
+                    speed: Some(0.8),
+                    opacity: Some(0.45),
+                }),
+            }),
+        };
+
+        let saved_appearance = AppearanceUiState {
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        let plugin_id = vibex_core::PluginId::parse("acme.holiday-preview").unwrap();
+
+        cx.update(|cx| {
+            apply_appearance(&saved_appearance, Backdrop::Theme, None, cx);
+            assert!(!has_live_plugin_theme_preview());
+            assert!(!wallpaper_backdrop());
+
+            let (light_id, dark_id) = preview_live_plugin_theme(
+                home.path(),
+                &plugin_id,
+                "holiday-preview",
+                "holiday-preview--holiday-dark",
+                theme_json,
+                Some((Some(preview_assets.path()), &contrib)),
+                None,
+                cx,
+            )
+            .expect("live theme v2 preview should succeed");
+            assert_eq!(light_id, "holiday-preview--holiday-light");
+            assert_eq!(dark_id, "holiday-preview--holiday-dark");
+            assert!(has_live_plugin_theme_preview());
+            assert!(
+                wallpaper_backdrop(),
+                "uninstalled Theme Pack v2 live try-on must activate wallpaper backdrop"
+            );
+            assert!(
+                Theme::global(cx).background.a < 1.0,
+                "page background should fade to show the preview wallpaper"
+            );
+            let (wp_path, _) = crate::plugin_theme_visuals::active_wallpaper(true)
+                .expect("preview wallpaper must resolve for dark mode");
+            assert!(wp_path.ends_with("assets/wallpaper-dark.jpg"));
+            let icon_key = crate::plugin_theme_visuals::themed_icon_path("composer_send", true)
+                .expect("preview icon override must resolve");
+            assert_eq!(
+                crate::plugin_theme_visuals::load_dynamic_asset(&icon_key).as_deref(),
+                Some(svg_bytes.as_slice())
+            );
+            assert!(crate::plugin_theme_visuals::composer_glow_shadows(true, true).is_some());
+            assert_eq!(
+                crate::plugin_theme_visuals::render_composer_decorations(true).len(),
+                1
+            );
+
+            revert_live_plugin_theme_preview(home.path(), None, cx);
+            assert!(!has_live_plugin_theme_preview());
+            assert!(!wallpaper_backdrop());
+            assert_eq!(Theme::global(cx).background.a, 1.0);
+            assert!(crate::plugin_theme_visuals::active_wallpaper(true).is_none());
+            assert!(crate::plugin_theme_visuals::themed_icon_path("composer_send", true).is_none());
+            assert!(crate::plugin_theme_visuals::composer_glow_shadows(true, true).is_none());
         });
     }
 }

@@ -551,9 +551,16 @@ impl ManagementCenter {
             .unwrap_or_else(|| plugin_id.to_owned())
     }
 
+    fn plugin_theme_home_dir(&self) -> Option<std::path::PathBuf> {
+        self.runtime
+            .as_ref()
+            .map(|r| r.config().home_dir.clone())
+            .or_else(|| self.local_home_dir.clone())
+    }
+
     fn reload_desktop_plugin_themes(&self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if let Some(runtime) = self.runtime.as_ref() {
-            crate::theme::reapply_installed_themes(&runtime.config().home_dir, window, cx);
+        if let Some(home_dir) = self.plugin_theme_home_dir() {
+            crate::theme::reapply_installed_themes(&home_dir, window, cx);
         }
         cx.emit(ManagementEvent::PluginsCatalogChanged);
         cx.emit(ManagementEvent::ThemeAppearanceChanged);
@@ -1683,33 +1690,60 @@ impl ManagementCenter {
         );
         cx.notify();
 
+        let local_home_dir = self.plugin_theme_home_dir();
+        let is_local_authority = self.runtime.is_some();
+
         self.plugins.action_task = Some(cx.spawn_in(window, async move |this, cx| {
             let id_req = parsed_id.clone();
+            let req = PluginThemePreviewRequest {
+                plugin_id: id_req,
+                version: None,
+                theme_slug,
+            };
             let res = management_off_thread(cx, async move {
-                backend
-                    .plugin()
-                    .preview_plugin_theme(PluginThemePreviewRequest {
-                        plugin_id: id_req,
-                        version: None,
-                        theme_slug,
-                    })
-                    .await
+                // Themes always render inside the local desktop window: when
+                // connected to a remote authority, stage preview assets locally
+                // so Theme Pack v2 wallpapers, decorations, and icons resolve
+                // on the desktop's own filesystem.
+                if !is_local_authority
+                    && let Some(home) = local_home_dir
+                {
+                    let svc =
+                        vibex_config_switch::PluginConfigService::new(&home, home.join("vibex.db"));
+                    return svc
+                        .preview_plugin_theme(req)
+                        .map_err(vibex_backend::BackendError::from);
+                }
+                backend.plugin().preview_plugin_theme(req).await
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.clear_plugin_busy();
                 match res {
                     Ok(payload) => {
-                        if let Some(runtime) = this.runtime.as_ref() {
-                            let asset_dir_buf =
-                                payload.asset_dir.as_deref().map(std::path::PathBuf::from);
-                            let visuals_source =
-                                match (asset_dir_buf.as_deref(), payload.contribution.as_ref()) {
-                                    (Some(dir), Some(contrib)) => Some((dir, contrib)),
-                                    _ => None,
-                                };
+                        if let Some(home_dir) = this.plugin_theme_home_dir() {
+                            let asset_dir_buf = payload
+                                .asset_dir
+                                .as_deref()
+                                .map(std::path::PathBuf::from)
+                                .filter(|dir| dir.is_dir());
+                            let visuals_source = payload
+                                .contribution
+                                .as_ref()
+                                .map(|contrib| (asset_dir_buf.as_deref(), contrib));
+                            if let Some(contrib) = payload.contribution.as_ref()
+                                && asset_dir_buf.is_none()
+                                && (contrib.wallpaper.is_some()
+                                    || !contrib.decorations.is_empty()
+                                    || !contrib.icon_overrides.is_empty())
+                            {
+                                tracing::warn!(
+                                    plugin = %payload.plugin_id,
+                                    "theme preview loaded without local visual asset directory; only palette and shader effects will apply"
+                                );
+                            }
                             match crate::theme::preview_live_plugin_theme(
-                                &runtime.config().home_dir,
+                                &home_dir,
                                 &payload.plugin_id,
                                 payload.plugin_id.slug(),
                                 &payload.theme_id,
@@ -1773,8 +1807,8 @@ impl ManagementCenter {
         cx: &mut Context<Self>,
     ) {
         self.plugins.theme_preview = None;
-        if let Some(runtime) = self.runtime.as_ref() {
-            crate::theme::revert_live_plugin_theme_preview(&runtime.config().home_dir, window, cx);
+        if let Some(home_dir) = self.plugin_theme_home_dir() {
+            crate::theme::revert_live_plugin_theme_preview(&home_dir, window, cx);
         }
         cx.emit(ManagementEvent::ThemeAppearanceChanged);
         cx.notify();

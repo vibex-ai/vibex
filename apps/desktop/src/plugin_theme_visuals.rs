@@ -103,16 +103,30 @@ pub fn collect_visuals_for_source(
     contribution: &PluginThemeContribution,
     compiled: &[PluginThemeRegistration],
 ) {
+    collect_visuals_for_optional_source(batch, Some(install_dir), contribution, compiled);
+}
+
+/// Resolves Theme Pack v2 visuals for live theme try-on. When `install_dir` is
+/// `Some`, file-backed wallpapers, decorations, and SVG icon overrides are
+/// confined to that directory; even when `install_dir` is `None`, declarative
+/// `composerBorder` and `ambient` effects still apply cleanly.
+pub fn collect_visuals_for_optional_source(
+    batch: &mut ThemeVisualsRegistry,
+    install_dir: Option<&Path>,
+    contribution: &PluginThemeContribution,
+    compiled: &[PluginThemeRegistration],
+) {
     if compiled.is_empty() {
         return;
     }
 
-    let canonical_root = fs::canonicalize(install_dir).ok();
+    let canonical_root = install_dir.and_then(|dir| fs::canonicalize(dir).ok());
     let resolve_confined = |rel: &str| -> Option<PathBuf> {
+        let dir = install_dir?;
         if !is_safe_plugin_relative_path(rel) {
             return None;
         }
-        let candidate = install_dir.join(rel);
+        let candidate = dir.join(rel);
         let meta = fs::symlink_metadata(&candidate).ok()?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return None;
