@@ -10,7 +10,7 @@ use nsh_base::{SheetEvent, button, sheet};
 use nsh_core::prelude::*;
 
 use super::surface;
-use crate::{copy, theme};
+use crate::{copy, layout, theme};
 
 /// The header of a sheet: its title and the control that closes it.
 pub const SHEET_HEADER_HEIGHT: f32 = 52.0;
@@ -43,7 +43,9 @@ pub fn bottom_sheet(
         .popup_style(|style| {
             let style = style
                 .rounded_t(px(theme::RADIUS_SHEET))
-                .bg(theme::page_adaptive);
+                .bg(theme::page_adaptive)
+                .left(move || Length::from(px(layout::sheet_horizontal_inset(window().width.0))))
+                .right(move || Length::from(px(layout::sheet_horizontal_inset(window().width.0))));
             // A sheet is its own modal window on Android (`ModalHost`), and
             // that window keeps the screen's full height while reporting the
             // IME through `keyboard_height()`. `nsh-base`'s `Sheet` still
@@ -120,7 +122,8 @@ pub fn sheet_body() -> View {
         .w_full()
         .flex_col()
         .gap(px(theme::SPACING_MD))
-        .px(px(theme::SPACING_MD))
+        .pl_safe_area_plus(px(theme::SPACING_MD))
+        .pr_safe_area_plus(px(theme::SPACING_MD))
         .pt(px(theme::SPACING_XS))
         // The sheet itself rises above the keyboard (`keyboard_lift`), so its
         // body pads only for the home indicator. Padding for the keyboard here

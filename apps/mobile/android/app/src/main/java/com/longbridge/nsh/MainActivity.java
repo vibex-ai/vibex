@@ -35,6 +35,9 @@ public final class MainActivity extends Activity {
     private static final int SCAN_REQUEST = 42;
     private static final int CAMERA_REQUEST = 43;
     private static final int CAMERA_PERMISSION_REQUEST = 44;
+    private static final int TABLET_MIN_SMALLEST_WIDTH_DP = 600;
+    private static final int HTML_SHEET_WIDE_BREAKPOINT_DP = 680;
+    private static final int HTML_SHEET_MAX_WIDTH_DP = 720;
 
     private NshView view;
     private LanDiscovery lanDiscovery;
@@ -115,6 +118,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        syncOrientationForScreenSize(getResources().getConfiguration());
         DevActivity.edgeToEdge(this);
         NativeHost.nativeSetDeviceName(android.os.Build.MODEL);
         NativeHost.nativeSetScannerAvailable(true);
@@ -470,19 +474,45 @@ public final class MainActivity extends Activity {
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
             root.addView(webView, webViewLp);
 
+            final android.widget.FrameLayout hostContainer = new android.widget.FrameLayout(this);
+            final int screenWidthDp = getResources().getConfiguration().screenWidthDp;
+            final boolean isWideViewport = screenWidthDp >= HTML_SHEET_WIDE_BREAKPOINT_DP;
+            if (isWideViewport) {
+                hostContainer.setBackgroundColor(isDark ? 0x99000000 : 0x66000000);
+                hostContainer.setOnClickListener(v -> dialog.dismiss());
+                root.setClickable(true);
+                int maxWidthPx = Math.round(HTML_SHEET_MAX_WIDTH_DP * density);
+                int screenWidthPx = getResources().getDisplayMetrics().widthPixels;
+                int cardWidth = Math.min(maxWidthPx, Math.max(1, screenWidthPx - Math.round(48 * density)));
+                android.widget.FrameLayout.LayoutParams cardLp =
+                        new android.widget.FrameLayout.LayoutParams(
+                                cardWidth,
+                                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                android.view.Gravity.CENTER_HORIZONTAL);
+                hostContainer.addView(root, cardLp);
+            } else {
+                hostContainer.addView(
+                        root,
+                        new android.widget.FrameLayout.LayoutParams(
+                                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+
             final java.util.function.Consumer<HtmlSheetInsets> applyInsets = insets -> {
-                int headerLeft = padH + insets.left;
+                int leftInset = isWideViewport ? 0 : insets.left;
+                int rightInset = isWideViewport ? 0 : insets.right;
+                int headerLeft = padH + leftInset;
                 int headerTop = insets.top + padV;
-                int headerRight = padH + insets.right;
+                int headerRight = padH + rightInset;
                 if (header.getPaddingLeft() != headerLeft
                         || header.getPaddingTop() != headerTop
                         || header.getPaddingRight() != headerRight
                         || header.getPaddingBottom() != padV) {
                     header.setPadding(headerLeft, headerTop, headerRight, padV);
                 }
-                if (webViewLp.leftMargin != insets.left || webViewLp.rightMargin != insets.right) {
-                    webViewLp.leftMargin = insets.left;
-                    webViewLp.rightMargin = insets.right;
+                if (webViewLp.leftMargin != leftInset || webViewLp.rightMargin != rightInset) {
+                    webViewLp.leftMargin = leftInset;
+                    webViewLp.rightMargin = rightInset;
                     webView.setLayoutParams(webViewLp);
                 }
                 if (root.getPaddingBottom() != insets.bottom) {
@@ -491,13 +521,13 @@ public final class MainActivity extends Activity {
             };
             applyInsets.accept(resolveHtmlSheetInsets(null));
             androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(
-                    root,
+                    hostContainer,
                     (v, windowInsets) -> {
                         applyInsets.accept(resolveHtmlSheetInsets(windowInsets));
                         return androidx.core.view.WindowInsetsCompat.CONSUMED;
                     });
 
-            dialog.setContentView(root);
+            dialog.setContentView(hostContainer);
             configureHtmlSheetWindow(dialog, isDark);
             dialog.setOnDismissListener(d -> {
                 if (htmlSheetDialog == dialog) {
@@ -520,8 +550,8 @@ public final class MainActivity extends Activity {
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT);
             }
-            androidx.core.view.ViewCompat.requestApplyInsets(root);
-            root.post(() -> androidx.core.view.ViewCompat.requestApplyInsets(root));
+            androidx.core.view.ViewCompat.requestApplyInsets(hostContainer);
+            hostContainer.post(() -> androidx.core.view.ViewCompat.requestApplyInsets(hostContainer));
         } catch (Exception ignored) {
         }
     }
@@ -789,9 +819,27 @@ public final class MainActivity extends Activity {
         lanDiscovery.onRequestPermissionsResult(requestCode, results);
     }
 
+    /**
+     * Phones stay locked to portrait while tablets, unfolded foldables
+     * ({@code smallestScreenWidthDp >= 600}), and multi-window sessions rotate freely.
+     */
+    private void syncOrientationForScreenSize(android.content.res.Configuration config) {
+        boolean isLargeScreen = config != null
+                && config.smallestScreenWidthDp
+                        != android.content.res.Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED
+                && config.smallestScreenWidthDp >= TABLET_MIN_SMALLEST_WIDTH_DP;
+        int desired = (isLargeScreen || isInMultiWindowMode())
+                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        if (getRequestedOrientation() != desired) {
+            setRequestedOrientation(desired);
+        }
+    }
+
     @Override
     public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
+        syncOrientationForScreenSize(config);
         DevActivity.systemBars(this);
         // A change the running activity does take (the window resized, the
         // appearance switched): the bars are this activity's to redraw, and

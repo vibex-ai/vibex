@@ -531,6 +531,7 @@ pub fn bot_room_page(
         .relative()
         .flex_col()
         .bg(theme::block_page_adaptive())
+        .px_safe_area()
         .pb_keyboard()
         // 1. Floating top header
         .child(
@@ -957,10 +958,8 @@ pub fn bot_room_page(
         )
         // 3. Bottom Composer Dock: inline @mention popup + quick @Bot chips + audience hint + input card
         .child(
-            view()
-                .w_full()
+            crate::layout::centered_column(crate::layout::PROSE_MAX_WIDTH)
                 .flex_shrink_0()
-                .flex_col()
                 .px(px(theme::SPACING_MD))
                 .pt(px(4.0))
                 .pb(px(theme::SPACING_SM))

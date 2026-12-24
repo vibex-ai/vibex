@@ -16,7 +16,7 @@ use nsh_base::button;
 use nsh_core::{element::TextSelectionEvent, prelude::*};
 
 use crate::{
-    copy,
+    copy, layout,
     screens::{git_diff, session},
     theme,
     ui::{
@@ -673,6 +673,7 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
         .flex_col()
         .bg(theme::block_page)
         .pt_safe_area()
+        .px_safe_area()
         .pb_keyboard_plus(px(theme::SPACING_SM))
         .test_id("repo-hub-page")
         // Top navigation bar (Back + Title/Workspace switcher + Refresh)
@@ -850,10 +851,9 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
         ))
         // Reactive body: L1 list vs read-only L2 PR / Issue detail
         .child(
-            view()
+            layout::centered_column(layout::WIDE_CONTENT_MAX_WIDTH)
                 .flex_1()
                 .min_h(px(0.0))
-                .flex_col()
                 .child(dynamic({
                     let host = host.clone();
                     move || match detail.get() {

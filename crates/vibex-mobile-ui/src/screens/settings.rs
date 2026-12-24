@@ -13,7 +13,7 @@ use nsh_core::{element::ImageSrc, platform::Appearance, prelude::*};
 
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 use crate::ui::{field, surface};
-use crate::{copy, theme, ui::action, update};
+use crate::{copy, layout, theme, ui::action, update};
 
 /// The page the settings centre is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,17 +264,21 @@ fn page_shell(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
                     view()
                         .w_full()
                         .flex_col()
-                        .gap(px(CARD_GAP))
-                        .px(px(PAGE_GUTTER))
+                        .pl_safe_area_plus(px(PAGE_GUTTER))
+                        .pr_safe_area_plus(px(PAGE_GUTTER))
                         .pt(px(theme::SPACING_SM))
                         .pb_safe_area_plus(px(theme::SPACING_XL))
-                        .child(body(
-                            host.clone(),
-                            page,
-                            confirm_clear,
-                            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
-                            confirm_reset_policies,
-                        )),
+                        .child(
+                            layout::centered_column(layout::FORM_MAX_WIDTH)
+                                .gap(px(CARD_GAP))
+                                .child(body(
+                                    host.clone(),
+                                    page,
+                                    confirm_clear,
+                                    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+                                    confirm_reset_policies,
+                                )),
+                        ),
                 ),
             ),
         )
@@ -318,7 +322,7 @@ fn header(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
             Rc::new(move || page.set(parent))
         }
     };
-    view().pt_safe_area().child(
+    view().pt_safe_area().px_safe_area().child(
         view()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()

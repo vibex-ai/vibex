@@ -32,7 +32,7 @@ use nsh_core::{
 };
 
 use crate::{
-    copy, theme,
+    copy, layout, theme,
     ui::{
         action, field,
         sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header},
@@ -546,6 +546,7 @@ pub fn usage_page(host: UsageHost) -> impl IntoElement {
         .flex_col()
         .bg(theme::block_page)
         .pt_safe_area()
+        .px_safe_area()
         .pb_keyboard_plus(px(theme::SPACING_SM))
         .test_id("usage-page")
         // Header bar: Back + Title/Subtitle + Filter + Refresh
@@ -801,97 +802,103 @@ pub fn usage_page(host: UsageHost) -> impl IntoElement {
                 view()
                     .w_full()
                     .flex_col()
-                    .gap(px(12.0))
                     .px(px(theme::SPACING_MD))
                     .pb_safe_area_plus(px(theme::SPACING_XL))
-                    // Error banner
-                    .child(when(move || error.with(Option::is_some), {
-                        let on_clear_error = on_clear_error.clone();
-                        move || {
-                            let on_clear_error = on_clear_error.clone();
-                            error_banner(move || error.get().unwrap_or_default(), on_clear_error)
-                        }
-                    }))
-                    // Main content
-                    .child(dynamic({
-                        let on_refresh_quotas = on_refresh_quotas.clone();
-                        move || {
-                            let snap = snapshot.get();
-                            let is_loading = loading.get();
-                            let quota_items = quotas.get();
-                            let q_loading = quotas_loading.get();
-                            let q_err = quotas_error.get();
-
-                            if !snap.has_data && is_loading {
-                                return loading_placeholder().into_element();
-                            }
-
-                            let mut body = view().w_full().flex_col().gap(px(12.0));
-
-                            if snap.has_data {
-                                // 1. Refined 2x2 KPI summary grid
-                                body = body.child(kpi_summary_grid(&snap.kpis));
-
-                                // 2. Unified Visualization Card (Trend / Heatmap / Model Share)
-                                body = body.child(visualization_card(
-                                    &snap,
-                                    chart_tab,
-                                    trend_mode,
-                                    heatmap_metric,
-                                    heatmap_span,
-                                    model_share_metric,
-                                    selected_bucket,
-                                    selected_heatmap_day,
-                                    selected_model_day,
-                                    highlight_model_series,
-                                    chart_width,
-                                    heatmap_width,
-                                    model_chart_width,
-                                ));
-
-                                // 3. Token composition donut card
-                                if !snap.composition.is_empty() {
-                                    body = body.child(composition_card(
-                                        snap.kpis.total_tokens.clone(),
-                                        snap.composition.clone(),
-                                    ));
+                    .child(
+                        layout::centered_column(layout::WIDE_CONTENT_MAX_WIDTH)
+                            .gap(px(12.0))
+                            // Error banner
+                            .child(when(move || error.with(Option::is_some), {
+                                let on_clear_error = on_clear_error.clone();
+                                move || {
+                                    let on_clear_error = on_clear_error.clone();
+                                    error_banner(
+                                        move || error.get().unwrap_or_default(),
+                                        on_clear_error,
+                                    )
                                 }
+                            }))
+                            // Main content
+                            .child(dynamic({
+                                let on_refresh_quotas = on_refresh_quotas.clone();
+                                move || {
+                                    let snap = snapshot.get();
+                                    let is_loading = loading.get();
+                                    let quota_items = quotas.get();
+                                    let q_loading = quotas_loading.get();
+                                    let q_err = quotas_error.get();
 
-                                // 4. Collapsible Subscription Quotas card (collapsed by default)
-                                if !quota_items.is_empty() || q_loading || q_err.is_some() {
-                                    body = body.child(quotas_accordion_card(
-                                        quota_items.clone(),
-                                        q_loading,
-                                        q_err.clone(),
-                                        quotas_expanded,
-                                        quotas_show_all,
-                                        on_refresh_quotas.clone(),
-                                    ));
+                                    if !snap.has_data && is_loading {
+                                        return loading_placeholder().into_element();
+                                    }
+
+                                    let mut body = view().w_full().flex_col().gap(px(12.0));
+
+                                    if snap.has_data {
+                                        // 1. Refined 2x2 KPI summary grid
+                                        body = body.child(kpi_summary_grid(&snap.kpis));
+
+                                        // 2. Unified Visualization Card (Trend / Heatmap / Model Share)
+                                        body = body.child(visualization_card(
+                                            &snap,
+                                            chart_tab,
+                                            trend_mode,
+                                            heatmap_metric,
+                                            heatmap_span,
+                                            model_share_metric,
+                                            selected_bucket,
+                                            selected_heatmap_day,
+                                            selected_model_day,
+                                            highlight_model_series,
+                                            chart_width,
+                                            heatmap_width,
+                                            model_chart_width,
+                                        ));
+
+                                        // 3. Token composition donut card
+                                        if !snap.composition.is_empty() {
+                                            body = body.child(composition_card(
+                                                snap.kpis.total_tokens.clone(),
+                                                snap.composition.clone(),
+                                            ));
+                                        }
+
+                                        // 4. Collapsible Subscription Quotas card (collapsed by default)
+                                        if !quota_items.is_empty() || q_loading || q_err.is_some() {
+                                            body = body.child(quotas_accordion_card(
+                                                quota_items.clone(),
+                                                q_loading,
+                                                q_err.clone(),
+                                                quotas_expanded,
+                                                quotas_show_all,
+                                                on_refresh_quotas.clone(),
+                                            ));
+                                        }
+
+                                        // 5. Ranked breakdown card
+                                        body = body.child(ranked_breakdown_card(
+                                            snap.clone(),
+                                            ranked_tab,
+                                            ranked_search,
+                                        ));
+                                    } else {
+                                        if !quota_items.is_empty() || q_loading || q_err.is_some() {
+                                            body = body.child(quotas_accordion_card(
+                                                quota_items,
+                                                q_loading,
+                                                q_err,
+                                                quotas_expanded,
+                                                quotas_show_all,
+                                                on_refresh_quotas.clone(),
+                                            ));
+                                        }
+                                        body = body.child(empty_usage_card());
+                                    }
+
+                                    body.into_element()
                                 }
-
-                                // 5. Ranked breakdown card
-                                body = body.child(ranked_breakdown_card(
-                                    snap.clone(),
-                                    ranked_tab,
-                                    ranked_search,
-                                ));
-                            } else {
-                                if !quota_items.is_empty() || q_loading || q_err.is_some() {
-                                    body = body.child(quotas_accordion_card(
-                                        quota_items,
-                                        q_loading,
-                                        q_err,
-                                        quotas_expanded,
-                                        quotas_show_all,
-                                        on_refresh_quotas.clone(),
-                                    ));
-                                }
-                                body = body.child(empty_usage_card());
-                            }
-
-                            body.into_element()
-                        }
-                    })),
+                            })),
+                    ),
             ),
         )
         // Filter Bottom Sheet (with Agent / Model / Source / Project icons)

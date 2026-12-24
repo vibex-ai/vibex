@@ -28,7 +28,7 @@ use nsh_core::{
 };
 
 use crate::{
-    copy,
+    copy, layout,
     screens::connecting::{self as connecting_screen, ConnectionState},
     theme,
     ui::{
@@ -2744,6 +2744,7 @@ fn standard_header(
         .right_0()
         .z_index(2)
         .pt_safe_area()
+        .px_safe_area()
         .child(
             view()
                 .w_full()
@@ -5378,12 +5379,16 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
         .is_some_and(|key| actions.entrance.take_entrance(key));
     let row_view = view()
         .w_full()
-        .px(px(theme::SPACING_LG))
+        .pl_safe_area_plus(px(theme::SPACING_LG))
+        .pr_safe_area_plus(px(theme::SPACING_LG))
         // No row-level tint: what a find marks is the word, not the message
         // around it. A whole row painted made the reader hunt for their own
         // query inside a highlighted paragraph, which is the opposite of what
         // a find is for. `entry_element` marks the matched text instead.
-        .child(entry_element(entry, rail, bot_group, actions));
+        .child(
+            layout::centered_column(layout::PROSE_MAX_WIDTH)
+                .child(entry_element(entry, rail, bot_group, actions)),
+        );
     if should_enter {
         crate::motion::bind_fade_rise(
             row_view,
@@ -7511,10 +7516,13 @@ fn permission_card(
     view()
         .w_full()
         .flex_shrink_0()
-        .px(px(theme::SPACING_MD))
+        .pl_safe_area_plus(px(theme::SPACING_MD))
+        .pr_safe_area_plus(px(theme::SPACING_MD))
         .pb(px(theme::SPACING_XS))
         .child(
             waiting_card(headline)
+                .max_w(px(layout::PROSE_MAX_WIDTH))
+                .self_center()
                 // A command, plan or diff can run to thousands of lines. It
                 // scrolls in a bounded box, so the answers under it stay on
                 // screen however long it is.
@@ -7737,10 +7745,13 @@ fn question_card(
     view()
         .w_full()
         .flex_shrink_0()
-        .px(px(theme::SPACING_MD))
+        .pl_safe_area_plus(px(theme::SPACING_MD))
+        .pr_safe_area_plus(px(theme::SPACING_MD))
         .pb(px(theme::SPACING_XS))
         .child(
             waiting_card(request.title)
+                .max_w(px(layout::PROSE_MAX_WIDTH))
+                .self_center()
                 .children((!request.message.trim().is_empty()).then(|| {
                     markdown::static_block(
                         request.message,
@@ -7964,7 +7975,9 @@ fn composer_predicted_input(
     let on_dismiss: Rc<dyn Fn(SharedString)> = Rc::new(on_dismiss);
     let expanded_item = signal(None::<SharedString>);
     let is_long = computed(move || {
-        let available = (window().width.0 - 104.0).max(160.0);
+        let available = (layout::content_width_for(window().width.0, layout::PROSE_MAX_WIDTH)
+            - 104.0)
+            .max(160.0);
         let font_size = theme::font_caption();
         prediction.with(|current| {
             current
@@ -8542,9 +8555,7 @@ fn composer(
     // The notices, the cards and the prompt card stand in one column. The
     // sheets the card raises are kept out of it: they take no room, and a gap
     // beside one would still be a gap.
-    let column = view()
-        .w_full()
-        .flex_col()
+    let column = layout::centered_column(layout::PROSE_MAX_WIDTH)
         .gap(px(theme::SPACING_SM))
         .child(when(
             {
@@ -8964,7 +8975,8 @@ fn composer(
         .w_full()
         .flex_shrink_0()
         .flex_col()
-        .px(px(theme::SPACING_MD))
+        .pl_safe_area_plus(px(theme::SPACING_MD))
+        .pr_safe_area_plus(px(theme::SPACING_MD))
         .pt(px(theme::SPACING_XS))
         .pb_keyboard_plus(px(theme::SPACING_SM))
         .child(column)
@@ -12956,6 +12968,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
         .bg(theme::block_page_adaptive())
         .test_id("sessions-page")
         .pt_safe_area()
+        .px_safe_area()
         // The page carries the drawer's search field: the keyboard takes its
         // room out of the list rather than pushing the whole page up.
         .pb_keyboard_plus(px(theme::SPACING_SM))

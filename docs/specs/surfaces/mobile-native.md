@@ -95,8 +95,23 @@ pnpm build:mobile:ios
   `theme::TERMINAL_FONT_FAMILY` (bundled `Lilex` + `Symbols Nerd Font Mono` with
   `Menlo`/`monospace` fallback).
 - The phone's safe-area and keyboard geometry come from the platform through
-  `nsh`; screens apply `.pt_safe_area()` / `.pb_safe_area()` and the reported
-  insets, never deriving a content rectangle of their own.
+  `nsh`; screens apply `.pt_safe_area()`, `.pb_safe_area()`, and horizontal
+  safe-area insets (`.px_safe_area()` / `.pl_safe_area_plus(...)` /
+  `.pr_safe_area_plus(...)`) for landscape cutouts and iPadOS window controls,
+  never deriving a content rectangle of their own.
+- **Phone portrait lock with tablet/foldable landscape support.** Phones stay
+  locked to portrait (`UISupportedInterfaceOrientations` portrait-only on
+  iPhone; runtime `smallestScreenWidthDp < 600` portrait lock on Android), while
+  iPad (`TARGETED_DEVICE_FAMILY: "1,2"`, `UISupportedInterfaceOrientations~ipad`
+  all four orientations, `UIWindowSceneDelegate` for Split View / Stage Manager)
+  and Android tablets, unfolded foldables, and multi-window sessions
+  (`android:resizeableActivity="true"`, `screenLayout|smallestScreenSize` config
+  handling) rotate and resize freely without recreating the running app. Both
+  QR pairing scanners adapt preview rotation and tap-to-focus coordinates across
+  orientations. Wide viewports (`crates/vibex-mobile-ui/src/layout.rs`) bound
+  readable columns (`PROSE_MAX_WIDTH`, `FORM_MAX_WIDTH`,
+  `WIDE_CONTENT_MAX_WIDTH`) and center bottom sheets, toasts, and attached
+  context menus rather than stretching phone chrome edge-to-edge.
 - The phone's text fields are the platform's own (Android `EditText`, UIKit text
   input through `nsh`'s text engine), so composition, selection, IME actions,
   and the caret belong to the system. The app owns the document; it never

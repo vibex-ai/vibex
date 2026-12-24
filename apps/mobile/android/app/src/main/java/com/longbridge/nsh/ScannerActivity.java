@@ -74,6 +74,7 @@ public final class ScannerActivity extends Activity {
     private static final long INVALID_TOAST_INTERVAL_MS = 2500L;
     private static final float MAX_ZOOM_RATIO = 4.0f;
     private static final int PICKED_MAX_DIMENSION = 2048;
+    private static final int TABLET_MIN_SMALLEST_WIDTH_DP = 600;
 
     private BarcodeView camera;
     private ViewfinderOverlay overlay;
@@ -91,6 +92,7 @@ public final class ScannerActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        syncOrientationForScreenSize(getResources().getConfiguration());
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -353,9 +355,34 @@ public final class ScannerActivity extends Activity {
             return;
         }
         overlay.showFocusIndicator(x, y);
-        // Portrait preview rotates the landscape camera sensor by 90 degrees.
-        int sensorX = clampCameraCoord(Math.round((y / height) * 2000.0f - 1000.0f));
-        int sensorY = clampCameraCoord(Math.round((1.0f - (x / width)) * 2000.0f - 1000.0f));
+        // Map the view coordinate into Android's [-1000, 1000] camera sensor space
+        // according to the active preview rotation (portrait phones rotate 90°,
+        // while tablets and unfolded foldables can scan in any orientation).
+        float nx = x / width;
+        float ny = y / height;
+        float sensorU;
+        float sensorV;
+        switch (resolveCameraDisplayRotation()) {
+            case 0:
+                sensorU = nx;
+                sensorV = ny;
+                break;
+            case 180:
+                sensorU = 1.0f - nx;
+                sensorV = 1.0f - ny;
+                break;
+            case 270:
+                sensorU = 1.0f - ny;
+                sensorV = nx;
+                break;
+            case 90:
+            default:
+                sensorU = ny;
+                sensorV = 1.0f - nx;
+                break;
+        }
+        int sensorX = clampCameraCoord(Math.round(sensorU * 2000.0f - 1000.0f));
+        int sensorY = clampCameraCoord(Math.round(sensorV * 2000.0f - 1000.0f));
         int half = 120;
         Rect areaRect = new Rect(
                 clampCameraCoord(sensorX - half),
@@ -379,6 +406,74 @@ public final class ScannerActivity extends Activity {
             }
             return params;
         });
+    }
+
+    private int resolveCameraDisplayRotation() {
+        int sensorOrientation = 90;
+        try {
+            Camera.CameraInfo info = new Camera.CameraInfo();
+            int count = Camera.getNumberOfCameras();
+            for (int i = 0; i < count; i++) {
+                Camera.getCameraInfo(i, info);
+                if (info.facing == Camera.CameraInfo.CAMERA_FACING_BACK) {
+                    sensorOrientation = info.orientation;
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        int surfaceRotation = android.view.Surface.ROTATION_0;
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+                && getDisplay() != null) {
+            surfaceRotation = getDisplay().getRotation();
+        } else if (getWindowManager() != null && getWindowManager().getDefaultDisplay() != null) {
+            surfaceRotation = getWindowManager().getDefaultDisplay().getRotation();
+        }
+        int displayDegrees;
+        switch (surfaceRotation) {
+            case android.view.Surface.ROTATION_90:
+                displayDegrees = 90;
+                break;
+            case android.view.Surface.ROTATION_180:
+                displayDegrees = 180;
+                break;
+            case android.view.Surface.ROTATION_270:
+                displayDegrees = 270;
+                break;
+            case android.view.Surface.ROTATION_0:
+            default:
+                displayDegrees = 0;
+                break;
+        }
+        return (sensorOrientation - displayDegrees + 360) % 360;
+    }
+
+    private void syncOrientationForScreenSize(android.content.res.Configuration config) {
+        boolean isLargeScreen = config != null
+                && config.smallestScreenWidthDp
+                        != android.content.res.Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED
+                && config.smallestScreenWidthDp >= TABLET_MIN_SMALLEST_WIDTH_DP;
+        int desired = (isLargeScreen || isInMultiWindowMode())
+                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        if (getRequestedOrientation() != desired) {
+            setRequestedOrientation(desired);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        syncOrientationForScreenSize(config);
+        if (overlay != null) {
+            overlay.invalidate();
+        }
+        if (camera != null
+                && checkSelfPermission(Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED) {
+            camera.pause();
+            camera.resume();
+        }
     }
 
     private static int clampCameraCoord(int value) {
@@ -662,7 +757,8 @@ public final class ScannerActivity extends Activity {
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             float density = getResources().getDisplayMetrics().density;
-            float side = Math.min(280 * density, getWidth() - 48 * density);
+            float minDim = Math.min(getWidth(), getHeight());
+            float side = Math.max(120 * density, Math.min(280 * density, minDim - 48 * density));
             float left = (getWidth() - side) / 2;
             float top = (getHeight() - side) * 0.42f;
             float right = left + side;

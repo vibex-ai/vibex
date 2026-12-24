@@ -66,7 +66,8 @@ pub fn connecting(host: ConnectingHost) -> impl IntoElement {
         .items_center()
         .justify_center()
         .bg(theme::block_page_adaptive())
-        .px(px(theme::SPACING_XL))
+        .pl_safe_area_plus(px(theme::SPACING_XL))
+        .pr_safe_area_plus(px(theme::SPACING_XL))
         .pt_safe_area()
         .pb_safe_area()
         .gap(px(theme::SPACING_MD))
@@ -153,7 +154,7 @@ pub fn connecting(host: ConnectingHost) -> impl IntoElement {
             view()
                 .absolute()
                 .top_0()
-                .right(px(8.0))
+                .right(move || px(safe_area().right.0 + 8.0))
                 .pt_safe_area()
                 .child(
                     view()

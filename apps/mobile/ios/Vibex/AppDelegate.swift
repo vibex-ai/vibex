@@ -2,17 +2,18 @@
 //  AppDelegate.swift
 //  Vibex
 //
-//  The shell's UIApplicationDelegate.
+//  The shell's UIApplicationDelegate and UIWindowSceneDelegate.
 //
-//  It owns the window, mounts the Rust app, and forwards what iOS hands the
-//  application rather than the view: a URL the app was opened with (the
-//  `vibex://` pairing link), a Home Screen quick action, text from the share
-//  extension, and the foreground/background transitions the background task
-//  follows.
+//  `AppDelegate` installs notifications, registers Home Screen quick actions,
+//  and hands scene lifecycle to `SceneDelegate`. `SceneDelegate` creates a
+//  window bound to its `UIWindowScene` (required so iPadOS Split View and
+//  Stage Manager report the actual scene bounds rather than `UIScreen.main`),
+//  mounts the Rust app once, and forwards URLs (`vibex://`), quick actions,
+//  and foreground/background transitions.
 //
 //  The app inside is one root for the whole process: the pairing page and the
 //  session shell swap in place, so nothing here re-creates it on a
-//  backgrounding or a rotation.
+//  backgrounding, resize, or rotation.
 //
 
 import UIKit
@@ -20,10 +21,6 @@ import UIKit
 @main
 @MainActor
 final class AppDelegate: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
-    private var app: UnsafeMutableRawPointer?
-    private var bridge: HostBridge?
-
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [
@@ -34,27 +31,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // process waits for it instead of being dropped.
         vibex_mobile_install_notifications()
 
-        // The container the app mounts into: a plain, full-bleed view. The app
-        // draws its own safe areas and status bar, so this controller adds
-        // nothing on top of it.
-        let root = UIViewController()
-        root.view.backgroundColor = .systemBackground
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = root
-        window.makeKeyAndVisible()
-        self.window = window
-
-        let bridge = HostBridge(presenter: root)
-        bridge.start()
-        self.bridge = bridge
-        app = vibex_mobile_attach(
-            Unmanaged.passUnretained(root.view).toOpaque()
-        )
-
-        if let url = launchOptions?[.url] as? URL {
-            open(url)
-        }
-        applyShortcut(launchOptions?[.shortcutItem] as? UIApplicationShortcutItem)
         // Registered here rather than in `Info.plist`, so the action and its
         // handler's type cannot drift apart. The system keeps them across
         // launches; setting them again each launch is how a changed title or
@@ -71,16 +47,20 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         return true
     }
 
-    // MARK: - URLs
-
     func application(
-        _ app: UIApplication,
-        open url: URL,
-        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
-    ) -> Bool {
-        open(url)
-        return true
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(
+            name: "Default Configuration",
+            sessionRole: connectingSceneSession.role
+        )
+        configuration.delegateClass = SceneDelegate.self
+        return configuration
     }
+
+    // MARK: - Shared routing
 
     /// Routes a `vibex://` link through the same channel a scanned code uses.
     ///
@@ -88,7 +68,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// system opened and a QR the camera read take one path: a pairing entry
     /// is a pairing entry. A link of another scheme is ignored rather than
     /// fed to the claimer.
-    private func open(_ url: URL) {
+    static func open(_ url: URL) {
         guard url.scheme == "vibex" else { return }
         if url.host == "share" {
             // The share extension's handoff: the text rides in this URL (or,
@@ -99,36 +79,76 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         url.absoluteString.withCString { vibex_mobile_scan_result($0) }
     }
 
-    // MARK: - Quick actions
-
-    /// The "New session" Home Screen action, when the app is already running.
-    func application(
-        _ application: UIApplication,
-        performActionFor shortcutItem: UIApplicationShortcutItem,
-        completionHandler: @escaping (Bool) -> Void
-    ) {
-        completionHandler(applyShortcut(shortcutItem))
-    }
-
     @discardableResult
-    private func applyShortcut(_ item: UIApplicationShortcutItem?) -> Bool {
+    static func applyShortcut(_ item: UIApplicationShortcutItem?) -> Bool {
         guard let item, item.type == Shortcut.newSession else { return false }
         vibex_mobile_new_session()
         return true
     }
+}
 
-    // MARK: - Lifecycle
+@MainActor
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    private var app: UnsafeMutableRawPointer?
+    private var bridge: HostBridge?
 
-    func applicationDidEnterBackground(_ application: UIApplication) {
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+
+        // The container the app mounts into: a plain, full-bleed view. The app
+        // draws its own safe areas and status bar, so this controller adds
+        // nothing on top of it. Binding the window to `windowScene` keeps
+        // bounds accurate in iPadOS Split View, Slide Over, and Stage Manager.
+        let root = UIViewController()
+        root.view.backgroundColor = .systemBackground
+        let window = UIWindow(windowScene: windowScene)
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        self.window = window
+
+        let bridge = HostBridge(presenter: root)
+        bridge.start()
+        self.bridge = bridge
+        app = vibex_mobile_attach(
+            Unmanaged.passUnretained(root.view).toOpaque()
+        )
+
+        for context in connectionOptions.urlContexts {
+            AppDelegate.open(context.url)
+        }
+        AppDelegate.applyShortcut(connectionOptions.shortcutItem)
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        for context in URLContexts {
+            AppDelegate.open(context.url)
+        }
+    }
+
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(AppDelegate.applyShortcut(shortcutItem))
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
         bridge?.didEnterBackground()
     }
 
-    func applicationWillEnterForeground(_ application: UIApplication) {
+    func sceneWillEnterForeground(_ scene: UIScene) {
         bridge?.willEnterForeground()
     }
 
-    func applicationWillTerminate(_ application: UIApplication) {
+    func sceneDidDisconnect(_ scene: UIScene) {
         bridge?.stop()
+        bridge = nil
         vibex_mobile_detach(app)
         app = nil
     }

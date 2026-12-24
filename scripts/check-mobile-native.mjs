@@ -208,6 +208,23 @@ function validateContract(read = source, exists = (path) => existsSync(join(ROOT
     android.includes('android:launchMode="singleTask"'),
     "android_launch_mode_missing: a shared link would stack a second task"
   );
+  assert(
+    /<activity\b(?=[^>]*android:name="com\.longbridge\.nsh\.MainActivity")(?=[^>]*android:resizeableActivity="true")(?=[^>]*smallestScreenSize)(?=[^>]*screenLayout)[^>]*>/u.test(
+      android
+    ),
+    "android_tablet_resizeable_activity_missing"
+  );
+  assert(
+    !/<activity\b(?=[^>]*android:name="com\.longbridge\.nsh\.(?:MainActivity|ScannerActivity)")(?=[^>]*android:screenOrientation="portrait")[^>]*>/u.test(
+      android
+    ),
+    "android_manifest_portrait_lock_blocks_tablets"
+  );
+  assert(
+    activity.includes("syncOrientationForScreenSize") &&
+      scanner.includes("syncOrientationForScreenSize"),
+    "android_runtime_phone_orientation_guard_missing"
+  );
   assert(!android.includes("WebView"), "android_webview_host_present");
   assert(!android.includes("NativeActivity"), "android_native_activity_host_present");
   assert(!android.includes('android:hasCode="false"'), "android_java_host_disabled");
@@ -259,7 +276,7 @@ function validateContract(read = source, exists = (path) => existsSync(join(ROOT
     "ios_app_icon_missing"
   );
   assert(
-    iosProject.includes("TARGETED_DEVICE_FAMILY: \"1\""),
+    iosProject.includes("TARGETED_DEVICE_FAMILY: \"1,2\""),
     "ios_device_family_missing"
   );
   assert(
@@ -287,10 +304,16 @@ function validateContract(read = source, exists = (path) => existsSync(join(ROOT
     "NSBonjourServices",
     "NSPhotoLibraryUsageDescription",
     "CFBundleURLTypes",
-    "UILaunchScreen"
+    "UILaunchScreen",
+    "UISupportedInterfaceOrientations~ipad",
+    "UIApplicationSceneManifest"
   ]) {
-    assert(plist.includes(key), `ios_plist_key_missing:${key}`);
+    assert(plist.includes(`<key>${key}</key>`), `ios_plist_key_missing:${key}`);
   }
+  assert(
+    delegate.includes("UIWindowSceneDelegate") && delegate.includes("UIWindow(windowScene:"),
+    "ios_scene_delegate_missing"
+  );
   assert(plist.includes("<string>_vibex._tcp</string>"), "ios_bonjour_service_missing");
   assert(plist.includes("<string>vibex</string>"), "ios_url_scheme_missing");
   // The share handoff is a URL, not an App Group: a free Apple ID — the one
@@ -460,9 +483,33 @@ function runSelfTest() {
   );
   expectRejected(
     IOS_PROJECT,
+    "        TARGETED_DEVICE_FAMILY: \"1,2\"",
     "        TARGETED_DEVICE_FAMILY: \"1\"",
+    "self_test_accepted_iphone_only_device_family"
+  );
+  expectRejected(
+    IOS_PROJECT,
+    "        TARGETED_DEVICE_FAMILY: \"1,2\"",
     "        TARGETED_DEVICE_FAMILY: \"1,2\"\n        CODE_SIGN_ENTITLEMENTS: Vibex.entitlements",
     "self_test_accepted_an_entitlement"
+  );
+  expectRejected(
+    IOS_PLIST,
+    "<key>UISupportedInterfaceOrientations~ipad</key>",
+    "<key>UISupportedInterfaceOrientations~other</key>",
+    "self_test_accepted_missing_ipad_orientations"
+  );
+  expectRejected(
+    IOS_PLIST,
+    "<key>UIApplicationSceneManifest</key>",
+    "<key>UISceneDisabled</key>",
+    "self_test_accepted_missing_scene_manifest"
+  );
+  expectRejected(
+    ANDROID,
+    'android:resizeableActivity="true"',
+    'android:screenOrientation="portrait"',
+    "self_test_accepted_android_portrait_manifest_lock"
   );
   expectRejected(
     IOS_SHARE_EXTENSION,

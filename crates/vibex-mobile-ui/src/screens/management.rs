@@ -18,7 +18,7 @@ use nsh_base::{button, input};
 use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::{
-    copy, theme,
+    copy, layout, theme,
     ui::{
         action, field, markdown,
         sheet::{bottom_sheet, sheet_body, sheet_header},
@@ -447,6 +447,7 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
         .flex_col()
         .bg(theme::block_page)
         .pt_safe_area()
+        .px_safe_area()
         .pb_keyboard_plus(px(theme::SPACING_SM))
         .test_id("management-page")
         // Header bar
@@ -664,58 +665,69 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
                 view()
                     .w_full()
                     .flex_col()
-                    .gap(px(12.0))
                     .px(px(theme::SPACING_MD))
                     .pb_safe_area_plus(px(theme::SPACING_XL))
-                    .child(when(move || error.with(Option::is_some), {
-                        let on_clear_error = on_clear_error.clone();
-                        move || {
-                            status_banner(
-                                move || error.get().unwrap_or_default(),
-                                ManagementTone::Danger,
-                                on_clear_error.clone(),
-                            )
-                        }
-                    }))
-                    .child(when(move || notice.with(Option::is_some), {
-                        let on_clear_notice = on_clear_notice.clone();
-                        move || {
-                            status_banner(
-                                move || notice.get().unwrap_or_default(),
-                                ManagementTone::Success,
-                                on_clear_notice.clone(),
-                            )
-                        }
-                    }))
-                    .child(dynamic({
-                        let host = host.clone();
-                        let open_prompt_editor = open_prompt_editor.clone();
-                        move || match active_tab.get() {
-                            ManagementTabView::Agents => {
-                                render_agents_tab(&host, search_query, agent_filter, active_sheet)
-                                    .into_element()
-                            }
-                            ManagementTabView::Providers => {
-                                render_providers_tab(&host, active_sheet).into_element()
-                            }
-                            ManagementTabView::Mcp => {
-                                render_mcp_tab(&host, search_query, active_sheet, confirm_delete_id)
-                                    .into_element()
-                            }
-                            ManagementTabView::Skills => render_skills_tab(
-                                &host,
-                                search_query,
-                                active_sheet,
-                                confirm_delete_id,
-                                skill_content_expanded,
-                            )
-                            .into_element(),
-                            ManagementTabView::Prompts => {
-                                render_prompts_tab(&host, search_query, open_prompt_editor.clone())
-                                    .into_element()
-                            }
-                        }
-                    })),
+                    .child(
+                        layout::centered_column(layout::WIDE_CONTENT_MAX_WIDTH)
+                            .gap(px(12.0))
+                            .child(when(move || error.with(Option::is_some), {
+                                let on_clear_error = on_clear_error.clone();
+                                move || {
+                                    status_banner(
+                                        move || error.get().unwrap_or_default(),
+                                        ManagementTone::Danger,
+                                        on_clear_error.clone(),
+                                    )
+                                }
+                            }))
+                            .child(when(move || notice.with(Option::is_some), {
+                                let on_clear_notice = on_clear_notice.clone();
+                                move || {
+                                    status_banner(
+                                        move || notice.get().unwrap_or_default(),
+                                        ManagementTone::Success,
+                                        on_clear_notice.clone(),
+                                    )
+                                }
+                            }))
+                            .child(dynamic({
+                                let host = host.clone();
+                                let open_prompt_editor = open_prompt_editor.clone();
+                                move || match active_tab.get() {
+                                    ManagementTabView::Agents => render_agents_tab(
+                                        &host,
+                                        search_query,
+                                        agent_filter,
+                                        active_sheet,
+                                    )
+                                    .into_element(),
+                                    ManagementTabView::Providers => {
+                                        render_providers_tab(&host, active_sheet).into_element()
+                                    }
+                                    ManagementTabView::Mcp => render_mcp_tab(
+                                        &host,
+                                        search_query,
+                                        active_sheet,
+                                        confirm_delete_id,
+                                    )
+                                    .into_element(),
+                                    ManagementTabView::Skills => render_skills_tab(
+                                        &host,
+                                        search_query,
+                                        active_sheet,
+                                        confirm_delete_id,
+                                        skill_content_expanded,
+                                    )
+                                    .into_element(),
+                                    ManagementTabView::Prompts => render_prompts_tab(
+                                        &host,
+                                        search_query,
+                                        open_prompt_editor.clone(),
+                                    )
+                                    .into_element(),
+                                }
+                            })),
+                    ),
             ),
         )
         // Detail & Editor Bottom Sheets

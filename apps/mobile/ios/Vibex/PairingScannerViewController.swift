@@ -28,6 +28,8 @@ final class PairingScannerViewController: UIViewController {
     private let previewLayer = AVCaptureVideoPreviewLayer()
     private let overlay = ViewfinderOverlay()
     private var videoDevice: AVCaptureDevice?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
     private var zoomButton: UIButton?
     private var baseZoomFactor: CGFloat = 1.0
     private var pinchStartZoomFactor: CGFloat = 1.0
@@ -47,10 +49,13 @@ final class PairingScannerViewController: UIViewController {
         super.viewDidLayoutSubviews()
         previewLayer.frame = view.bounds
         overlay.frame = view.bounds
+        overlay.setNeedsDisplay()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        rotationObservation?.invalidate()
+        rotationObservation = nil
         stopSession()
         if !handled {
             onClose?()
@@ -214,12 +219,33 @@ final class PairingScannerViewController: UIViewController {
 
         previewConfigured = true
         previewLayer.session = session
-        // The connection exists only once the input is added; the preview then
-        // fills the screen in portrait like the Android scanner's does.
-        if let connection = previewLayer.connection, connection.isVideoRotationAngleSupported(90) {
-            connection.videoRotationAngle = 90
+        // Follow the interface rotation dynamically via iOS 17's
+        // `RotationCoordinator`, so iPhone portrait and iPad landscape both
+        // keep the live camera preview upright.
+        let coordinator = AVCaptureDevice.RotationCoordinator(
+            device: camera,
+            previewLayer: previewLayer
+        )
+        rotationCoordinator = coordinator
+        applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
+        rotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.new]
+        ) { [weak self] _, change in
+            guard let angle = change.newValue else { return }
+            Task { @MainActor in
+                self?.applyPreviewRotation(angle)
+            }
         }
         startRunning()
+    }
+
+    private func applyPreviewRotation(_ angle: CGFloat) {
+        if let connection = previewLayer.connection,
+           connection.isVideoRotationAngleSupported(angle)
+        {
+            connection.videoRotationAngle = angle
+        }
     }
 
     private func configureCameraFocusAndZoom(_ camera: AVCaptureDevice) {
@@ -557,7 +583,7 @@ private final class ViewfinderOverlay: UIView {
 
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
-        let side = min(280, rect.width - 48)
+        let side = max(120, min(280, min(rect.width, rect.height) - 48))
         let left = (rect.width - side) / 2
         let top = (rect.height - side) * 0.42
         let frame = CGRect(x: left, y: top, width: side, height: side)

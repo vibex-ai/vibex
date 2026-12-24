@@ -456,7 +456,8 @@ pub fn pairing(host: PairingHost) -> impl IntoElement {
         .relative()
         .items_center()
         .bg(theme::block_page_adaptive())
-        .px(px(theme::SPACING_XL))
+        .pl_safe_area_plus(px(theme::SPACING_XL))
+        .pr_safe_area_plus(px(theme::SPACING_XL))
         .pt_safe_area()
         // The keyboard takes its room out of the page rather than pushing the
         // whole page up: a field near the top would otherwise be scrolled off
@@ -487,7 +488,7 @@ pub fn pairing(host: PairingHost) -> impl IntoElement {
             view()
                 .absolute()
                 .top_0()
-                .right(px(8.0))
+                .right(move || px(safe_area().right.0 + 8.0))
                 .pt_safe_area()
                 .child(
                     view()
@@ -514,7 +515,7 @@ pub fn pairing(host: PairingHost) -> impl IntoElement {
                 view()
                     .absolute()
                     .top_0()
-                    .left(px(8.0))
+                    .left(move || px(safe_area().left.0 + 8.0))
                     .pt_safe_area()
                     .child(
                         action::icon_button(

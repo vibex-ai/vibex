@@ -189,6 +189,7 @@ final class HostBridge {
         activeHtmlSheet = sheet
         let nav = UINavigationController(rootViewController: sheet)
         nav.modalPresentationStyle = .pageSheet
+        nav.preferredContentSize = CGSize(width: 720, height: 820)
         presenter.present(nav, animated: true)
     }
 

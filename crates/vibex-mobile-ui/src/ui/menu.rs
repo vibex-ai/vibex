@@ -13,7 +13,7 @@ use std::rc::Rc;
 use nsh_base::button;
 use nsh_core::{AccessibilityRole, element::ImageSrc, prelude::*};
 
-use crate::{copy, motion, theme};
+use crate::{copy, layout, motion, theme};
 
 /// How far from the press a menu with no row stands.
 const MENU_OFFSET: f32 = 26.0;
@@ -221,21 +221,26 @@ fn layer(menu: Signal<Option<Menu>>, current: Menu) -> impl IntoElement {
         px(top.clamp(floor, (ceiling - height).max(floor)))
     };
     let width = move || {
+        let usable = (window().width.0 - safe_area().left.0 - safe_area().right.0).max(1.0);
         if attached {
-            return (window().width.0 - MENU_ATTACH_INSET * 2.0).max(1.0);
+            return (usable - MENU_ATTACH_INSET * 2.0).clamp(1.0, layout::ATTACHED_MENU_MAX_WIDTH);
         }
-        (window().width.0 - MENU_MARGIN * 2.0).clamp(1.0, theme::MENU_WIDTH)
+        (usable - MENU_MARGIN * 2.0).clamp(1.0, theme::MENU_WIDTH)
     };
     let left = move || {
+        let safe_left = safe_area().left.0;
+        let safe_right = safe_area().right.0;
+        let usable = (window().width.0 - safe_left - safe_right).max(1.0);
         if attached {
-            return MENU_ATTACH_INSET;
+            return safe_left + ((usable - width()) / 2.0).max(MENU_ATTACH_INSET);
         }
+        let min_left = safe_left + MENU_MARGIN;
         match side {
-            MenuSide::Leading => MENU_MARGIN + theme::SPACING_SM,
-            MenuSide::Center => (window().width.0 - width()) / 2.0,
-            MenuSide::Trailing => window().width.0 - width() - MENU_MARGIN,
+            MenuSide::Leading => safe_left + MENU_MARGIN + theme::SPACING_SM,
+            MenuSide::Center => safe_left + (usable - width()) / 2.0,
+            MenuSide::Trailing => window().width.0 - safe_right - width() - MENU_MARGIN,
         }
-        .max(MENU_MARGIN)
+        .max(min_left)
     };
     let reveal = animated_value(if motion::reduce_motion() { 1.0 } else { 0.0 });
     if !motion::reduce_motion() {
@@ -354,11 +359,21 @@ pub fn carried_row(row: &MenuRow, top: f32) -> View {
 }
 
 fn row_card(row: &MenuRow, top: f32, growth: f32) -> View {
+    let card_width = || {
+        let usable = (window().width.0 - safe_area().left.0 - safe_area().right.0).max(1.0);
+        (usable - MENU_ATTACH_INSET * 2.0).clamp(1.0, layout::ATTACHED_MENU_MAX_WIDTH)
+    };
+    let card_left = move || {
+        let safe_left = safe_area().left.0;
+        let safe_right = safe_area().right.0;
+        let usable = (window().width.0 - safe_left - safe_right).max(1.0);
+        safe_left + ((usable - card_width()) / 2.0).max(MENU_ATTACH_INSET)
+    };
     let mut card = view()
         .absolute()
         .top(px(top))
-        .left(px(MENU_ATTACH_INSET))
-        .w(move || px((window().width.0 - MENU_ATTACH_INSET * 2.0).max(1.0)))
+        .left(move || px(card_left()))
+        .w(move || px(card_width()))
         .h(px(row.height + growth * 2.0))
         .rounded(px(theme::RADIUS_GROUP))
         .bg(theme::block_surface)

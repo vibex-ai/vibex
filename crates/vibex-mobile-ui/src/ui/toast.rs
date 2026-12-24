@@ -13,7 +13,7 @@ use std::{rc::Rc, time::Duration};
 
 use nsh_core::prelude::*;
 
-use crate::theme;
+use crate::{layout, theme};
 
 /// How long a toast stays before it leaves on its own.
 const TOAST_LIFETIME_MS: u64 = 4000;
@@ -54,43 +54,53 @@ pub fn toast(
     view()
         .style_when(move || notice.get().is_none(), |style| style.hidden())
         .absolute()
-        .left(px(theme::SPACING_MD))
-        .right(px(theme::SPACING_MD))
+        .left_0()
+        .right_0()
         .top(px(top))
         .z_index(20)
-        .flex_row()
+        .pl_safe_area_plus(px(theme::SPACING_MD))
+        .pr_safe_area_plus(px(theme::SPACING_MD))
         .items_center()
-        .gap(px(theme::SPACING_SM))
-        .px(px(theme::SPACING_MD))
-        .py(px(theme::SPACING_SM))
-        .rounded(px(theme::RADIUS_CARD))
-        .bg(theme::floating_pane_solid())
-        .border_1()
-        .border_color(theme::hairline)
-        .shadow_md()
-        .active(|style| style.opacity(0.7))
-        .on_press({
-            let on_dismiss = on_dismiss.clone();
-            move || on_dismiss()
-        })
+        .pointer_events(PointerEvents::None)
         .child(
-            svg(icon!("triangle-alert"))
-                .size(px(theme::ICON_MD))
-                .flex_shrink_0()
-                .text_color(theme::accent_red),
-        )
-        .child(
-            text(move || notice.with(|notice| notice.clone().unwrap_or_default()))
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(theme::font_caption()))
-                .text_color(theme::text_secondary),
-        )
-        .child(
-            svg(icon!("x"))
-                .size(px(theme::ICON_SM))
-                .flex_shrink_0()
-                .text_color(theme::text_muted),
+            view()
+                .w_full()
+                .max_w(px(layout::TOAST_MAX_WIDTH))
+                .pointer_events(PointerEvents::Auto)
+                .flex_row()
+                .items_center()
+                .gap(px(theme::SPACING_SM))
+                .px(px(theme::SPACING_MD))
+                .py(px(theme::SPACING_SM))
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(theme::floating_pane_solid())
+                .border_1()
+                .border_color(theme::hairline)
+                .shadow_md()
+                .active(|style| style.opacity(0.7))
+                .on_press({
+                    let on_dismiss = on_dismiss.clone();
+                    move || on_dismiss()
+                })
+                .child(
+                    svg(icon!("triangle-alert"))
+                        .size(px(theme::ICON_MD))
+                        .flex_shrink_0()
+                        .text_color(theme::accent_red),
+                )
+                .child(
+                    text(move || notice.with(|notice| notice.clone().unwrap_or_default()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(theme::font_caption()))
+                        .text_color(theme::text_secondary),
+                )
+                .child(
+                    svg(icon!("x"))
+                        .size(px(theme::ICON_SM))
+                        .flex_shrink_0()
+                        .text_color(theme::text_muted),
+                ),
         )
 }
 
