@@ -83570,7 +83570,6 @@ impl VibexWorkbench {
         let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
         let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
         if bot_mode {
-            let (top_nav, mode_tabs) = self.render_agent_sidebar_top_nav(true, window, cx);
             return v_flex()
                 .id("agent-sidebar")
                 .size_full()
@@ -83578,8 +83577,7 @@ impl VibexWorkbench {
                 .overflow_hidden()
                 .when(!frosted_glass, |this| this.bg(cx.theme().sidebar))
                 .text_color(cx.theme().sidebar_foreground)
-                .child(top_nav)
-                .children(mode_tabs)
+                .child(self.ensure_sidebar_header_view(cx))
                 .child(self.render_bot_nsh_sidebar(window, cx))
                 .into_any_element();
         }
@@ -84312,10 +84310,20 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let (top_nav, mode_tabs) = self.render_agent_sidebar_top_nav(bot_mode, window, cx);
+        if bot_mode {
+            return v_flex()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .child(top_nav)
+                .children(mode_tabs)
+                .into_any_element();
+        }
         let strings = self.strings();
         let is_aggregated = !self.runtime_registry.runtimes.is_empty()
             && self.ui_state.sidebar.runtime_scope.is_aggregated();
-        let (top_nav, mode_tabs) = self.render_agent_sidebar_top_nav(false, window, cx);
         let toolbar_target_runtime_id = self.sidebar_toolbar_target_runtime_id();
         let toolbar_target_editable = toolbar_target_runtime_id
             .as_deref()

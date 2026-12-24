@@ -14,9 +14,10 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use gpui::{
-    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity,
-    Window, div, prelude::FluentBuilder as _, px, relative, rems,
+    AnyElement, App, BoxShadow, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, WeakEntity, Window, div, hsla, prelude::FluentBuilder as _, px, relative,
+    rems,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -98,31 +99,37 @@ impl RenderOnce for FrostedSidebarModeTabs {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let is_dark = cx.theme().is_dark();
         let track_bg = crate::theme::sidebar_frosted_track_surface(is_dark);
-        let track_border = crate::theme::sidebar_frosted_control_border(is_dark);
         let thumb_bg = crate::theme::sidebar_frosted_control_surface(is_dark);
-        let thumb_border = crate::theme::sidebar_frosted_control_border(is_dark);
-        let hover_bg = crate::theme::sidebar_frosted_control_hover(is_dark);
-        let active_fg = cx.theme().sidebar_foreground;
-        let inactive_fg = cx
-            .theme()
-            .sidebar_foreground
-            .opacity(if is_dark { 0.72 } else { 0.74 });
-        let outer_radius = cx.theme().radius;
-        let inner_radius = (outer_radius - px(2.0)).max(px(4.0));
+        let active_fg = cx.theme().tab_active_foreground;
+        let inactive_fg = cx.theme().tab_foreground;
+        // Match `gpui-component`'s `TabVariant::Segmented` geometry (Medium):
+        // borderless `radius_lg` trough, concentric `radius_lg - 2px` raised
+        // pill with `raised_shadow()`, `2rem` track / `1.5rem` pill height.
+        let outer_radius = cx.theme().radius_lg;
+        let inner_radius = (outer_radius - px(2.0)).max(px(0.0));
+        let shadow_ink = hsla(0.0, 0.0, 0.0, 0.1);
+        let thumb_shadow = vec![
+            BoxShadow::new(px(0.0), px(1.0), shadow_ink).blur_radius(px(1.5)),
+            BoxShadow::new(px(0.0), px(1.0), shadow_ink)
+                .blur_radius(px(1.0))
+                .spread_radius(px(-1.0)),
+        ];
 
         let selected_target = if self.selected_index == 0 {
             0.0_f32
         } else {
             1.0_f32
         };
+        // `spring_move` defaults to pixel tolerance (`0.1px`); scale tolerance
+        // down to normalized `[0.0, 1.0]` travel so the full 280ms 0.85-damped
+        // glide plays smoothly without clipping the settle tail.
         let indicator_pos = gpui_base::spring(
             SharedString::from("sidebar-mode-tabs-frosted-indicator"),
             selected_target,
-            cx.theme().motion_tokens().spring_move,
+            cx.theme().motion_tokens().spring_move.with_epsilon(0.001),
             window,
             cx,
-        )
-        .clamp(0.0, 1.0);
+        );
 
         let on_select_first = self.on_select.clone();
         let on_select_second = self.on_select;
@@ -138,20 +145,19 @@ impl RenderOnce for FrostedSidebarModeTabs {
             .h(rems(2.0))
             .flex()
             .items_center()
-            .p(px(3.0))
-            .gap(px(2.0))
+            .px(rems(0.25))
+            .gap(rems(0.125))
             .rounded(outer_radius)
             .bg(track_bg)
-            .border_1()
-            .border_color(track_border)
+            .text_color(inactive_fg)
             .role(Role::TabList)
             .child(
                 div()
                     .absolute()
-                    .top(px(3.0))
-                    .bottom(px(3.0))
-                    .left(px(3.0))
-                    .right(px(3.0))
+                    .top_0()
+                    .bottom_0()
+                    .left(rems(0.25))
+                    .right(rems(0.25))
                     .child(
                         div()
                             .absolute()
@@ -159,10 +165,16 @@ impl RenderOnce for FrostedSidebarModeTabs {
                             .bottom_0()
                             .left(relative(indicator_pos * 0.5))
                             .w(relative(0.5))
-                            .rounded(inner_radius)
-                            .bg(thumb_bg)
-                            .border_1()
-                            .border_color(thumb_border),
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(rems(1.5))
+                                    .rounded(inner_radius)
+                                    .bg(thumb_bg)
+                                    .shadow(thumb_shadow),
+                            ),
                     ),
             )
             .child(
@@ -170,11 +182,10 @@ impl RenderOnce for FrostedSidebarModeTabs {
                     .id(first_selector)
                     .relative()
                     .flex_1()
-                    .h_full()
+                    .h(rems(2.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(inner_radius)
                     .cursor_pointer()
                     .role(Role::Tab)
                     .aria_label(self.first_label)
@@ -185,7 +196,7 @@ impl RenderOnce for FrostedSidebarModeTabs {
                         inactive_fg
                     })
                     .when(!first_selected, |this| {
-                        this.hover(move |s| s.bg(hover_bg).text_color(active_fg))
+                        this.hover(move |s| s.text_color(active_fg))
                     })
                     .on_click(move |_, window, cx| on_select_first(0, window, cx))
                     .child(self.first_content),
@@ -195,11 +206,10 @@ impl RenderOnce for FrostedSidebarModeTabs {
                     .id(second_selector)
                     .relative()
                     .flex_1()
-                    .h_full()
+                    .h(rems(2.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(inner_radius)
                     .cursor_pointer()
                     .role(Role::Tab)
                     .aria_label(self.second_label)
@@ -210,7 +220,7 @@ impl RenderOnce for FrostedSidebarModeTabs {
                         inactive_fg
                     })
                     .when(!second_selected, |this| {
-                        this.hover(move |s| s.bg(hover_bg).text_color(active_fg))
+                        this.hover(move |s| s.text_color(active_fg))
                     })
                     .on_click(move |_, window, cx| on_select_second(1, window, cx))
                     .child(self.second_content),
