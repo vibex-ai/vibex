@@ -2,7 +2,7 @@
 //!
 //! Structure:
 //! - Left: Config Center title & optional remote host badge (`flex_1`, pinned left)
-//! - Center: Recessed segmented pill strip (`Agents`, `Provider`, `MCP`, `Skills`, `Prompt`)
+//! - Center: Recessed segmented pill strip (`Agents`, `Provider`, `Plugins`, `MCP`, `Skills`, `Prompt`)
 //! - Right: Live Gateway status pill (`flex_1`, pinned right)
 
 use std::sync::Arc;
@@ -50,6 +50,14 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             attention_dot: false,
         },
         NavEntry {
+            section: ManagementSection::Plugins,
+            label: i18n::nav_plugins_label(locale),
+            icon: icons::package(),
+            count: snap.nav.plugins_count,
+            gateway_running: false,
+            attention_dot: snap.nav.plugins_attention,
+        },
+        NavEntry {
             section: ManagementSection::Mcp,
             label: i18n::nav_mcp_label(locale),
             icon: icons::plug(),
@@ -72,14 +80,6 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
             count: snap.nav.prompts_count,
             gateway_running: false,
             attention_dot: false,
-        },
-        NavEntry {
-            section: ManagementSection::Plugins,
-            label: i18n::nav_plugins_label(locale),
-            icon: icons::package(),
-            count: snap.nav.plugins_count,
-            gateway_running: false,
-            attention_dot: snap.nav.plugins_attention,
         },
     ]
 }
@@ -405,5 +405,28 @@ pub fn section_title(section: ManagementSection, locale: NshLocale) -> &'static 
         ManagementSection::PromptsHooks => i18n::nav_prompts_label(locale),
         ManagementSection::Plugins => i18n::nav_plugins_label(locale),
         _ => i18n::config_center_title(locale),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_tab_order_places_plugins_before_mcp() {
+        let snap = ManagementSnapshot::default();
+        let order: Vec<ManagementSection> =
+            nav_entries(&snap).into_iter().map(|e| e.section).collect();
+        assert_eq!(
+            order,
+            vec![
+                ManagementSection::Agents,
+                ManagementSection::Providers,
+                ManagementSection::Plugins,
+                ManagementSection::Mcp,
+                ManagementSection::Skills,
+                ManagementSection::PromptsHooks,
+            ]
+        );
     }
 }
