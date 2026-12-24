@@ -20,6 +20,15 @@ use super::{
     SidebarHoveredRow,
 };
 
+/// Fixed vertical geometry for custom Bot group headers so hover-revealed
+/// controls (`⋯`), collapsed attention pills, drop hints, and mirrored
+/// headers keep an identical row height and never jitter the sidebar.
+const CUSTOM_GROUP_HEADER_PT: f32 = 6.0;
+const CUSTOM_GROUP_HEADER_PB: f32 = 2.0;
+const CUSTOM_GROUP_HEADER_INNER_HEIGHT: f32 = 20.0;
+const CUSTOM_GROUP_HEADER_HEIGHT: f32 =
+    CUSTOM_GROUP_HEADER_PT + CUSTOM_GROUP_HEADER_INNER_HEIGHT + CUSTOM_GROUP_HEADER_PB;
+
 /// Read-only custom Bot group header mirrored for non-focal / offline runtime
 /// tabs so cached group structure stays visible without flashing on reconnect.
 pub(crate) fn render_mirrored_custom_group_header(
@@ -41,9 +50,10 @@ pub(crate) fn render_mirrored_custom_group_header(
     };
     view()
         .w_full()
+        .h(px(CUSTOM_GROUP_HEADER_HEIGHT))
         .px(px(8.0))
-        .pt(px(8.0))
-        .pb(px(3.0))
+        .pt(px(CUSTOM_GROUP_HEADER_PT))
+        .pb(px(CUSTOM_GROUP_HEADER_PB))
         .flex_row()
         .items_center()
         .gap(px(4.0))
@@ -211,9 +221,10 @@ pub(crate) fn render_custom_group_header(
             }));
         })
         .w_full()
+        .h(px(CUSTOM_GROUP_HEADER_HEIGHT))
         .px(px(4.0))
-        .pt(px(6.0))
-        .pb(px(2.0))
+        .pt(px(CUSTOM_GROUP_HEADER_PT))
+        .pb(px(CUSTOM_GROUP_HEADER_PB))
         .rounded(px(8.0))
         .bg(move || {
             let is_ctx = signals.context_menu.with(|m| {
@@ -245,8 +256,8 @@ pub(crate) fn render_custom_group_header(
                 })
                 .flex_1()
                 .min_w(px(0.0))
+                .h(px(CUSTOM_GROUP_HEADER_INNER_HEIGHT))
                 .px(px(4.0))
-                .py(px(2.0))
                 .rounded(px(6.0))
                 .flex_row()
                 .items_center()
@@ -290,10 +301,12 @@ pub(crate) fn render_custom_group_header(
         header = header.child(
             view()
                 .flex_shrink_0()
+                .h(px(18.0))
                 .px(px(6.0))
-                .py(px(2.0))
                 .rounded_full()
                 .bg(with_alpha(theme.primary, 0.16))
+                .items_center()
+                .justify_center()
                 .child(
                     text(locale.tr("Drop here", "松开移入", "放開移入"))
                         .text_size(px(10.0))
@@ -304,6 +317,7 @@ pub(crate) fn render_custom_group_header(
     } else {
         let mut trailing = view()
             .flex_shrink_0()
+            .h(px(CUSTOM_GROUP_HEADER_INNER_HEIGHT))
             .flex_row()
             .items_center()
             .gap(px(3.0));
@@ -375,7 +389,7 @@ pub(crate) fn render_custom_group_header(
                             delete_armed: false,
                         }));
                     })
-                    .size(px(20.0))
+                    .size(px(CUSTOM_GROUP_HEADER_INNER_HEIGHT))
                     .rounded(px(5.0))
                     .items_center()
                     .justify_center()
@@ -896,4 +910,239 @@ pub(crate) fn render_runtime_section_header(
                 actions
             },
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use nsh_core::{
+        AttributedText, Bounds, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+        TextEngine, TextLayout,
+        element::{Root, component},
+    };
+
+    use super::*;
+    use crate::bridge::BotSpaceSnapshot;
+
+    struct FixedHeightTextEngine(f32);
+    impl TextEngine for FixedHeightTextEngine {
+        type Prepared = usize;
+        fn prepare(&self, text: &AttributedText) -> usize {
+            text.text.chars().count()
+        }
+        fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+            Size {
+                width: Points((chars as f32) * 6.5),
+                height: Points(self.0),
+            }
+        }
+        fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    fn apply_batch(
+        batch: nsh_core::MountBatch,
+        frames: &mut HashMap<NodeId, Bounds<Points>>,
+        test_ids: &mut HashMap<String, NodeId>,
+    ) -> usize {
+        let mut created = 0usize;
+        for item in batch.items {
+            match item {
+                MountItem::Create { .. } => {
+                    created += 1;
+                }
+                MountItem::Frame { id, frame } => {
+                    frames.insert(id, frame);
+                }
+                MountItem::ViewProps { id, props } => {
+                    if let Some(tid) = props.test_id.as_deref() {
+                        test_ids.insert(tid.to_string(), id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        created
+    }
+
+    #[test]
+    fn custom_group_header_height_stays_stable_across_hover_and_states() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let signals = BotSidebarSignals::new();
+            let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+            let theme = SpaceTheme::for_mode(true);
+            let group = BotSidebarGroup {
+                id: "grp-test".to_string(),
+                name: "test".to_string(),
+                collapsed: false,
+            };
+            let collapsed_group = BotSidebarGroup {
+                id: "grp-collapsed".to_string(),
+                name: "ops".to_string(),
+                collapsed: true,
+            };
+            view()
+                .w_full()
+                .child(
+                    view()
+                        .w_full()
+                        .test_id("group-header")
+                        .child(render_custom_group_header(
+                            &group,
+                            1,
+                            0,
+                            None,
+                            0,
+                            true,
+                            false,
+                            BotSpaceLocale::ZhCn,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                        )),
+                )
+                .child(view().w_full().h(px(54.0)).test_id("following-row"))
+                .child(view().w_full().test_id("collapsed-needs-you").child(
+                    render_custom_group_header(
+                        &collapsed_group,
+                        2,
+                        1,
+                        None,
+                        1,
+                        false,
+                        false,
+                        BotSpaceLocale::ZhCn,
+                        theme,
+                        bridge.clone(),
+                        signals,
+                    ),
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .test_id("drop-hovered")
+                        .child(render_custom_group_header(
+                            &group,
+                            1,
+                            0,
+                            None,
+                            0,
+                            true,
+                            true,
+                            BotSpaceLocale::ZhCn,
+                            theme,
+                            bridge,
+                            signals,
+                        )),
+                )
+                .child(view().w_full().test_id("mirrored-header").child(
+                    render_mirrored_custom_group_header(&group, 1, true, true, theme),
+                ))
+                .child(view().test_id("trigger-hover-open").on_press(move || {
+                    signals.set_hovered_row(SidebarHoveredRow::Group("grp-test".to_string()));
+                }))
+                .child(view().test_id("trigger-hover-collapsed").on_press(move || {
+                    signals.set_hovered_row(SidebarHoveredRow::Group("grp-collapsed".to_string()));
+                }))
+                .child(view().test_id("trigger-open-ctx").on_press(move || {
+                    signals.clear_hovered_row_if(&SidebarHoveredRow::Group(
+                        "grp-collapsed".to_string(),
+                    ));
+                    signals.context_menu.set(Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Group("grp-test".to_string()),
+                        x: 100.0,
+                        y: 100.0,
+                        delete_armed: false,
+                    }));
+                }))
+        }
+
+        let mut core = Core::new(
+            FixedHeightTextEngine(13.0),
+            Size {
+                width: Points(260.0),
+                height: Points(400.0),
+            },
+        );
+        let root = Root::new::<Harness>(|| ());
+        core.mount_root(&root);
+
+        let mut frames = HashMap::new();
+        let mut test_ids = HashMap::new();
+        if let Some(batch) = core.commit() {
+            apply_batch(batch, &mut frames, &mut test_ids);
+        }
+
+        let header_id = *test_ids.get("group-header").expect("group-header mounted");
+        let following_id = *test_ids
+            .get("following-row")
+            .expect("following-row mounted");
+        let collapsed_id = *test_ids
+            .get("collapsed-needs-you")
+            .expect("collapsed-needs-you mounted");
+        let drop_id = *test_ids.get("drop-hovered").expect("drop-hovered mounted");
+        let mirrored_id = *test_ids
+            .get("mirrored-header")
+            .expect("mirrored-header mounted");
+
+        let rest_height = frames[&header_id].size.height.0;
+        let rest_following_y = frames[&following_id].origin.y.0;
+        assert_eq!(rest_height, CUSTOM_GROUP_HEADER_HEIGHT);
+        assert_eq!(
+            frames[&collapsed_id].size.height.0,
+            CUSTOM_GROUP_HEADER_HEIGHT
+        );
+        assert_eq!(frames[&drop_id].size.height.0, CUSTOM_GROUP_HEADER_HEIGHT);
+        assert_eq!(
+            frames[&mirrored_id].size.height.0,
+            CUSTOM_GROUP_HEADER_HEIGHT
+        );
+
+        // Hovering the group row mounts the trailing `⋯` trigger without changing height or shifting rows below.
+        let trigger_hover_open = *test_ids
+            .get("trigger-hover-open")
+            .expect("trigger-hover-open mounted");
+        assert!(core.component_event(trigger_hover_open, EventKind::Press, &EventPayload::None));
+        let hover_created = core
+            .commit()
+            .map(|batch| apply_batch(batch, &mut frames, &mut test_ids))
+            .unwrap_or(0);
+        assert!(
+            hover_created > 0,
+            "hovering must mount the trailing `⋯` trigger"
+        );
+        assert_eq!(frames[&header_id].size.height.0, rest_height);
+        assert_eq!(frames[&following_id].origin.y.0, rest_following_y);
+
+        // Hovering the collapsed group with a `needs_you` pill also preserves exact row height.
+        let trigger_hover_collapsed = *test_ids
+            .get("trigger-hover-collapsed")
+            .expect("trigger-hover-collapsed mounted");
+        assert!(core.component_event(
+            trigger_hover_collapsed,
+            EventKind::Press,
+            &EventPayload::None
+        ));
+        if let Some(batch) = core.commit() {
+            apply_batch(batch, &mut frames, &mut test_ids);
+        }
+        assert_eq!(
+            frames[&collapsed_id].size.height.0,
+            CUSTOM_GROUP_HEADER_HEIGHT
+        );
+
+        // Opening the group context menu preserves exact row height too.
+        let trigger_open_ctx = *test_ids
+            .get("trigger-open-ctx")
+            .expect("trigger-open-ctx mounted");
+        assert!(core.component_event(trigger_open_ctx, EventKind::Press, &EventPayload::None));
+        if let Some(batch) = core.commit() {
+            apply_batch(batch, &mut frames, &mut test_ids);
+        }
+        assert_eq!(frames[&header_id].size.height.0, rest_height);
+        assert_eq!(frames[&following_id].origin.y.0, rest_following_y);
+    }
 }
