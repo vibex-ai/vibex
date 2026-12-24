@@ -40,6 +40,7 @@ pub mod pairing_code_link;
 pub mod path_rewrite;
 pub mod peer;
 pub mod permission;
+pub mod plugin;
 #[cfg(not(target_family = "wasm"))]
 pub mod process_environment;
 pub mod project_port;
@@ -754,6 +755,7 @@ pub mod team;
 pub use path_rewrite::{
     MAX_PATH_REWRITE_PAIRS, PathRewriteMap, PathRewritePair, PathRewriter, PathStyle,
 };
+pub use plugin::*;
 pub use session_clone::*;
 pub use team::*;
 pub use timeline::{

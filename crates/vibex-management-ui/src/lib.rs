@@ -201,7 +201,8 @@ impl Component for ManagementRoot {
                 ManagementSection::Mcp => 3,
                 ManagementSection::Skills => 4,
                 ManagementSection::PromptsHooks => 5,
-                _ => 6,
+                ManagementSection::Plugins => 6,
+                _ => 7,
             };
             begin_page_render(section_scope, false);
 
@@ -474,6 +475,7 @@ pub fn is_single_canvas_section(section: ManagementSection) -> bool {
             | ManagementSection::Mcp
             | ManagementSection::Skills
             | ManagementSection::PromptsHooks
+            | ManagementSection::Plugins
     )
 }
 
@@ -501,6 +503,7 @@ mod tests {
         assert!(is_single_canvas_section(ManagementSection::Mcp));
         assert!(is_single_canvas_section(ManagementSection::Skills));
         assert!(is_single_canvas_section(ManagementSection::PromptsHooks));
+        assert!(is_single_canvas_section(ManagementSection::Plugins));
 
         // Top-bar shell gives all five sections full viewport width
         assert_eq!(compute_workbench_width(700.0), 700.0);

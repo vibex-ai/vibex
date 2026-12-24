@@ -2903,6 +2903,225 @@ impl crate::ForgeBackend for DisconnectedBackend {
     }
 }
 
+impl crate::PluginBackend for DisconnectedBackend {
+    fn list_installed_plugins(&self) -> BackendFuture<'_, vibex_core::PluginInstalledListResponse> {
+        disconnected_future!()
+    }
+
+    fn get_plugin_detail(
+        &self,
+        _request: vibex_core::PluginDetailRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginDetailResponse> {
+        disconnected_future!()
+    }
+
+    fn set_plugin_enabled(
+        &self,
+        _request: MutationRequest<vibex_core::PluginSetEnabledRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn set_plugin_settings(
+        &self,
+        _request: MutationRequest<vibex_core::PluginSettingsUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn set_plugin_secret(
+        &self,
+        _request: MutationRequest<vibex_core::PluginSecretSetRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginSecretStatus> {
+        disconnected_future!()
+    }
+
+    fn set_plugin_permissions(
+        &self,
+        _request: MutationRequest<vibex_core::PluginPermissionsUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn set_plugin_auto_update(
+        &self,
+        _request: MutationRequest<vibex_core::PluginAutoUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn set_plugin_tools_exposed(
+        &self,
+        _request: MutationRequest<vibex_core::PluginToolsExposedRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn mark_plugins_kept(
+        &self,
+        _request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn batch_disable_plugins(
+        &self,
+        _request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        disconnected_future!()
+    }
+
+    fn batch_uninstall_plugins(
+        &self,
+        _request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        disconnected_future!()
+    }
+
+    fn search_plugin_market(
+        &self,
+        _request: vibex_core::PluginMarketSearchRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginMarketSearchResponse> {
+        disconnected_future!()
+    }
+
+    fn get_plugin_market_detail(
+        &self,
+        _request: vibex_core::PluginMarketDetailRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginMarketDetail> {
+        disconnected_future!()
+    }
+
+    fn get_plugin_market_icon(
+        &self,
+        _plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, MarketIcon> {
+        disconnected_future!()
+    }
+
+    fn inspect_plugin_install(
+        &self,
+        _request: vibex_core::PluginInstallInspectRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginInstallPlan> {
+        disconnected_future!()
+    }
+
+    fn install_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginInstallRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn check_plugin_updates(&self) -> BackendFuture<'_, vibex_core::PluginUpdateCheckResponse> {
+        disconnected_future!()
+    }
+
+    fn update_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn switch_plugin_version(
+        &self,
+        _request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn pin_plugin_version(
+        &self,
+        _request: MutationRequest<vibex_core::PluginPinVersionRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn uninstall_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginUninstallRequest>,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn check_local_plugin(
+        &self,
+        _request: vibex_core::PluginLocalCheckRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginCheckReport> {
+        disconnected_future!()
+    }
+
+    fn attach_local_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        disconnected_future!()
+    }
+
+    fn preview_plugin_theme(
+        &self,
+        _request: vibex_core::PluginThemePreviewRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginThemePreviewPayload> {
+        disconnected_future!()
+    }
+
+    fn get_publisher_account(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::PluginPublisherAccount>> {
+        disconnected_future!()
+    }
+
+    fn start_publisher_device_auth(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthChallenge> {
+        disconnected_future!()
+    }
+
+    fn poll_publisher_device_auth(
+        &self,
+        _request: vibex_core::PluginPublisherDeviceAuthPollRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthStatus> {
+        disconnected_future!()
+    }
+
+    fn sign_out_publisher(&self, _request: MutationRequest<()>) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn list_my_published_plugins(&self) -> BackendFuture<'_, vibex_core::PublishedPluginsResponse> {
+        disconnected_future!()
+    }
+
+    fn publish_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginPublishRequest>,
+    ) -> BackendFuture<'_, vibex_core::PublishedPluginVersion> {
+        disconnected_future!()
+    }
+
+    fn set_published_visibility(
+        &self,
+        _request: MutationRequest<vibex_core::PluginVisibilityRequest>,
+    ) -> BackendFuture<'_, vibex_core::PublishedPluginSummary> {
+        disconnected_future!()
+    }
+
+    fn withdraw_published_version(
+        &self,
+        _request: MutationRequest<vibex_core::PluginWithdrawVersionRequest>,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn fetch_plugin_ui_bundle(
+        &self,
+        _request: vibex_core::PluginUiBundleRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginUiBundleBytes> {
+        disconnected_future!()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2934,6 +3153,9 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code, "remote_runtime_not_configured");
+        let plugin_error = block_on(facade.plugin().list_installed_plugins())
+            .expect_err("disconnected plugin listing fails");
+        assert_eq!(plugin_error.code, "remote_runtime_not_configured");
     }
 
     #[test]

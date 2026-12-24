@@ -102,8 +102,10 @@ pub use forge_steward::*;
 mod peer;
 pub use peer::*;
 mod compute_jobs;
+mod plugin;
 mod timeline_detail;
 pub use compute_jobs::{ComputeJobLedgerRecord, ComputeJobRepository};
+pub use plugin::{PluginActionClaim, PluginRepository};
 pub use timeline_detail::TimelineDetailRepository;
 
 pub type DbConnection = Connection;
@@ -120,7 +122,7 @@ pub use runtime::{
     SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 110;
+pub const CURRENT_SCHEMA_VERSION: i64 = 112;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13858,6 +13860,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // Recorded last; a new table keyed by the timeline rows it extends,
     // which nothing earlier in this list reads.
     timeline_detail::apply_timeline_item_details(conn, &mut applied)?;
+    plugin::apply_plugin_system(conn, &mut applied)?;
     Ok(applied)
 }
 

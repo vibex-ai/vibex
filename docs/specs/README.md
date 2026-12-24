@@ -36,6 +36,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 - [Provider Projection](runtime/provider-projection.md) — runtime-home projection, canonical model ID translation, startup vs live config
 - [ACP Agent Registry](runtime/acp-agent-registry.md) — managed adapter installation, version checks, compatibility descriptors
 - [MCP & Skills](runtime/mcp-and-skills.md) — opt-in MCP server forwarding, Skills discovery and projection
+- [Plugin System, Marketplace & Theme Hot-Reload](runtime/plugins.md) — proposal: unified `vibex-plugin.v1` package contract, hot-reloadable `ThemeCatalogSnapshot`, `nsh(js)` QuickJS sandbox & `@vibex/api` HostChannel, MCP tool bridging, zero-server `vibex-ai/vibex-plugins` static registry & GitHub OAuth Device Flow publishing, security advisory kill-switch, update permission diff & version pinning, AI-assisted authoring
 - [Model Gateway](runtime/model-gateway.md) — local loopback wire conversion, route groups, cooldowns, request ledger
 - [Utility / Helper AI](runtime/helper-ai.md) — one-shot helper calls through the Model Gateway or a saved Provider, settings, error codes
 
@@ -84,6 +85,7 @@ Client presentation, state reconciliation, and surface-specific contracts:
 - [Sidebar & Navigation](surfaces/sidebar-and-navigation.md) — sidebar organization revisions, folders, pins, delegation tree
 - [Workspace, Editor & Git](surfaces/workspace-editor-git.md) — file tree, code editor, diff views, Git review flows
 - [Auth & Management State](surfaces/auth-and-management-state.md) — Config Center, Agent sign-in, masked credentials, device trust UI
+- [Plugin System, Marketplace & Theme Surface](surfaces/plugins.md) — proposal: Config Center `Plugins` tab (`Discover` / `Installed` / `Published`), 5-tab Detail Workbench, permission-delta upgrade review, idle cleanup & turned-off folding, `nsh(js)` desktop UI slots, zero-restart theme try-on & hot reload, AI authoring & publish confirmation card
 - [Terminal Observation](surfaces/terminal-observation.md) — terminal tabs, `TerminalTransport`, PTY resize and environment hygiene
 - [Provider Workbench](surfaces/provider-workbench.md) — provider editor, model picker, route builder, gateway dashboard
 - [Timeline Presentation](surfaces/timeline-presentation.md) — activity folding, `ActivitySummary`, reasoning display modes and windowing

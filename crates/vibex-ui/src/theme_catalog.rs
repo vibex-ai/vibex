@@ -10,7 +10,9 @@
 //! from a removed palette, so an unknown id must degrade to the default for
 //! that appearance rather than fail the frame.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use vibex_desktop_model::ThemeSelection;
 
@@ -19,21 +21,285 @@ use crate::{
     GpuiThemeMode, THEMES,
 };
 
-/// User themes compiled from theme files, installed once at startup.
-///
-/// `OnceLock` rather than a lock: the set is process-lifetime configuration
-/// read on every paint, so it must hand out genuinely `'static` references
-/// without locking or reference counting. Adding themes therefore happens
-/// before the first frame; changing a file takes effect on the next launch.
-static CUSTOM: OnceLock<Vec<GpuiThemeDefinition>> = OnceLock::new();
+/// Delimiter separating `<plugin-slug>` and `<theme-slug>` in plugin-contributed
+/// theme ids. Standalone user theme files forbid consecutive hyphens, so plugin
+/// theme ids are structurally disjoint from built-in and loose user themes.
+pub const PLUGIN_THEME_ID_DELIMITER: &str = "--";
 
-/// Why user themes could not be installed.
+/// Maximum length of a canonical `<plugin-slug>--<theme-slug>` theme id.
+pub const MAX_PLUGIN_THEME_ID_LEN: usize = 64;
+
+/// Provenance of one theme entry inside a [`ThemeCatalogSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeOrigin {
+    BuiltIn,
+    UserFile,
+    Plugin {
+        plugin_id: String,
+        plugin_slug: String,
+        version: String,
+        theme_slug: String,
+    },
+}
+
+/// One compiled theme contributed by an enabled plugin, ready for catalog
+/// registration under `<plugin-slug>--<theme-slug>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginThemeRegistration {
+    pub plugin_id: String,
+    pub plugin_slug: String,
+    pub version: String,
+    pub theme_slug: String,
+    pub definition: GpuiThemeDefinition,
+}
+
+/// Outcome of an atomic [`reload_dynamic_themes`] / [`reload_plugin_themes`] swap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeCatalogReloadSummary {
+    pub generation: u64,
+    pub total_themes: usize,
+    pub user_theme_count: usize,
+    pub plugin_theme_count: usize,
+    pub skipped_invalid_plugin_ids: usize,
+}
+
+/// Immutable snapshot of the active theme catalog.
+///
+/// Built-in themes always occupy indices `0..THEMES.len()` in authoring order so
+/// renderers that cache built-in positions never shift when dynamic user or
+/// plugin themes reload.
+#[derive(Debug)]
+pub struct ThemeCatalogSnapshot {
+    generation: u64,
+    entries: &'static [GpuiThemeDefinition],
+    custom_entries: &'static [GpuiThemeDefinition],
+    user_files: Vec<GpuiThemeDefinition>,
+    plugin_registrations: Vec<PluginThemeRegistration>,
+    origins: Vec<ThemeOrigin>,
+    origin_by_id: HashMap<String, ThemeOrigin>,
+}
+
+impl ThemeCatalogSnapshot {
+    fn built_in_only() -> Self {
+        let mut origins = Vec::with_capacity(THEMES.len());
+        let mut origin_by_id = HashMap::with_capacity(THEMES.len());
+        for theme in THEMES {
+            origins.push(ThemeOrigin::BuiltIn);
+            origin_by_id.insert(theme.id.to_owned(), ThemeOrigin::BuiltIn);
+        }
+        Self {
+            generation: 0,
+            entries: THEMES,
+            custom_entries: &[],
+            user_files: Vec::new(),
+            plugin_registrations: Vec::new(),
+            origins,
+            origin_by_id,
+        }
+    }
+
+    fn build(
+        generation: u64,
+        user_files: Vec<GpuiThemeDefinition>,
+        plugin_themes: Vec<PluginThemeRegistration>,
+    ) -> (Self, ThemeCatalogReloadSummary) {
+        let mut ordered = Vec::with_capacity(THEMES.len() + user_files.len() + plugin_themes.len());
+        let mut origins = Vec::with_capacity(ordered.capacity());
+        let mut origin_by_id = HashMap::with_capacity(ordered.capacity());
+
+        // Built-ins stay at their fixed slots; standalone user files may shadow
+        // a built-in id in place, whereas plugin themes use `--` ids and never
+        // collide with built-in slots.
+        for builtin in THEMES {
+            if let Some(shadow) = user_files.iter().find(|theme| theme.id == builtin.id) {
+                ordered.push(*shadow);
+                origins.push(ThemeOrigin::UserFile);
+                origin_by_id.insert(shadow.id.to_owned(), ThemeOrigin::UserFile);
+            } else {
+                ordered.push(*builtin);
+                origins.push(ThemeOrigin::BuiltIn);
+                origin_by_id.insert(builtin.id.to_owned(), ThemeOrigin::BuiltIn);
+            }
+        }
+
+        let mut custom_entries = Vec::with_capacity(user_files.len() + plugin_themes.len());
+        let mut user_theme_count = 0usize;
+        for user_theme in &user_files {
+            custom_entries.push(*user_theme);
+            user_theme_count += 1;
+            if !THEMES.iter().any(|builtin| builtin.id == user_theme.id)
+                && !origin_by_id.contains_key(user_theme.id)
+            {
+                ordered.push(*user_theme);
+                origins.push(ThemeOrigin::UserFile);
+                origin_by_id.insert(user_theme.id.to_owned(), ThemeOrigin::UserFile);
+            }
+        }
+
+        let mut kept_plugins = Vec::with_capacity(plugin_themes.len());
+        let mut skipped_invalid_plugin_ids = 0usize;
+        for reg in plugin_themes {
+            let expected_id = plugin_theme_id(&reg.plugin_slug, &reg.theme_slug);
+            if expected_id.as_deref() != Some(reg.definition.id)
+                || origin_by_id.contains_key(reg.definition.id)
+            {
+                skipped_invalid_plugin_ids += 1;
+                continue;
+            }
+            let origin = ThemeOrigin::Plugin {
+                plugin_id: reg.plugin_id.clone(),
+                plugin_slug: reg.plugin_slug.clone(),
+                version: reg.version.clone(),
+                theme_slug: reg.theme_slug.clone(),
+            };
+            ordered.push(reg.definition);
+            custom_entries.push(reg.definition);
+            origins.push(origin.clone());
+            origin_by_id.insert(reg.definition.id.to_owned(), origin);
+            kept_plugins.push(reg);
+        }
+
+        let plugin_theme_count = kept_plugins.len();
+        let total_themes = ordered.len();
+
+        // When no dynamic themes exist, borrow the static built-in slice
+        // directly with zero allocation.
+        let (entries_slice, custom_slice): (
+            &'static [GpuiThemeDefinition],
+            &'static [GpuiThemeDefinition],
+        ) = if custom_entries.is_empty() {
+            (THEMES, &[])
+        } else {
+            (
+                Box::leak(ordered.into_boxed_slice()),
+                Box::leak(custom_entries.into_boxed_slice()),
+            )
+        };
+
+        let snapshot = Self {
+            generation,
+            entries: entries_slice,
+            custom_entries: custom_slice,
+            user_files,
+            plugin_registrations: kept_plugins,
+            origins,
+            origin_by_id,
+        };
+        let summary = ThemeCatalogReloadSummary {
+            generation,
+            total_themes,
+            user_theme_count,
+            plugin_theme_count,
+            skipped_invalid_plugin_ids,
+        };
+        (snapshot, summary)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn entries(&self) -> &'static [GpuiThemeDefinition] {
+        self.entries
+    }
+
+    pub fn custom_entries(&self) -> &'static [GpuiThemeDefinition] {
+        self.custom_entries
+    }
+
+    pub fn origins(&self) -> &[ThemeOrigin] {
+        &self.origins
+    }
+
+    pub fn origin_of(&self, id: &str) -> Option<&ThemeOrigin> {
+        self.origin_by_id.get(id)
+    }
+
+    pub fn plugin_registrations(&self) -> &[PluginThemeRegistration] {
+        &self.plugin_registrations
+    }
+
+    pub fn theme(&self, id: &str) -> Option<&'static GpuiThemeDefinition> {
+        self.entries.iter().find(|theme| theme.id == id)
+    }
+
+    pub fn theme_for(&self, id: &str, mode: GpuiThemeMode) -> Option<&'static GpuiThemeDefinition> {
+        self.theme(id).filter(|theme| theme.mode == mode)
+    }
+
+    pub fn themes_for(
+        &self,
+        mode: GpuiThemeMode,
+    ) -> impl Iterator<Item = &'static GpuiThemeDefinition> {
+        self.entries.iter().filter(move |theme| theme.mode == mode)
+    }
+
+    pub fn theme_index(&self, id: &str, mode: GpuiThemeMode) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|theme| theme.id == id && theme.mode == mode)
+    }
+
+    pub fn theme_at(&self, index: usize) -> Option<&'static GpuiThemeDefinition> {
+        self.entries.get(index)
+    }
+}
+
+/// Validates a single-hyphen lowercase kebab-case slug segment (`a-z`, `0-9`,
+/// single `-` between segments; no leading/trailing hyphen or `--`).
+pub fn is_kebab_slug(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('-').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+/// Builds the canonical `<plugin-slug>--<theme-slug>` catalog id for a plugin
+/// theme. Returns `None` if either slug is invalid or the combined id exceeds
+/// [`MAX_PLUGIN_THEME_ID_LEN`].
+pub fn plugin_theme_id(plugin_slug: &str, theme_slug: &str) -> Option<String> {
+    if !is_kebab_slug(plugin_slug) || !is_kebab_slug(theme_slug) {
+        return None;
+    }
+    let id = format!("{plugin_slug}{PLUGIN_THEME_ID_DELIMITER}{theme_slug}");
+    (id.len() <= MAX_PLUGIN_THEME_ID_LEN).then_some(id)
+}
+
+/// Extracts `<plugin-slug>` from a valid `<plugin-slug>--<theme-slug>` id.
+/// Returns `None` for built-in themes, standalone user themes, or malformed ids.
+pub fn plugin_slug_of_theme(theme_id: &str) -> Option<&str> {
+    if theme_id.len() > MAX_PLUGIN_THEME_ID_LEN {
+        return None;
+    }
+    let (plugin_slug, theme_slug) = theme_id.split_once(PLUGIN_THEME_ID_DELIMITER)?;
+    if theme_slug.contains(PLUGIN_THEME_ID_DELIMITER) {
+        return None;
+    }
+    (is_kebab_slug(plugin_slug) && is_kebab_slug(theme_slug)).then_some(plugin_slug)
+}
+
+/// Whether `theme_id` is a valid plugin-namespaced theme id.
+pub fn is_valid_plugin_theme_id(theme_id: &str) -> bool {
+    plugin_slug_of_theme(theme_id).is_some()
+}
+
+/// Atomically replaceable catalog snapshot covering built-in, loose user file,
+/// and enabled plugin themes.
+static CATALOG: LazyLock<RwLock<Arc<ThemeCatalogSnapshot>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(ThemeCatalogSnapshot::built_in_only())));
+
+/// Preserves the legacy one-shot guard on [`install_custom_themes`]. Runtime
+/// callers that hot-reload themes should call [`reload_dynamic_themes`],
+/// [`reload_user_themes`], or [`reload_plugin_themes`] instead.
+static LEGACY_INSTALL_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Why legacy one-shot user theme installation was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomThemeInstallError {
-    /// Themes were already installed.
-    ///
-    /// Installation is once-only so that references already handed to the
-    /// renderer stay valid for the life of the process.
+    /// Themes were already installed through [`install_custom_themes`].
     AlreadyInstalled,
 }
 
@@ -49,46 +315,92 @@ impl std::fmt::Display for CustomThemeInstallError {
 
 impl std::error::Error for CustomThemeInstallError {}
 
-/// Install user themes for the rest of the process.
+/// Returns the current immutable [`ThemeCatalogSnapshot`].
+pub fn theme_snapshot() -> Arc<ThemeCatalogSnapshot> {
+    CATALOG
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Current monotonic theme catalog generation (`0` before any dynamic reload).
+pub fn catalog_generation() -> u64 {
+    theme_snapshot().generation()
+}
+
+/// Atomically replaces all dynamic user-file and plugin themes while keeping
+/// built-in theme indices (`0..THEMES.len()`) immutable.
+pub fn reload_dynamic_themes(
+    user_files: Vec<GpuiThemeDefinition>,
+    plugin_themes: Vec<PluginThemeRegistration>,
+) -> ThemeCatalogReloadSummary {
+    let mut guard = CATALOG
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let next_generation = guard.generation.saturating_add(1);
+    let (next_snapshot, summary) =
+        ThemeCatalogSnapshot::build(next_generation, user_files, plugin_themes);
+    *guard = Arc::new(next_snapshot);
+    summary
+}
+
+/// Atomically replaces standalone user-file themes while keeping active plugin
+/// themes intact.
+pub fn reload_user_themes(user_files: Vec<GpuiThemeDefinition>) -> ThemeCatalogReloadSummary {
+    let mut guard = CATALOG
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let next_generation = guard.generation.saturating_add(1);
+    let existing_plugins = guard.plugin_registrations.clone();
+    let (next_snapshot, summary) =
+        ThemeCatalogSnapshot::build(next_generation, user_files, existing_plugins);
+    *guard = Arc::new(next_snapshot);
+    summary
+}
+
+/// Atomically replaces plugin-contributed themes while keeping standalone
+/// user-file themes intact.
+pub fn reload_plugin_themes(
+    plugin_themes: Vec<PluginThemeRegistration>,
+) -> ThemeCatalogReloadSummary {
+    let mut guard = CATALOG
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let next_generation = guard.generation.saturating_add(1);
+    let existing_users = guard.user_files.clone();
+    let (next_snapshot, summary) =
+        ThemeCatalogSnapshot::build(next_generation, existing_users, plugin_themes);
+    *guard = Arc::new(next_snapshot);
+    summary
+}
+
+/// Legacy one-shot startup installer for standalone user theme files.
 ///
 /// Ids that collide with a built-in shadow it, so a user can iterate on a
-/// palette without renaming it. Installing twice is refused rather than
-/// silently ignored, because the second set would never be observable.
+/// palette without renaming it. Calling this function a second time returns
+/// [`CustomThemeInstallError::AlreadyInstalled`]; runtime hot-reloads should
+/// use [`reload_dynamic_themes`] or [`reload_user_themes`].
 pub fn install_custom_themes(
     themes: Vec<GpuiThemeDefinition>,
 ) -> Result<(), CustomThemeInstallError> {
-    CUSTOM
-        .set(themes)
-        .map_err(|_| CustomThemeInstallError::AlreadyInstalled)
+    if LEGACY_INSTALL_ONCE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(CustomThemeInstallError::AlreadyInstalled);
+    }
+    let _ = reload_user_themes(themes);
+    Ok(())
 }
 
-/// The installed user themes.
+/// All currently active dynamic (user-file and plugin) themes.
 pub fn custom_themes() -> &'static [GpuiThemeDefinition] {
-    CUSTOM.get().map(Vec::as_slice).unwrap_or(&[])
+    theme_snapshot().custom_entries()
 }
 
-/// The full catalog, in an order that survives user themes being installed.
-///
-/// Built-ins keep their positions; a user theme that shadows one takes that
-/// built-in's slot, and a genuinely new user theme appends at the end. Both
-/// [`theme_index`] and [`theme_at`] walk this order, and the renderer caches a
-/// position per appearance, so positions must not shift when the user theme set
-/// changes — prepending them would silently repoint every cached built-in.
-///
-/// Keeping one entry per id also stops a shadowed built-in from appearing
-/// beside its replacement in the picker.
-fn all_themes() -> impl Iterator<Item = &'static GpuiThemeDefinition> {
-    let custom = custom_themes();
-    let builtins = THEMES.iter().map(move |builtin| {
-        custom
-            .iter()
-            .find(|theme| theme.id == builtin.id)
-            .unwrap_or(builtin)
-    });
-    let appended = custom
-        .iter()
-        .filter(move |theme| !THEMES.iter().any(|builtin| builtin.id == theme.id));
-    builtins.chain(appended)
+/// Provenance of `id` in the active theme catalog.
+pub fn theme_origin(id: &str) -> Option<ThemeOrigin> {
+    theme_snapshot().origin_of(id).cloned()
 }
 
 /// The default theme id for an appearance.
@@ -105,7 +417,7 @@ pub fn default_theme_id(mode: GpuiThemeMode) -> &'static str {
 
 /// Look up a theme by its stable id, ignoring which appearance it is for.
 pub fn theme(id: &str) -> Option<&'static GpuiThemeDefinition> {
-    all_themes().find(|theme| theme.id == id)
+    theme_snapshot().theme(id)
 }
 
 /// Look up a theme by id, requiring it to be authored for `mode`.
@@ -113,12 +425,15 @@ pub fn theme(id: &str) -> Option<&'static GpuiThemeDefinition> {
 /// A light palette is not a valid dark selection: its surfaces are built for
 /// the opposite appearance, so accepting it would paint unreadable text.
 pub fn theme_for(id: &str, mode: GpuiThemeMode) -> Option<&'static GpuiThemeDefinition> {
-    theme(id).filter(|theme| theme.mode == mode)
+    theme_snapshot().theme_for(id, mode)
 }
 
 /// Every theme authored for `mode`, in authoring order.
 pub fn themes_for(mode: GpuiThemeMode) -> impl Iterator<Item = &'static GpuiThemeDefinition> {
-    all_themes().filter(move |theme| theme.mode == mode)
+    theme_snapshot()
+        .entries()
+        .iter()
+        .filter(move |theme| theme.mode == mode)
 }
 
 /// The catalog position of a theme, or `None` when it is absent or authored
@@ -127,12 +442,12 @@ pub fn themes_for(mode: GpuiThemeMode) -> impl Iterator<Item = &'static GpuiThem
 /// Renderers that must read the active palette without an `App` handle cache
 /// this position in a lock-free slot instead of the id string.
 pub fn theme_index(id: &str, mode: GpuiThemeMode) -> Option<usize> {
-    all_themes().position(|theme| theme.id == id && theme.mode == mode)
+    theme_snapshot().theme_index(id, mode)
 }
 
 /// The theme at a catalog position.
 pub fn theme_at(index: usize) -> Option<&'static GpuiThemeDefinition> {
-    all_themes().nth(index)
+    theme_snapshot().theme_at(index)
 }
 
 /// The catalog default for `mode`.

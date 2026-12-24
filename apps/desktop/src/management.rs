@@ -9951,6 +9951,7 @@ fn management_primary_section(section: ManagementSection) -> ManagementSection {
         ManagementSection::Mcp => ManagementSection::Mcp,
         ManagementSection::Skills => ManagementSection::Skills,
         ManagementSection::PromptsHooks => ManagementSection::PromptsHooks,
+        ManagementSection::Plugins => ManagementSection::Plugins,
     }
 }
 
@@ -14081,6 +14082,10 @@ fn save(cx: &mut Context<Self>) {
         assert_eq!(
             management_primary_section(ManagementSection::PromptsHooks),
             ManagementSection::PromptsHooks
+        );
+        assert_eq!(
+            management_primary_section(ManagementSection::Plugins),
+            ManagementSection::Plugins
         );
         // Removed legacy hidden sections normalize safely to Agents while
         // preserving enum deserialization compatibility.

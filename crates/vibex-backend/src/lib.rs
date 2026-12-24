@@ -21,6 +21,7 @@ mod forge;
 mod git;
 mod management;
 mod mutation;
+mod plugin;
 mod sidebar;
 mod terminal;
 mod workspace;
@@ -43,6 +44,7 @@ pub use management::*;
 pub use mutation::*;
 #[cfg(all(feature = "native", not(target_family = "wasm")))]
 pub use native::*;
+pub use plugin::*;
 pub use sidebar::*;
 pub use terminal::*;
 pub use workspace::*;

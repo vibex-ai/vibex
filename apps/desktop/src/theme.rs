@@ -313,27 +313,36 @@ fn shared_code_font_family() -> gpui::SharedString {
 /// compile is reported and skipped — it never keeps the app from starting, and
 /// never hides the themes in its valid siblings.
 pub fn install_user_themes(home: &std::path::Path) {
+    let _ = reload_user_and_plugin_themes(home, Vec::new());
+}
+
+/// Reloads user theme files from `home` alongside enabled plugin themes into
+/// the shared hot-reloadable catalog without requiring a desktop restart.
+pub fn reload_user_and_plugin_themes(
+    home: &std::path::Path,
+    plugin_themes: Vec<vibex_ui::PluginThemeRegistration>,
+) -> vibex_ui::ThemeCatalogReloadSummary {
     let directory = vibex_ui::theme_directory(home);
-    let (themes, errors) = vibex_ui::load_directory(&directory);
+    let (user_themes, errors) = vibex_ui::load_directory(&directory);
     for (path, error) in &errors {
         tracing::warn!(
             code = error.stable_code(),
             path = %path.display(),
-            "user theme skipped: {error}"
+            "user theme skipped during reload: {error}"
         );
     }
-    if themes.is_empty() {
-        return;
-    }
-    let count = themes.len();
-    match vibex_ui::install_custom_themes(themes) {
-        Ok(()) => tracing::info!(
-            count,
+    let summary = vibex_ui::reload_dynamic_themes(user_themes, plugin_themes);
+    if summary.user_theme_count > 0 || summary.plugin_theme_count > 0 {
+        tracing::info!(
+            generation = summary.generation,
+            user_count = summary.user_theme_count,
+            plugin_count = summary.plugin_theme_count,
+            skipped = summary.skipped_invalid_plugin_ids,
             directory = %directory.display(),
-            "user themes installed"
-        ),
-        Err(error) => tracing::warn!("user themes were not installed: {error}"),
+            "theme catalog reloaded"
+        );
     }
+    summary
 }
 
 fn shared_highlight_theme(mode: GpuiThemeMode) -> Arc<HighlightTheme> {

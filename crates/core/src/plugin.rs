@@ -1,0 +1,1725 @@
+//! Shared plugin system, marketplace, security advisory, theme-plugin, and
+//! publishing contracts.
+//!
+//! This module owns canonical identifiers, manifest schemas, durable record
+//! DTOs, update permission-delta calculation, and deterministic metadata-only
+//! validation. It has zero filesystem, network, database, or UI framework
+//! dependencies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::IpAddr;
+use std::str::FromStr;
+
+use semver::Version;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+use url::Url;
+
+use crate::error::{VibexError, VibexResult};
+use crate::ids::VibexSessionId;
+
+/// Canonical manifest schema marker for `vibex-plugin.json`.
+pub const PLUGIN_MANIFEST_SCHEMA_VERSION: &str = "vibex-plugin.v1";
+
+/// Canonical static marketplace catalog schema marker (`catalog.v1.json`).
+pub const PLUGIN_CATALOG_SCHEMA_VERSION: &str = "vibex-plugin-catalog.v1";
+
+/// Canonical security advisory feed schema marker (`advisories.v1.json`).
+pub const PLUGIN_ADVISORIES_SCHEMA_VERSION: &str = "vibex-plugin-advisories.v1";
+
+/// Official public index repository for zero-server catalog distribution.
+pub const PLUGIN_REGISTRY_REPO: &str = "vibex-ai/vibex-plugins";
+
+/// GitHub repository topic for public community plugin discovery.
+pub const PLUGIN_GITHUB_TOPIC: &str = "vibex-plugin";
+
+/// GitHub repository topic for private ("Only me") cross-device plugin sync.
+pub const PLUGIN_GITHUB_PRIVATE_TOPIC: &str = "vibex-plugin-private";
+
+/// Hard archive and extraction ceilings enforced across local check, install,
+/// and marketplace ingestion.
+pub const PLUGIN_MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+pub const PLUGIN_MAX_THEME_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
+pub const PLUGIN_MAX_EXTRACTED_BYTES: u64 = 32 * 1024 * 1024;
+pub const PLUGIN_MAX_THEME_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024;
+pub const PLUGIN_MAX_FILES: usize = 400;
+pub const PLUGIN_MAX_SINGLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const PLUGIN_MAX_ICON_BYTES: u64 = 1024 * 1024;
+pub const PLUGIN_CATALOG_MAX_AGE_MS: i64 = 48 * 60 * 60 * 1000;
+pub const PLUGIN_IDLE_SUGGESTION_DAYS: i64 = 30;
+pub const PLUGIN_IDLE_SUGGESTION_MS: i64 = PLUGIN_IDLE_SUGGESTION_DAYS * 24 * 60 * 60 * 1000;
+pub const PLUGIN_MAX_RELEASE_NOTES_CHARS: usize = 4_000;
+pub const PLUGIN_MAX_AGENT_TOOL_NAME_CHARS: usize = 64;
+
+/// Returns `true` when `value` parses as a valid SemVer version string.
+pub fn is_valid_plugin_semver(value: &str) -> bool {
+    Version::parse(value).is_ok()
+}
+
+/// Globally unique plugin identifier: `<publisher>.<slug>` or `local.<slug>`.
+///
+/// Both segments are single-hyphen lowercase kebab-case slugs (`a-z`, `0-9`,
+/// single `-` separators, no consecutive `--`), keeping `<slug>--<theme-slug>`
+/// theme namespaces unambiguous.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PluginId(String);
+
+impl PluginId {
+    pub fn parse(value: impl Into<String>) -> VibexResult<Self> {
+        let raw = value.into();
+        let trimmed = raw.trim();
+        let Some((publisher, slug)) = trimmed.split_once('.') else {
+            return Err(VibexError::validation(
+                "plugin_id_invalid",
+                format!("plugin id `{trimmed}` must use `<publisher>.<slug>` format"),
+            ));
+        };
+        if slug.contains('.') || !is_plugin_segment(publisher, 32) || !is_plugin_segment(slug, 48) {
+            return Err(VibexError::validation(
+                "plugin_id_invalid",
+                format!(
+                    "plugin id `{trimmed}` must contain lowercase kebab-case publisher (<=32) and slug (<=48)"
+                ),
+            ));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn publisher(&self) -> &str {
+        self.0
+            .split_once('.')
+            .map(|(publisher, _)| publisher)
+            .unwrap_or_default()
+    }
+
+    pub fn slug(&self) -> &str {
+        self.0
+            .split_once('.')
+            .map(|(_, slug)| slug)
+            .unwrap_or_default()
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for PluginId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PluginId {
+    type Err = VibexError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl Serialize for PluginId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for PluginId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validates a single-hyphen lowercase kebab-case identifier segment within
+/// `max_len` ASCII bytes.
+pub fn is_plugin_segment(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+/// Validates a public HTTPS URL suitable for plugin metadata (`homepage`,
+/// `repository`, `helpUrl`) — forbids non-HTTPS schemes, embedded credentials
+/// (`user:pass@`), control characters, and loopback/private/link-local hosts.
+pub fn is_valid_plugin_public_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !is_non_public_host(host)
+}
+
+fn is_non_public_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        return true;
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+            }
+        };
+    }
+    false
+}
+
+/// Validates a relative archive/package path (`assets/icon.svg`, `themes/dark.json`).
+pub fn is_safe_plugin_relative_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    trimmed
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSourceKind {
+    BuiltIn,
+    Marketplace,
+    GitRepository,
+    LocalDirectory,
+    AiAuthored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginTrustTier {
+    Official,
+    Verified,
+    Community,
+    LocalDev,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCategory {
+    #[default]
+    All,
+    NativeUi,
+    Theme,
+    McpBundle,
+    BotExtension,
+    Development,
+    Data,
+    Productivity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginVisibility {
+    Public,
+    Private,
+    Unlisted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginAutoUpdatePolicy {
+    #[default]
+    Default,
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginLifecycleState {
+    Enabled,
+    Disabled,
+    PendingApproval,
+    DisabledByAdvisory,
+    Incompatible,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSlotKind {
+    RightRail,
+    WorkbenchTab,
+    CustomEditor,
+    BotStage,
+    BotInspector,
+    SettingsPage,
+    StatusBar,
+    FloatingWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCustomEditorPriority {
+    #[default]
+    Option,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginAdvisorySeverity {
+    Critical,
+    High,
+    Moderate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginActionKind {
+    Install,
+    Update,
+    SwitchVersion,
+    Uninstall,
+    Publish,
+    Unlist,
+    Withdraw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginActionStatus {
+    Claimed,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCheckSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginPublisherDeviceAuthState {
+    Pending,
+    SlowDown,
+    Authorized,
+    Expired,
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginViewContribution {
+    pub id: String,
+    pub title: String,
+    pub slot: PluginSlotKind,
+    pub entry: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub supports_compact_mobile: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCustomEditorContribution {
+    pub id: String,
+    pub title: String,
+    pub entry: String,
+    #[serde(default)]
+    pub file_patterns: Vec<String>,
+    #[serde(default)]
+    pub priority: PluginCustomEditorPriority,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemeWallpaper {
+    #[serde(default)]
+    pub light: Option<String>,
+    #[serde(default)]
+    pub dark: Option<String>,
+    #[serde(default)]
+    pub fit: Option<String>,
+    #[serde(default)]
+    pub default_opacity: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemeContribution {
+    pub path: String,
+    #[serde(default)]
+    pub wallpaper: Option<PluginThemeWallpaper>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCommandContribution {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub shortcut: Option<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMenuContribution {
+    pub location: String,
+    pub command: String,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMcpServerContribution {
+    pub id: String,
+    pub display_name: String,
+    pub transport: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_true")]
+    pub expose_to_agents_by_default: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAgentToolContribution {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginContributes {
+    #[serde(default)]
+    pub views: Vec<PluginViewContribution>,
+    #[serde(default)]
+    pub custom_editors: Vec<PluginCustomEditorContribution>,
+    #[serde(default)]
+    pub themes: Vec<PluginThemeContribution>,
+    #[serde(default)]
+    pub commands: Vec<PluginCommandContribution>,
+    #[serde(default)]
+    pub menus: Vec<PluginMenuContribution>,
+    #[serde(default)]
+    pub mcp_servers: Vec<PluginMcpServerContribution>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub prompts: Vec<String>,
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    #[serde(default)]
+    pub agent_tools: Vec<PluginAgentToolContribution>,
+    #[serde(default)]
+    pub settings_schema: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHttpRule {
+    pub host: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub path_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginNetworkCapabilities {
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub http: Vec<PluginHttpRule>,
+    #[serde(default)]
+    pub sockets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWindowsCapability {
+    #[serde(default)]
+    pub max_count: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOpenUrlCapability {
+    #[serde(default)]
+    pub schemes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCapabilities {
+    #[serde(default)]
+    pub workspace: Vec<String>,
+    #[serde(default)]
+    pub git: Vec<String>,
+    #[serde(default)]
+    pub agent: Vec<String>,
+    #[serde(default)]
+    pub theme: Vec<String>,
+    #[serde(default)]
+    pub network: PluginNetworkCapabilities,
+    #[serde(default)]
+    pub storage: bool,
+    #[serde(default)]
+    pub notifications: bool,
+    #[serde(default)]
+    pub clipboard: bool,
+    #[serde(default)]
+    pub windows: Option<PluginWindowsCapability>,
+    #[serde(default)]
+    pub open_url: Option<PluginOpenUrlCapability>,
+}
+
+impl PluginCapabilities {
+    /// Expands all declared capabilities into a canonical sorted set of
+    /// permission keys suitable for persistence and upgrade delta comparison.
+    pub fn canonical_keys(&self) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for scope in &self.workspace {
+            keys.insert(format!("workspace.{}", scope.trim().to_ascii_lowercase()));
+        }
+        for scope in &self.git {
+            keys.insert(format!("git.{}", scope.trim().to_ascii_lowercase()));
+        }
+        for scope in &self.agent {
+            keys.insert(format!("agent.{}", scope.trim().to_ascii_lowercase()));
+        }
+        for scope in &self.theme {
+            keys.insert(format!("theme.{}", scope.trim().to_ascii_lowercase()));
+        }
+        for host in &self.network.hosts {
+            keys.insert(format!("network.host:{}", host.trim().to_ascii_lowercase()));
+        }
+        for rule in &self.network.http {
+            let mut methods: Vec<String> = rule
+                .methods
+                .iter()
+                .map(|m| m.trim().to_ascii_uppercase())
+                .collect();
+            methods.sort();
+            methods.dedup();
+            let mut prefixes: Vec<String> = rule
+                .path_prefixes
+                .iter()
+                .map(|p| p.trim().to_owned())
+                .collect();
+            prefixes.sort();
+            prefixes.dedup();
+            keys.insert(format!(
+                "network.http:{}:[{}]:[{}]",
+                rule.host.trim().to_ascii_lowercase(),
+                methods.join(","),
+                prefixes.join(",")
+            ));
+        }
+        for socket in &self.network.sockets {
+            keys.insert(format!(
+                "network.socket:{}",
+                socket.trim().to_ascii_lowercase()
+            ));
+        }
+        if self.storage {
+            keys.insert("storage".to_owned());
+        }
+        if self.notifications {
+            keys.insert("notifications".to_owned());
+        }
+        if self.clipboard {
+            keys.insert("clipboard".to_owned());
+        }
+        if let Some(windows) = &self.windows
+            && windows.max_count > 0
+        {
+            keys.insert(format!("windows.max:{}", windows.max_count));
+        }
+        if let Some(open_url) = &self.open_url {
+            for scheme in &open_url.schemes {
+                keys.insert(format!(
+                    "open_url.scheme:{}",
+                    scheme.trim().to_ascii_lowercase()
+                ));
+            }
+        }
+        keys
+    }
+}
+
+/// Canonical `vibex-plugin.json` manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginManifest {
+    pub schema_version: String,
+    pub id: PluginId,
+    pub slug: String,
+    pub name: String,
+    pub version: String,
+    pub min_vibex_version: String,
+    #[serde(default)]
+    pub nsh_runtime_version: Option<String>,
+    pub publisher: String,
+    pub license: String,
+    pub description: String,
+    #[serde(default)]
+    pub description_locales: BTreeMap<String, String>,
+    #[serde(default)]
+    pub category: PluginCategory,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub contributes: PluginContributes,
+    #[serde(default)]
+    pub capabilities: PluginCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCheckFinding {
+    pub severity: PluginCheckSeverity,
+    pub code: String,
+    pub path: Option<String>,
+    pub message: String,
+}
+
+impl PluginCheckFinding {
+    pub fn error(
+        code: impl Into<String>,
+        path: Option<impl Into<String>>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: PluginCheckSeverity::Error,
+            code: code.into(),
+            path: path.map(Into::into),
+            message: message.into(),
+        }
+    }
+
+    pub fn warning(
+        code: impl Into<String>,
+        path: Option<impl Into<String>>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: PluginCheckSeverity::Warning,
+            code: code.into(),
+            path: path.map(Into::into),
+            message: message.into(),
+        }
+    }
+}
+
+impl PluginManifest {
+    /// Deterministic, side-effect-free metadata validation shared by local
+    /// `plugin_check`, runtime installation, and marketplace verification.
+    pub fn validate(&self) -> Vec<PluginCheckFinding> {
+        let mut findings = Vec::new();
+        if self.schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_schema_unsupported",
+                Some("schemaVersion"),
+                format!(
+                    "expected schemaVersion `{PLUGIN_MANIFEST_SCHEMA_VERSION}`, found `{}`",
+                    self.schema_version
+                ),
+            ));
+        }
+        if !is_plugin_segment(&self.slug, 48) {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_slug_invalid",
+                Some("slug"),
+                format!(
+                    "plugin slug `{}` must be lowercase kebab-case (<=48 chars)",
+                    self.slug
+                ),
+            ));
+        } else if self.id.slug() != self.slug {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_slug_mismatch",
+                Some("slug"),
+                format!(
+                    "manifest slug `{}` must match id suffix `{}`",
+                    self.slug,
+                    self.id.slug()
+                ),
+            ));
+        }
+        if !is_plugin_segment(&self.publisher, 32) {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_publisher_invalid",
+                Some("publisher"),
+                format!(
+                    "publisher `{}` must be lowercase kebab-case (<=32 chars)",
+                    self.publisher
+                ),
+            ));
+        }
+        if self.name.trim().is_empty() || self.name.chars().count() > 80 {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_name_invalid",
+                Some("name"),
+                "plugin name must be non-empty and at most 80 characters",
+            ));
+        }
+        if self.description.trim().is_empty() || self.description.chars().count() > 240 {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_description_invalid",
+                Some("description"),
+                "plugin description must be non-empty and at most 240 characters",
+            ));
+        }
+        if Version::parse(&self.version).is_err() {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_version_invalid",
+                Some("version"),
+                format!("version `{}` is not valid SemVer", self.version),
+            ));
+        }
+        if Version::parse(&self.min_vibex_version).is_err() {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_min_vibex_version_invalid",
+                Some("minVibexVersion"),
+                format!(
+                    "minVibexVersion `{}` is not valid SemVer",
+                    self.min_vibex_version
+                ),
+            ));
+        }
+        if let Some(nsh_ver) = &self.nsh_runtime_version
+            && Version::parse(nsh_ver).is_err()
+        {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_nsh_version_invalid",
+                Some("nshRuntimeVersion"),
+                format!("nshRuntimeVersion `{nsh_ver}` is not valid SemVer"),
+            ));
+        }
+        if self.license.trim().is_empty() {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_license_missing",
+                Some("license"),
+                "license must declare an SPDX identifier",
+            ));
+        }
+        if let Some(icon) = &self.icon
+            && !is_safe_plugin_relative_path(icon)
+        {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_icon_path_invalid",
+                Some("icon"),
+                format!("icon path `{icon}` must be a safe relative package path"),
+            ));
+        }
+        if let Some(homepage) = &self.homepage
+            && !is_valid_plugin_public_https_url(homepage)
+        {
+            findings.push(PluginCheckFinding::error(
+                "plugin_url_rejected",
+                Some("homepage"),
+                "homepage must be a public https:// URL without embedded credentials",
+            ));
+        }
+        if let Some(repository) = &self.repository
+            && !is_valid_plugin_public_https_url(repository)
+        {
+            findings.push(PluginCheckFinding::error(
+                "plugin_url_rejected",
+                Some("repository"),
+                "repository must be a public https:// URL without embedded credentials",
+            ));
+        }
+        for view in &self.contributes.views {
+            if !is_plugin_segment(&view.id, 48) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_view_id_invalid",
+                    Some("contributes.views"),
+                    format!("view id `{}` must be lowercase kebab-case", view.id),
+                ));
+            }
+            if !is_safe_plugin_relative_path(&view.entry) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_entry_path_invalid",
+                    Some("contributes.views"),
+                    format!("view entry `{}` must be a safe relative path", view.entry),
+                ));
+            }
+        }
+        for theme in &self.contributes.themes {
+            if !is_safe_plugin_relative_path(&theme.path) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_theme_invalid",
+                    Some("contributes.themes"),
+                    format!("theme path `{}` must be a safe relative path", theme.path),
+                ));
+            }
+            if let Some(wallpaper) = &theme.wallpaper {
+                for path in wallpaper.light.iter().chain(wallpaper.dark.iter()) {
+                    if !is_safe_plugin_relative_path(path) {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_theme_invalid",
+                            Some("contributes.themes"),
+                            format!("wallpaper path `{path}` must be a safe relative path"),
+                        ));
+                    }
+                }
+            }
+        }
+        for server in &self.contributes.mcp_servers {
+            match server.transport.as_str() {
+                "stdio" => {
+                    if server
+                        .command
+                        .as_deref()
+                        .is_none_or(|cmd| cmd.trim().is_empty())
+                    {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_manifest_mcp_command_missing",
+                            Some("contributes.mcpServers"),
+                            format!("stdio MCP server `{}` requires a command", server.id),
+                        ));
+                    }
+                }
+                "http" | "sse" => {
+                    if server
+                        .url
+                        .as_deref()
+                        .is_none_or(|url| !is_valid_plugin_public_https_url(url))
+                    {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_url_rejected",
+                            Some("contributes.mcpServers"),
+                            format!(
+                                "remote MCP server `{}` requires a valid public https:// URL",
+                                server.id
+                            ),
+                        ));
+                    }
+                }
+                other => {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_mcp_transport_invalid",
+                        Some("contributes.mcpServers"),
+                        format!(
+                            "MCP server `{}` uses unsupported transport `{other}`",
+                            server.id
+                        ),
+                    ));
+                }
+            }
+        }
+        for tool in &self.contributes.agent_tools {
+            let valid_tool_name = !tool.name.is_empty()
+                && tool.name.len() <= PLUGIN_MAX_AGENT_TOOL_NAME_CHARS
+                && tool
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !valid_tool_name {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_tool_name_invalid",
+                    Some("contributes.agentTools"),
+                    format!("agent tool name `{}` is invalid", tool.name),
+                ));
+            }
+        }
+        for path in self
+            .contributes
+            .skills
+            .iter()
+            .chain(self.contributes.prompts.iter())
+            .chain(self.contributes.hooks.iter())
+        {
+            if !is_safe_plugin_relative_path(path) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_asset_path_invalid",
+                    Some("contributes"),
+                    format!("contributed path `{path}` must be a safe relative path"),
+                ));
+            }
+        }
+        findings
+    }
+
+    pub fn validate_strict(&self) -> VibexResult<()> {
+        let errors: Vec<PluginCheckFinding> = self
+            .validate()
+            .into_iter()
+            .filter(|finding| finding.severity == PluginCheckSeverity::Error)
+            .collect();
+        if let Some(first) = errors.first() {
+            return Err(VibexError::validation(
+                first.code.clone(),
+                first.message.clone(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Permission and contribution diff computed between an installed plugin
+/// version and a candidate upgrade or reload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUpdateDelta {
+    pub from_version: String,
+    pub to_version: String,
+    pub added_permissions: Vec<String>,
+    pub removed_permissions: Vec<String>,
+    pub added_mcp_servers: Vec<String>,
+    pub removed_mcp_servers: Vec<String>,
+    pub added_agent_tools: Vec<String>,
+    pub removed_agent_tools: Vec<String>,
+    pub added_skills: Vec<String>,
+    pub removed_skills: Vec<String>,
+    pub added_views: Vec<String>,
+    pub removed_views: Vec<String>,
+    pub added_themes: Vec<String>,
+    pub removed_themes: Vec<String>,
+    pub added_settings: Vec<String>,
+    pub removed_settings: Vec<String>,
+    pub has_escalated_permissions: bool,
+}
+
+/// Computes the exact permission and capability diff between `current` and
+/// `candidate`. Auto-updates must pause whenever `has_escalated_permissions`
+/// is `true`.
+pub fn compute_plugin_update_delta(
+    current: &PluginManifest,
+    candidate: &PluginManifest,
+) -> PluginUpdateDelta {
+    let diff_sets =
+        |old: &BTreeSet<String>, new: &BTreeSet<String>| -> (Vec<String>, Vec<String>) {
+            let added = new.difference(old).cloned().collect();
+            let removed = old.difference(new).cloned().collect();
+            (added, removed)
+        };
+
+    let old_perms = current.capabilities.canonical_keys();
+    let new_perms = candidate.capabilities.canonical_keys();
+    let (added_permissions, removed_permissions) = diff_sets(&old_perms, &new_perms);
+
+    let mcp_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .mcp_servers
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}:{}:{}:{}",
+                    s.id,
+                    s.transport,
+                    s.command.as_deref().unwrap_or_default(),
+                    s.url.as_deref().unwrap_or_default()
+                )
+            })
+            .collect()
+    };
+    let (added_mcp_servers, removed_mcp_servers) =
+        diff_sets(&mcp_set(current), &mcp_set(candidate));
+
+    let tool_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .agent_tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    };
+    let (added_agent_tools, removed_agent_tools) =
+        diff_sets(&tool_set(current), &tool_set(candidate));
+
+    let skill_set =
+        |m: &PluginManifest| -> BTreeSet<String> { m.contributes.skills.iter().cloned().collect() };
+    let (added_skills, removed_skills) = diff_sets(&skill_set(current), &skill_set(candidate));
+
+    let view_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes.views.iter().map(|v| v.id.clone()).collect()
+    };
+    let (added_views, removed_views) = diff_sets(&view_set(current), &view_set(candidate));
+
+    let theme_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .themes
+            .iter()
+            .map(|t| t.path.clone())
+            .collect()
+    };
+    let (added_themes, removed_themes) = diff_sets(&theme_set(current), &theme_set(candidate));
+
+    let settings_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .settings_schema
+            .as_ref()
+            .and_then(|schema| schema.get("properties"))
+            .and_then(Value::as_object)
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let (added_settings, removed_settings) =
+        diff_sets(&settings_set(current), &settings_set(candidate));
+
+    let has_escalated_permissions = !added_permissions.is_empty()
+        || !added_mcp_servers.is_empty()
+        || !added_agent_tools.is_empty();
+
+    PluginUpdateDelta {
+        from_version: current.version.clone(),
+        to_version: candidate.version.clone(),
+        added_permissions,
+        removed_permissions,
+        added_mcp_servers,
+        removed_mcp_servers,
+        added_agent_tools,
+        removed_agent_tools,
+        added_skills,
+        removed_skills,
+        added_views,
+        removed_views,
+        added_themes,
+        removed_themes,
+        added_settings,
+        removed_settings,
+        has_escalated_permissions,
+    }
+}
+
+/// Durable record of an installed plugin owned by `DesktopRuntime`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledPlugin {
+    pub plugin_id: PluginId,
+    pub slug: String,
+    pub display_name: String,
+    pub source_kind: PluginSourceKind,
+    pub trust_tier: PluginTrustTier,
+    pub category: PluginCategory,
+    pub lifecycle_state: PluginLifecycleState,
+    pub installed_version: String,
+    #[serde(default)]
+    pub pinned_version: Option<String>,
+    #[serde(default)]
+    pub auto_update_policy: PluginAutoUpdatePolicy,
+    pub expose_tools_to_agents: bool,
+    pub idle_keep_forever: bool,
+    #[serde(default)]
+    pub source_uri: Option<String>,
+    #[serde(default)]
+    pub created_by_session_id: Option<VibexSessionId>,
+    pub active_content_sha256: String,
+    pub manifest: PluginManifest,
+    #[serde(default)]
+    pub last_used_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub last_error_message: Option<String>,
+    pub installed_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginVersionRecord {
+    pub plugin_id: PluginId,
+    pub version: String,
+    pub content_sha256: String,
+    pub install_dir: String,
+    pub signature_verified: bool,
+    pub manifest: PluginManifest,
+    pub installed_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPermissionGrant {
+    pub plugin_id: PluginId,
+    pub capability_key: String,
+    pub granted: bool,
+    pub granted_version: String,
+    pub granted_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingEntry {
+    pub plugin_id: PluginId,
+    pub setting_key: String,
+    pub value: Value,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSecretStatus {
+    pub secret_ref_id: String,
+    pub plugin_id: PluginId,
+    pub setting_key: String,
+    pub backend: String,
+    pub setup_state: String,
+    pub lookup_key: String,
+    pub redacted_hint: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAdvisory {
+    pub advisory_id: String,
+    pub plugin_id: PluginId,
+    pub affected_version_range: String,
+    pub severity: PluginAdvisorySeverity,
+    pub reason: String,
+    #[serde(default)]
+    pub reference_url: Option<String>,
+    pub fetched_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginActionLedgerEntry {
+    pub idempotency_key: String,
+    pub plugin_id: PluginId,
+    pub action_kind: PluginActionKind,
+    pub status: PluginActionStatus,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPublishedDraft {
+    pub draft_id: String,
+    pub slug: String,
+    pub source_dir: String,
+    pub version: String,
+    pub visibility: PluginVisibility,
+    pub release_notes: String,
+    pub last_check: Value,
+    pub updated_at_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Backend & Remote v2 Request / Response Contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInstalledListResponse {
+    pub plugins: Vec<InstalledPlugin>,
+    pub advisories: Vec<PluginAdvisory>,
+    pub idle_plugin_ids: Vec<PluginId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDetailRequest {
+    pub plugin_id: PluginId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDetailResponse {
+    pub plugin: InstalledPlugin,
+    pub versions: Vec<PluginVersionRecord>,
+    pub permissions: Vec<PluginPermissionGrant>,
+    pub settings: Vec<PluginSettingEntry>,
+    pub secrets: Vec<PluginSecretStatus>,
+    pub advisories: Vec<PluginAdvisory>,
+    #[serde(default)]
+    pub readme_markdown: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSetEnabledRequest {
+    pub plugin_id: PluginId,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingsUpdateRequest {
+    pub plugin_id: PluginId,
+    pub values: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSecretSetRequest {
+    pub plugin_id: PluginId,
+    pub setting_key: String,
+    #[serde(default)]
+    pub plaintext_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPermissionsUpdateRequest {
+    pub plugin_id: PluginId,
+    pub grants: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAutoUpdateRequest {
+    pub plugin_id: PluginId,
+    pub policy: PluginAutoUpdatePolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginToolsExposedRequest {
+    pub plugin_id: PluginId,
+    pub expose_to_agents: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBatchIdsRequest {
+    pub plugin_ids: Vec<PluginId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBatchResult {
+    pub succeeded: Vec<PluginId>,
+    pub failed: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMarketEntry {
+    pub plugin_id: PluginId,
+    pub slug: String,
+    pub name: String,
+    pub publisher: String,
+    pub trust_tier: PluginTrustTier,
+    pub category: PluginCategory,
+    pub description: String,
+    #[serde(default)]
+    pub description_locales: BTreeMap<String, String>,
+    pub latest_version: String,
+    pub compatible_version: Option<String>,
+    pub min_vibex_version: String,
+    #[serde(default)]
+    pub repository_url: Option<String>,
+    #[serde(default)]
+    pub homepage_url: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    pub stars: u64,
+    pub downloads: u64,
+    pub has_native_ui: bool,
+    pub has_themes: bool,
+    pub has_mcp_servers: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMarketVersionInfo {
+    pub version: String,
+    pub min_vibex_version: String,
+    pub download_url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub published_at_ms: i64,
+    pub compatible: bool,
+    pub withdrawn: bool,
+    #[serde(default)]
+    pub release_notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMarketDetailRequest {
+    pub plugin_id: PluginId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMarketDetail {
+    pub entry: PluginMarketEntry,
+    pub manifest: PluginManifest,
+    pub versions: Vec<PluginMarketVersionInfo>,
+    pub advisories: Vec<PluginAdvisory>,
+    #[serde(default)]
+    pub readme_markdown: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMarketSearchRequest {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub category: Option<PluginCategory>,
+    #[serde(default)]
+    pub trust_tier: Option<PluginTrustTier>,
+    #[serde(default)]
+    pub publisher: Option<String>,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMarketSearchResponse {
+    pub entries: Vec<PluginMarketEntry>,
+    pub total_matches: usize,
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub catalog_generated_at_ms: Option<i64>,
+    pub catalog_stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInstallInspectRequest {
+    pub plugin_id: Option<PluginId>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub source_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInstallPlan {
+    pub manifest: PluginManifest,
+    pub source_kind: PluginSourceKind,
+    pub trust_tier: PluginTrustTier,
+    pub requested_permissions: Vec<String>,
+    #[serde(default)]
+    pub update_delta: Option<PluginUpdateDelta>,
+    pub advisories: Vec<PluginAdvisory>,
+    pub compatible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInstallRequest {
+    pub plugin_id: Option<PluginId>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub source_uri: Option<String>,
+    #[serde(default)]
+    pub approved_permissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUpdateCandidate {
+    pub plugin_id: PluginId,
+    pub current_version: String,
+    pub target_version: String,
+    pub market_latest_version: String,
+    pub delta: PluginUpdateDelta,
+    pub auto_eligible: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUpdateCheckResponse {
+    pub candidates: Vec<PluginUpdateCandidate>,
+    pub blocked_by_advisory: Vec<PluginAdvisory>,
+    pub checked_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUpdateRequest {
+    pub plugin_id: PluginId,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    pub approved_new_permissions: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSwitchVersionRequest {
+    pub plugin_id: PluginId,
+    pub target_version: String,
+    pub approved_new_permissions: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPinVersionRequest {
+    pub plugin_id: PluginId,
+    /// `Some(version)` pins; `None` resumes following compatible updates.
+    #[serde(default)]
+    pub pinned_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUninstallRequest {
+    pub plugin_id: PluginId,
+    #[serde(default)]
+    pub purge_settings: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLocalCheckRequest {
+    pub directory: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCheckReport {
+    pub valid: bool,
+    #[serde(default)]
+    pub manifest: Option<PluginManifest>,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub findings: Vec<PluginCheckFinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLocalAttachRequest {
+    pub directory: String,
+    #[serde(default)]
+    pub created_by_session_id: Option<VibexSessionId>,
+    #[serde(default)]
+    pub approved_permissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemePreviewRequest {
+    pub plugin_id: PluginId,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub theme_slug: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemePreviewPayload {
+    pub plugin_id: PluginId,
+    pub theme_id: String,
+    pub theme_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPublisherAccount {
+    pub provider: String,
+    pub handle: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    pub connected_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPublisherDeviceAuthChallenge {
+    pub device_code_id: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub interval_secs: u64,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPublisherDeviceAuthPollRequest {
+    pub device_code_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPublisherDeviceAuthStatus {
+    pub state: PluginPublisherDeviceAuthState,
+    #[serde(default)]
+    pub account: Option<PluginPublisherAccount>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedPluginSummary {
+    pub plugin_id: PluginId,
+    pub slug: String,
+    pub name: String,
+    pub category: PluginCategory,
+    pub visibility: PluginVisibility,
+    pub latest_version: String,
+    pub repository_url: String,
+    pub stars: u64,
+    pub downloads: u64,
+    pub indexed: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedPluginVersion {
+    pub plugin_id: PluginId,
+    pub version: String,
+    pub visibility: PluginVisibility,
+    pub repository_url: String,
+    pub release_url: String,
+    #[serde(default)]
+    pub registry_pr_url: Option<String>,
+    pub sha256: String,
+    pub published_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedPluginsResponse {
+    #[serde(default)]
+    pub account: Option<PluginPublisherAccount>,
+    pub plugins: Vec<PublishedPluginSummary>,
+    pub drafts: Vec<PluginPublishedDraft>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPublishRequest {
+    pub source_dir: String,
+    pub visibility: PluginVisibility,
+    pub release_notes: String,
+    #[serde(default)]
+    pub submit_registry_pr: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginVisibilityRequest {
+    pub plugin_id: PluginId,
+    pub visibility: PluginVisibility,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWithdrawVersionRequest {
+    pub plugin_id: PluginId,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiBundleRequest {
+    pub plugin_id: PluginId,
+    pub version: String,
+    pub entry: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiBundleBytes {
+    pub plugin_id: PluginId,
+    pub version: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_manifest() -> PluginManifest {
+        PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: PluginId::parse("acme.api-workbench").unwrap(),
+            slug: "api-workbench".to_owned(),
+            name: "API Workbench".to_owned(),
+            version: "1.0.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: Some("0.11.0".to_owned()),
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "Native HTTP and GraphQL inspector".to_owned(),
+            description_locales: BTreeMap::new(),
+            category: PluginCategory::NativeUi,
+            tags: vec!["http".to_owned()],
+            icon: Some("assets/icon.svg".to_owned()),
+            homepage: Some("https://example.org/api-workbench".to_owned()),
+            repository: Some("https://github.com/acme/vibex-plugin-api-workbench".to_owned()),
+            contributes: PluginContributes {
+                views: vec![PluginViewContribution {
+                    id: "inspector".to_owned(),
+                    title: "API Workbench".to_owned(),
+                    slot: PluginSlotKind::RightRail,
+                    entry: "ui/bundle.nshc".to_owned(),
+                    icon: None,
+                    supports_compact_mobile: true,
+                }],
+                settings_schema: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "timeoutMs": { "type": "integer" }
+                    }
+                })),
+                ..Default::default()
+            },
+            capabilities: PluginCapabilities {
+                workspace: vec!["read".to_owned()],
+                storage: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn plugin_id_validates_format_and_disallows_double_hyphens() {
+        let id = PluginId::parse("acme.api-workbench").expect("valid plugin id");
+        assert_eq!(id.publisher(), "acme");
+        assert_eq!(id.slug(), "api-workbench");
+
+        assert!(PluginId::parse("no-dot").is_err());
+        assert!(PluginId::parse("a.b.c").is_err());
+        assert!(PluginId::parse("Acme.lower").is_err());
+        assert!(PluginId::parse("acme.bad--slug").is_err());
+        assert!(PluginId::parse("acme.-leading").is_err());
+    }
+
+    #[test]
+    fn public_https_url_rejects_userinfo_http_and_private_hosts() {
+        assert!(is_valid_plugin_public_https_url(
+            "https://github.com/vibex-ai/vibex-plugins"
+        ));
+        assert!(!is_valid_plugin_public_https_url("http://github.com/a/b"));
+        assert!(!is_valid_plugin_public_https_url(
+            "https://trusted.com@evil.example/path"
+        ));
+        assert!(!is_valid_plugin_public_https_url("https://127.0.0.1/api"));
+        assert!(!is_valid_plugin_public_https_url("https://localhost/api"));
+        assert!(!is_valid_plugin_public_https_url("https://192.168.1.5/x"));
+    }
+
+    #[test]
+    fn manifest_validation_catches_bad_paths_versions_and_urls() {
+        let valid = sample_manifest();
+        assert!(valid.validate().is_empty());
+        assert!(valid.validate_strict().is_ok());
+
+        let mut broken = sample_manifest();
+        broken.schema_version = "wrong.v9".to_owned();
+        broken.version = "not-semver".to_owned();
+        broken.icon = Some("../escape.svg".to_owned());
+        broken.homepage = Some("https://user:pass@example.org".to_owned());
+
+        let codes: BTreeSet<String> = broken.validate().into_iter().map(|f| f.code).collect();
+        assert!(codes.contains("plugin_manifest_schema_unsupported"));
+        assert!(codes.contains("plugin_manifest_version_invalid"));
+        assert!(codes.contains("plugin_manifest_icon_path_invalid"));
+        assert!(codes.contains("plugin_url_rejected"));
+        assert!(broken.validate_strict().is_err());
+    }
+
+    #[test]
+    fn update_delta_detects_permission_and_mcp_escalation() {
+        let current = sample_manifest();
+        let mut patch = sample_manifest();
+        patch.version = "1.0.1".to_owned();
+        let clean_delta = compute_plugin_update_delta(&current, &patch);
+        assert!(!clean_delta.has_escalated_permissions);
+        assert!(clean_delta.added_permissions.is_empty());
+
+        let mut escalated = sample_manifest();
+        escalated.version = "1.1.0".to_owned();
+        escalated.capabilities.workspace.push("write".to_owned());
+        escalated
+            .contributes
+            .agent_tools
+            .push(PluginAgentToolContribution {
+                name: "run_request".to_owned(),
+                description: "Run an API request".to_owned(),
+                input_schema: json!({ "type": "object" }),
+            });
+
+        let delta = compute_plugin_update_delta(&current, &escalated);
+        assert!(delta.has_escalated_permissions);
+        assert_eq!(delta.added_permissions, vec!["workspace.write"]);
+        assert_eq!(delta.added_agent_tools, vec!["run_request"]);
+    }
+}

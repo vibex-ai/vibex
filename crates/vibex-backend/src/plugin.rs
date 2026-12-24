@@ -1,0 +1,183 @@
+//! Platform-neutral Plugin & Marketplace backend trait consumed by Desktop,
+//! Mobile, and TUI clients.
+
+use vibex_core::{
+    InstalledPlugin, MarketIcon, PluginAutoUpdateRequest, PluginBatchIdsRequest, PluginBatchResult,
+    PluginCheckReport, PluginDetailRequest, PluginDetailResponse, PluginId,
+    PluginInstallInspectRequest, PluginInstallPlan, PluginInstallRequest,
+    PluginInstalledListResponse, PluginLocalAttachRequest, PluginLocalCheckRequest,
+    PluginMarketDetail, PluginMarketDetailRequest, PluginMarketSearchRequest,
+    PluginMarketSearchResponse, PluginPermissionsUpdateRequest, PluginPinVersionRequest,
+    PluginPublishRequest, PluginPublisherAccount, PluginPublisherDeviceAuthChallenge,
+    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthStatus, PluginSecretSetRequest,
+    PluginSecretStatus, PluginSetEnabledRequest, PluginSettingsUpdateRequest,
+    PluginSwitchVersionRequest, PluginThemePreviewPayload, PluginThemePreviewRequest,
+    PluginToolsExposedRequest, PluginUiBundleBytes, PluginUiBundleRequest, PluginUninstallRequest,
+    PluginUpdateCheckResponse, PluginUpdateRequest, PluginVisibilityRequest,
+    PluginWithdrawVersionRequest, PublishedPluginSummary, PublishedPluginVersion,
+    PublishedPluginsResponse,
+};
+
+use crate::{BackendBound, BackendFuture, MutationRequest};
+
+pub trait PluginBackend: BackendBound {
+    // -----------------------------------------------------------------------
+    // Installed & lifecycle
+    // -----------------------------------------------------------------------
+
+    fn list_installed_plugins(&self) -> BackendFuture<'_, PluginInstalledListResponse>;
+
+    fn get_plugin_detail(
+        &self,
+        request: PluginDetailRequest,
+    ) -> BackendFuture<'_, PluginDetailResponse>;
+
+    fn set_plugin_enabled(
+        &self,
+        request: MutationRequest<PluginSetEnabledRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn set_plugin_settings(
+        &self,
+        request: MutationRequest<PluginSettingsUpdateRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn set_plugin_secret(
+        &self,
+        request: MutationRequest<PluginSecretSetRequest>,
+    ) -> BackendFuture<'_, PluginSecretStatus>;
+
+    fn set_plugin_permissions(
+        &self,
+        request: MutationRequest<PluginPermissionsUpdateRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn set_plugin_auto_update(
+        &self,
+        request: MutationRequest<PluginAutoUpdateRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn set_plugin_tools_exposed(
+        &self,
+        request: MutationRequest<PluginToolsExposedRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn mark_plugins_kept(
+        &self,
+        request: MutationRequest<PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, ()>;
+
+    fn batch_disable_plugins(
+        &self,
+        request: MutationRequest<PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, PluginBatchResult>;
+
+    fn batch_uninstall_plugins(
+        &self,
+        request: MutationRequest<PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, PluginBatchResult>;
+
+    // -----------------------------------------------------------------------
+    // Marketplace & updates
+    // -----------------------------------------------------------------------
+
+    fn search_plugin_market(
+        &self,
+        request: PluginMarketSearchRequest,
+    ) -> BackendFuture<'_, PluginMarketSearchResponse>;
+
+    fn get_plugin_market_detail(
+        &self,
+        request: PluginMarketDetailRequest,
+    ) -> BackendFuture<'_, PluginMarketDetail>;
+
+    fn get_plugin_market_icon(&self, plugin_id: PluginId) -> BackendFuture<'_, MarketIcon>;
+
+    fn inspect_plugin_install(
+        &self,
+        request: PluginInstallInspectRequest,
+    ) -> BackendFuture<'_, PluginInstallPlan>;
+
+    fn install_plugin(
+        &self,
+        request: MutationRequest<PluginInstallRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn check_plugin_updates(&self) -> BackendFuture<'_, PluginUpdateCheckResponse>;
+
+    fn update_plugin(
+        &self,
+        request: MutationRequest<PluginUpdateRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn switch_plugin_version(
+        &self,
+        request: MutationRequest<PluginSwitchVersionRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn pin_plugin_version(
+        &self,
+        request: MutationRequest<PluginPinVersionRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn uninstall_plugin(
+        &self,
+        request: MutationRequest<PluginUninstallRequest>,
+    ) -> BackendFuture<'_, ()>;
+
+    // -----------------------------------------------------------------------
+    // Local development, theme preview, publisher auth & publishing
+    // -----------------------------------------------------------------------
+
+    fn check_local_plugin(
+        &self,
+        request: PluginLocalCheckRequest,
+    ) -> BackendFuture<'_, PluginCheckReport>;
+
+    fn attach_local_plugin(
+        &self,
+        request: MutationRequest<PluginLocalAttachRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin>;
+
+    fn preview_plugin_theme(
+        &self,
+        request: PluginThemePreviewRequest,
+    ) -> BackendFuture<'_, PluginThemePreviewPayload>;
+
+    fn get_publisher_account(&self) -> BackendFuture<'_, Option<PluginPublisherAccount>>;
+
+    fn start_publisher_device_auth(&self) -> BackendFuture<'_, PluginPublisherDeviceAuthChallenge>;
+
+    fn poll_publisher_device_auth(
+        &self,
+        request: PluginPublisherDeviceAuthPollRequest,
+    ) -> BackendFuture<'_, PluginPublisherDeviceAuthStatus>;
+
+    fn sign_out_publisher(&self, request: MutationRequest<()>) -> BackendFuture<'_, ()>;
+
+    fn list_my_published_plugins(&self) -> BackendFuture<'_, PublishedPluginsResponse>;
+
+    fn publish_plugin(
+        &self,
+        request: MutationRequest<PluginPublishRequest>,
+    ) -> BackendFuture<'_, PublishedPluginVersion>;
+
+    fn set_published_visibility(
+        &self,
+        request: MutationRequest<PluginVisibilityRequest>,
+    ) -> BackendFuture<'_, PublishedPluginSummary>;
+
+    fn withdraw_published_version(
+        &self,
+        request: MutationRequest<PluginWithdrawVersionRequest>,
+    ) -> BackendFuture<'_, ()>;
+
+    // -----------------------------------------------------------------------
+    // Remote client UI bundle hydration (verified by SHA-256)
+    // -----------------------------------------------------------------------
+
+    fn fetch_plugin_ui_bundle(
+        &self,
+        request: PluginUiBundleRequest,
+    ) -> BackendFuture<'_, PluginUiBundleBytes>;
+}

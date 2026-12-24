@@ -27,7 +27,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{GpuiColorToken, GpuiThemeDefinition, GpuiThemeMode, default_theme};
+use crate::{
+    GpuiColorToken, GpuiThemeDefinition, GpuiThemeMode, PluginThemeRegistration, default_theme,
+    plugin_theme_id,
+};
 
 /// Schema marker for the theme file format.
 pub const THEME_FILE_SCHEMA_VERSION: &str = "vibex-theme-file.v1";
@@ -588,6 +591,62 @@ pub fn load_str(
         return Err(ThemeFileError::Empty);
     }
     Ok(compile_file(&file))
+}
+
+/// Compile one theme entry contributed by a plugin, assigning its canonical
+/// `<plugin-slug>--<theme-slug>` catalog id.
+pub fn compile_plugin_entry(
+    plugin_id: &str,
+    plugin_slug: &str,
+    version: &str,
+    entry: &ThemeFileEntry,
+) -> Result<PluginThemeRegistration, ThemeFileError> {
+    let namespaced_id = plugin_theme_id(plugin_slug, &entry.id)
+        .ok_or_else(|| ThemeFileError::InvalidId(entry.id.clone()))?;
+    let mut compiled = compile_entry(entry)?;
+    compiled.id = Box::leak(namespaced_id.into_boxed_str());
+    Ok(PluginThemeRegistration {
+        plugin_id: plugin_id.to_owned(),
+        plugin_slug: plugin_slug.to_owned(),
+        version: version.to_owned(),
+        theme_slug: entry.id.clone(),
+        definition: compiled,
+    })
+}
+
+/// Parse and compile a plugin-bundled theme file into namespaced
+/// [`PluginThemeRegistration`] entries ready for [`crate::reload_plugin_themes`].
+pub fn load_plugin_themes_str(
+    plugin_id: &str,
+    plugin_slug: &str,
+    version: &str,
+    contents: &str,
+) -> Result<(Vec<PluginThemeRegistration>, Vec<ThemeFileError>), ThemeFileError> {
+    let file: ThemeFile =
+        serde_json::from_str(contents).map_err(|error| ThemeFileError::Json(error.to_string()))?;
+    if file.schema_version != THEME_FILE_SCHEMA_VERSION {
+        return Err(ThemeFileError::SchemaVersion {
+            found: file.schema_version,
+        });
+    }
+    if file.themes.is_empty() {
+        return Err(ThemeFileError::Empty);
+    }
+    let mut compiled = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for entry in &file.themes {
+        if seen.contains(&entry.id.as_str()) {
+            errors.push(ThemeFileError::DuplicateId(entry.id.clone()));
+            continue;
+        }
+        seen.push(&entry.id);
+        match compile_plugin_entry(plugin_id, plugin_slug, version, entry) {
+            Ok(reg) => compiled.push(reg),
+            Err(error) => errors.push(error),
+        }
+    }
+    Ok((compiled, errors))
 }
 
 /// Read and compile one theme file.

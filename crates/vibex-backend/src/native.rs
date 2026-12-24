@@ -167,6 +167,7 @@ impl NativeBackend {
         )
         .with_bot(self.clone())
         .with_forge(self.clone())
+        .with_plugin(self.clone())
     }
 }
 
@@ -8562,6 +8563,591 @@ impl crate::ForgeBackend for NativeBackend {
     }
 }
 
+async fn run_plugin_db_blocking<T, F>(db_path: std::path::PathBuf, operation: F) -> BackendResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut vibex_db::DbConnection) -> vibex_core::VibexResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut conn = vibex_db::open_database(&db_path)?;
+        operation(&mut conn)
+    })
+    .await
+    .map_err(|error| {
+        BackendError::failed(
+            "plugin_db_task_failed",
+            format!("the plugin database task did not complete: {error}"),
+        )
+    })?
+    .map_err(Into::into)
+}
+
+fn plugin_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn plugin_phase_unsupported<T>(message: &'static str) -> BackendFuture<'static, T> {
+    Box::pin(async move {
+        Err(BackendError::unsupported(
+            "plugin_phase_not_implemented",
+            message,
+        ))
+    })
+}
+
+impl crate::PluginBackend for NativeBackend {
+    fn list_installed_plugins(&self) -> BackendFuture<'_, vibex_core::PluginInstalledListResponse> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_db_blocking(db_path, |conn| {
+                let now_ms = plugin_now_ms();
+                let plugins = vibex_db::PluginRepository::list_plugins(conn)?;
+                let advisories = vibex_db::PluginRepository::list_advisories(conn)?;
+                let idle_plugin_ids = plugins
+                    .iter()
+                    .filter(|plugin| {
+                        plugin.lifecycle_state == vibex_core::PluginLifecycleState::Enabled
+                            && !plugin.idle_keep_forever
+                            && now_ms.saturating_sub(
+                                plugin.last_used_at_ms.unwrap_or(plugin.installed_at_ms),
+                            ) >= vibex_core::PLUGIN_IDLE_SUGGESTION_MS
+                    })
+                    .map(|plugin| plugin.plugin_id.clone())
+                    .collect();
+                Ok(vibex_core::PluginInstalledListResponse {
+                    plugins,
+                    advisories,
+                    idle_plugin_ids,
+                })
+            })
+            .await
+        })
+    }
+
+    fn get_plugin_detail(
+        &self,
+        request: vibex_core::PluginDetailRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginDetailResponse> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_db_blocking(db_path, move |conn| {
+                let plugin = vibex_db::PluginRepository::get_plugin(conn, &request.plugin_id)?
+                    .ok_or_else(|| {
+                        vibex_core::VibexError::validation(
+                            "plugin_not_found",
+                            format!("plugin `{}` is not installed", request.plugin_id),
+                        )
+                    })?;
+                let versions = vibex_db::PluginRepository::list_versions(conn, &request.plugin_id)?;
+                let permissions =
+                    vibex_db::PluginRepository::list_permissions(conn, &request.plugin_id)?;
+                let settings = vibex_db::PluginRepository::list_settings(conn, &request.plugin_id)?;
+                let secrets =
+                    vibex_db::PluginRepository::list_secret_refs(conn, &request.plugin_id)?;
+                let advisories = vibex_db::PluginRepository::list_advisories_for_plugin(
+                    conn,
+                    &request.plugin_id,
+                )?;
+                Ok(vibex_core::PluginDetailResponse {
+                    plugin,
+                    versions,
+                    permissions,
+                    settings,
+                    secrets,
+                    advisories,
+                    readme_markdown: None,
+                })
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_enabled(
+        &self,
+        request: MutationRequest<vibex_core::PluginSetEnabledRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_db_blocking(db_path, move |conn| {
+                let current = vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?
+                    .ok_or_else(|| {
+                        vibex_core::VibexError::validation(
+                            "plugin_not_found",
+                            format!("plugin `{}` is not installed", payload.plugin_id),
+                        )
+                    })?;
+                if payload.enabled
+                    && current.lifecycle_state
+                        == vibex_core::PluginLifecycleState::DisabledByAdvisory
+                {
+                    return Err(vibex_core::VibexError::permission(
+                        "plugin_blocked_by_advisory",
+                        format!(
+                            "plugin `{}` is disabled by an active security advisory and cannot be enabled",
+                            payload.plugin_id
+                        ),
+                    ));
+                }
+                let next_state = if payload.enabled {
+                    vibex_core::PluginLifecycleState::Enabled
+                } else {
+                    vibex_core::PluginLifecycleState::Disabled
+                };
+                vibex_db::PluginRepository::set_lifecycle_state(
+                    conn,
+                    &payload.plugin_id,
+                    next_state,
+                    None,
+                    None,
+                    plugin_now_ms(),
+                )?;
+                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
+                    vibex_core::VibexError::storage(
+                        "plugin_reload_failed",
+                        "updated plugin could not be reloaded",
+                    )
+                })
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_settings(
+        &self,
+        request: MutationRequest<vibex_core::PluginSettingsUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_db_blocking(db_path, move |conn| {
+                if vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.is_none() {
+                    return Err(vibex_core::VibexError::validation(
+                        "plugin_not_found",
+                        format!("plugin `{}` is not installed", payload.plugin_id),
+                    ));
+                }
+                vibex_db::PluginRepository::upsert_settings(
+                    conn,
+                    &payload.plugin_id,
+                    &payload.values,
+                    plugin_now_ms(),
+                )?;
+                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
+                    vibex_core::VibexError::storage(
+                        "plugin_reload_failed",
+                        "plugin could not be reloaded after settings update",
+                    )
+                })
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_secret(
+        &self,
+        _request: MutationRequest<vibex_core::PluginSecretSetRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginSecretStatus> {
+        plugin_phase_unsupported("OS keychain plugin secret persistence is scheduled for Phase 1")
+    }
+
+    fn set_plugin_permissions(
+        &self,
+        request: MutationRequest<vibex_core::PluginPermissionsUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_db_blocking(db_path, move |conn| {
+                let plugin = vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?
+                    .ok_or_else(|| {
+                        vibex_core::VibexError::validation(
+                            "plugin_not_found",
+                            format!("plugin `{}` is not installed", payload.plugin_id),
+                        )
+                    })?;
+                vibex_db::PluginRepository::set_permissions(
+                    conn,
+                    &payload.plugin_id,
+                    &payload.grants,
+                    &plugin.installed_version,
+                    plugin_now_ms(),
+                )?;
+                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
+                    vibex_core::VibexError::storage(
+                        "plugin_reload_failed",
+                        "plugin could not be reloaded after permission update",
+                    )
+                })
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_auto_update(
+        &self,
+        request: MutationRequest<vibex_core::PluginAutoUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_db_blocking(db_path, move |conn| {
+                let updated = vibex_db::PluginRepository::set_auto_update_policy(
+                    conn,
+                    &payload.plugin_id,
+                    payload.policy,
+                    plugin_now_ms(),
+                )?;
+                if !updated {
+                    return Err(vibex_core::VibexError::validation(
+                        "plugin_not_found",
+                        format!("plugin `{}` is not installed", payload.plugin_id),
+                    ));
+                }
+                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
+                    vibex_core::VibexError::storage(
+                        "plugin_reload_failed",
+                        "plugin could not be reloaded after auto-update update",
+                    )
+                })
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_tools_exposed(
+        &self,
+        request: MutationRequest<vibex_core::PluginToolsExposedRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_db_blocking(db_path, move |conn| {
+                let updated = vibex_db::PluginRepository::set_expose_tools_to_agents(
+                    conn,
+                    &payload.plugin_id,
+                    payload.expose_to_agents,
+                    plugin_now_ms(),
+                )?;
+                if !updated {
+                    return Err(vibex_core::VibexError::validation(
+                        "plugin_not_found",
+                        format!("plugin `{}` is not installed", payload.plugin_id),
+                    ));
+                }
+                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
+                    vibex_core::VibexError::storage(
+                        "plugin_reload_failed",
+                        "plugin could not be reloaded after tool exposure update",
+                    )
+                })
+            })
+            .await
+        })
+    }
+
+    fn mark_plugins_kept(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let plugin_ids = request.payload.plugin_ids;
+            run_plugin_db_blocking(db_path, move |conn| {
+                vibex_db::PluginRepository::mark_idle_keep_forever(
+                    conn,
+                    &plugin_ids,
+                    plugin_now_ms(),
+                )?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn batch_disable_plugins(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let plugin_ids = request.payload.plugin_ids;
+            run_plugin_db_blocking(db_path, move |conn| {
+                let now_ms = plugin_now_ms();
+                let mut result = vibex_core::PluginBatchResult::default();
+                for plugin_id in plugin_ids {
+                    let updated = vibex_db::PluginRepository::set_lifecycle_state(
+                        conn,
+                        &plugin_id,
+                        vibex_core::PluginLifecycleState::Disabled,
+                        None,
+                        None,
+                        now_ms,
+                    )?;
+                    if updated {
+                        result.succeeded.push(plugin_id);
+                    } else {
+                        result
+                            .failed
+                            .insert(plugin_id.to_string(), "plugin_not_found".to_owned());
+                    }
+                }
+                Ok(result)
+            })
+            .await
+        })
+    }
+
+    fn batch_uninstall_plugins(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let plugin_ids = request.payload.plugin_ids;
+            run_plugin_db_blocking(db_path, move |conn| {
+                let now_ms = plugin_now_ms();
+                let mut result = vibex_core::PluginBatchResult::default();
+                for plugin_id in plugin_ids {
+                    let removed =
+                        vibex_db::PluginRepository::soft_delete_plugin(conn, &plugin_id, now_ms)?;
+                    if removed {
+                        vibex_db::PluginRepository::delete_settings(conn, &plugin_id)?;
+                        result.succeeded.push(plugin_id);
+                    } else {
+                        result
+                            .failed
+                            .insert(plugin_id.to_string(), "plugin_not_found".to_owned());
+                    }
+                }
+                Ok(result)
+            })
+            .await
+        })
+    }
+
+    fn search_plugin_market(
+        &self,
+        _request: vibex_core::PluginMarketSearchRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginMarketSearchResponse> {
+        plugin_phase_unsupported("Plugin marketplace catalog search is scheduled for Phase 1")
+    }
+
+    fn get_plugin_market_detail(
+        &self,
+        _request: vibex_core::PluginMarketDetailRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginMarketDetail> {
+        plugin_phase_unsupported("Plugin marketplace detail lookup is scheduled for Phase 1")
+    }
+
+    fn get_plugin_market_icon(
+        &self,
+        _plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, MarketIcon> {
+        plugin_phase_unsupported("Plugin marketplace icon proxy is scheduled for Phase 1")
+    }
+
+    fn inspect_plugin_install(
+        &self,
+        _request: vibex_core::PluginInstallInspectRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginInstallPlan> {
+        plugin_phase_unsupported("Plugin install inspection is scheduled for Phase 1")
+    }
+
+    fn install_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginInstallRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        plugin_phase_unsupported("Plugin archive installation is scheduled for Phase 1")
+    }
+
+    fn check_plugin_updates(&self) -> BackendFuture<'_, vibex_core::PluginUpdateCheckResponse> {
+        plugin_phase_unsupported("Plugin marketplace update checks are scheduled for Phase 1")
+    }
+
+    fn update_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        plugin_phase_unsupported("Plugin version upgrades are scheduled for Phase 1")
+    }
+
+    fn switch_plugin_version(
+        &self,
+        _request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        plugin_phase_unsupported("Plugin version switching is scheduled for Phase 1")
+    }
+
+    fn pin_plugin_version(
+        &self,
+        request: MutationRequest<vibex_core::PluginPinVersionRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            if let Some(version) = payload.pinned_version.as_deref()
+                && !vibex_core::is_valid_plugin_semver(version)
+            {
+                return Err(BackendError::failed(
+                    "plugin_manifest_version_invalid",
+                    format!("pinned version `{version}` is not valid SemVer"),
+                ));
+            }
+            run_plugin_db_blocking(db_path, move |conn| {
+                let updated = vibex_db::PluginRepository::set_pinned_version(
+                    conn,
+                    &payload.plugin_id,
+                    payload.pinned_version.as_deref(),
+                    plugin_now_ms(),
+                )?;
+                if !updated {
+                    return Err(vibex_core::VibexError::validation(
+                        "plugin_not_found",
+                        format!("plugin `{}` is not installed", payload.plugin_id),
+                    ));
+                }
+                vibex_db::PluginRepository::get_plugin(conn, &payload.plugin_id)?.ok_or_else(|| {
+                    vibex_core::VibexError::storage(
+                        "plugin_reload_failed",
+                        "plugin could not be reloaded after version pin update",
+                    )
+                })
+            })
+            .await
+        })
+    }
+
+    fn uninstall_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginUninstallRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_db_blocking(db_path, move |conn| {
+                let removed = vibex_db::PluginRepository::soft_delete_plugin(
+                    conn,
+                    &payload.plugin_id,
+                    plugin_now_ms(),
+                )?;
+                if !removed {
+                    return Err(vibex_core::VibexError::validation(
+                        "plugin_not_found",
+                        format!("plugin `{}` is not installed", payload.plugin_id),
+                    ));
+                }
+                if payload.purge_settings {
+                    vibex_db::PluginRepository::delete_settings(conn, &payload.plugin_id)?;
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn check_local_plugin(
+        &self,
+        _request: vibex_core::PluginLocalCheckRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginCheckReport> {
+        plugin_phase_unsupported("Local plugin directory verification is scheduled for Phase 1")
+    }
+
+    fn attach_local_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        plugin_phase_unsupported("Local development plugin attachment is scheduled for Phase 1")
+    }
+
+    fn preview_plugin_theme(
+        &self,
+        _request: vibex_core::PluginThemePreviewRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginThemePreviewPayload> {
+        plugin_phase_unsupported("Marketplace theme preview fetch is scheduled for Phase 1")
+    }
+
+    fn get_publisher_account(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::PluginPublisherAccount>> {
+        plugin_phase_unsupported("Publisher Device Flow authentication is scheduled for Phase 3")
+    }
+
+    fn start_publisher_device_auth(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthChallenge> {
+        plugin_phase_unsupported("Publisher Device Flow authentication is scheduled for Phase 3")
+    }
+
+    fn poll_publisher_device_auth(
+        &self,
+        _request: vibex_core::PluginPublisherDeviceAuthPollRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthStatus> {
+        plugin_phase_unsupported("Publisher Device Flow authentication is scheduled for Phase 3")
+    }
+
+    fn sign_out_publisher(&self, _request: MutationRequest<()>) -> BackendFuture<'_, ()> {
+        plugin_phase_unsupported("Publisher Device Flow authentication is scheduled for Phase 3")
+    }
+
+    fn list_my_published_plugins(&self) -> BackendFuture<'_, vibex_core::PublishedPluginsResponse> {
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_db_blocking(db_path, |conn| {
+                let drafts = vibex_db::PluginRepository::list_published_drafts(conn)?;
+                Ok(vibex_core::PublishedPluginsResponse {
+                    account: None,
+                    plugins: Vec::new(),
+                    drafts,
+                })
+            })
+            .await
+        })
+    }
+
+    fn publish_plugin(
+        &self,
+        _request: MutationRequest<vibex_core::PluginPublishRequest>,
+    ) -> BackendFuture<'_, vibex_core::PublishedPluginVersion> {
+        plugin_phase_unsupported("Zero-server plugin publishing is scheduled for Phase 3")
+    }
+
+    fn set_published_visibility(
+        &self,
+        _request: MutationRequest<vibex_core::PluginVisibilityRequest>,
+    ) -> BackendFuture<'_, vibex_core::PublishedPluginSummary> {
+        plugin_phase_unsupported("Published plugin visibility updates are scheduled for Phase 3")
+    }
+
+    fn withdraw_published_version(
+        &self,
+        _request: MutationRequest<vibex_core::PluginWithdrawVersionRequest>,
+    ) -> BackendFuture<'_, ()> {
+        plugin_phase_unsupported("Published plugin withdrawal is scheduled for Phase 3")
+    }
+
+    fn fetch_plugin_ui_bundle(
+        &self,
+        _request: vibex_core::PluginUiBundleRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginUiBundleBytes> {
+        plugin_phase_unsupported("Plugin UI bundle hydration is scheduled for Phase 2")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8792,5 +9378,161 @@ mod tests {
             .expect("summary returned");
         assert_eq!(summary.end_reason, "test_done");
         assert!(backend.get_bot_live_snapshot().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_plugin_backend_round_trips_persisted_state() {
+        let root = tempfile::tempdir().expect("temp runtime home");
+        let runtime = DesktopRuntime::start(
+            vibex_desktop_runtime::DesktopRuntimeConfig::isolated_test(root.path()),
+        )
+        .await
+        .expect("isolated runtime starts");
+        let backend = Arc::new(NativeBackend::new(runtime));
+        let facade = backend.facade();
+        let db_path = backend.runtime().config().database_path.clone();
+
+        let plugin_id = vibex_core::PluginId::parse("acme.midnight-theme").expect("valid id");
+        let stale_ts = plugin_now_ms() - vibex_core::PLUGIN_IDLE_SUGGESTION_MS - 10_000;
+        let manifest = vibex_core::PluginManifest {
+            schema_version: vibex_core::PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: plugin_id.clone(),
+            slug: "midnight-theme".to_owned(),
+            name: "Midnight Theme".to_owned(),
+            version: "1.0.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: None,
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "High-contrast dark theme pack".to_owned(),
+            description_locales: std::collections::BTreeMap::new(),
+            category: vibex_core::PluginCategory::Theme,
+            tags: vec!["theme".to_owned()],
+            icon: None,
+            homepage: None,
+            repository: None,
+            contributes: vibex_core::PluginContributes::default(),
+            capabilities: vibex_core::PluginCapabilities::default(),
+        };
+        let record = vibex_core::InstalledPlugin {
+            plugin_id: plugin_id.clone(),
+            slug: "midnight-theme".to_owned(),
+            display_name: "Midnight Theme".to_owned(),
+            source_kind: vibex_core::PluginSourceKind::Marketplace,
+            trust_tier: vibex_core::PluginTrustTier::Verified,
+            category: vibex_core::PluginCategory::Theme,
+            lifecycle_state: vibex_core::PluginLifecycleState::Enabled,
+            installed_version: "1.0.0".to_owned(),
+            pinned_version: None,
+            auto_update_policy: vibex_core::PluginAutoUpdatePolicy::Default,
+            expose_tools_to_agents: false,
+            idle_keep_forever: false,
+            source_uri: Some("https://github.com/acme/vibex-plugin-midnight-theme".to_owned()),
+            created_by_session_id: None,
+            active_content_sha256: "a".repeat(64),
+            manifest,
+            last_used_at_ms: Some(stale_ts),
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: stale_ts,
+            updated_at_ms: stale_ts,
+        };
+        {
+            let conn = vibex_db::open_database(&db_path).expect("open db");
+            vibex_db::PluginRepository::upsert_plugin(&conn, &record).expect("seed plugin");
+        }
+
+        let listed = facade
+            .plugin()
+            .list_installed_plugins()
+            .await
+            .expect("list plugins");
+        assert_eq!(listed.plugins.len(), 1);
+        assert_eq!(listed.idle_plugin_ids, vec![plugin_id.clone()]);
+
+        facade
+            .plugin()
+            .mark_plugins_kept(MutationRequest::new(vibex_core::PluginBatchIdsRequest {
+                plugin_ids: vec![plugin_id.clone()],
+            }))
+            .await
+            .expect("mark kept");
+        let after_keep = facade
+            .plugin()
+            .list_installed_plugins()
+            .await
+            .expect("list after keep");
+        assert!(after_keep.idle_plugin_ids.is_empty());
+
+        let pinned = facade
+            .plugin()
+            .pin_plugin_version(MutationRequest::new(vibex_core::PluginPinVersionRequest {
+                plugin_id: plugin_id.clone(),
+                pinned_version: Some("1.0.0".to_owned()),
+            }))
+            .await
+            .expect("pin version");
+        assert_eq!(pinned.pinned_version.as_deref(), Some("1.0.0"));
+
+        let mut settings = std::collections::BTreeMap::new();
+        settings.insert("accentMode".to_owned(), serde_json::json!("vivid"));
+        facade
+            .plugin()
+            .set_plugin_settings(MutationRequest::new(
+                vibex_core::PluginSettingsUpdateRequest {
+                    plugin_id: plugin_id.clone(),
+                    values: settings,
+                },
+            ))
+            .await
+            .expect("save settings");
+
+        let detail = facade
+            .plugin()
+            .get_plugin_detail(vibex_core::PluginDetailRequest {
+                plugin_id: plugin_id.clone(),
+            })
+            .await
+            .expect("load detail");
+        assert_eq!(detail.settings.len(), 1);
+        assert_eq!(detail.settings[0].setting_key, "accentMode");
+
+        // Security advisory quarantine cannot be bypassed via set_plugin_enabled.
+        {
+            let conn = vibex_db::open_database(&db_path).expect("open db");
+            vibex_db::PluginRepository::set_lifecycle_state(
+                &conn,
+                &plugin_id,
+                vibex_core::PluginLifecycleState::DisabledByAdvisory,
+                Some("plugin_blocked_by_advisory"),
+                Some("revoked"),
+                plugin_now_ms(),
+            )
+            .expect("quarantine plugin");
+        }
+        let blocked_err = facade
+            .plugin()
+            .set_plugin_enabled(MutationRequest::new(vibex_core::PluginSetEnabledRequest {
+                plugin_id: plugin_id.clone(),
+                enabled: true,
+            }))
+            .await
+            .expect_err("advisory-blocked plugin cannot be enabled");
+        assert_eq!(blocked_err.code, "plugin_blocked_by_advisory");
+
+        facade
+            .plugin()
+            .uninstall_plugin(MutationRequest::new(vibex_core::PluginUninstallRequest {
+                plugin_id: plugin_id.clone(),
+                purge_settings: true,
+            }))
+            .await
+            .expect("uninstall plugin");
+        let final_list = facade
+            .plugin()
+            .list_installed_plugins()
+            .await
+            .expect("list after uninstall");
+        assert!(final_list.plugins.is_empty());
     }
 }

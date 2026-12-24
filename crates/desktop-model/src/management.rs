@@ -33,6 +33,7 @@ pub enum ManagementSection {
     Mcp,
     Skills,
     PromptsHooks,
+    Plugins,
     Advanced,
     Scheduled,
     Automation,
@@ -46,13 +47,14 @@ impl ManagementSection {
     /// Providers page, not a page of its own. The variant survives so a stored
     /// selection from before the move still resolves, and the Config Center
     /// normalises it to `Providers`.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Agents,
         Self::ModelProviders,
         Self::Providers,
         Self::Mcp,
         Self::Skills,
         Self::PromptsHooks,
+        Self::Plugins,
         Self::Advanced,
         Self::Scheduled,
         Self::Automation,
@@ -68,6 +70,7 @@ impl ManagementSection {
             Self::Mcp => "mcp",
             Self::Skills => "skills",
             Self::PromptsHooks => "prompts-hooks",
+            Self::Plugins => "plugins",
             Self::Advanced => "advanced",
             Self::Scheduled => "scheduled",
             Self::Automation => "automation",
@@ -84,6 +87,7 @@ impl ManagementSection {
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
             Self::PromptsHooks => "Prompts",
+            Self::Plugins => "Plugins",
             Self::Advanced => "Advanced",
             Self::Scheduled => "Scheduled",
             Self::Automation => "Automation",
