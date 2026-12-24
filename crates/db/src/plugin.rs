@@ -135,6 +135,70 @@ CREATE INDEX IF NOT EXISTS idx_plugin_published_drafts_slug
     ON plugin_published_drafts(slug, updated_at_ms DESC);
 "#;
 
+fn table_exists(conn: &Connection, table: &str) -> VibexResult<bool> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to inspect existing SQLite tables",
+        ))?;
+    Ok(found.is_some())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> VibexResult<bool> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma).map_err(storage_err(
+        "migration_apply_failed",
+        "failed to inspect SQLite table columns",
+    ))?;
+    let mut rows = stmt.query([]).map_err(storage_err(
+        "migration_apply_failed",
+        "failed to query SQLite table columns",
+    ))?;
+    while let Some(row) = rows.next().map_err(storage_err(
+        "migration_apply_failed",
+        "failed to read SQLite table column info",
+    ))? {
+        let name: String = row.get(1).map_err(storage_err(
+            "migration_apply_failed",
+            "failed to decode SQLite table column name",
+        ))?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Non-destructively archives a pre-v112 experimental plugin table whose column
+/// layout differs from `PLUGIN_SCHEMA_SQL` so migration 112 can create the
+/// authoritative schema cleanly without losing legacy rows.
+fn archive_incompatible_legacy_table(
+    conn: &Connection,
+    table: &str,
+    required_column: &str,
+    archive_name: &str,
+) -> VibexResult<()> {
+    if !table_exists(conn, table)? || table_has_column(conn, table, required_column)? {
+        return Ok(());
+    }
+    let sql = if table_exists(conn, archive_name)? {
+        format!("DROP TABLE {table}")
+    } else {
+        format!("ALTER TABLE {table} RENAME TO {archive_name}")
+    };
+    conn.execute_batch(&sql).map_err(storage_err(
+        "migration_apply_failed",
+        "failed to archive incompatible legacy plugin table",
+    ))?;
+    Ok(())
+}
+
 pub(crate) fn apply_plugin_system(
     conn: &mut Connection,
     applied: &mut Vec<String>,
@@ -146,6 +210,18 @@ pub(crate) fn apply_plugin_system(
         "migration_transaction_failed",
         "failed to start the plugin system migration transaction",
     ))?;
+    archive_incompatible_legacy_table(
+        &tx,
+        "plugins",
+        "lifecycle_state",
+        "legacy_plugins_pre_v112",
+    )?;
+    archive_incompatible_legacy_table(
+        &tx,
+        "plugin_versions",
+        "content_sha256",
+        "legacy_plugin_versions_pre_v112",
+    )?;
     tx.execute_batch(PLUGIN_SCHEMA_SQL).map_err(storage_err(
         "migration_apply_failed",
         "failed to create plugin system tables",
@@ -1525,5 +1601,74 @@ mod tests {
                 .is_none()
         );
         assert!(PluginRepository::list_plugins(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_112_archives_incompatible_legacy_plugin_tables() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE plugins (
+                plugin_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                installed_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                deleted_at_ms INTEGER NULL
+            );
+            CREATE INDEX idx_plugins_deleted ON plugins(deleted_at_ms, updated_at_ms);
+            INSERT INTO plugins (plugin_id, display_name, version, kind, source, status, installed_at_ms, updated_at_ms)
+            VALUES ('vibex.system.git', 'Git', '0.1.2', 'native', 'bundled', 'enabled', 1, 1);
+
+            CREATE TABLE plugin_versions (
+                plugin_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                signature_status TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0,
+                installed_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (plugin_id, version)
+            );
+            CREATE INDEX idx_plugin_versions_active ON plugin_versions(plugin_id, active);
+            INSERT INTO plugin_versions (plugin_id, version, path, sha256, signature_status, active, installed_at_ms)
+            VALUES ('dev.vibex.todo', '1.1.1', 'legacy/todo/1.1.1', 'abc', 'verified', 1, 1);
+            "#,
+        )
+        .unwrap();
+
+        let mut applied = Vec::new();
+        apply_plugin_system(&mut conn, &mut applied).unwrap();
+        assert_eq!(applied, vec!["112_plugin_system_foundation"]);
+
+        // Legacy tables were archived with their rows intact.
+        let archived_plugins: i64 = conn
+            .query_row("SELECT COUNT(*) FROM legacy_plugins_pre_v112", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let archived_versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM legacy_plugin_versions_pre_v112",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived_plugins, 1);
+        assert_eq!(archived_versions, 1);
+
+        // New v112 tables are ready for immediate use.
+        let plugin = sample_installed("1.0.0");
+        PluginRepository::upsert_plugin(&conn, &plugin).unwrap();
+        assert_eq!(PluginRepository::list_plugins(&conn).unwrap().len(), 1);
     }
 }
