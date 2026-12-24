@@ -46,6 +46,39 @@ impl SettingsPage {
         }
     }
 
+    /// Back navigation target adjusted for compact vs wide Master-Detail mode.
+    ///
+    /// In wide mode top-level category pages are presented beside the sidebar,
+    /// so Back closes Settings directly rather than stepping to `Root`.
+    pub fn back_target(self, wide: bool) -> Option<SettingsPage> {
+        if !wide {
+            return self.parent();
+        }
+        match self {
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+            SettingsPage::PhoneAppPolicy => Some(SettingsPage::PhoneControl),
+            _ => None,
+        }
+    }
+
+    /// The concrete detail page shown in the right column of the tablet
+    /// Master-Detail modal (`Root` defaults to `Runtime`).
+    fn tablet_detail_page(self) -> SettingsPage {
+        match self {
+            SettingsPage::Root => SettingsPage::Runtime,
+            other => other,
+        }
+    }
+
+    /// The left-column category highlighted for this page in tablet mode.
+    fn tablet_category(self) -> SettingsPage {
+        match self.tablet_detail_page() {
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+            SettingsPage::PhoneAppPolicy => SettingsPage::PhoneControl,
+            other => other,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             SettingsPage::Root => copy::text("Settings", "设置", "設定"),
@@ -238,13 +271,334 @@ pub fn settings(host: SettingsHost) -> impl IntoElement {
     let open = host.open;
     let page = host.page;
     dynamic(move || {
-        if open.get() {
+        if !open.get() {
+            return view().into_element();
+        }
+        if layout::is_wide() {
+            tablet_modal_shell(host.clone(), page).into_element()
+        } else {
             let page = page.get();
             page_shell(host.clone(), page).into_element()
-        } else {
-            view().into_element()
         }
     })
+}
+
+fn tablet_modal_shell(host: SettingsHost, page: Signal<SettingsPage>) -> impl IntoElement {
+    let confirm_clear = signal(false);
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    let confirm_reset_policies = signal(false);
+    let on_close = host.on_close.clone();
+    let on_close_btn = host.on_close.clone();
+    let saved = host.saved;
+
+    let mut nav_items: Vec<(ImageSrc, &'static str, SettingsPage)> = vec![
+        (
+            icon(include_str!("../../assets/icons/monitor.svg")),
+            copy::text("Runtime", "运行时", "執行環境"),
+            SettingsPage::Runtime,
+        ),
+        (
+            icon(include_str!("../../assets/icons/palette.svg")),
+            copy::text("Appearance", "外观", "外觀"),
+            SettingsPage::Appearance,
+        ),
+        (
+            icon(include_str!("../../assets/icons/globe.svg")),
+            copy::text("Language", "语言", "語言"),
+            SettingsPage::Language,
+        ),
+        (
+            icon(include_str!("../../assets/icons/message-square.svg")),
+            copy::text("Conversation", "会话", "工作階段"),
+            SettingsPage::Conversation,
+        ),
+        (
+            icon(include_str!("../../assets/icons/activity.svg")),
+            copy::text("Notifications", "通知", "通知"),
+            SettingsPage::Notifications,
+        ),
+        (
+            icon(include_str!("../../assets/icons/settings.svg")),
+            copy::text("This device", "本机", "本機"),
+            SettingsPage::Device,
+        ),
+    ];
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    if host.phone_control.is_some() {
+        nav_items.push((
+            icon(include_str!("../../assets/icons/smartphone.svg")),
+            copy::text("Phone control", "手机控制", "手機控制"),
+            SettingsPage::PhoneControl,
+        ));
+    }
+    nav_items.push((
+        icon(include_str!("../../assets/icons/vibex-mark.svg")),
+        copy::text("About Vibex", "关于 Vibex", "關於 Vibex"),
+        SettingsPage::About,
+    ));
+
+    let sidebar_rows = nav_items.into_iter().map(move |(glyph, label, target)| {
+        tablet_nav_row(
+            glyph,
+            label,
+            move || page.get().tablet_category() == target,
+            move || page.set(target),
+        )
+    });
+
+    let modal = view()
+        .test_id("settings-tablet-modal")
+        .w_full()
+        .max_w(px(layout::SETTINGS_MODAL_MAX_WIDTH))
+        .h(move || {
+            let sa = safe_area();
+            px((window().height.0 - sa.top.0 - sa.bottom.0 - 48.0).clamp(420.0, 760.0))
+        })
+        .rounded(px(theme::RADIUS_SHEET))
+        .bg(theme::block_page_adaptive())
+        .border_1()
+        .border_color(theme::hairline)
+        .shadow_xl()
+        .overflow_hidden()
+        .flex_row()
+        .on_press(|| {})
+        // Left category column
+        .child(
+            view()
+                .w(px(layout::SETTINGS_SIDEBAR_WIDTH))
+                .h_full()
+                .flex_shrink_0()
+                .flex_col()
+                .bg(theme::block_surface)
+                .border_r_1()
+                .border_r_color(theme::hairline)
+                .child(
+                    view()
+                        .h(px(HEADER_HEIGHT))
+                        .flex_shrink_0()
+                        .px(px(theme::SPACING_LG))
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(copy::text("Settings", "设置", "設定"))
+                                .text_size(px(theme::font_heading()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground),
+                        ),
+                )
+                .child(
+                    scroll().flex_1().min_h(px(0.0)).child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .px(px(theme::SPACING_SM))
+                            .pb(px(theme::SPACING_MD))
+                            .children(sidebar_rows),
+                    ),
+                )
+                .child(when(
+                    move || !saved.with(|saved| saved.is_empty()),
+                    move || {
+                        view()
+                            .w_full()
+                            .flex_shrink_0()
+                            .p(px(theme::SPACING_SM))
+                            .border_t_1()
+                            .border_t_color(theme::hairline)
+                            .child(
+                                button()
+                                    .w_full()
+                                    .h(px(40.0))
+                                    .px(px(theme::SPACING_MD))
+                                    .rounded(px(theme::RADIUS_CONTROL))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|style| style.bg(theme::row_pressed_bg()))
+                                    .on_press(move || confirm_clear.set(true))
+                                    .child(
+                                        text(copy::text(
+                                            "Clear saved runtimes",
+                                            "清除已保存运行时",
+                                            "清除已儲存執行環境",
+                                        ))
+                                        .truncate()
+                                        .text_size(px(theme::font_caption()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::accent_red),
+                                    ),
+                            )
+                    },
+                )),
+        )
+        // Right detail column
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex_col()
+                .child(
+                    view()
+                        .h(px(HEADER_HEIGHT))
+                        .flex_shrink_0()
+                        .px(px(theme::SPACING_LG))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .border_b_1()
+                        .border_b_color(theme::hairline)
+                        .child(when(
+                            move || page.get().back_target(true).is_some(),
+                            move || {
+                                button()
+                                    .size(px(36.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|style| style.opacity(0.6))
+                                    .accessibility_label(copy::text("Back", "返回", "返回"))
+                                    .on_press(move || {
+                                        if let Some(parent) = page.get_untracked().back_target(true)
+                                        {
+                                            page.set(parent);
+                                        }
+                                    })
+                                    .child(
+                                        svg(icon(include_str!(
+                                            "../../assets/icons/chevron-left.svg"
+                                        )))
+                                        .size(px(18.0))
+                                        .text_color(theme::foreground),
+                                    )
+                            },
+                        ))
+                        .child(
+                            text(move || page.get().tablet_detail_page().title())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme::font_body()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground),
+                        )
+                        .child(
+                            button()
+                                .size(px(32.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(theme::fill)
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.opacity(0.6))
+                                .accessibility_label(copy::text("Close", "关闭", "關閉"))
+                                .on_press(move || on_close_btn())
+                                .child(
+                                    svg(icon(include_str!("../../assets/icons/x.svg")))
+                                        .size(px(14.0))
+                                        .text_color(theme::text_secondary),
+                                ),
+                        ),
+                )
+                .child(
+                    scroll().flex_1().min_h(px(0.0)).child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .px(px(theme::SPACING_LG))
+                            .py(px(theme::SPACING_MD))
+                            .child(dynamic({
+                                let host = host.clone();
+                                move || {
+                                    let active = page.get().tablet_detail_page();
+                                    body(
+                                        host.clone(),
+                                        active,
+                                        confirm_clear,
+                                        #[cfg(all(
+                                            feature = "phone-control",
+                                            not(target_os = "ios")
+                                        ))]
+                                        confirm_reset_policies,
+                                    )
+                                }
+                            })),
+                    ),
+                ),
+        );
+
+    let shell = view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(30)
+        .bg(nsh_core::color::black().opacity(theme::SHEET_BACKDROP_OPACITY))
+        .items_center()
+        .justify_center()
+        .pl_safe_area_plus(px(theme::SPACING_XL))
+        .pr_safe_area_plus(px(theme::SPACING_XL))
+        .pt_safe_area_plus(px(theme::SPACING_LG))
+        .pb_safe_area_plus(px(theme::SPACING_LG))
+        .on_press(move || on_close())
+        .child(modal)
+        .child(clear_dialog(host.clone(), confirm_clear));
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    let shell = shell.child(reset_policy_dialog(host, confirm_reset_policies));
+    shell
+}
+
+fn tablet_nav_row(
+    glyph: ImageSrc,
+    label: &'static str,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .w_full()
+        .min_h(px(theme::TOUCH_TARGET))
+        .px(px(theme::SPACING_MD))
+        .rounded(px(theme::RADIUS_CONTROL))
+        .flex_row()
+        .items_center()
+        .gap(px(theme::SPACING_SM))
+        .bg(move || {
+            if selected() {
+                theme::tint(theme::primary())
+            } else {
+                theme::block_surface()
+            }
+        })
+        .active(|style| style.bg(theme::row_pressed_bg()))
+        .on_press(on_press)
+        .child(
+            svg(glyph)
+                .size(px(theme::ICON_MD))
+                .flex_shrink_0()
+                .text_color(move || {
+                    if selected() {
+                        theme::primary()
+                    } else {
+                        theme::text_secondary()
+                    }
+                }),
+        )
+        .child(
+            text(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(theme::font_detail()))
+                .font_weight(FontWeight::NORMAL)
+                .style_when(selected, |style| style.font_weight(FontWeight::SEMIBOLD))
+                .text_color(move || {
+                    if selected() {
+                        theme::foreground()
+                    } else {
+                        theme::text_secondary()
+                    }
+                }),
+        )
 }
 
 fn page_shell(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
@@ -4399,5 +4753,116 @@ mod tests {
         let searched = filter_and_sort_app_policies(&before, PolicyFilter::All, "MID", &[]);
         assert_eq!(searched.len(), 1);
         assert_eq!(searched[0].package_name, "com.example.mid");
+    }
+}
+
+#[cfg(test)]
+mod tablet_tests {
+    use std::rc::Rc;
+
+    use nsh_core::{geometry::Size, platform::Appearance};
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::*;
+
+    fn test_settings_host(open: Signal<bool>, page: Signal<SettingsPage>) -> SettingsHost {
+        let noop: Rc<dyn Fn()> = Rc::new(|| {});
+        SettingsHost {
+            open,
+            page,
+            appearance: signal(Appearance::Dark),
+            language: signal(copy::LanguagePreference::System),
+            haptics: signal(true),
+            keep_screen_on: signal(false),
+            font_scale: signal(100),
+            reduce_motion: signal(false),
+            notifications: signal(true),
+            notify_completed: signal(true),
+            notify_needs_input: signal(true),
+            notify_failed: signal(true),
+            show_token_usage: signal(true),
+            show_plan_goal: signal(true),
+            show_generation_status: signal(true),
+            show_reasoning: signal(true),
+            auto_continue: signal(false),
+            update_channel: signal(update::UpdateChannel::Stable),
+            runtime: signal(None),
+            saved: signal(Vec::new()),
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+            phone_control: None,
+            on_appearance: Rc::new(|_| {}),
+            on_language: Rc::new(|_| {}),
+            on_haptics: Rc::new(|_| {}),
+            on_keep_screen_on: Rc::new(|_| {}),
+            on_font_scale: Rc::new(|_| {}),
+            on_reduce_motion: Rc::new(|_| {}),
+            on_notifications: Rc::new(|_| {}),
+            on_notify_completed: Rc::new(|_| {}),
+            on_notify_needs_input: Rc::new(|_| {}),
+            on_notify_failed: Rc::new(|_| {}),
+            on_show_token_usage: Rc::new(|_| {}),
+            on_show_plan_goal: Rc::new(|_| {}),
+            on_show_generation_status: Rc::new(|_| {}),
+            on_show_reasoning: Rc::new(|_| {}),
+            on_auto_continue: Rc::new(|_| {}),
+            on_update_channel: Rc::new(|_| {}),
+            on_install_update: Rc::new(|_| {}),
+            on_disconnect: noop.clone(),
+            on_reconnect: noop.clone(),
+            on_switch_runtime: noop.clone(),
+            on_clear_runtimes: noop,
+            on_close: Rc::new(move || open.set(false)),
+        }
+    }
+
+    #[component]
+    fn SettingsHarness() -> impl IntoElement {
+        let open = signal(true);
+        let page = signal(SettingsPage::Root);
+        let host = test_settings_host(open, page);
+        view().size_full().child(settings(host))
+    }
+
+    #[test]
+    fn settings_uses_master_detail_modal_on_tablet_and_stack_on_phone() {
+        assert_eq!(
+            SettingsPage::Appearance.back_target(false),
+            Some(SettingsPage::Root)
+        );
+        assert_eq!(SettingsPage::Appearance.back_target(true), None);
+
+        let mut wide = EngineConfig::new(Root::of::<SettingsHarness>());
+        wide.viewport = Size::new(px(1194.0), px(834.0));
+        let mut wide_app = Headless::start(wide).unwrap();
+        wide_app.wait_for("id:settings-tablet-modal").unwrap();
+        let modal = wide_app
+            .screen()
+            .layout("id:settings-tablet-modal")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            (modal.size.width.0 - layout::SETTINGS_MODAL_MAX_WIDTH).abs() <= 2.0,
+            "expected Settings modal width {}, got {}",
+            layout::SETTINGS_MODAL_MAX_WIDTH,
+            modal.size.width.0
+        );
+        // Clicking Appearance in the left column switches detail content in-place.
+        wide_app.press("text:Appearance").unwrap();
+        wide_app.wait_for("text:Text size").unwrap();
+
+        let mut phone = EngineConfig::new(Root::of::<SettingsHarness>());
+        phone.viewport = Size::new(px(390.0), px(844.0));
+        let mut phone_app = Headless::start(phone).unwrap();
+        phone_app.wait_for("text:Settings").unwrap();
+        assert!(
+            phone_app
+                .screen()
+                .layout("id:settings-tablet-modal")
+                .unwrap()
+                .is_none(),
+            "phone viewport must keep full-screen stack navigation"
+        );
     }
 }

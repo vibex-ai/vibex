@@ -637,7 +637,7 @@ fn row_item(
                 toggle_batch(state.selected, std::slice::from_ref(&row.id));
             } else {
                 select(&row);
-                state.pager.close();
+                state.pager.focus_conversation();
             }
         }
     };

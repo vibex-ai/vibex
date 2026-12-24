@@ -43,6 +43,30 @@ pub const TOAST_MAX_WIDTH: f32 = 520.0;
 /// Maximum width of a row-attached context menu and its lifted row card.
 pub const ATTACHED_MENU_MAX_WIDTH: f32 = 420.0;
 
+/// Persistent left Sessions sidebar width in `Medium` two-pane layouts.
+pub const SIDEBAR_WIDTH_MEDIUM: f32 = 280.0;
+
+/// Persistent left Sessions sidebar width in `Expanded` three-pane layouts.
+pub const SIDEBAR_WIDTH_EXPANDED: f32 = 296.0;
+
+/// Docked right Workbench pane width in `Expanded` three-pane layouts.
+pub const WORKBENCH_WIDTH_EXPANDED: f32 = 396.0;
+
+/// Minimum width of the slide-over Workbench drawer in `Medium` layouts.
+pub const WORKBENCH_OVERLAY_MIN_WIDTH: f32 = 360.0;
+
+/// Maximum width of the slide-over Workbench drawer in `Medium` layouts.
+pub const WORKBENCH_OVERLAY_MAX_WIDTH: f32 = 460.0;
+
+/// Target viewport width fraction for the `Medium` Workbench slide-over drawer.
+pub const WORKBENCH_OVERLAY_WIDTH_RATIO: f32 = 0.54;
+
+/// Maximum width of the centered Master-Detail Settings modal on tablets.
+pub const SETTINGS_MODAL_MAX_WIDTH: f32 = 860.0;
+
+/// Left category column width inside the tablet Master-Detail Settings modal.
+pub const SETTINGS_SIDEBAR_WIDTH: f32 = 240.0;
+
 /// Viewport size classification driving responsive mobile/tablet presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutClass {
@@ -90,6 +114,26 @@ pub fn sheet_horizontal_inset(viewport_width: f32) -> f32 {
         0.0
     } else {
         ((viewport_width - SHEET_MAX_WIDTH) / 2.0).max(SHEET_WIDE_MIN_INSET)
+    }
+}
+
+/// Width of the left Sessions sidebar for `class`.
+pub const fn sidebar_width_for(class: LayoutClass) -> f32 {
+    match class {
+        LayoutClass::Compact => 0.0,
+        LayoutClass::Medium => SIDEBAR_WIDTH_MEDIUM,
+        LayoutClass::Expanded => SIDEBAR_WIDTH_EXPANDED,
+    }
+}
+
+/// Width of the right Workbench pane for `class` and `viewport_width`.
+pub fn workbench_width_for(class: LayoutClass, viewport_width: f32) -> f32 {
+    match class {
+        LayoutClass::Compact => viewport_width.max(1.0),
+        LayoutClass::Medium => (viewport_width * WORKBENCH_OVERLAY_WIDTH_RATIO)
+            .clamp(WORKBENCH_OVERLAY_MIN_WIDTH, WORKBENCH_OVERLAY_MAX_WIDTH)
+            .min(viewport_width.max(1.0)),
+        LayoutClass::Expanded => WORKBENCH_WIDTH_EXPANDED,
     }
 }
 

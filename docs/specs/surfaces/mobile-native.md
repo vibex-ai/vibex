@@ -112,6 +112,22 @@ pnpm build:mobile:ios
   readable columns (`PROSE_MAX_WIDTH`, `FORM_MAX_WIDTH`,
   `WIDE_CONTENT_MAX_WIDTH`) and center bottom sheets, toasts, and attached
   context menus rather than stretching phone chrome edge-to-edge.
+- **Responsive multi-pane tablet workspace (zero-remount).**
+  `crates/vibex-mobile-ui/src/screens/session/pager.rs` classifies the live
+  `nsh` window into `Compact` (`width < 680pt` or `height < 500pt`), `Medium`
+  (`680–1079pt` with `height >= 500pt`), and `Expanded` (`>= 1080pt` with
+  `height >= 500pt`) inside one stable three-slot tree so crossing breakpoints
+  (Split View drag, Stage Manager resize, foldable open/close) never remounts
+  the session tree, transcript, composer, or workbench. `Compact` preserves the
+  phone's three-page swipe pager; `Medium` pins a collapsible left Sessions
+  column (`280pt`) beside the conversation and presents Workbench as a right
+  slide-over drawer (`360–460pt`, tap-outside scrim to close); `Expanded`
+  supports side-by-side three-column docking (left Sessions `296pt`, center
+  Conversation, toggleable right Workbench `396pt`) with both conversation and
+  workbench terminals active concurrently. Context menus anchor to their
+  triggering pane (`Menu::scoped`), Settings opens as a centered Master-Detail
+  modal on wide viewports, and workspace/session terminal resizes debounce
+  trailing changes (`120 ms`) after an immediate leading resize.
 - The phone's text fields are the platform's own (Android `EditText`, UIKit text
   input through `nsh`'s text engine), so composition, selection, IME actions,
   and the caret belong to the system. The app owns the document; it never

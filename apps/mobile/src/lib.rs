@@ -184,7 +184,8 @@ pub fn App() -> impl IntoElement {
         let pairing = pairing.clone();
         move || {
             if settings_open.get_untracked() {
-                match settings_page.get_untracked().parent() {
+                let wide = untracked(vibex_mobile_ui::layout::is_wide);
+                match settings_page.get_untracked().back_target(wide) {
                     None => settings_open.set(false),
                     Some(parent) => settings_page.set(parent),
                 }

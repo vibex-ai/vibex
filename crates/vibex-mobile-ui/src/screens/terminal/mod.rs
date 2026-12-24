@@ -4,7 +4,7 @@
 mod emulator;
 mod grid;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use nsh_base::{button, input};
 use nsh_core::{
@@ -30,6 +30,10 @@ pub struct TerminalChoice {
 
 type TerminalAction = Rc<dyn Fn(&str)>;
 type SubmitHandle = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// Trailing debounce window for subsequent terminal grid resizes so dragging
+/// split-screen dividers or toggling tablet panes does not flood remote PTY RPCs.
+const TERMINAL_RESIZE_DEBOUNCE_MS: u64 = 120;
 
 /// The air between the grid's cells and the panel's edge.
 const TERMINAL_INSET: f32 = 10.0;
@@ -353,6 +357,14 @@ pub fn terminal(host: TerminalHost) -> impl IntoElement {
 
     let overlay_mode = mode.clone();
     let overlay_retry = host.on_retry.clone();
+    let last_sent_resize = stored(None::<(u32, u32)>);
+    let resize_generation = stored(0u64);
+    effect(move || {
+        let _ = active.get();
+        last_sent_resize.replace(None);
+        resize_generation.replace(resize_generation.get().wrapping_add(1));
+    });
+    let on_resize_emit = host.on_resize.clone();
 
     view()
         .flex_1()
@@ -523,7 +535,28 @@ pub fn terminal(host: TerminalHost) -> impl IntoElement {
                         .on_data(move |text: &SharedString| pty_reply(text))
                         .on_resize(move |event: &TerminalEvent| {
                             if let TerminalEvent::Resize(cols, rows) = event {
-                                (host.on_resize)(*cols, *rows);
+                                let size = (*cols, *rows);
+                                if last_sent_resize.get() == Some(size) {
+                                    return;
+                                }
+                                let next_gen = resize_generation.get().wrapping_add(1);
+                                resize_generation.replace(next_gen);
+                                if last_sent_resize.get().is_none() {
+                                    last_sent_resize.replace(Some(size));
+                                    on_resize_emit(size.0, size.1);
+                                } else {
+                                    let emit = on_resize_emit.clone();
+                                    spawn(async move {
+                                        timer(Duration::from_millis(TERMINAL_RESIZE_DEBOUNCE_MS))
+                                            .await;
+                                        if resize_generation.get() == next_gen
+                                            && last_sent_resize.get() != Some(size)
+                                        {
+                                            last_sent_resize.replace(Some(size));
+                                            emit(size.0, size.1);
+                                        }
+                                    });
+                                }
                             }
                         })
                         .on_title_change(move |title: &SharedString| (host.on_title)(title))

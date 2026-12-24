@@ -101,6 +101,9 @@ pub struct Menu {
     /// How far down the page the press landed.
     pub anchor: f32,
     pub side: MenuSide,
+    /// Optional horizontal `(left, width)` pane bounds to anchor the menu and
+    /// lifted row card inside a specific column in multi-pane layouts.
+    pub scope_bounds: Option<(f32, f32)>,
     /// The row that raised the menu, when a long press did.
     pub row: Option<MenuRow>,
     pub entries: Vec<MenuEntry>,
@@ -119,6 +122,12 @@ impl Menu {
 
     pub fn side(mut self, side: MenuSide) -> Self {
         self.side = side;
+        self
+    }
+
+    /// Scopes the menu's horizontal placement to a specific `(left, width)` pane.
+    pub fn scoped(mut self, bounds: Option<(f32, f32)>) -> Self {
+        self.scope_bounds = bounds;
         self
     }
 
@@ -178,6 +187,7 @@ fn layer(menu: Signal<Option<Menu>>, current: Menu) -> impl IntoElement {
     let Menu {
         anchor,
         side,
+        scope_bounds,
         row,
         entries,
         dismissed: _,
@@ -220,25 +230,33 @@ fn layer(menu: Signal<Option<Menu>>, current: Menu) -> impl IntoElement {
         };
         px(top.clamp(floor, (ceiling - height).max(floor)))
     };
+    let scope = move || {
+        scope_bounds.unwrap_or_else(|| {
+            let safe_left = safe_area().left.0;
+            let safe_right = safe_area().right.0;
+            (
+                safe_left,
+                (window().width.0 - safe_left - safe_right).max(1.0),
+            )
+        })
+    };
     let width = move || {
-        let usable = (window().width.0 - safe_area().left.0 - safe_area().right.0).max(1.0);
+        let (_, usable) = scope();
         if attached {
             return (usable - MENU_ATTACH_INSET * 2.0).clamp(1.0, layout::ATTACHED_MENU_MAX_WIDTH);
         }
         (usable - MENU_MARGIN * 2.0).clamp(1.0, theme::MENU_WIDTH)
     };
     let left = move || {
-        let safe_left = safe_area().left.0;
-        let safe_right = safe_area().right.0;
-        let usable = (window().width.0 - safe_left - safe_right).max(1.0);
+        let (scope_left, usable) = scope();
         if attached {
-            return safe_left + ((usable - width()) / 2.0).max(MENU_ATTACH_INSET);
+            return scope_left + ((usable - width()) / 2.0).max(MENU_ATTACH_INSET);
         }
-        let min_left = safe_left + MENU_MARGIN;
+        let min_left = scope_left + MENU_MARGIN;
         match side {
-            MenuSide::Leading => safe_left + MENU_MARGIN + theme::SPACING_SM,
-            MenuSide::Center => safe_left + (usable - width()) / 2.0,
-            MenuSide::Trailing => window().width.0 - safe_right - width() - MENU_MARGIN,
+            MenuSide::Leading => scope_left + MENU_MARGIN + theme::SPACING_SM,
+            MenuSide::Center => scope_left + (usable - width()) / 2.0,
+            MenuSide::Trailing => scope_left + usable - width() - MENU_MARGIN,
         }
         .max(min_left)
     };
@@ -297,9 +315,9 @@ fn layer(menu: Signal<Option<Menu>>, current: Menu) -> impl IntoElement {
     });
     // The row itself, lifted over the scrim: the page behind it is blurred,
     // and this is what the reader pressed, a shade larger than its place.
-    let lifted_card = row
-        .as_ref()
-        .map(|row| lifted_row(row, row.top - LIFTED_ROW_GROWTH).bind_opacity(&reveal));
+    let lifted_card = row.as_ref().map(|row| {
+        lifted_row_in_scope(row, row.top - LIFTED_ROW_GROWTH, scope_bounds).bind_opacity(&reveal)
+    });
     view()
         .absolute()
         .inset(px(0.0))
@@ -350,30 +368,44 @@ fn layer(menu: Signal<Option<Menu>>, current: Menu) -> impl IntoElement {
 ///
 /// The menu draws the row it was raised from with it.
 pub fn lifted_row(row: &MenuRow, top: f32) -> View {
-    row_card(row, top, LIFTED_ROW_GROWTH)
+    lifted_row_in_scope(row, top, None)
 }
 
-/// The same card at the row's own size: what a drag carries under the finger.
-pub fn carried_row(row: &MenuRow, top: f32) -> View {
-    row_card(row, top, 0.0)
-}
-
-fn row_card(row: &MenuRow, top: f32, growth: f32) -> View {
-    let card_width = || {
-        let usable = (window().width.0 - safe_area().left.0 - safe_area().right.0).max(1.0);
+fn lifted_row_in_scope(row: &MenuRow, top: f32, scope_bounds: Option<(f32, f32)>) -> View {
+    let card_width = move || {
+        let usable = scope_bounds.map(|(_, w)| w.max(1.0)).unwrap_or_else(|| {
+            (window().width.0 - safe_area().left.0 - safe_area().right.0).max(1.0)
+        });
         (usable - MENU_ATTACH_INSET * 2.0).clamp(1.0, layout::ATTACHED_MENU_MAX_WIDTH)
     };
     let card_left = move || {
-        let safe_left = safe_area().left.0;
-        let safe_right = safe_area().right.0;
-        let usable = (window().width.0 - safe_left - safe_right).max(1.0);
-        safe_left + ((usable - card_width()) / 2.0).max(MENU_ATTACH_INSET)
+        let (scope_left, usable) = scope_bounds.unwrap_or_else(|| {
+            let safe_left = safe_area().left.0;
+            let safe_right = safe_area().right.0;
+            (
+                safe_left,
+                (window().width.0 - safe_left - safe_right).max(1.0),
+            )
+        });
+        scope_left + ((usable - card_width()) / 2.0).max(MENU_ATTACH_INSET)
     };
+    row_card_body(row, top, LIFTED_ROW_GROWTH)
+        .left(move || px(card_left()))
+        .w(move || px(card_width()))
+}
+
+/// The same card at the row's own size: what a drag carries under the finger,
+/// sized to the sidebar container that hosts it.
+pub fn carried_row(row: &MenuRow, top: f32) -> View {
+    row_card_body(row, top, 0.0)
+        .left(px(MENU_ATTACH_INSET))
+        .right(px(MENU_ATTACH_INSET))
+}
+
+fn row_card_body(row: &MenuRow, top: f32, growth: f32) -> View {
     let mut card = view()
         .absolute()
         .top(px(top))
-        .left(move || px(card_left()))
-        .w(move || px(card_width()))
         .h(px(row.height + growth * 2.0))
         .rounded(px(theme::RADIUS_GROUP))
         .bg(theme::block_surface)

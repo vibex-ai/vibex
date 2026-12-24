@@ -1521,19 +1521,22 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         }
         false
     });
-    pager.on_back({
+    pager.on_workbench_back({
         let host = host.clone();
-        move || match pager.page_untracked() {
-            ShellPage::Workbench
-                if tab.get_untracked() == WorkbenchTab::Terminal
-                    && terminal_find.get_untracked() =>
-            {
+        move || {
+            if tab.get_untracked() == WorkbenchTab::Terminal && terminal_find.get_untracked() {
                 terminal_find.set(false);
                 dismiss_keyboard();
                 true
+            } else {
+                tab.get_untracked().back(&host)
             }
-            ShellPage::Workbench => tab.get_untracked().back(&host),
-            ShellPage::Home if host.forge.open.get_untracked() => {
+        }
+    });
+    pager.on_back({
+        let host = host.clone();
+        move || {
+            if host.forge.open.get_untracked() {
                 dismiss_keyboard();
                 if host
                     .forge
@@ -1543,25 +1546,22 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                     (host.forge.on_back_detail)();
                 } else {
                     (host.forge.on_close)();
-                    pager.open(ShellPage::Sessions);
+                    pager.return_from_aux_page();
                 }
                 true
-            }
-            ShellPage::Home if host.management.open.get_untracked() => {
+            } else if host.management.open.get_untracked() {
                 dismiss_keyboard();
                 (host.management.on_close)();
-                pager.open(ShellPage::Sessions);
+                pager.return_from_aux_page();
                 true
-            }
-            ShellPage::Home if host.usage.open.get_untracked() => {
+            } else if host.usage.open.get_untracked() {
                 dismiss_keyboard();
                 (host.usage.on_close)();
-                pager.open(ShellPage::Sessions);
+                pager.return_from_aux_page();
                 true
-            }
-            // Backing out of a session being written puts its Agent settings
-            // sheet away first, then returns to the open session.
-            ShellPage::Home if creating.get_untracked() => {
+            } else if creating.get_untracked() {
+                // Backing out of a session being written puts its Agent settings
+                // sheet away first, then returns to the open session.
                 dismiss_keyboard();
                 if host.new_runtime.open.get_untracked() {
                     (host.new_runtime.on_close)();
@@ -1569,17 +1569,16 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                     (host.on_close_new_session)();
                 }
                 true
-            }
-            ShellPage::Home if session_terminal_find.get_untracked() => {
+            } else if session_terminal_find.get_untracked() {
                 session_terminal_find.set(false);
                 dismiss_keyboard();
                 true
-            }
-            ShellPage::Home if host.find_open.get_untracked() => {
+            } else if host.find_open.get_untracked() {
                 (host.on_toggle_find)();
                 true
+            } else {
+                false
             }
-            _ => false,
         }
     });
     // A session is written (or Repo Hub / Config Center / Usage opened) on the conversation page,
@@ -1589,14 +1588,13 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let usage_open = host.usage.open;
     let bot_room_active = host.bot.room.active_room;
     effect(move || {
-        if (creating.get()
+        if creating.get()
             || forge_open.get()
             || management_open.get()
             || usage_open.get()
-            || bot_room_active.with(Option::is_some))
-            && pager.page_untracked() != ShellPage::Home
+            || bot_room_active.with(Option::is_some)
         {
-            pager.close();
+            pager.focus_conversation();
         }
     });
     // Bot chats and full-screen auxiliary pages (Repo Hub, Config Center, Usage) have no
@@ -1622,7 +1620,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     effect(move || {
         let is_terminal =
             session.with(|session| session.as_ref().is_some_and(|session| session.terminal));
-        let open = pager.page() == ShellPage::Home
+        let open = pager.home_visible()
             && !creating.get()
             && !forge_open.get()
             && !management_open.get()
@@ -1639,8 +1637,8 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         let prior = previous.replace(current.clone());
         if prior != current {
             session_terminal_find.set(false);
-            if prior.is_some() && pager.page_untracked() != ShellPage::Home {
-                pager.close();
+            if prior.is_some() {
+                pager.focus_conversation();
             }
         }
     });
@@ -1697,13 +1695,13 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             let select_and_close: crate::screens::bot_chat::BotSelectTopicCallback =
                 Rc::new(move |bot_id, session_id| {
                     on_select_topic(bot_id, session_id);
-                    pager.close();
+                    pager.focus_conversation();
                 });
             let on_create_topic = host.bot.chat.on_create_topic.clone();
             let create_and_close: crate::screens::bot_chat::BotCreateTopicCallback =
                 Rc::new(move |bot_id, title| {
                     on_create_topic(bot_id, title);
-                    pager.close();
+                    pager.focus_conversation();
                 });
             let on_request_rename: crate::screens::bot_chat::BotTopicRenameRequestCallback =
                 Rc::new(move |bot_id, session_id, current_title| {
@@ -1887,13 +1885,19 @@ pub fn handle_back() -> bool {
     pager::current().is_some_and(Pager::back)
 }
 
-/// Returns the session workspace pager to the conversation page when on a side page.
+/// Returns the session workspace to the conversation view when on a side page.
 pub fn show_conversation() {
-    if let Some(pager) = pager::current()
-        && pager.page_untracked() != pager::ShellPage::Home
-    {
-        pager.close();
+    if let Some(pager) = pager::current() {
+        pager.focus_conversation();
     }
+}
+
+fn center_safe_left_now() -> f32 {
+    pager::current().map_or_else(|| safe_area().left.0, Pager::center_safe_left)
+}
+
+fn center_safe_right_now() -> f32 {
+    pager::current().map_or_else(|| safe_area().right.0, Pager::center_safe_right)
 }
 
 /// The conversation page: header, transcript, cards and composer. A session
@@ -2004,7 +2008,7 @@ fn shell(
         let raw_close = forge_host.on_close.clone();
         forge_host.on_close = Rc::new(move || {
             raw_close();
-            pager.open(ShellPage::Sessions);
+            pager.return_from_aux_page();
         });
     }
     let mut management_host = host.management.clone();
@@ -2013,7 +2017,7 @@ fn shell(
         let raw_close = management_host.on_close.clone();
         management_host.on_close = Rc::new(move || {
             raw_close();
-            pager.open(ShellPage::Sessions);
+            pager.return_from_aux_page();
         });
     }
     let mut usage_host = host.usage.clone();
@@ -2022,7 +2026,7 @@ fn shell(
         let raw_close = usage_host.on_close.clone();
         usage_host.on_close = Rc::new(move || {
             raw_close();
-            pager.open(ShellPage::Sessions);
+            pager.return_from_aux_page();
         });
     }
     let bot_room_host = host.bot.room.clone();
@@ -2033,7 +2037,7 @@ fn shell(
         repo_hub_open.get() || management_open.get() || usage_open.get() || bot_room_open.get()
     });
     let on_open_sessions_from_room: Action = Rc::new(move || {
-        pager.open(ShellPage::Sessions);
+        pager.toggle_sessions();
     });
     let bot_needs_you_for_room = host.bot.needs_you_count;
     let on_open_needs_you_from_room = host.bot.on_open_needs_you.clone();
@@ -2418,7 +2422,7 @@ fn header(
         move || {
             let bot_host = host.bot.chat.clone();
             let global_needs_you = host.bot.needs_you_count;
-            let on_open_sessions: Rc<dyn Fn()> = Rc::new(move || pager.open(ShellPage::Sessions));
+            let on_open_sessions: Rc<dyn Fn()> = Rc::new(move || pager.toggle_sessions());
             let on_open_topics: Rc<dyn Fn()> = {
                 let bot_banner = host.bot.chat.banner;
                 Rc::new(move || {
@@ -2567,11 +2571,12 @@ fn header(
                         ));
                     }
                     let anchor = safe_area().top.0 + crate::screens::bot_chat::BOT_HEADER_HEIGHT;
-                    let menu = entries
-                        .into_iter()
-                        .fold(Menu::at(anchor).side(MenuSide::Trailing), |menu, entry| {
-                            menu.entry(entry)
-                        });
+                    let menu = entries.into_iter().fold(
+                        Menu::at(anchor)
+                            .side(MenuSide::Trailing)
+                            .scoped(pager.home_scope_bounds()),
+                        |menu, entry| menu.entry(entry),
+                    );
                     overlays.menu.set(Some(menu));
                 })
             };
@@ -2725,6 +2730,7 @@ fn standard_header(
                     (header_top + theme::HEADER_HEIGHT / 2.0, MenuSide::Center),
                     lead,
                 )
+                .scoped(pager.home_scope_bounds())
                 .from_row(raised),
             ));
         }
@@ -2744,7 +2750,8 @@ fn standard_header(
         .right_0()
         .z_index(2)
         .pt_safe_area()
-        .px_safe_area()
+        .pl(move || px(pager.center_safe_left()))
+        .pr(move || px(pager.center_safe_right()))
         .child(
             view()
                 .w_full()
@@ -2754,15 +2761,30 @@ fn standard_header(
                 .items_center()
                 .gap(px(theme::SPACING_SM))
                 .px(px(theme::SPACING_MD))
-                .child(
-                    surface::round_button(
-                        icon!("menu"),
-                        copy::text("Sessions", "会话", "工作階段"),
-                        move || pager.open(ShellPage::Sessions),
-                    )
-                    .bg(theme::header_pane)
-                    .shadow(theme::floating_pane_shadow()),
-                )
+                .child(when(
+                    move || pager.is_compact() || !pager.sidebar_open(),
+                    move || {
+                        dynamic(move || {
+                            let compact = pager.is_compact();
+                            surface::round_button(
+                                if compact {
+                                    icon!("menu")
+                                } else {
+                                    icon!("panel-left")
+                                },
+                                if compact {
+                                    copy::text("Sessions", "会话", "工作階段")
+                                } else {
+                                    copy::text("Show sidebar", "显示侧栏", "顯示側欄")
+                                },
+                                move || pager.toggle_sessions(),
+                            )
+                            .bg(theme::header_pane)
+                            .shadow(theme::floating_pane_shadow())
+                            .into_element()
+                        })
+                    },
+                ))
                 .child(
                     view().flex_1().min_w(px(0.0)).items_center().child(
                         when(show_creation_switcher, move || {
@@ -2923,9 +2945,15 @@ fn standard_header(
                                             "文件、Git 与终端",
                                             "檔案、Git 與終端機",
                                         ),
-                                        move || pager.open(ShellPage::Workbench),
+                                        move || pager.toggle_workbench(),
                                     )
-                                    .bg(theme::header_pane)
+                                    .bg(move || {
+                                        if pager.is_wide() && pager.workbench_visible() {
+                                            theme::tint(theme::primary())
+                                        } else {
+                                            theme::header_pane()
+                                        }
+                                    })
                                     .shadow(theme::floating_pane_shadow())
                                     .relative()
                                     .child(when(
@@ -5379,8 +5407,8 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
         .is_some_and(|key| actions.entrance.take_entrance(key));
     let row_view = view()
         .w_full()
-        .pl_safe_area_plus(px(theme::SPACING_LG))
-        .pr_safe_area_plus(px(theme::SPACING_LG))
+        .pl(move || px(center_safe_left_now() + theme::SPACING_LG))
+        .pr(move || px(center_safe_right_now() + theme::SPACING_LG))
         // No row-level tint: what a find marks is the word, not the message
         // around it. A whole row painted made the reader hunt for their own
         // query inside a highlighted paragraph, which is the opposite of what
@@ -7516,8 +7544,8 @@ fn permission_card(
     view()
         .w_full()
         .flex_shrink_0()
-        .pl_safe_area_plus(px(theme::SPACING_MD))
-        .pr_safe_area_plus(px(theme::SPACING_MD))
+        .pl(move || px(center_safe_left_now() + theme::SPACING_MD))
+        .pr(move || px(center_safe_right_now() + theme::SPACING_MD))
         .pb(px(theme::SPACING_XS))
         .child(
             waiting_card(headline)
@@ -7745,8 +7773,8 @@ fn question_card(
     view()
         .w_full()
         .flex_shrink_0()
-        .pl_safe_area_plus(px(theme::SPACING_MD))
-        .pr_safe_area_plus(px(theme::SPACING_MD))
+        .pl(move || px(center_safe_left_now() + theme::SPACING_MD))
+        .pr(move || px(center_safe_right_now() + theme::SPACING_MD))
         .pb(px(theme::SPACING_XS))
         .child(
             waiting_card(request.title)
@@ -7975,9 +8003,9 @@ fn composer_predicted_input(
     let on_dismiss: Rc<dyn Fn(SharedString)> = Rc::new(on_dismiss);
     let expanded_item = signal(None::<SharedString>);
     let is_long = computed(move || {
-        let available = (layout::content_width_for(window().width.0, layout::PROSE_MAX_WIDTH)
-            - 104.0)
-            .max(160.0);
+        let pane_width = pager::current().map_or_else(|| window().width.0, Pager::center_width);
+        let available =
+            (layout::content_width_for(pane_width, layout::PROSE_MAX_WIDTH) - 104.0).max(160.0);
         let font_size = theme::font_caption();
         prediction.with(|current| {
             current
@@ -8975,8 +9003,8 @@ fn composer(
         .w_full()
         .flex_shrink_0()
         .flex_col()
-        .pl_safe_area_plus(px(theme::SPACING_MD))
-        .pr_safe_area_plus(px(theme::SPACING_MD))
+        .pl(move || px(center_safe_left_now() + theme::SPACING_MD))
+        .pr(move || px(center_safe_right_now() + theme::SPACING_MD))
         .pt(px(theme::SPACING_XS))
         .pb_keyboard_plus(px(theme::SPACING_SM))
         .child(column)
@@ -12695,7 +12723,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
     let writing = host.new_session_open;
     let to_writing = move || {
         if writing.get_untracked() {
-            pager.close();
+            pager.focus_conversation();
         }
     };
     let on_new_session: Action = {
@@ -12919,7 +12947,11 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 };
                 // The row is lifted with the menu, so the card stands against
                 // the thing it is about rather than beside the finger.
-                menu.set(Some(raised.from_row(menu_row(row, anchor))));
+                menu.set(Some(
+                    raised
+                        .scoped(pager.sessions_scope_bounds())
+                        .from_row(menu_row(row, anchor)),
+                ));
             })
         },
         move_row: host.sidebar.on_move_row.clone(),
@@ -12968,7 +13000,14 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
         .bg(theme::block_page_adaptive())
         .test_id("sessions-page")
         .pt_safe_area()
-        .px_safe_area()
+        .pl_safe_area()
+        .pr(move || {
+            if pager.is_compact() {
+                safe_area().right
+            } else {
+                px(0.0)
+            }
+        })
         // The page carries the drawer's search field: the keyboard takes its
         // room out of the list rather than pushing the whole page up.
         .pb_keyboard_plus(px(theme::SPACING_SM))
@@ -13055,7 +13094,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                         on_close_usage_for_mgmt();
                                                     }
                                                     on_open_management();
-                                                    pager.close();
+                                                    pager.focus_conversation();
                                                 },
                                             )
                                             .test_id("sessions-header-management"),
@@ -13103,7 +13142,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                             on_close_usage_for_forge();
                                                         }
                                                         on_open_repo_hub();
-                                                        pager.close();
+                                                        pager.focus_conversation();
                                                     },
                                                 )
                                                 .test_id("sessions-header-repo-hub"),
@@ -13146,19 +13185,37 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                 on_close_management_for_usage();
                                             }
                                             on_open_usage();
-                                            pager.close();
+                                            pager.focus_conversation();
                                         },
                                     )
                                     .test_id("sessions-header-usage"),
                                 )
-                                // The page fills the screen, so the way back
-                                // is a control of its own, where the
-                                // conversation lies.
-                                .child(surface::round_button(
-                                    icon!("chevron-right"),
-                                    copy::text("Back to session", "返回会话", "返回工作階段"),
-                                    move || pager.close(),
-                                ))
+                                // In Compact mode the page fills the screen, so
+                                // this returns to the conversation; on tablets
+                                // it collapses the persistent left sidebar.
+                                .child(dynamic(move || {
+                                    let compact = pager.is_compact();
+                                    surface::round_button(
+                                        if compact {
+                                            icon!("chevron-right")
+                                        } else {
+                                            icon!("panel-left")
+                                        },
+                                        if compact {
+                                            copy::text("Back to session", "返回会话", "返回工作階段")
+                                        } else {
+                                            copy::text("Hide sidebar", "收起侧栏", "收合側欄")
+                                        },
+                                        move || {
+                                            if pager.is_compact_untracked() {
+                                                pager.close();
+                                            } else {
+                                                pager.toggle_sessions();
+                                            }
+                                        },
+                                    )
+                                    .into_element()
+                                }))
                                 .into_element()
                         }
                     }),
@@ -13301,7 +13358,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     close_aux();
                     on_close_room();
                     on_select_bot(bot_id);
-                    pager.close();
+                    pager.focus_conversation();
                 })
             };
             let select_room_and_close: Rc<dyn Fn(&str)> = {
@@ -13313,7 +13370,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     }
                     close_aux();
                     on_select_room(room_id);
-                    pager.close();
+                    pager.focus_conversation();
                 })
             };
             let on_new_room_creation: Action = {
@@ -13333,7 +13390,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     close_aux();
                     on_close_room();
                     on_select_topic(bot_id, session_id);
-                    pager.close();
+                    pager.focus_conversation();
                 })
             };
             let on_create_topic = host.bot.chat.on_create_topic.clone();
@@ -13344,7 +13401,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     close_aux();
                     on_close_room();
                     on_create_topic(bot_id, title);
-                    pager.close();
+                    pager.focus_conversation();
                 })
             };
             let on_long_press_room: crate::screens::bot_room::BotRoomSidebarLongPressCallback = {
@@ -13447,7 +13504,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 )
                                 .danger(),
                             );
-                        overlays.menu.set(Some(menu));
+                        overlays
+                            .menu
+                            .set(Some(menu.scoped(pager.sessions_scope_bounds())));
                     },
                 )
             };
@@ -13584,7 +13643,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 icon!("activity"),
                                 copy::text("Bot details", "Bot 详情", "Bot 詳情"),
                                 move || {
-                                    pager.close();
+                                    pager.focus_conversation();
                                     on_open_activity(&detail_id);
                                 },
                             ))
@@ -13601,7 +13660,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 icon!("rotate-ccw"),
                                 copy::text("Start fresh", "新开对话", "新開對話"),
                                 move || {
-                                    pager.close();
+                                    pager.focus_conversation();
                                     on_start_fresh(&fresh_id);
                                 },
                             ))
@@ -13635,7 +13694,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     move || on_reorder_next(&next_id, 1),
                                 )
                             });
-                        overlays.menu.set(Some(menu));
+                        overlays
+                            .menu
+                            .set(Some(menu.scoped(pager.sessions_scope_bounds())));
                     },
                 )
             };
@@ -13755,7 +13816,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 copy::text("New topic", "新建旁聊", "新增旁聊"),
                                 move || on_create(&new_topic_bot_id, None),
                             ));
-                        overlays.menu.set(Some(menu));
+                        overlays
+                            .menu
+                            .set(Some(menu.scoped(pager.sessions_scope_bounds())));
                     },
                 )
             };
@@ -13868,7 +13931,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     )
                                     .danger(),
                                 );
-                            overlays.menu.set(Some(menu));
+                            overlays
+                                .menu
+                                .set(Some(menu.scoped(pager.sessions_scope_bounds())));
                         },
                     )
                 };
@@ -13902,7 +13967,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     close_aux();
                     on_close_room();
                     select(session_id);
-                    pager.close();
+                    pager.focus_conversation();
                 })
             };
             let projects_sessions_sig = host.sessions;
@@ -14719,7 +14784,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 .active(|style| style.opacity(0.6))
                                 .accessibility_label(copy::text("Settings", "设置", "設定"))
                                 .on_press(move || {
-                                    pager.close();
+                                    pager.focus_conversation();
                                     on_open_settings()
                                 })
                                 .child(

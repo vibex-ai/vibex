@@ -4,7 +4,7 @@
 
 use nsh_core::prelude::*;
 
-use super::{Pager, SessionHost, ShellPage, workbench_surfaces};
+use super::{Pager, SessionHost, workbench_surfaces};
 use crate::{copy, theme, ui::surface};
 
 /// The workbench's head, as tall as the conversation's.
@@ -78,7 +78,7 @@ pub(super) fn workbench(
     effect({
         let host = host.clone();
         move || {
-            let open = pager.page() == ShellPage::Workbench && host.active.get().is_some();
+            let open = pager.workbench_visible() && host.active.get().is_some();
             let selected = tab.get();
             terminal_visible.set(open && selected == WorkbenchTab::Terminal);
             if open {
@@ -94,7 +94,14 @@ pub(super) fn workbench(
         .flex_1()
         .min_h(px(0.0))
         .pt_safe_area()
-        .px_safe_area()
+        .pr_safe_area()
+        .pl(move || {
+            if pager.is_compact() {
+                safe_area().left
+            } else {
+                px(0.0)
+            }
+        })
         .bg(theme::block_page_adaptive())
         .test_id("workbench-page")
         // The head: the way back to the conversation, and the three surfaces
@@ -107,11 +114,18 @@ pub(super) fn workbench(
                 .items_center()
                 .gap(px(theme::SPACING_SM))
                 .px(px(theme::SPACING_MD))
-                .child(surface::round_button(
-                    icon!("chevron-left"),
-                    copy::text("Close", "关闭", "關閉"),
-                    move || pager.close(),
-                ))
+                .child(dynamic(move || {
+                    surface::round_button(
+                        if pager.is_compact() {
+                            icon!("chevron-left")
+                        } else {
+                            icon!("x")
+                        },
+                        copy::text("Close", "关闭", "關閉"),
+                        move || pager.close_workbench(),
+                    )
+                    .into_element()
+                }))
                 .child(
                     surface::segment_track().flex_1().min_w(px(0.0)).children(
                         [

@@ -17,7 +17,10 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use nsh_core::{element::Timing, prelude::*};
 
-use crate::{motion, theme};
+use crate::{
+    layout::{self, LayoutClass},
+    motion, theme,
+};
 
 /// The page the workspace rests on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,14 +73,25 @@ pub struct Pager {
     drag: AnimatedValue,
     /// The screen's width, as an animated value the transforms scale by.
     width: AnimatedValue,
+    /// `1.0` in [`LayoutClass::Compact`] and `0.0` in multi-pane modes, zeroing
+    /// horizontal pager transforms and swipe dim without remounting any pane.
+    compact_mask: AnimatedValue,
     /// Which side page a gesture may reveal: a drag that started toward one
     /// never pulls the other out when it crosses back over the middle.
     gate_sessions: AnimatedValue,
     gate_workbench: AnimatedValue,
-    /// The page the workspace rests on, or is settling on.
+    /// Reactive layout tier derived from the current window size.
+    layout_class: Memo<LayoutClass>,
+    /// Previous layout tier observed by the breakpoint sync effect.
+    prev_class: Stored<LayoutClass>,
+    /// Whether the left Sessions sidebar is expanded in wide layouts.
+    sidebar_open: Signal<bool>,
+    /// Whether the right Workbench pane is open in wide layouts.
+    workbench_open: Signal<bool>,
+    /// The page the workspace rests on, or is settling on (Compact mode).
     page: Signal<ShellPage>,
-    /// Whether each side page is laid out: while it is open, dragged or
-    /// settling.
+    /// Whether each side page is laid out in Compact mode: while it is open,
+    /// dragged or settling.
     sessions_shown: Signal<bool>,
     workbench_shown: Signal<bool>,
     /// Whether the workbench has been opened at all: its surfaces are made on
@@ -98,6 +112,7 @@ pub struct Pager {
     text_selecting: Signal<bool>,
     on_pre_back: Stored<Option<Rc<dyn Fn() -> bool>>>,
     on_back: Stored<Option<Rc<dyn Fn() -> bool>>>,
+    on_workbench_back: Stored<Option<Rc<dyn Fn() -> bool>>>,
     on_sessions_back: Stored<Option<Rc<dyn Fn() -> bool>>>,
 }
 
@@ -132,12 +147,24 @@ impl Pager {
     /// Makes the pager under the current owner and registers it as the one on
     /// screen.
     pub fn new() -> Self {
-        let width = untracked(|| window().width.0).max(1.0);
+        let initial_size = untracked(window);
+        let width = initial_size.width.0.max(1.0);
+        let initial_class = layout::layout_class_for(initial_size.width.0, initial_size.height.0);
+        let layout_class = computed(layout::layout_class);
         let pager = Self {
             drag: animated_value(0.0),
             width: animated_value(width),
+            compact_mask: animated_value(if initial_class == LayoutClass::Compact {
+                1.0
+            } else {
+                0.0
+            }),
             gate_sessions: animated_value(0.0),
             gate_workbench: animated_value(0.0),
+            layout_class,
+            prev_class: stored(initial_class),
+            sidebar_open: signal(true),
+            workbench_open: signal(false),
             page: signal(ShellPage::Home),
             sessions_shown: signal(false),
             workbench_shown: signal(false),
@@ -150,21 +177,221 @@ impl Pager {
             text_selecting: signal(false),
             on_pre_back: stored(None),
             on_back: stored(None),
+            on_workbench_back: stored(None),
             on_sessions_back: stored(None),
         };
         CURRENT.with(|cell| cell.set(Some(pager)));
         cleanup(|| CURRENT.with(|cell| cell.set(None)));
-        // A rotation or a window change moves a resting side page with the
-        // screen it fills.
+        // A rotation, split-view resize, or foldable transition keeps each pane
+        // mounted while shifting smoothly between Compact pager and wide multi-pane
+        // presentation.
         effect(move || {
-            let width = window().width.0.max(1.0);
+            let size = window();
+            let width = size.width.0.max(1.0);
+            let next_class = layout::layout_class_for(size.width.0, size.height.0);
             pager.width.set(width);
-            let page = pager.page.get_untracked();
-            if page != ShellPage::Home {
-                pager.drag.set(pager.rest(page));
+            pager
+                .compact_mask
+                .set(if next_class == LayoutClass::Compact {
+                    1.0
+                } else {
+                    0.0
+                });
+            let prev = pager.prev_class.replace(next_class);
+            if prev != next_class {
+                match (prev, next_class) {
+                    (LayoutClass::Compact, LayoutClass::Medium | LayoutClass::Expanded) => {
+                        let was_workbench = pager.page.get_untracked() == ShellPage::Workbench
+                            && pager.workbench_enabled.get_untracked();
+                        if was_workbench {
+                            pager.workbench_made.set(true);
+                            pager.workbench_open.set(true);
+                        }
+                        pager.run.replace(pager.run.get().wrapping_add(1));
+                        pager.drag_page.replace(None);
+                        pager.gate_sessions.set(0.0);
+                        pager.gate_workbench.set(0.0);
+                        pager.sessions_shown.set(false);
+                        pager.workbench_shown.set(false);
+                        pager.page.set(ShellPage::Home);
+                        pager.drag.set(0.0);
+                        pager.sync_text_selecting();
+                    }
+                    (LayoutClass::Medium | LayoutClass::Expanded, LayoutClass::Compact) => {
+                        let target = if pager.workbench_open.get_untracked()
+                            && pager.workbench_enabled.get_untracked()
+                        {
+                            ShellPage::Workbench
+                        } else {
+                            ShellPage::Home
+                        };
+                        pager.show_initial_compact(target);
+                    }
+                    _ => {}
+                }
+            } else if next_class == LayoutClass::Compact {
+                let page = pager.page.get_untracked();
+                if page != ShellPage::Home {
+                    pager.drag.set(pager.rest(page));
+                }
             }
         });
         pager
+    }
+
+    /// Reactive layout tier for the workspace shell.
+    pub fn layout_class(self) -> LayoutClass {
+        self.layout_class.get()
+    }
+
+    /// Non-reactive snapshot of the current layout tier.
+    pub fn layout_class_untracked(self) -> LayoutClass {
+        self.layout_class.get_untracked()
+    }
+
+    /// Whether the shell is in single-column phone/compact pager mode (reactive).
+    pub fn is_compact(self) -> bool {
+        self.layout_class() == LayoutClass::Compact
+    }
+
+    /// Non-reactive snapshot of [`Self::is_compact`].
+    pub fn is_compact_untracked(self) -> bool {
+        self.layout_class_untracked() == LayoutClass::Compact
+    }
+
+    /// Whether the shell is in multi-pane tablet/foldable mode (reactive).
+    pub fn is_wide(self) -> bool {
+        !self.is_compact()
+    }
+
+    /// Whether the left Sessions sidebar is expanded in wide modes (reactive).
+    pub fn sidebar_open(self) -> bool {
+        self.sidebar_open.get()
+    }
+
+    /// Whether the center conversation surface is visible on screen (reactive).
+    pub fn home_visible(self) -> bool {
+        if self.is_compact() {
+            self.page() == ShellPage::Home
+        } else {
+            true
+        }
+    }
+
+    /// Whether the right Workbench surface is visible on screen (reactive).
+    pub fn workbench_visible(self) -> bool {
+        if self.is_compact() {
+            self.page() == ShellPage::Workbench
+        } else {
+            self.workbench_enabled.get() && self.workbench_open.get()
+        }
+    }
+
+    /// Non-reactive snapshot of [`Self::workbench_visible`].
+    pub fn workbench_visible_untracked(self) -> bool {
+        if self.is_compact_untracked() {
+            self.page_untracked() == ShellPage::Workbench
+        } else {
+            self.workbench_enabled.get_untracked() && self.workbench_open.get_untracked()
+        }
+    }
+
+    /// Current width of the left Sessions column in wide modes (reactive).
+    pub fn sidebar_width(self) -> f32 {
+        layout::sidebar_width_for(self.layout_class())
+    }
+
+    /// Current width of the right Workbench pane (reactive).
+    pub fn workbench_width(self) -> f32 {
+        layout::workbench_width_for(self.layout_class(), window().width.0)
+    }
+
+    /// Current available width of the center conversation column (reactive).
+    pub fn center_width(self) -> f32 {
+        let class = self.layout_class();
+        let win_w = window().width.0;
+        match class {
+            LayoutClass::Compact => win_w,
+            LayoutClass::Medium => {
+                let side = if self.sidebar_open.get() {
+                    layout::sidebar_width_for(class)
+                } else {
+                    0.0
+                };
+                (win_w - side).max(1.0)
+            }
+            LayoutClass::Expanded => {
+                let side = if self.sidebar_open.get() {
+                    layout::sidebar_width_for(class)
+                } else {
+                    0.0
+                };
+                let wb = if self.workbench_visible() {
+                    layout::workbench_width_for(class, win_w)
+                } else {
+                    0.0
+                };
+                (win_w - side - wb).max(1.0)
+            }
+        }
+    }
+
+    /// Left horizontal safe-area inset needed by the center column (reactive).
+    /// Zero when the pinned left sidebar already clears the leading screen edge.
+    pub fn center_safe_left(self) -> f32 {
+        if self.is_wide() && self.sidebar_open.get() {
+            0.0
+        } else {
+            safe_area().left.0
+        }
+    }
+
+    /// Right horizontal safe-area inset needed by the center column (reactive).
+    /// Zero when the docked Expanded Workbench already clears the trailing edge.
+    pub fn center_safe_right(self) -> f32 {
+        if self.layout_class() == LayoutClass::Expanded && self.workbench_visible() {
+            0.0
+        } else {
+            safe_area().right.0
+        }
+    }
+
+    /// Horizontal `(left, width)` scope for context menus triggered inside the
+    /// left Sessions sidebar, or `None` for full-viewport compact presentation.
+    pub fn sessions_scope_bounds(self) -> Option<(f32, f32)> {
+        let class = self.layout_class_untracked();
+        if class == LayoutClass::Compact {
+            return None;
+        }
+        let safe_left = untracked(|| safe_area().left.0);
+        let sidebar_w = layout::sidebar_width_for(class);
+        Some((safe_left, (sidebar_w - safe_left).max(1.0)))
+    }
+
+    /// Horizontal `(left, width)` scope for context menus triggered inside the
+    /// center conversation pane, or `None` for full-viewport compact presentation.
+    pub fn home_scope_bounds(self) -> Option<(f32, f32)> {
+        let class = self.layout_class_untracked();
+        if class == LayoutClass::Compact {
+            return None;
+        }
+        let (win_w, safe_left, safe_right) = untracked(|| {
+            let w = window().width.0;
+            let sa = safe_area();
+            (w, sa.left.0, sa.right.0)
+        });
+        let left = if self.sidebar_open.get_untracked() {
+            layout::sidebar_width_for(class)
+        } else {
+            safe_left
+        };
+        let right_reserved = if class == LayoutClass::Expanded && self.workbench_visible_untracked()
+        {
+            layout::workbench_width_for(class, win_w)
+        } else {
+            safe_right
+        };
+        Some((left, (win_w - left - right_reserved).max(1.0)))
     }
 
     /// The page the workspace rests on (reactive).
@@ -248,33 +475,148 @@ impl Pager {
         }
     }
 
-    pub(super) fn show_initial(self, page: ShellPage) {
+    fn show_initial_compact(self, page: ShellPage) {
         let page = if page == ShellPage::Workbench && !self.workbench_enabled.get_untracked() {
             ShellPage::Home
         } else {
             page
         };
-        self.arm(page);
+        self.run.replace(self.run.get().wrapping_add(1));
+        self.drag_page.replace(None);
+        if page == ShellPage::Home {
+            self.gate_sessions.set(0.0);
+            self.gate_workbench.set(0.0);
+            self.sessions_shown.set(false);
+            self.workbench_shown.set(false);
+        } else {
+            self.arm(page);
+        }
         self.page.set(page);
         self.sync_text_selecting();
         self.drag.set(self.rest(page));
     }
 
-    /// Slides `page` in, or back to the conversation for [`ShellPage::Home`].
+    pub(super) fn show_initial(self, page: ShellPage) {
+        if self.is_compact_untracked() {
+            self.show_initial_compact(page);
+            return;
+        }
+        match page {
+            ShellPage::Workbench if self.workbench_enabled.get_untracked() => {
+                self.workbench_made.set(true);
+                self.workbench_open.set(true);
+            }
+            ShellPage::Sessions => self.sidebar_open.set(true),
+            _ => {}
+        }
+    }
+
+    /// Slides `page` in on phones, or opens the corresponding pane on tablets.
     pub fn open(self, page: ShellPage) {
         if page == ShellPage::Workbench && !self.workbench_enabled.get_untracked() {
             return;
         }
-        self.settle(page);
+        if self.is_compact_untracked() {
+            self.settle(page);
+            return;
+        }
+        match page {
+            ShellPage::Sessions => self.sidebar_open.set(true),
+            ShellPage::Workbench => {
+                self.workbench_made.set(true);
+                self.workbench_open.set(true);
+            }
+            ShellPage::Home => self.focus_conversation(),
+        }
     }
 
-    /// Returns to the conversation.
+    /// Toggles the Sessions page on phones or collapses/expands the left
+    /// sidebar on tablets.
+    pub fn toggle_sessions(self) {
+        if self.is_compact_untracked() {
+            if self.page_untracked() == ShellPage::Sessions {
+                self.close();
+            } else {
+                self.open(ShellPage::Sessions);
+            }
+        } else {
+            self.sidebar_open.update(|open| *open = !*open);
+        }
+    }
+
+    /// Toggles the Workbench page on phones, the right slide-over drawer in
+    /// Medium mode, or the docked third column in Expanded mode.
+    pub fn toggle_workbench(self) {
+        if !self.workbench_enabled.get_untracked() {
+            return;
+        }
+        if self.is_compact_untracked() {
+            if self.page_untracked() == ShellPage::Workbench {
+                self.close();
+            } else {
+                self.open(ShellPage::Workbench);
+            }
+        } else if self.workbench_open.get_untracked() {
+            self.workbench_open.set(false);
+        } else {
+            self.workbench_made.set(true);
+            self.workbench_open.set(true);
+        }
+    }
+
+    /// Closes the Workbench surface in any layout mode.
+    pub fn close_workbench(self) {
+        if self.is_compact_untracked() {
+            if self.page_untracked() == ShellPage::Workbench {
+                self.close();
+            }
+        } else {
+            self.workbench_open.set(false);
+        }
+    }
+
+    /// Brings the center conversation into focus without collapsing pinned
+    /// tablet columns.
+    ///
+    /// - `Compact`: slides back to [`ShellPage::Home`].
+    /// - `Medium`: dismisses the right slide-over Workbench drawer while keeping
+    ///   the left Sessions sidebar open.
+    /// - `Expanded`: leaves both docked side columns undisturbed.
+    pub fn focus_conversation(self) {
+        match self.layout_class_untracked() {
+            LayoutClass::Compact => self.close(),
+            LayoutClass::Medium => self.workbench_open.set(false),
+            LayoutClass::Expanded => {}
+        }
+    }
+
+    /// Returns from a full-pane auxiliary page (Repo Hub, Config Center, Usage).
+    ///
+    /// On phones this re-opens the Sessions page; on tablets the left sidebar
+    /// is already visible beside the main pane so closing the auxiliary page
+    /// returns directly to the active conversation.
+    pub fn return_from_aux_page(self) {
+        if self.is_compact_untracked() {
+            self.open(ShellPage::Sessions);
+        }
+    }
+
+    /// Returns to the conversation page in Compact mode (or dismisses the
+    /// Medium Workbench overlay on tablets).
     pub fn close(self) {
-        self.settle(ShellPage::Home);
+        if self.is_compact_untracked() {
+            self.settle(ShellPage::Home);
+        } else if self.layout_class_untracked() == LayoutClass::Medium {
+            self.workbench_open.set(false);
+        }
     }
 
     pub(super) fn on_back(self, on_back: impl Fn() -> bool + 'static) {
         self.on_back.replace(Some(Rc::new(on_back)));
+    }
+
+    pub(super) fn on_workbench_back(self, on_back: impl Fn() -> bool + 'static) {
+        self.on_workbench_back.replace(Some(Rc::new(on_back)));
     }
 
     pub(super) fn on_pre_back(self, on_back: impl Fn() -> bool + 'static) {
@@ -289,17 +631,40 @@ impl Pager {
         if self.on_pre_back.get().is_some_and(|on_back| on_back()) {
             return true;
         }
-        let handler = if self.page_untracked() == ShellPage::Sessions {
-            self.on_sessions_back
-        } else {
-            self.on_back
-        };
-        if !handler.get().is_some_and(|on_back| on_back())
-            && self.page_untracked() != ShellPage::Home
-        {
-            self.close();
+        if self.is_compact_untracked() {
+            let page = self.page_untracked();
+            let handler = match page {
+                ShellPage::Sessions => self.on_sessions_back,
+                ShellPage::Workbench => self.on_workbench_back,
+                ShellPage::Home => self.on_back,
+            };
+            if !handler.get().is_some_and(|on_back| on_back()) && page != ShellPage::Home {
+                self.close();
+            }
+            return true;
         }
-        true
+        // Wide modes: unwind Workbench first, then Home overlays/aux pages,
+        // then transient sidebar search/filter/selection states. Never collapse
+        // the pinned sidebar on a generic system Back press.
+        if self.workbench_visible_untracked() {
+            if !self
+                .on_workbench_back
+                .get()
+                .is_some_and(|on_back| on_back())
+            {
+                self.workbench_open.set(false);
+            }
+            return true;
+        }
+        if self.on_back.get().is_some_and(|on_back| on_back()) {
+            return true;
+        }
+        if self.sidebar_open.get_untracked()
+            && self.on_sessions_back.get().is_some_and(|on_back| on_back())
+        {
+            return true;
+        }
+        false
     }
 
     fn width_now(self) -> f32 {
@@ -569,71 +934,185 @@ pub fn pager(
     let reveal_workbench = unit
         .interpolate(&[-1.0, 0.0], &[1.0, 0.0])
         .mul(&pager.gate_workbench);
-    let sessions_x = reveal_sessions.sub(1.0).mul(&pager.width);
-    let workbench_x = pager.width.sub(&reveal_workbench.mul(&pager.width));
+    let sessions_x = reveal_sessions
+        .sub(1.0)
+        .mul(&pager.width)
+        .mul(&pager.compact_mask);
+    let workbench_x = pager
+        .width
+        .sub(&reveal_workbench.mul(&pager.width))
+        .mul(&pager.compact_mask);
     // The conversation gives way to the page that is coming, a part of the
-    // distance that page covers.
+    // distance that page covers (Compact mode only; zeroed in multi-pane modes).
     let home_x = reveal_sessions
         .sub(&reveal_workbench)
         .mul(&pager.width)
-        .mul(theme::PAGE_PARALLAX);
+        .mul(theme::PAGE_PARALLAX)
+        .mul(&pager.compact_mask);
     let dim = reveal_sessions
         .add(&reveal_workbench)
-        .mul(theme::DRAWER_BACKDROP_OPACITY);
+        .mul(theme::DRAWER_BACKDROP_OPACITY)
+        .mul(&pager.compact_mask);
 
     view()
         .flex_1()
         .relative()
         .overflow_hidden()
+        .flex_row()
         .bg(theme::block_page_adaptive())
         .pan_values(Some(&pager.drag), None)
-        .pan_enabled(move || !pager.text_selecting())
-        .on_pan_start(move |event: &PanEvent| pager.pan_started(event))
-        .on_pan_end(move |event: &PanEvent| pager.pan_ended(event))
+        .pan_enabled(move || pager.is_compact() && !pager.text_selecting())
+        .on_pan_start(move |event: &PanEvent| {
+            if pager.is_compact_untracked() {
+                pager.pan_started(event);
+            }
+        })
+        .on_pan_end(move |event: &PanEvent| {
+            if pager.is_compact_untracked() {
+                pager.pan_ended(event);
+            }
+        })
+        // 1. Left column: Sessions (full-screen swipe page in Compact;
+        //    persistent collapsible sidebar in Medium / Expanded).
+        .child(
+            view()
+                .flex_col()
+                .bg(theme::block_page_adaptive())
+                .bind_translate_x(&sessions_x)
+                .on_press(|| {})
+                .style_with(move |style| match pager.layout_class() {
+                    LayoutClass::Compact => {
+                        let style = style
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w_full()
+                            .z_index(4);
+                        if pager.sessions_shown.get() {
+                            style
+                        } else {
+                            style.hidden()
+                        }
+                    }
+                    LayoutClass::Medium | LayoutClass::Expanded => {
+                        let style = style
+                            .relative()
+                            .h_full()
+                            .w(px(pager.sidebar_width()))
+                            .flex_shrink_0()
+                            .border_r_1()
+                            .border_r_color(theme::hairline);
+                        if pager.sidebar_open.get() {
+                            style
+                        } else {
+                            style.hidden()
+                        }
+                    }
+                })
+                .child(sessions),
+        )
+        // 2. Center column: Conversation and auxiliary pages.
         .child(
             view()
                 .flex_1()
+                .min_w(px(0.0))
                 .min_h(px(0.0))
-                .accessibility_elements_hidden(move || pager.page() != ShellPage::Home)
+                .h_full()
+                .flex_col()
+                .accessibility_elements_hidden(move || {
+                    pager.is_compact() && pager.page() != ShellPage::Home
+                })
                 .bind_translate_x(&home_x)
                 .child(home),
         )
+        // 3. Compact-mode swipe dim backdrop.
         .child(
             view()
                 .absolute()
                 .inset(px(0.0))
+                .z_index(3)
                 .bg(nsh_core::color::black())
                 .bind_opacity(&dim)
                 .pointer_events(PointerEvents::None),
         )
+        // 4. Medium-mode right slide-over Workbench scrim (covers only the
+        //    exposed canvas left of the drawer so taps outside dismiss it cleanly).
         .child(
-            side_page(move || pager.sessions_shown.get())
-                .bg(theme::block_page_adaptive())
-                .bind_translate_x(&sessions_x)
-                .child(sessions),
+            view()
+                .test_id("workbench-overlay-backdrop")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right(move || px(pager.workbench_width()))
+                .z_index(11)
+                .bg(nsh_core::color::black().opacity(theme::SHEET_BACKDROP_OPACITY * 0.65))
+                .on_press(move || pager.close_workbench())
+                .style_when(
+                    move || {
+                        pager.layout_class() != LayoutClass::Medium || !pager.workbench_visible()
+                    },
+                    |style| style.hidden(),
+                ),
         )
+        // 5. Right column: Workbench (full-screen swipe page in Compact;
+        //    slide-over drawer in Medium; docked third column in Expanded).
         .child(
-            side_page(move || pager.workbench_shown.get())
+            view()
+                .flex_col()
                 .bg(theme::block_page_adaptive())
                 .bind_translate_x(&workbench_x)
+                .on_press(|| {})
+                .style_with(move |style| match pager.layout_class() {
+                    LayoutClass::Compact => {
+                        let style = style
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w_full()
+                            .z_index(4);
+                        if pager.workbench_shown.get() {
+                            style
+                        } else {
+                            style.hidden()
+                        }
+                    }
+                    LayoutClass::Medium => {
+                        let style = style
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(px(pager.workbench_width()))
+                            .z_index(12)
+                            .border_l_1()
+                            .border_l_color(theme::hairline)
+                            .shadow_xl();
+                        if pager.workbench_visible() {
+                            style
+                        } else {
+                            style.hidden()
+                        }
+                    }
+                    LayoutClass::Expanded => {
+                        let style = style
+                            .relative()
+                            .h_full()
+                            .w(px(pager.workbench_width()))
+                            .flex_shrink_0()
+                            .border_l_1()
+                            .border_l_color(theme::hairline);
+                        if pager.workbench_visible() {
+                            style
+                        } else {
+                            style.hidden()
+                        }
+                    }
+                })
                 .child(when(move || pager.workbench_made.get(), workbench)),
         )
-}
-
-/// The frame of a side page: as large as the workspace, and out of the layout
-/// while it is not shown.
-fn side_page(shown: impl Fn() -> bool + 'static) -> View {
-    view()
-        .absolute()
-        .top(px(0.0))
-        .bottom(px(0.0))
-        .left(px(0.0))
-        .w_full()
-        .flex_col()
-        // The page takes the touches on it: a press on an empty stretch must
-        // not reach the conversation underneath.
-        .on_press(|| {})
-        .style_when(move || !shown(), |style| style.hidden())
 }
 
 #[cfg(test)]
@@ -736,5 +1215,233 @@ mod tests {
             ShellPage::Workbench,
             1.0
         ));
+    }
+
+    #[component]
+    fn MultiPaneHarness() -> impl IntoElement {
+        let pager = Pager::new();
+        let home_mounts = signal(0u32);
+        let sessions_mounts = signal(0u32);
+        let workbench_mounts = signal(0u32);
+        let workbench_back_hits = signal(0u32);
+        let nested_workbench_depth = signal(1u32);
+        pager.on_workbench_back(move || {
+            let depth = nested_workbench_depth.get_untracked();
+            if depth > 0 {
+                nested_workbench_depth.set(depth - 1);
+                workbench_back_hits.update(|n| *n += 1);
+                true
+            } else {
+                false
+            }
+        });
+        let home = {
+            home_mounts.update(|n| *n += 1);
+            view()
+                .test_id("pane-home")
+                .flex_1()
+                .flex_col()
+                .child(text("home-body"))
+        };
+        let sessions = {
+            sessions_mounts.update(|n| *n += 1);
+            view()
+                .test_id("pane-sessions")
+                .flex_1()
+                .child(text("sessions-body"))
+        };
+        let workbench = move || {
+            workbench_mounts.update(|n| *n += 1);
+            view()
+                .test_id("pane-workbench")
+                .flex_1()
+                .child(text("workbench-body"))
+                .into_element()
+        };
+        view()
+            .size_full()
+            .flex_col()
+            .child(
+                view()
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(text(move || {
+                        format!(
+                            "state={:?}:{:?}:side={}:wb={}:mounts={},{},{}:wbback={}",
+                            pager.layout_class(),
+                            pager.page(),
+                            pager.sidebar_open(),
+                            pager.workbench_visible(),
+                            home_mounts.get(),
+                            sessions_mounts.get(),
+                            workbench_mounts.get(),
+                            workbench_back_hits.get(),
+                        )
+                    }))
+                    .child(
+                        nsh_base::button()
+                            .test_id("btn-toggle-sidebar")
+                            .on_press(move || pager.toggle_sessions())
+                            .child(text("toggle-sidebar")),
+                    )
+                    .child(
+                        nsh_base::button()
+                            .test_id("btn-toggle-wb")
+                            .on_press(move || pager.toggle_workbench())
+                            .child(text("toggle-wb")),
+                    )
+                    .child(
+                        nsh_base::button()
+                            .test_id("btn-focus-home")
+                            .on_press(move || pager.focus_conversation())
+                            .child(text("focus-home")),
+                    )
+                    .child(
+                        nsh_base::button()
+                            .test_id("btn-back")
+                            .on_press(move || {
+                                let _ = pager.back();
+                            })
+                            .child(text("trigger-back")),
+                    ),
+            )
+            .child(super::pager(pager, home, sessions, workbench))
+    }
+
+    #[test]
+    fn multi_pane_layouts_and_zero_remount_across_viewport_resizes() {
+        use nsh_core::geometry::Size;
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig::new(Root::of::<MultiPaneHarness>());
+        config.viewport = Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(config).unwrap();
+
+        // 1. Starts Compact on phone viewport.
+        app.wait_for("state=Compact:Home:side=true:wb=false:mounts=1,1,0:wbback=0")
+            .unwrap();
+        let compact_home = app.screen().layout("id:pane-home").unwrap().unwrap().bounds;
+        assert!((compact_home.size.width.0 - 390.0).abs() <= 1.0);
+
+        // 2. Resize to Medium (iPad portrait 834x1194): 2 panes, zero remounts.
+        app.set_viewport(Size::new(px(834.0), px(1194.0))).unwrap();
+        app.wait_for("state=Medium:Home:side=true:wb=false:mounts=1,1,0:wbback=0")
+            .unwrap();
+        let med_side = app
+            .screen()
+            .layout("id:pane-sessions")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let med_home = app.screen().layout("id:pane-home").unwrap().unwrap().bounds;
+        assert!(med_side.origin.x.0.abs() <= 1.0);
+        assert!(
+            (med_side.size.width.0 - layout::SIDEBAR_WIDTH_MEDIUM).abs() <= 2.0,
+            "expected Medium sidebar width {}, got {}",
+            layout::SIDEBAR_WIDTH_MEDIUM,
+            med_side.size.width.0
+        );
+        assert!(
+            (med_home.origin.x.0 - layout::SIDEBAR_WIDTH_MEDIUM).abs() <= 2.0,
+            "expected Medium center x {}, got {}",
+            layout::SIDEBAR_WIDTH_MEDIUM,
+            med_home.origin.x.0
+        );
+        assert!(
+            (med_home.size.width.0 - (834.0 - layout::SIDEBAR_WIDTH_MEDIUM)).abs() <= 2.0,
+            "expected Medium center width {}, got {}",
+            834.0 - layout::SIDEBAR_WIDTH_MEDIUM,
+            med_home.size.width.0
+        );
+
+        // Open Workbench overlay in Medium mode; backdrop press closes it while keeping sidebar.
+        app.press("id:btn-toggle-wb").unwrap();
+        app.wait_for("state=Medium:Home:side=true:wb=true:mounts=1,1,1:wbback=0")
+            .unwrap();
+        let med_wb = app
+            .screen()
+            .layout("id:pane-workbench")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let expected_med_wb = layout::workbench_width_for(LayoutClass::Medium, 834.0);
+        assert!(
+            (med_wb.size.width.0 - expected_med_wb).abs() <= 2.0,
+            "expected Medium overlay width {expected_med_wb}, got {}",
+            med_wb.size.width.0
+        );
+        assert!(
+            ((med_wb.origin.x.0 + med_wb.size.width.0) - 834.0).abs() <= 2.0,
+            "expected Medium overlay right-aligned to 834, got {}",
+            med_wb.origin.x.0 + med_wb.size.width.0
+        );
+        app.press("id:workbench-overlay-backdrop").unwrap();
+        app.wait_for("state=Medium:Home:side=true:wb=false:mounts=1,1,1:wbback=0")
+            .unwrap();
+
+        // focus_conversation in Medium dismisses overlay Workbench without collapsing sidebar.
+        app.press("id:btn-toggle-wb").unwrap();
+        app.wait_for("state=Medium:Home:side=true:wb=true:mounts=1,1,1:wbback=0")
+            .unwrap();
+        app.press("id:btn-focus-home").unwrap();
+        app.wait_for("state=Medium:Home:side=true:wb=false:mounts=1,1,1:wbback=0")
+            .unwrap();
+
+        // 3. Resize to Expanded (iPad landscape 1194x834): 3 side-by-side docked panes.
+        app.set_viewport(Size::new(px(1194.0), px(834.0))).unwrap();
+        app.press("id:btn-toggle-wb").unwrap();
+        app.wait_for("state=Expanded:Home:side=true:wb=true:mounts=1,1,1:wbback=0")
+            .unwrap();
+        let exp_side = app
+            .screen()
+            .layout("id:pane-sessions")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let exp_home = app.screen().layout("id:pane-home").unwrap().unwrap().bounds;
+        let exp_wb = app
+            .screen()
+            .layout("id:pane-workbench")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let expected_center =
+            1194.0 - layout::SIDEBAR_WIDTH_EXPANDED - layout::WORKBENCH_WIDTH_EXPANDED;
+        assert!((exp_side.size.width.0 - layout::SIDEBAR_WIDTH_EXPANDED).abs() <= 2.0);
+        assert!((exp_home.origin.x.0 - layout::SIDEBAR_WIDTH_EXPANDED).abs() <= 2.0);
+        assert!(
+            (exp_home.size.width.0 - expected_center).abs() <= 2.0,
+            "expected Expanded center width {expected_center}, got {}",
+            exp_home.size.width.0
+        );
+        assert!((exp_wb.size.width.0 - layout::WORKBENCH_WIDTH_EXPANDED).abs() <= 2.0);
+        assert!((exp_wb.origin.x.0 - (1194.0 - layout::WORKBENCH_WIDTH_EXPANDED)).abs() <= 2.0);
+
+        // focus_conversation in Expanded keeps all 3 docked columns open.
+        app.press("id:btn-focus-home").unwrap();
+        app.wait_for("state=Expanded:Home:side=true:wb=true:mounts=1,1,1:wbback=0")
+            .unwrap();
+
+        // Back in Expanded unwinds nested workbench view first, then closes workbench,
+        // while keeping the pinned sidebar mounted and open.
+        app.press("id:btn-back").unwrap();
+        app.wait_for("state=Expanded:Home:side=true:wb=true:mounts=1,1,1:wbback=1")
+            .unwrap();
+        app.press("id:btn-back").unwrap();
+        app.wait_for("state=Expanded:Home:side=true:wb=false:mounts=1,1,1:wbback=1")
+            .unwrap();
+
+        // Re-open Workbench and collapse back to Compact (390x844): Workbench stays active
+        // as ShellPage::Workbench and none of the 3 panes were ever remounted.
+        app.press("id:btn-toggle-wb").unwrap();
+        app.wait_for("state=Expanded:Home:side=true:wb=true:mounts=1,1,1:wbback=1")
+            .unwrap();
+        app.set_viewport(Size::new(px(390.0), px(844.0))).unwrap();
+        app.wait_for("state=Compact:Workbench:side=true:wb=true:mounts=1,1,1:wbback=1")
+            .unwrap();
     }
 }
