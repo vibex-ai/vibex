@@ -187,8 +187,19 @@ impl SystemTray {
             };
         self.restoring = true;
         let open_window = cx.open_window(visible_options, move |window, cx| {
+            let (appearance, has_wallpaper) = {
+                let wb = workbench.read(cx);
+                (
+                    wb.ui_state().appearance.clone(),
+                    wb.background_image_path().is_some(),
+                )
+            };
+            crate::theme::apply_workbench_window_backdrop(&appearance, has_wallpaper, window);
             window.on_window_should_close(cx, handle_window_close);
-            cx.new(|cx| Root::new(workbench, window, cx))
+            cx.new(|cx| {
+                use gpui::Styled as _;
+                Root::new(workbench, window, cx).bg(gpui::transparent_black())
+            })
         });
         cx.spawn(async move |cx| {
             let result = open_window.await;

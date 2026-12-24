@@ -213,7 +213,8 @@ use vibex_desktop_model::HelperAiSource;
 use vibex_desktop_model::HelperAiUiState;
 use vibex_desktop_model::{
     AgentOrderEntry, AgentOrdering, AgentPlanProjection, AgentSortStrategy,
-    BACKGROUND_IMAGE_EXTENSIONS, BACKGROUND_IMAGE_MAX_DIM_PERCENT,
+    BACKGROUND_IMAGE_EXTENSIONS, BACKGROUND_IMAGE_MAX_BLUR_PERCENT,
+    BACKGROUND_IMAGE_MAX_DIM_PERCENT, BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
     BACKGROUND_IMAGE_MIN_DIM_PERCENT, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage,
     BrowserUiState, CloseBehavior, ComposerAttachment, ComposerQueueCommand, ComposerQueueEntry,
     ComposerQueueSendMode, ComposerSuggestionSelection, ComposerTrigger, ComputerPanelMode,
@@ -13875,6 +13876,7 @@ impl Render for TitleBarView {
 /// [`SidebarHeaderView`].
 struct SidebarShellSnapshot {
     bot_mode: bool,
+    frosted_glass: bool,
     header_view: Entity<SidebarHeaderView>,
     list_view: Entity<SidebarListView>,
     sidebar_scroll: ScrollHandle,
@@ -13967,7 +13969,7 @@ impl Render for SidebarView {
                 .size_full()
                 .min_w_0()
                 .overflow_hidden()
-                .bg(cx.theme().sidebar)
+                .when(!snapshot.frosted_glass, |this| this.bg(cx.theme().sidebar))
                 .text_color(cx.theme().sidebar_foreground)
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = blur_target.update(cx, |this, cx| {
@@ -18112,6 +18114,11 @@ impl VibexWorkbench {
             .is_some(),
         );
         theme::apply_appearance(&ui_state.appearance, backdrop, Some(window), cx);
+        theme::apply_workbench_window_backdrop(
+            &ui_state.appearance,
+            backdrop.is_wallpaper(),
+            window,
+        );
         Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
         let focus_handle = cx.focus_handle();
         let new_session_project_menu_focus = cx.focus_handle();
@@ -19646,6 +19653,8 @@ impl VibexWorkbench {
 
     pub(crate) fn bind_to_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_handle = Some(window.window_handle());
+        let has_wallpaper = self.background_image_path().is_some();
+        theme::apply_workbench_window_backdrop(&self.ui_state.appearance, has_wallpaper, window);
         if self.ui_state.appearance.theme == ModelThemeMode::System {
             let backdrop = self.backdrop();
             theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
@@ -80568,8 +80577,49 @@ impl VibexWorkbench {
     fn apply_background_image_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        theme::apply_workbench_window_backdrop(
+            &self.ui_state.appearance,
+            backdrop.is_wallpaper(),
+            window,
+        );
         self.queue_ui_state();
         cx.notify();
+    }
+
+    /// Resolves a pre-blurred static wallpaper variant if cached, or kicks off
+    /// background generation once and repaints when ready.
+    fn resolve_blurred_wallpaper_path(
+        &self,
+        blur_percent: u16,
+        cx: &mut Context<Self>,
+    ) -> Option<std::path::PathBuf> {
+        if blur_percent == 0 {
+            return None;
+        }
+        let home = self.config.as_ref()?.home_dir.as_path();
+        let file_name = self.ui_state.appearance.background_image.file.as_deref()?;
+        if let Some(ready) =
+            appearance_background::resolve_blurred_cached(home, file_name, blur_percent)
+        {
+            return Some(ready);
+        }
+        if appearance_background::claim_blur_generation(home, file_name, blur_percent) {
+            let home = home.to_path_buf();
+            let file_name = file_name.to_string();
+            cx.spawn(async move |entity, cx| {
+                let generated = cx
+                    .background_executor()
+                    .spawn(async move {
+                        appearance_background::generate_blurred(&home, &file_name, blur_percent)
+                    })
+                    .await;
+                if generated.is_some() {
+                    let _ = entity.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
+        None
     }
 
     /// Import a picked image and paint it as the workbench's background.
@@ -80711,6 +80761,50 @@ impl VibexWorkbench {
         }
         *dim_percent = clamped;
         self.apply_background_image_change(window, cx);
+    }
+
+    /// Set Gaussian blur strength (`0..=100`) for a static custom wallpaper.
+    fn set_background_image_blur(
+        &mut self,
+        percent: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let blur_percent = &mut self.ui_state.appearance.background_image.blur_percent;
+        let clamped = percent.clamp(
+            BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
+            BACKGROUND_IMAGE_MAX_BLUR_PERCENT,
+        );
+        if clamped == *blur_percent {
+            return;
+        }
+        *blur_percent = clamped;
+        let _ = self.resolve_blurred_wallpaper_path(clamped, cx);
+        self.apply_background_image_change(window, cx);
+    }
+
+    /// Toggle the frosted-glass / acrylic surface for the docked left sidebar.
+    fn set_sidebar_frosted_glass(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.appearance.sidebar_frosted_glass == enabled {
+            return;
+        }
+        self.ui_state.appearance.sidebar_frosted_glass = enabled;
+        let has_wallpaper = self.background_image_path().is_some();
+        if enabled && has_wallpaper {
+            let sidebar_blur = appearance_background::effective_sidebar_blur_percent(
+                &self.ui_state.appearance.background_image,
+                true,
+            );
+            let _ = self.resolve_blurred_wallpaper_path(sidebar_blur, cx);
+        }
+        theme::apply_workbench_window_backdrop(&self.ui_state.appearance, has_wallpaper, window);
+        self.queue_ui_state();
+        cx.notify();
     }
 
     /// Records a won AI Souls encounter.
@@ -80946,6 +81040,11 @@ impl VibexWorkbench {
         });
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        theme::apply_workbench_window_backdrop(
+            &self.ui_state.appearance,
+            backdrop.is_wallpaper(),
+            window,
+        );
         locale::apply_locale(self.ui_state.appearance.locale);
         self.sync_locale_dependents(window, cx);
         crate::system_tray::update_locale(self.resolved_locale(), cx);
@@ -82148,6 +82247,9 @@ impl VibexWorkbench {
         // desktop's own layout.
         let window_controls = window_control_layout(window);
         let window_controls_maximized = window.is_maximized();
+        let window_radii = gpui_component::window_corner_radii(window, cx);
+        let left_controls_over_frosted_sidebar =
+            sidebar_inline_open && self.ui_state.appearance.sidebar_frosted_glass;
         let show_app_update_entry =
             self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
         let show_agent_update_entry = self.agent_update_entry_visible();
@@ -82216,6 +82318,8 @@ impl VibexWorkbench {
                     &window_controls.left,
                     wide_window_controls,
                     window_controls_maximized,
+                    left_controls_over_frosted_sidebar,
+                    window_radii,
                     cx,
                 ))
             })
@@ -82252,7 +82356,12 @@ impl VibexWorkbench {
                             // hole in the chrome. The collapsed segment
                             // therefore takes the same page the rest of the
                             // strip paints.
-                            .when(!sidebar_inline_open, |this| this.bg(cx.theme().background))
+                            .when(!sidebar_inline_open, |this| {
+                                this.bg(cx.theme().background)
+                                    .when(window_controls.left.is_empty(), |this| {
+                                        this.rounded_tl(window_radii.top_left)
+                                    })
+                            })
                             .px(px(TITLE_BAR_CLUSTER_PAD))
                             .when(cfg!(target_os = "macos"), |this| this.pl(px(80.0)))
                             .child(
@@ -82346,6 +82455,9 @@ impl VibexWorkbench {
                             // The workbench end of the strip owns its surface,
                             // so panels below never show through the chrome.
                             .bg(cx.theme().background)
+                            .when(window_controls.right.is_empty(), |this| {
+                                this.rounded_tr(window_radii.top_right)
+                            })
                             .text_color(cx.theme().foreground)
                             .when(management_open, |this| {
                                 let picker = self.build_instance_scope_picker_snapshot();
@@ -82793,6 +82905,8 @@ impl VibexWorkbench {
                     &window_controls.right,
                     wide_window_controls,
                     window_controls_maximized,
+                    false,
+                    window_radii,
                     cx,
                 ))
             })
@@ -83374,10 +83488,12 @@ impl VibexWorkbench {
 
     fn capture_sidebar_shell_snapshot(&mut self, cx: &mut Context<Self>) -> SidebarShellSnapshot {
         let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
         let header_view = self.ensure_sidebar_header_view(cx);
         let list_view = self.ensure_sidebar_list_view(cx);
         SidebarShellSnapshot {
             bot_mode,
+            frosted_glass,
             header_view,
             list_view,
             sidebar_scroll: self.sidebar_scroll.clone(),
@@ -83386,6 +83502,7 @@ impl VibexWorkbench {
 
     fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
         if bot_mode {
             let (top_nav, mode_tabs) = self.render_agent_sidebar_top_nav(true, window, cx);
             return v_flex()
@@ -83393,7 +83510,7 @@ impl VibexWorkbench {
                 .size_full()
                 .min_w_0()
                 .overflow_hidden()
-                .bg(cx.theme().sidebar)
+                .when(!frosted_glass, |this| this.bg(cx.theme().sidebar))
                 .text_color(cx.theme().sidebar_foreground)
                 .child(top_nav)
                 .children(mode_tabs)
@@ -83405,7 +83522,7 @@ impl VibexWorkbench {
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .bg(cx.theme().sidebar)
+            .when(!frosted_glass, |this| this.bg(cx.theme().sidebar))
             .text_color(cx.theme().sidebar_foreground)
             .on_mouse_down(
                 MouseButton::Left,
@@ -120878,22 +120995,58 @@ impl VibexWorkbench {
         }
         let animation_state = *animation_state.read(cx);
         let panel = if animation_state.render_child && !floating_active {
+            let has_wallpaper = self.background_image_path().is_some();
+            let is_dark = cx.theme().is_dark();
+            let sidebar_bg =
+                theme::inline_sidebar_surface(&self.ui_state.appearance, has_wallpaper, is_dark);
+            let window_radii = gpui_component::window_corner_radii(window, cx);
+            let main_blur_percent = self
+                .ui_state
+                .appearance
+                .background_image
+                .blur_percent
+                .min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+            let sidebar_blur_percent = appearance_background::effective_sidebar_blur_percent(
+                &self.ui_state.appearance.background_image,
+                self.ui_state.appearance.sidebar_frosted_glass,
+            );
+            let sidebar_wallpaper_layer = (has_wallpaper
+                && sidebar_blur_percent > main_blur_percent)
+                .then(|| self.resolve_blurred_wallpaper_path(sidebar_blur_percent, cx))
+                .flatten()
+                .map(|blurred_path| {
+                    appearance_background::sidebar_frosted_wallpaper_layer(
+                        &self.ui_state.appearance.background_image,
+                        &blurred_path,
+                        window.viewport_size(),
+                        is_dark,
+                    )
+                });
             let mut panel = div()
                 .relative()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .w(px(sidebar_width))
                 .h_full()
                 .flex_none()
+                .rounded_tl(window_radii.top_left)
+                .rounded_bl(window_radii.bottom_left)
                 .border_r_1()
                 .border_color(cx.theme().border)
                 // The rail owns the left end of the floating chrome: its tone
                 // and seam run the full height, and its content starts under
                 // the bar.
-                .bg(cx.theme().sidebar)
+                .when(sidebar_wallpaper_layer.is_none(), |this| {
+                    this.bg(sidebar_bg)
+                })
+                .when_some(sidebar_wallpaper_layer, |this, layer| {
+                    this.child(layer)
+                        .child(div().absolute().inset_0().bg(sidebar_bg))
+                })
                 .pt(px(TITLE_BAR_HEIGHT))
                 .child(
-                    div().flex_1().min_h_0().child(
+                    div().relative().flex_1().min_h_0().child(
                         self.ensure_sidebar_view(cx)
                             .cached(StyleRefinement::default().size_full()),
                     ),
@@ -122566,6 +122719,10 @@ impl VibexWorkbench {
         // The panel spans what the sidebar leaves and lifts every column above
         // it, the rail included, instead of stopping at the conversation's own
         // right edge.
+        let has_wallpaper = self.background_image_path().is_some();
+        let frosted_window_blur =
+            theme::sidebar_window_blur_active(&self.ui_state.appearance, has_wallpaper);
+        let window_radii = gpui_component::window_corner_radii(window, cx);
         h_flex()
             .id("foundation-shell")
             .relative()
@@ -122582,6 +122739,15 @@ impl VibexWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
+                    .when(frosted_window_blur, |this| {
+                        this.bg(cx.theme().background)
+                            .rounded_tr(window_radii.top_right)
+                            .rounded_br(window_radii.bottom_right)
+                            .when(!sidebar_docked, |this| {
+                                this.rounded_tl(window_radii.top_left)
+                                    .rounded_bl(window_radii.bottom_left)
+                            })
+                    })
                     .child(workbench)
                     .when_some(terminal_panel, |this, panel| this.child(panel)),
             )
@@ -132812,6 +132978,8 @@ fn workbench_window_controls(
     controls: &[WindowControl],
     wide: bool,
     maximized: bool,
+    transparent_bg: bool,
+    window_radii: gpui::Corners<Pixels>,
     cx: &App,
 ) -> AnyElement {
     let control_width = if wide {
@@ -132829,10 +132997,14 @@ fn workbench_window_controls(
         .h_full()
         .flex_none()
         .items_stretch()
-        .when(side == WindowControlSide::Left, |this| this.border_r_1())
-        .when(side == WindowControlSide::Right, |this| this.border_l_1())
+        .when(side == WindowControlSide::Left, |this| {
+            this.border_r_1().rounded_tl(window_radii.top_left)
+        })
+        .when(side == WindowControlSide::Right, |this| {
+            this.border_l_1().rounded_tr(window_radii.top_right)
+        })
         .border_color(cx.theme().border)
-        .bg(cx.theme().background)
+        .when(!transparent_bg, |this| this.bg(cx.theme().background))
         .children(
             controls
                 .iter()
@@ -139313,6 +139485,18 @@ impl FoundationSettings {
                 });
                 cx.notify();
             }
+            SettingsCommand::SetBackgroundImageBlurPercent(percent) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_background_image_blur(u16::from(percent), window, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarFrostedGlass(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_sidebar_frosted_glass(enabled, window, cx);
+                });
+                cx.notify();
+            }
             SettingsCommand::SetWindowScalePercent(percent) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
                     wb.set_window_scale_percent(percent, window, cx);
@@ -140881,6 +141065,7 @@ impl Render for VibexWorkbench {
             let appearance = self.ui_state.appearance.clone();
             let backdrop = self.backdrop();
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
+            theme::apply_workbench_window_backdrop(&appearance, backdrop.is_wallpaper(), window);
             locale::apply_locale(appearance.locale);
             self.sync_locale_dependents(window, cx);
             self.settings_view.update(cx, |settings, cx| {
@@ -141096,14 +141281,31 @@ impl Render for VibexWorkbench {
         let wallpaper_layer = (!opaque_cover_active)
             .then(|| self.background_image_path())
             .flatten()
-            .map(|path| {
+            .map(|original_path| {
+                let blur_percent = self.ui_state.appearance.background_image.blur_percent;
+                let render_path = if blur_percent > 0 {
+                    self.resolve_blurred_wallpaper_path(blur_percent, cx)
+                        .unwrap_or(original_path)
+                } else {
+                    original_path
+                };
                 appearance_background::wallpaper_layer(
                     &self.ui_state.appearance.background_image,
-                    &path,
+                    &render_path,
                     cx.theme().is_dark(),
                 )
             });
-        let page_background = if wallpaper_layer.is_some() || opaque_cover_active {
+        let frosted_window_shell =
+            theme::sidebar_window_blur_active(&self.ui_state.appearance, wallpaper_layer.is_some())
+                && !opaque_cover_active
+                && matches!(
+                    self.runtime_status,
+                    RuntimeStatus::Starting | RuntimeStatus::Ready
+                );
+        let window_radii = gpui_component::window_corner_radii(window, cx);
+        let page_background = if frosted_window_shell {
+            gpui::transparent_black()
+        } else if wallpaper_layer.is_some() || opaque_cover_active {
             theme::page_plate(cx.theme().is_dark())
         } else {
             cx.theme().background
@@ -141407,6 +141609,12 @@ impl Render for VibexWorkbench {
             .relative()
             .min_w_0()
             .min_h_0()
+            .when(!frosted_window_shell, |this| {
+                this.rounded_tl(window_radii.top_left)
+                    .rounded_tr(window_radii.top_right)
+                    .rounded_bl(window_radii.bottom_left)
+                    .rounded_br(window_radii.bottom_right)
+            })
             .bg(page_background)
             .text_color(cx.theme().foreground)
             .font_weight(FontWeight(
@@ -142349,7 +142557,7 @@ pub fn open_workbench_window(cx: &mut App) -> Result<Task<Result<(), String>>, S
             cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
         }
         window.on_window_should_close(cx, crate::system_tray::handle_window_close);
-        cx.new(|cx| Root::new(workbench, window, cx))
+        cx.new(|cx| Root::new(workbench, window, cx).bg(gpui::transparent_black()))
     });
     Ok(cx.spawn(async move |_| {
         open_task

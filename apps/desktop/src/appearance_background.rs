@@ -12,21 +12,46 @@
 //! not an error the reader has to see: resolution simply reports "no image" and
 //! the workbench paints the theme's own page color again.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Styled as _,
-    StyledImage as _, div, img,
+    AnyElement, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels, Size,
+    Styled as _, StyledImage as _, div, img,
 };
 use sha2::{Digest, Sha256};
 use vibex_desktop_model::{
-    BackgroundImageFit, BackgroundImageUiState, background_image_file_name_is_valid,
+    BACKGROUND_IMAGE_MAX_BLUR_PERCENT, BackgroundImageFit, BackgroundImageUiState,
+    background_image_file_name_is_valid,
 };
 
 use crate::theme;
 
 /// Directory under the runtime home that holds imported background images.
 pub(crate) const BACKGROUND_IMAGE_DIRECTORY: &str = "backgrounds";
+
+/// Subdirectory under [`BACKGROUND_IMAGE_DIRECTORY`] storing pre-blurred static
+/// wallpaper variants keyed by content digest and blur percentage.
+const BACKGROUND_IMAGE_BLUR_SUBDIRECTORY: &str = "blur";
+
+/// Maximum edge length when generating a blurred wallpaper variant.
+///
+/// Gaussian blur removes high-frequency detail, so blurring a 1280 px proxy
+/// looks identical to blurring a 5K original while keeping CPU time under a few
+/// tens of milliseconds and peak memory well below 10 MiB.
+const BACKGROUND_IMAGE_BLUR_MAX_EDGE: u32 = 1280;
+
+/// Maximum Gaussian sigma (at `blur_percent == 100`) applied to the
+/// [`BACKGROUND_IMAGE_BLUR_MAX_EDGE`] proxy image.
+const BACKGROUND_IMAGE_BLUR_MAX_SIGMA: f32 = 32.0;
+
+/// Minimum frosted blur strength used behind the docked left sidebar when
+/// `sidebar_frosted_glass` is enabled alongside a sharp custom wallpaper.
+pub(crate) const SIDEBAR_FROSTED_WALLPAPER_BLUR_PERCENT: u16 = 45;
+
+/// JPEG quality used when encoding an opaque blurred wallpaper proxy.
+const BACKGROUND_IMAGE_BLUR_JPEG_QUALITY: u8 = 88;
 
 /// The largest source file the importer accepts.
 ///
@@ -384,6 +409,303 @@ pub(crate) fn object_fit(fit: BackgroundImageFit) -> ObjectFit {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlurCacheKey {
+    home: PathBuf,
+    file_name: String,
+    blur_percent: u16,
+}
+
+#[derive(Debug, Clone)]
+enum BlurCacheEntry {
+    Pending,
+    Ready(PathBuf),
+    Unsupported,
+}
+
+fn blur_cache() -> &'static Mutex<HashMap<BlurCacheKey, BlurCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<BlurCacheKey, BlurCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct BlurPendingGuard {
+    key: BlurCacheKey,
+    settled: bool,
+}
+
+impl BlurPendingGuard {
+    fn settle(mut self, entry: BlurCacheEntry) {
+        self.settled = true;
+        if let Ok(mut cache) = blur_cache().lock() {
+            cache.insert(self.key.clone(), entry);
+        }
+    }
+}
+
+impl Drop for BlurPendingGuard {
+    fn drop(&mut self) {
+        if !self.settled
+            && let Ok(mut cache) = blur_cache().lock()
+            && matches!(cache.get(&self.key), Some(BlurCacheEntry::Pending))
+        {
+            cache.remove(&self.key);
+        }
+    }
+}
+
+/// Converts a normalized blur percentage (`0..=100`) to Gaussian sigma on the
+/// [`BACKGROUND_IMAGE_BLUR_MAX_EDGE`] proxy canvas.
+pub(crate) fn blur_sigma(blur_percent: u16) -> f32 {
+    let clamped = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+    if clamped == 0 {
+        0.0
+    } else {
+        (f32::from(clamped) / f32::from(BACKGROUND_IMAGE_MAX_BLUR_PERCENT))
+            * BACKGROUND_IMAGE_BLUR_MAX_SIGMA
+    }
+}
+
+/// Effective blur percentage for the docked left sidebar over a custom
+/// wallpaper.
+pub(crate) fn effective_sidebar_blur_percent(
+    state: &BackgroundImageUiState,
+    sidebar_frosted_glass: bool,
+) -> u16 {
+    let base = state.blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+    if sidebar_frosted_glass {
+        base.max(SIDEBAR_FROSTED_WALLPAPER_BLUR_PERCENT)
+    } else {
+        base
+    }
+}
+
+fn blurred_cache_candidates(
+    home: &Path,
+    file_name: &str,
+    blur_percent: u16,
+) -> Option<[PathBuf; 2]> {
+    let blur_percent = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+    if blur_percent == 0 || !background_image_file_name_is_valid(file_name) {
+        return None;
+    }
+    let (digest, _) = file_name.rsplit_once('.')?;
+    let dir = home
+        .join(BACKGROUND_IMAGE_DIRECTORY)
+        .join(BACKGROUND_IMAGE_BLUR_SUBDIRECTORY);
+    Some([
+        dir.join(format!("{digest}-b{blur_percent}.jpg")),
+        dir.join(format!("{digest}-b{blur_percent}.png")),
+    ])
+}
+
+/// Returns an already-generated blurred wallpaper path if it is cached in
+/// memory or on disk, without blocking the UI thread.
+pub(crate) fn resolve_blurred_cached(
+    home: &Path,
+    file_name: &str,
+    blur_percent: u16,
+) -> Option<PathBuf> {
+    let blur_percent = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+    if blur_percent == 0 || !background_image_file_name_is_valid(file_name) {
+        return None;
+    }
+    let key = BlurCacheKey {
+        home: home.to_path_buf(),
+        file_name: file_name.to_string(),
+        blur_percent,
+    };
+    if let Ok(mut cache) = blur_cache().lock() {
+        match cache.get(&key) {
+            Some(BlurCacheEntry::Ready(path)) if path.is_file() => return Some(path.clone()),
+            Some(BlurCacheEntry::Ready(_)) => {
+                cache.remove(&key);
+            }
+            Some(BlurCacheEntry::Pending | BlurCacheEntry::Unsupported) => return None,
+            None => {}
+        }
+    }
+    let candidates = blurred_cache_candidates(home, file_name, blur_percent)?;
+    for candidate in candidates {
+        if candidate.is_file() {
+            if let Ok(mut cache) = blur_cache().lock() {
+                cache.insert(key, BlurCacheEntry::Ready(candidate.clone()));
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Claims a one-shot slot to generate a blurred variant off the UI thread.
+///
+/// Returns `true` only when the variant is neither ready on disk, already in
+/// flight, nor known to be unsupported (such as an animated GIF/WebP).
+pub(crate) fn claim_blur_generation(home: &Path, file_name: &str, blur_percent: u16) -> bool {
+    let blur_percent = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+    if blur_percent == 0 || !background_image_file_name_is_valid(file_name) {
+        return false;
+    }
+    if resolve_blurred_cached(home, file_name, blur_percent).is_some() {
+        return false;
+    }
+    let key = BlurCacheKey {
+        home: home.to_path_buf(),
+        file_name: file_name.to_string(),
+        blur_percent,
+    };
+    let Ok(mut cache) = blur_cache().lock() else {
+        return false;
+    };
+    if cache.contains_key(&key) {
+        return false;
+    }
+    cache.insert(key, BlurCacheEntry::Pending);
+    true
+}
+
+/// Generates and atomically caches a blurred proxy for a static wallpaper.
+///
+/// Intended to run on a background worker thread. Animated wallpapers return
+/// `None` and are marked unsupported so they continue playing smoothly as-is.
+pub(crate) fn generate_blurred(home: &Path, file_name: &str, blur_percent: u16) -> Option<PathBuf> {
+    let blur_percent = blur_percent.min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+    if blur_percent == 0 || !background_image_file_name_is_valid(file_name) {
+        return None;
+    }
+    let key = BlurCacheKey {
+        home: home.to_path_buf(),
+        file_name: file_name.to_string(),
+        blur_percent,
+    };
+    let guard = BlurPendingGuard {
+        key,
+        settled: false,
+    };
+
+    let candidates = blurred_cache_candidates(home, file_name, blur_percent)?;
+    for candidate in &candidates {
+        if candidate.is_file() {
+            guard.settle(BlurCacheEntry::Ready(candidate.clone()));
+            return Some(candidate.clone());
+        }
+    }
+
+    let source = path(home, file_name);
+    if !source.is_file() {
+        guard.settle(BlurCacheEntry::Unsupported);
+        return None;
+    }
+
+    let Ok(file) = std::fs::File::open(&source) else {
+        guard.settle(BlurCacheEntry::Unsupported);
+        return None;
+    };
+    let Ok(mut reader) =
+        image::ImageReader::new(std::io::BufReader::new(file)).with_guessed_format()
+    else {
+        guard.settle(BlurCacheEntry::Unsupported);
+        return None;
+    };
+    reader.limits(decode_limits());
+    let Some(format) = reader.format() else {
+        guard.settle(BlurCacheEntry::Unsupported);
+        return None;
+    };
+    if animation_frames(&source, format).is_some() {
+        guard.settle(BlurCacheEntry::Unsupported);
+        return None;
+    }
+
+    use image::ImageDecoder as _;
+    let Ok(mut decoder) = reader.into_decoder() else {
+        guard.settle(BlurCacheEntry::Unsupported);
+        return None;
+    };
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let Ok(mut decoded) = image::DynamicImage::from_decoder(decoder) else {
+        guard.settle(BlurCacheEntry::Unsupported);
+        return None;
+    };
+    decoded.apply_orientation(orientation);
+
+    let proxy = if decoded.width() > BACKGROUND_IMAGE_BLUR_MAX_EDGE
+        || decoded.height() > BACKGROUND_IMAGE_BLUR_MAX_EDGE
+    {
+        decoded.resize(
+            BACKGROUND_IMAGE_BLUR_MAX_EDGE,
+            BACKGROUND_IMAGE_BLUR_MAX_EDGE,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+
+    let blurred = proxy.fast_blur(blur_sigma(blur_percent));
+    let Ok((encoded, extension)) = encode_blurred(&blurred) else {
+        guard.settle(BlurCacheEntry::Unsupported);
+        return None;
+    };
+
+    let (digest, _) = file_name.rsplit_once('.')?;
+    let directory = home
+        .join(BACKGROUND_IMAGE_DIRECTORY)
+        .join(BACKGROUND_IMAGE_BLUR_SUBDIRECTORY);
+    if std::fs::create_dir_all(&directory).is_err() {
+        return None;
+    }
+    let destination = directory.join(format!("{digest}-b{blur_percent}.{extension}"));
+    if !destination.exists() {
+        let temporary = directory.join(format!(
+            ".{digest}-b{blur_percent}-{}.tmp",
+            std::process::id()
+        ));
+        if std::fs::write(&temporary, &encoded).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return None;
+        }
+        if std::fs::rename(&temporary, &destination).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            if !destination.is_file() {
+                return None;
+            }
+        }
+    }
+
+    guard.settle(BlurCacheEntry::Ready(destination.clone()));
+    Some(destination)
+}
+
+fn encode_blurred(image: &image::DynamicImage) -> Result<(Vec<u8>, &'static str), String> {
+    let mut bytes = Vec::new();
+    if has_transparency(image) {
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .map_err(|error| format!("could not encode the blurred background image: {error}"))?;
+        Ok((bytes, "png"))
+    } else {
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut bytes,
+            BACKGROUND_IMAGE_BLUR_JPEG_QUALITY,
+        );
+        if let Some(rgb) = image.as_rgb8() {
+            encoder.encode_image(rgb).map_err(|error| {
+                format!("could not encode the blurred background image: {error}")
+            })?;
+        } else {
+            let rgb = image.to_rgb8();
+            encoder.encode_image(&rgb).map_err(|error| {
+                format!("could not encode the blurred background image: {error}")
+            })?;
+        }
+        Ok((bytes, "jpg"))
+    }
+}
+
 /// The element id the wallpaper image paints under.
 ///
 /// It is what an animated GIF or WebP needs to loop: the frame cursor lives in
@@ -422,6 +744,42 @@ pub(crate) fn wallpaper_layer(
         .inset_0()
         .overflow_hidden()
         .child(wallpaper_image(state, path))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(theme::wallpaper_veil(is_dark, state.dim_percent)),
+        )
+        .into_any_element()
+}
+
+/// Element id for the sidebar's clipped blurred wallpaper layer.
+pub(crate) const SIDEBAR_WALLPAPER_IMAGE_ELEMENT_ID: &str = "workbench-sidebar-background-image";
+
+/// Renders a viewport-aligned blurred wallpaper behind the docked left sidebar
+/// so the sidebar shows frosted glass over a sharp (or lighter-blurred) custom
+/// wallpaper with pixel-exact alignment across the sidebar seam.
+pub(crate) fn sidebar_frosted_wallpaper_layer(
+    state: &BackgroundImageUiState,
+    blurred_path: &Path,
+    viewport: Size<Pixels>,
+    is_dark: bool,
+) -> AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(viewport.width)
+        .h(viewport.height)
+        .overflow_hidden()
+        .child(
+            img(blurred_path.to_path_buf())
+                .id(SIDEBAR_WALLPAPER_IMAGE_ELEMENT_ID)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(object_fit(state.fit)),
+        )
         .child(
             div()
                 .absolute()
@@ -870,5 +1228,71 @@ mod tests {
                  {other:?}"
             ),
         }
+    }
+
+    #[test]
+    fn static_wallpaper_blur_generates_caches_and_softens_hard_edges() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("split.png");
+
+        // Half black, half white: blurring must produce intermediate greys
+        // across the seam.
+        let mut canvas = image::RgbaImage::new(64, 32);
+        for (x, _, pixel) in canvas.enumerate_pixels_mut() {
+            *pixel = if x < 32 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            };
+        }
+        canvas.save(&source_path).unwrap();
+
+        let file_name = import(&source_path, home.path()).unwrap();
+        assert_eq!(resolve_blurred_cached(home.path(), &file_name, 45), None);
+        assert!(claim_blur_generation(home.path(), &file_name, 45));
+        assert!(
+            !claim_blur_generation(home.path(), &file_name, 45),
+            "duplicate concurrent claims for the same blur key must coalesce"
+        );
+
+        let blurred_path =
+            generate_blurred(home.path(), &file_name, 45).expect("static wallpaper should blur");
+        assert!(blurred_path.is_file());
+        assert_eq!(
+            resolve_blurred_cached(home.path(), &file_name, 45),
+            Some(blurred_path.clone())
+        );
+
+        let blurred = image::open(&blurred_path).unwrap().to_rgb8();
+        let seam = blurred.get_pixel(32, 16)[0];
+        assert!(
+            (40..=215).contains(&seam),
+            "Gaussian blur must soften the hard edge across x=32, got luminance {seam}"
+        );
+    }
+
+    #[test]
+    fn sidebar_frosted_blur_floor_and_sigma_scale_monotonically() {
+        assert_eq!(blur_sigma(0), 0.0);
+        assert!(blur_sigma(45) > 0.0);
+        assert!(blur_sigma(100) > blur_sigma(45));
+        assert_eq!(blur_sigma(200), blur_sigma(100));
+
+        let sharp = BackgroundImageUiState {
+            blur_percent: 0,
+            ..Default::default()
+        };
+        assert_eq!(effective_sidebar_blur_percent(&sharp, false), 0);
+        assert_eq!(
+            effective_sidebar_blur_percent(&sharp, true),
+            SIDEBAR_FROSTED_WALLPAPER_BLUR_PERCENT
+        );
+
+        let stronger = BackgroundImageUiState {
+            blur_percent: 80,
+            ..Default::default()
+        };
+        assert_eq!(effective_sidebar_blur_percent(&stronger, true), 80);
     }
 }

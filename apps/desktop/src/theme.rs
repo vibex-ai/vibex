@@ -933,6 +933,86 @@ fn restore_window_plate(cx: &mut App) {
     Theme::global_mut(cx).tokens.background = authored.into();
 }
 
+/// Whether the main workbench window should expose OS window blur behind its
+/// docked left sidebar.
+///
+/// When a custom wallpaper is active, the wallpaper layer owns the window's
+/// backdrop (including a blurred frosted pass behind the sidebar), so the OS
+/// window stays opaque to what sits behind Vibex.
+pub fn sidebar_window_blur_active(appearance: &AppearanceUiState, has_wallpaper: bool) -> bool {
+    appearance.sidebar_frosted_glass && !has_wallpaper
+}
+
+/// Platform window background appearance for the main workbench window.
+///
+/// Enables `WindowBackgroundAppearance::Blurred` on all desktop platforms when
+/// frosted glass is active without a wallpaper:
+/// - macOS: native `NSVisualEffectView` vibrancy behind the window
+/// - Windows 11 22H2+: native DWM Acrylic (`DWMSBT_TRANSIENTWINDOW`)
+/// - Linux Wayland: `ext-background-effect` / `kde-blur` where supported,
+///   staying softly translucent on compositors without blur (e.g. GNOME)
+/// - Linux X11: transparent visual with soft translucency
+pub fn workbench_window_background(
+    appearance: &AppearanceUiState,
+    has_wallpaper: bool,
+) -> gpui::WindowBackgroundAppearance {
+    if sidebar_window_blur_active(appearance, has_wallpaper) {
+        gpui::WindowBackgroundAppearance::Blurred
+    } else if cfg!(target_os = "linux") {
+        gpui::WindowBackgroundAppearance::Transparent
+    } else {
+        gpui::WindowBackgroundAppearance::Opaque
+    }
+}
+
+/// Synchronizes the main workbench window's OS background appearance at
+/// runtime (hot-toggleable on macOS, Windows, and Linux without recreating the
+/// window).
+pub fn apply_workbench_window_backdrop(
+    appearance: &AppearanceUiState,
+    has_wallpaper: bool,
+    window: &mut Window,
+) {
+    window.set_background_appearance(workbench_window_background(appearance, has_wallpaper));
+}
+
+/// Surface fill for the docked inline left sidebar.
+///
+/// Keeps the standard theme sidebar fill when frosted glass is off. When
+/// frosted glass is on, applies a calibrated translucent tint so native
+/// vibrancy / Windows Acrylic / blurred wallpaper shines through while keeping
+/// labels, icons, and badges crisp across light, dark, and high-contrast modes.
+pub fn inline_sidebar_surface(
+    appearance: &AppearanceUiState,
+    has_wallpaper: bool,
+    is_dark: bool,
+) -> Hsla {
+    if !appearance.sidebar_frosted_glass {
+        return semantic_color("sidebar", is_dark);
+    }
+    let authored = semantic_color_for(active_theme(model_mode(is_dark)), "sidebar");
+    let alpha = if has_wallpaper {
+        if appearance.high_contrast {
+            if is_dark { 0.78 } else { 0.74 }
+        } else if is_dark {
+            0.50
+        } else {
+            0.42
+        }
+    } else if appearance.high_contrast {
+        if is_dark { 0.88 } else { 0.90 }
+    } else if cfg!(target_os = "linux") {
+        // Slightly firmer tint on Linux so compositors without blur (such as
+        // GNOME Mutter or X11) stay softly translucent yet easily readable.
+        if is_dark { 0.72 } else { 0.78 }
+    } else if is_dark {
+        0.62
+    } else {
+        0.68
+    };
+    authored.alpha(alpha)
+}
+
 pub fn scaled_font_size(size: u16, window_scale_percent: u16) -> gpui::Pixels {
     px(f32::from(size) * f32::from(window_scale_percent) / 100.0)
 }
@@ -1706,5 +1786,40 @@ mod tests {
             resolve_interface_font_family_with(Some("Inter Variable"), false, &[]).as_ref(),
             "Inter Variable"
         );
+    }
+
+    #[test]
+    fn sidebar_frosted_glass_policy_covers_os_blur_and_wallpaper_modes() {
+        let mut appearance = AppearanceUiState::default();
+        assert!(!sidebar_window_blur_active(&appearance, false));
+        assert!(!sidebar_window_blur_active(&appearance, true));
+
+        appearance.sidebar_frosted_glass = true;
+        assert!(sidebar_window_blur_active(&appearance, false));
+        assert_eq!(
+            workbench_window_background(&appearance, false),
+            gpui::WindowBackgroundAppearance::Blurred
+        );
+        // Custom wallpaper keeps the window opaque to the desktop behind it
+        // while the sidebar renders over a blurred wallpaper layer instead.
+        assert!(!sidebar_window_blur_active(&appearance, true));
+        assert_ne!(
+            workbench_window_background(&appearance, true),
+            gpui::WindowBackgroundAppearance::Blurred
+        );
+
+        let dark_os = inline_sidebar_surface(&appearance, false, true);
+        let light_os = inline_sidebar_surface(&appearance, false, false);
+        assert!(dark_os.a > 0.5 && dark_os.a < 0.85);
+        assert!(light_os.a > 0.5 && light_os.a < 0.85);
+
+        let dark_wp = inline_sidebar_surface(&appearance, true, true);
+        let light_wp = inline_sidebar_surface(&appearance, true, false);
+        assert!(dark_wp.a > 0.35 && dark_wp.a < dark_os.a);
+        assert!(light_wp.a > 0.35 && light_wp.a < light_os.a);
+
+        appearance.high_contrast = true;
+        assert!(inline_sidebar_surface(&appearance, false, true).a > dark_os.a);
+        assert!(inline_sidebar_surface(&appearance, false, false).a > light_os.a);
     }
 }

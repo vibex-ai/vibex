@@ -167,9 +167,9 @@ pub fn settings_search_candidates_with_visibility(
             section: SettingsSection::Appearance,
             title: t("Background image", "背景图片", "背景圖片"),
             description: t(
-                "Wallpaper image, fit mode, and veil dim level",
-                "自定义背景壁纸、填充方式与遮罩浓度",
-                "自訂背景桌布、填滿方式與遮罩濃度",
+                "Wallpaper image, fit mode, veil dim level, and Gaussian blur",
+                "自定义背景壁纸、填充方式、遮罩浓度与高斯模糊",
+                "自訂背景桌布、填滿方式、遮罩濃度與高斯模糊",
             ),
             keywords: &[
                 "wallpaper",
@@ -177,8 +177,11 @@ pub fn settings_search_candidates_with_visibility(
                 "image",
                 "veil",
                 "dim",
+                "blur",
+                "frosted",
                 "壁纸",
                 "背景",
+                "模糊",
             ],
         },
         SettingsSearchCandidate {
@@ -190,6 +193,28 @@ pub fn settings_search_candidates_with_visibility(
                 "縮放整個桌面介面比例",
             ),
             keywords: &["zoom", "scale", "dpi", "缩放", "比例"],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
+            title: t("Sidebar frosted glass", "侧栏毛玻璃", "側欄毛玻璃"),
+            description: t(
+                "Translucent frosted-glass / acrylic left sidebar surface",
+                "为左侧栏启用半透明毛玻璃 / 亚克力材质",
+                "為左側欄啟用半透明毛玻璃 / 壓克力材質",
+            ),
+            keywords: &[
+                "sidebar",
+                "frosted",
+                "glass",
+                "acrylic",
+                "vibrancy",
+                "blur",
+                "translucent",
+                "侧栏",
+                "毛玻璃",
+                "亚克力",
+                "半透明",
+            ],
         },
         SettingsSearchCandidate {
             section: SettingsSection::Appearance,

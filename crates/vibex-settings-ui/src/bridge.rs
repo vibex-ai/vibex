@@ -1297,6 +1297,8 @@ pub enum SettingsCommand {
     ClearBackgroundImage,
     SetBackgroundImageFit(BackgroundImageFit),
     SetBackgroundImageDimPercent(u8),
+    SetBackgroundImageBlurPercent(u8),
+    SetSidebarFrostedGlass(bool),
     SetWindowScalePercent(u16),
     SetReducedMotion(bool),
     SetShowHomeArena(bool),

@@ -6,10 +6,10 @@ use std::sync::Arc;
 use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_desktop_model::{
-    BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit, CloseBehavior, EditorAutosaveMode,
-    LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode, NewSessionLocation,
-    PreviewWindowMode, SidebarHierarchyMode, SidebarModeTabOrder, StartupDestination, ThemeMode,
-    WorkspaceStateScope,
+    BACKGROUND_IMAGE_MAX_BLUR_PERCENT, BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit,
+    CloseBehavior, EditorAutosaveMode, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode,
+    NewSessionLocation, PreviewWindowMode, SidebarHierarchyMode, SidebarModeTabOrder,
+    StartupDestination, ThemeMode, WorkspaceStateScope,
 };
 
 use crate::{
@@ -1365,6 +1365,42 @@ pub fn render_appearance_page(
             false,
             theme,
         ));
+
+        let max_blur = f32::from(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+        let blur = app
+            .background_image
+            .blur_percent
+            .min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+        let b_blur = bridge.clone();
+        bg_rows.push(setting_row(
+            locale.tr("Image blur", "背景模糊", "背景模糊"),
+            Some(
+                locale
+                    .tr(
+                        "Soften a static wallpaper with Gaussian blur for a frosted backdrop.",
+                        "为静态壁纸添加高斯模糊，呈现柔和的毛玻璃背景质感。",
+                        "為靜態桌布加入高斯模糊，呈現柔和的毛玻璃背景質感。",
+                    )
+                    .to_string(),
+            ),
+            slider_control(
+                f32::from(blur),
+                0.0,
+                max_blur,
+                5.0,
+                format!("{blur}%"),
+                false,
+                theme,
+                move |v| {
+                    b_blur.send(SettingsCommand::SetBackgroundImageBlurPercent(
+                        v.round().clamp(0.0, max_blur) as u8,
+                    ));
+                },
+            ),
+            stacked,
+            false,
+            theme,
+        ));
     }
 
     let bg_card = settings_card(
@@ -1406,6 +1442,28 @@ pub fn render_appearance_page(
         ),
         stacked,
         is_highlighted(signals, scale_title),
+        theme,
+    );
+
+    let frosted = app.sidebar_frosted_glass;
+    let b_frosted = bridge.clone();
+    let frosted_title = locale.tr("Sidebar frosted glass", "侧栏毛玻璃", "側欄毛玻璃");
+    let frosted_row = setting_row(
+        frosted_title,
+        Some(
+            locale
+                .tr(
+                    "Give the left sidebar a translucent frosted-glass / acrylic surface. Desktops without window blur keep soft translucency.",
+                    "为左侧栏启用半透明毛玻璃 / 亚克力材质；在不支持窗口模糊的桌面环境下保留柔和半透明。",
+                    "為左側欄啟用半透明毛玻璃 / 壓克力材質；在不支援視窗模糊的桌面環境下保留柔和半透明。",
+                )
+                .to_string(),
+        ),
+        toggle_switch(frosted, false, theme, move || {
+            b_frosted.send(SettingsCommand::SetSidebarFrostedGlass(!frosted));
+        }),
+        stacked,
+        is_highlighted(signals, frosted_title),
         theme,
     );
 
@@ -1505,7 +1563,14 @@ pub fn render_appearance_page(
         Some(locale.tr("Display", "显示", "顯示")),
         None,
         None,
-        vec![scale_row, reduced_row, arena_row, pause_row, hc_row],
+        vec![
+            scale_row,
+            frosted_row,
+            reduced_row,
+            arena_row,
+            pause_row,
+            hc_row,
+        ],
         theme,
     );
 
