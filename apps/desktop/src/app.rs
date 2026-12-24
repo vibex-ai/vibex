@@ -18704,7 +18704,8 @@ impl VibexWorkbench {
                 ManagementEvent::PluginsCatalogChanged => {
                     this.refresh_plugin_slots(cx);
                 }
-                ManagementEvent::ThemeAppearanceChanged => {}
+                ManagementEvent::ThemeAppearanceChanged
+                | ManagementEvent::ApplyPluginTheme { .. } => {}
                 ManagementEvent::RouteGroupOrderChanged {
                     agent_id,
                     ordered_route_ids,
@@ -18770,6 +18771,29 @@ impl VibexWorkbench {
                         settings.reload_theme_palette_cards(cx);
                     });
                     cx.notify();
+                }
+                ManagementEvent::ApplyPluginTheme { light_id, dark_id } => {
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.reload_theme_palette_cards(cx);
+                    });
+                    match (light_id.as_deref(), dark_id.as_deref()) {
+                        (Some(light), Some(dark)) => {
+                            this.set_theme_pair(light, dark, window, cx);
+                        }
+                        (Some(light), None) => {
+                            this.set_theme_variant(GpuiThemeMode::Light, light, window, cx);
+                        }
+                        (None, Some(dark)) => {
+                            this.set_theme_variant(GpuiThemeMode::Dark, dark, window, cx);
+                        }
+                        (None, None) => {
+                            this.sync_workbench_window_backdrop(window, cx);
+                            cx.notify();
+                        }
+                    }
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.notify_settings_changed(cx);
+                    });
                 }
                 _ => {}
             },

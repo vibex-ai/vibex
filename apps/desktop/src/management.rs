@@ -221,6 +221,12 @@ pub(crate) enum ManagementEvent {
     /// reverted so the workbench must refresh its window backdrop and Settings
     /// theme catalog cards.
     ThemeAppearanceChanged,
+    /// User committed a plugin theme via "Install & apply" or "Apply theme"
+    /// and the workbench must persist the new theme selection immediately.
+    ApplyPluginTheme {
+        light_id: Option<String>,
+        dark_id: Option<String>,
+    },
 }
 
 /// Why the MCP market is asking the runtime for a window of the registry.

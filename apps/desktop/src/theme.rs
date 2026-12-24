@@ -335,7 +335,8 @@ pub fn install_user_themes(home: &std::path::Path) {
 /// Reloads user theme files from `home` alongside every enabled theme plugin
 /// persisted in `home/vibex.db` into the shared hot-reloadable catalog.
 pub fn reload_installed_themes(home: &std::path::Path) -> vibex_ui::ThemeCatalogReloadSummary {
-    let registrations = collect_enabled_plugin_theme_registrations(home);
+    let (registrations, visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
     reload_user_and_plugin_themes(home, registrations)
 }
 
@@ -357,17 +358,22 @@ pub fn reapply_installed_themes(home: &std::path::Path, window: Option<&mut Wind
 }
 
 /// Temporarily paints a candidate plugin theme live across the desktop without
-/// persisting changes to SQLite. Call [`revert_live_plugin_theme_preview`] to
-/// restore the saved theme cleanly.
+/// persisting changes to SQLite, including Theme Pack v2 wallpapers,
+/// decorations, effects, and icon overrides when `visuals_source` is provided.
+///
+/// Returns the resolved `(light_id, dark_id)` pair applied for the preview.
+/// Call [`revert_live_plugin_theme_preview`] to restore the saved theme cleanly.
+#[allow(clippy::too_many_arguments)]
 pub fn preview_live_plugin_theme(
     home: &std::path::Path,
     plugin_id: &vibex_core::PluginId,
     plugin_slug: &str,
     theme_id: &str,
     theme_json: &str,
+    visuals_source: Option<(&std::path::Path, &vibex_core::PluginThemeContribution)>,
     window: Option<&mut Window>,
     cx: &mut App,
-) -> Result<(), String> {
+) -> Result<(String, String), String> {
     let (compiled, errors) =
         vibex_ui::load_plugin_themes_str(plugin_id.as_str(), plugin_slug, "preview", theme_json)
             .map_err(|error| error.to_string())?;
@@ -403,7 +409,16 @@ pub fn preview_live_plugin_theme(
         .map(|r| r.definition.id.to_owned())
         .unwrap_or_else(|| theme_id.to_owned());
 
-    let mut registrations = collect_enabled_plugin_theme_registrations(home);
+    let (mut registrations, mut visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    if let Some((asset_dir, contribution)) = visuals_source {
+        crate::plugin_theme_visuals::collect_visuals_for_source(
+            &mut visuals_batch,
+            asset_dir,
+            contribution,
+            &compiled,
+        );
+    }
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
     registrations.extend(compiled);
     let _ = reload_user_and_plugin_themes(home, registrations);
 
@@ -412,10 +427,24 @@ pub fn preview_live_plugin_theme(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .unwrap_or_else(|| (AppearanceUiState::default(), Backdrop::Theme));
-    appearance.theme_selection.light = Some(light_id);
-    appearance.theme_selection.dark = Some(dark_id);
+    appearance.theme_selection.light = Some(light_id.clone());
+    appearance.theme_selection.dark = Some(dark_id.clone());
     apply_appearance_inner(&appearance, backdrop, window, cx, false);
-    Ok(())
+    Ok((light_id, dark_id))
+}
+
+/// Resolves the installed Light and Dark palette IDs belonging to a plugin
+/// slug from the live theme catalog (used when committing "Install & apply" or
+/// "Apply theme").
+pub fn resolved_plugin_theme_pair(plugin_slug: &str) -> (Option<String>, Option<String>) {
+    let prefix = format!("{plugin_slug}--");
+    let light_id = vibex_ui::themes_for(GpuiThemeMode::Light)
+        .find(|def| def.id.starts_with(&prefix))
+        .map(|def| def.id.to_owned());
+    let dark_id = vibex_ui::themes_for(GpuiThemeMode::Dark)
+        .find(|def| def.id.starts_with(&prefix))
+        .map(|def| def.id.to_owned());
+    (light_id, dark_id)
 }
 
 /// Restores the saved desktop theme and removes any transient preview palette.
@@ -446,20 +475,24 @@ pub fn apply_plugin_theme_preview(
             .unwrap_or_else(|| "theme preview contained no valid palettes".to_owned());
         return Err(reason);
     }
-    let mut registrations = collect_enabled_plugin_theme_registrations(home);
+    let (mut registrations, visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
     registrations.extend(compiled);
     Ok(reload_user_and_plugin_themes(home, registrations))
 }
 
-fn collect_enabled_plugin_theme_registrations(
+fn collect_enabled_plugin_themes_and_visuals(
     home: &std::path::Path,
-) -> Vec<vibex_ui::PluginThemeRegistration> {
+) -> (
+    Vec<vibex_ui::PluginThemeRegistration>,
+    crate::plugin_theme_visuals::ThemeVisualsRegistry,
+) {
     let db_path = home.join("vibex.db");
     if !db_path.is_file() {
-        crate::plugin_theme_visuals::replace_all_visuals(
+        return (
+            Vec::new(),
             crate::plugin_theme_visuals::ThemeVisualsRegistry::default(),
         );
-        return Vec::new();
     }
     let service = vibex_config_switch::PluginConfigService::new(home, db_path);
     let sources = match service.collect_enabled_plugin_themes() {
@@ -469,7 +502,10 @@ fn collect_enabled_plugin_theme_registrations(
                 code = %error.code,
                 "failed to collect enabled plugin themes: {error}"
             );
-            return Vec::new();
+            return (
+                Vec::new(),
+                crate::plugin_theme_visuals::ThemeVisualsRegistry::default(),
+            );
         }
     };
     let mut registrations = Vec::new();
@@ -506,8 +542,7 @@ fn collect_enabled_plugin_theme_registrations(
             }
         }
     }
-    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
-    registrations
+    (registrations, visuals_batch)
 }
 
 /// Reloads user theme files from `home` alongside enabled plugin themes into

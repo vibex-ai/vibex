@@ -1641,12 +1641,21 @@ pub struct PluginThemePreviewRequest {
     pub theme_slug: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginThemePreviewPayload {
     pub plugin_id: PluginId,
     pub theme_id: String,
     pub theme_json: String,
+    /// Local directory containing resolved Theme Pack v2 visual assets
+    /// (wallpapers, SVG icon overrides, decorations) staged for live try-on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_dir: Option<String>,
+    /// Theme Pack v2 contribution metadata paired with `theme_json` so live
+    /// try-on renders wallpapers, decorations, effects, and icon overrides
+    /// before installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribution: Option<PluginThemeContribution>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

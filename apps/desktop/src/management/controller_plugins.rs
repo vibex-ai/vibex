@@ -41,6 +41,8 @@ pub(super) struct PluginCenterHostState {
     pub sub_view: PluginsSubView,
     pub loading: bool,
     pub busy_action: Option<String>,
+    pub busy_plugin_id: Option<String>,
+    pub busy_message: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub installed: Vec<InstalledPlugin>,
@@ -118,6 +120,8 @@ impl ManagementCenter {
             sub_view: p.sub_view,
             loading: p.loading,
             busy_action: p.busy_action.clone(),
+            busy_plugin_id: p.busy_plugin_id.clone(),
+            busy_message: p.busy_message.clone(),
             error: p.error.clone(),
             notice: p.notice.clone(),
             installed: p.installed.clone(),
@@ -290,8 +294,16 @@ impl ManagementCenter {
                 version,
                 source_uri,
                 approved_permissions,
+                apply_theme,
             } => {
-                self.run_install_plugin(plugin_id, version, source_uri, approved_permissions, cx);
+                self.run_install_plugin(
+                    plugin_id,
+                    version,
+                    source_uri,
+                    approved_permissions,
+                    apply_theme,
+                    cx,
+                );
                 None
             }
             ManagementCommand::SetPluginEnabled { plugin_id, enabled } => {
@@ -400,6 +412,10 @@ impl ManagementCenter {
                 self.run_try_plugin_theme(plugin_id, theme_slug, window, cx);
                 None
             }
+            ManagementCommand::ApplyPluginTheme { plugin_id } => {
+                self.run_apply_plugin_theme(plugin_id, cx);
+                None
+            }
             ManagementCommand::RevertPluginThemePreview => {
                 self.revert_plugin_theme_preview(Some(window), cx);
                 None
@@ -492,6 +508,47 @@ impl ManagementCenter {
             }
             other => Some(other),
         }
+    }
+
+    fn set_plugin_busy(
+        &mut self,
+        action: impl Into<String>,
+        plugin_id: Option<String>,
+        message: impl Into<String>,
+    ) {
+        self.plugins.busy_action = Some(action.into());
+        self.plugins.busy_plugin_id = plugin_id;
+        self.plugins.busy_message = Some(message.into());
+        self.plugins.error = None;
+    }
+
+    fn clear_plugin_busy(&mut self) {
+        self.plugins.busy_action = None;
+        self.plugins.busy_plugin_id = None;
+        self.plugins.busy_message = None;
+    }
+
+    fn resolve_plugin_display_name(&self, plugin_id: &str) -> String {
+        self.plugins
+            .installed
+            .iter()
+            .find(|p| p.plugin_id.as_str() == plugin_id)
+            .map(|p| p.display_name.clone())
+            .or_else(|| {
+                self.plugins
+                    .market_entries
+                    .iter()
+                    .find(|e| e.plugin_id.as_str() == plugin_id)
+                    .map(|e| e.name.clone())
+            })
+            .or_else(|| {
+                self.plugins
+                    .market_detail
+                    .as_ref()
+                    .filter(|d| d.entry.plugin_id.as_str() == plugin_id)
+                    .map(|d| d.entry.name.clone())
+            })
+            .unwrap_or_else(|| plugin_id.to_owned())
     }
 
     fn reload_desktop_plugin_themes(&self, window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -786,8 +843,15 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.plugins.busy_action = Some("attach".to_owned());
-        self.plugins.error = None;
+        self.set_plugin_busy(
+            "attach",
+            None,
+            management_locale_text(
+                "Loading local plugin...",
+                "正在加载本地插件...",
+                "正在載入本機外掛...",
+            ),
+        );
         cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
@@ -802,7 +866,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.plugins.busy_action = None;
+                this.clear_plugin_busy();
                 match res {
                     Ok(installed) => {
                         this.plugins.import_modal_open = false;
@@ -829,11 +893,13 @@ impl ManagementCenter {
         version: Option<String>,
         source_uri: Option<String>,
         approved_permissions: Vec<String>,
+        apply_theme: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let raw_plugin_id = plugin_id.clone();
         let parsed_id = match plugin_id {
             Some(id) => match PluginId::parse(id) {
                 Ok(parsed) => Some(parsed),
@@ -845,8 +911,40 @@ impl ManagementCenter {
             },
             None => None,
         };
-        self.plugins.busy_action = Some("install".to_owned());
-        self.plugins.error = None;
+        let display_name = raw_plugin_id
+            .as_deref()
+            .map(|id| self.resolve_plugin_display_name(id));
+        let busy_msg = match (apply_theme, display_name) {
+            (true, Some(name)) => format!(
+                "{} “{name}”...",
+                management_locale_text(
+                    "Downloading, installing & applying",
+                    "正在下载、安装并应用",
+                    "正在下載、安裝並套用",
+                )
+            ),
+            (false, Some(name)) => format!(
+                "{} “{name}”...",
+                management_locale_text(
+                    "Downloading & installing",
+                    "正在下载并安装",
+                    "正在下載並安裝"
+                )
+            ),
+            _ => {
+                management_locale_text("Installing plugin...", "正在安装插件...", "正在安裝外掛...")
+                    .to_owned()
+            }
+        };
+        self.set_plugin_busy(
+            if apply_theme {
+                "install_apply"
+            } else {
+                "install"
+            },
+            raw_plugin_id,
+            busy_msg,
+        );
         cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
@@ -862,17 +960,41 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.plugins.busy_action = None;
+                this.clear_plugin_busy();
                 match res {
                     Ok(installed) => {
+                        let was_previewing = this
+                            .plugins
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| p.plugin_id == installed.plugin_id.as_str());
+                        let should_apply_theme = apply_theme || was_previewing;
                         this.plugins.import_modal_open = false;
                         this.plugins.import_report = None;
                         this.plugins.theme_preview = None;
-                        this.plugins.notice = Some(format!(
-                            "Installed {} v{}",
-                            installed.display_name, installed.installed_version
-                        ));
                         this.reload_desktop_plugin_themes(None, cx);
+                        if should_apply_theme && !installed.manifest.contributes.themes.is_empty() {
+                            let (light_id, dark_id) =
+                                crate::theme::resolved_plugin_theme_pair(&installed.slug);
+                            if light_id.is_some() || dark_id.is_some() {
+                                cx.emit(ManagementEvent::ApplyPluginTheme { light_id, dark_id });
+                            }
+                            this.plugins.notice = Some(format!(
+                                "{} {} v{}",
+                                management_locale_text(
+                                    "Installed and applied",
+                                    "已安装并应用主题",
+                                    "已安裝並套用主題",
+                                ),
+                                installed.display_name,
+                                installed.installed_version
+                            ));
+                        } else {
+                            this.plugins.notice = Some(format!(
+                                "Installed {} v{}",
+                                installed.display_name, installed.installed_version
+                            ));
+                        }
                         this.refresh_plugins_installed(cx);
                         if this.plugins.selected_detail_id.as_deref()
                             == Some(installed.plugin_id.as_str())
@@ -899,6 +1021,20 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "toggle",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}”...",
+                if enabled {
+                    management_locale_text("Enabling", "正在启用", "正在啟用")
+                } else {
+                    management_locale_text("Disabling", "正在停用", "正在停用")
+                }
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -911,6 +1047,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         if !enabled
@@ -1135,8 +1272,15 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.plugins.busy_action = Some("updates".to_owned());
-        self.plugins.error = None;
+        self.set_plugin_busy(
+            "updates",
+            None,
+            management_locale_text(
+                "Checking for plugin updates...",
+                "正在检查插件更新...",
+                "正在檢查外掛更新...",
+            ),
+        );
         cx.notify();
         self.plugins.action_task =
             Some(cx.spawn(async move |this, cx| {
@@ -1145,7 +1289,7 @@ impl ManagementCenter {
                 })
                 .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.plugins.busy_action = None;
+                    this.clear_plugin_busy();
                     match res {
                         Ok(resp) => {
                             let count = resp.candidates.len();
@@ -1182,8 +1326,19 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
-        self.plugins.busy_action = Some("update".to_owned());
-        self.plugins.error = None;
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "update",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}”...",
+                management_locale_text(
+                    "Downloading & updating",
+                    "正在下载并更新",
+                    "正在下載並更新"
+                )
+            ),
+        );
         cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
@@ -1198,7 +1353,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.plugins.busy_action = None;
+                this.clear_plugin_busy();
                 this.plugins.pending_update_review = None;
                 match res {
                     Ok(updated) => {
@@ -1236,6 +1391,16 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "switch",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}” v{target_version}...",
+                management_locale_text("Switching to", "正在切换至", "正在切換至")
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -1249,6 +1414,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(updated) => {
                         this.plugins.notice = Some(format!(
@@ -1278,6 +1444,16 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        self.set_plugin_busy(
+            "pin",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Updating version policy...",
+                "正在更新版本锁定策略...",
+                "正在更新版本鎖定策略...",
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -1290,6 +1466,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(_) => {
                         this.refresh_plugins_installed(cx);
@@ -1314,6 +1491,16 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "uninstall",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}”...",
+                management_locale_text("Uninstalling", "正在卸载", "正在解除安裝")
+            ),
+        );
+        cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -1326,6 +1513,7 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(()) => {
                         if this.plugins.selected_detail_id.as_deref() == Some(plugin_id.as_str()) {
@@ -1474,25 +1662,26 @@ impl ManagementCenter {
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
-        let plugin_name = self
-            .plugins
-            .installed
-            .iter()
-            .find(|p| p.plugin_id == parsed_id)
-            .map(|p| p.display_name.clone())
-            .or_else(|| {
-                self.plugins
-                    .market_entries
-                    .iter()
-                    .find(|e| e.plugin_id == parsed_id)
-                    .map(|e| e.name.clone())
-            })
-            .unwrap_or_else(|| plugin_id.clone());
+        let plugin_name = self.resolve_plugin_display_name(&plugin_id);
         let is_installed = self
             .plugins
             .installed
             .iter()
             .any(|p| p.plugin_id == parsed_id);
+
+        self.set_plugin_busy(
+            "try",
+            Some(plugin_id),
+            format!(
+                "{} “{plugin_name}”...",
+                management_locale_text(
+                    "Loading full theme preview for",
+                    "正在加载主题与特效预览",
+                    "正在載入主題與特效預覽",
+                )
+            ),
+        );
+        cx.notify();
 
         self.plugins.action_task = Some(cx.spawn_in(window, async move |this, cx| {
             let id_req = parsed_id.clone();
@@ -1508,19 +1697,28 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.clear_plugin_busy();
                 match res {
                     Ok(payload) => {
                         if let Some(runtime) = this.runtime.as_ref() {
+                            let asset_dir_buf =
+                                payload.asset_dir.as_deref().map(std::path::PathBuf::from);
+                            let visuals_source =
+                                match (asset_dir_buf.as_deref(), payload.contribution.as_ref()) {
+                                    (Some(dir), Some(contrib)) => Some((dir, contrib)),
+                                    _ => None,
+                                };
                             match crate::theme::preview_live_plugin_theme(
                                 &runtime.config().home_dir,
                                 &payload.plugin_id,
                                 payload.plugin_id.slug(),
                                 &payload.theme_id,
                                 &payload.theme_json,
+                                visuals_source,
                                 Some(window),
                                 cx,
                             ) {
-                                Ok(()) => {
+                                Ok(_) => {
                                     this.plugins.theme_preview =
                                         Some(PluginThemePreviewBannerView {
                                             plugin_id: payload.plugin_id.as_str().to_owned(),
@@ -1540,6 +1738,33 @@ impl ManagementCenter {
                 cx.notify();
             });
         }));
+    }
+
+    fn run_apply_plugin_theme(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let Some(installed) = self
+            .plugins
+            .installed
+            .iter()
+            .find(|p| p.plugin_id == parsed_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.plugins.theme_preview = None;
+        self.reload_desktop_plugin_themes(None, cx);
+        let (light_id, dark_id) = crate::theme::resolved_plugin_theme_pair(&installed.slug);
+        if light_id.is_some() || dark_id.is_some() {
+            cx.emit(ManagementEvent::ApplyPluginTheme { light_id, dark_id });
+            self.plugins.notice = Some(format!(
+                "{} {}",
+                management_locale_text("Applied theme", "已应用主题", "已套用主題"),
+                installed.display_name
+            ));
+        }
+        cx.notify();
     }
 
     pub(super) fn revert_plugin_theme_preview(

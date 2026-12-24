@@ -172,6 +172,7 @@ pub fn render_plugin_detail_workbench(
 
     let tab_body = match resolved_tab {
         PluginDetailTab::Overview => render_overview_tab(
+            plugins,
             manifest,
             installed_detail,
             market_detail,
@@ -190,9 +191,14 @@ pub fn render_plugin_detail_workbench(
         PluginDetailTab::Permissions => {
             render_permissions_tab(manifest, installed_detail, locale, theme, bridge)
         }
-        PluginDetailTab::Versions => {
-            render_versions_tab(installed_detail, market_detail, locale, theme, bridge)
-        }
+        PluginDetailTab::Versions => render_versions_tab(
+            plugins,
+            installed_detail,
+            market_detail,
+            locale,
+            theme,
+            bridge,
+        ),
         PluginDetailTab::Diagnostics => render_diagnostics_tab(
             installed_detail.expect("diagnostics tab requires installed detail"),
             plugins.runtime_diagnostics.as_ref(),
@@ -201,12 +207,32 @@ pub fn render_plugin_detail_workbench(
         ),
     };
 
-    let stage_col = view()
+    let mut stage_col = view()
         .w_full()
         .pt(px(20.0))
         .pb(px(56.0))
         .flex_col()
-        .gap(px(18.0))
+        .gap(px(18.0));
+    if let Some(busy_msg) = plugins.busy_message.as_deref() {
+        stage_col = stage_col.child(super::render_busy_progress_banner(busy_msg, theme));
+    } else if let Some(error) = plugins.error.as_deref() {
+        stage_col = stage_col.child(callout_banner(
+            icons::alert_triangle(),
+            error,
+            theme.danger,
+            None,
+            theme,
+        ));
+    } else if let Some(notice) = plugins.notice.as_deref() {
+        stage_col = stage_col.child(callout_banner(
+            icons::info(),
+            notice,
+            theme.info,
+            None,
+            theme,
+        ));
+    }
+    stage_col = stage_col
         .child(identity)
         .child(
             view()
@@ -274,20 +300,34 @@ fn render_identity_plate(
         .iter()
         .find(|u| u.plugin_id == manifest.id);
 
+    let any_busy = snap.plugins.busy_action.is_some();
+    let this_trying = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "try");
+    let this_installing = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "install")
+        || super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "install_apply");
+    let this_updating = super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "update");
+    let this_uninstalling =
+        super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "uninstall");
+
     let mut header_actions: Vec<AnyElement> = Vec::new();
     if let Some(inst) = installed_detail.map(|d| &d.plugin) {
         if let Some(cand) = update_cand {
             let pid = plugin_id_str.clone();
             let b = bridge.clone();
             header_actions.push(accent_cta_btn(
-                locale.tr_fmt(
-                    "Review & update to v{v}",
-                    "审核并更新至 v{v}",
-                    "審核並更新至 v{v}",
-                    &[("v", cand.target_version.clone())],
-                ),
+                if this_updating {
+                    locale
+                        .tr("Updating...", "更新中...", "更新中...")
+                        .to_owned()
+                } else {
+                    locale.tr_fmt(
+                        "Review & update to v{v}",
+                        "审核并更新至 v{v}",
+                        "審核並更新至 v{v}",
+                        &[("v", cand.target_version.clone())],
+                    )
+                },
                 Some(icons::refresh()),
-                false,
+                any_busy,
                 30.0,
                 theme,
                 move || {
@@ -301,9 +341,17 @@ fn render_identity_plate(
             let slug = manifest.slug.clone();
             let b = bridge.clone();
             header_actions.push(secondary_btn(
-                locale.tr("Try theme", "试穿主题", "試套主題"),
-                Some(icons::palette()),
-                false,
+                if this_trying {
+                    locale.tr("Loading preview...", "试穿加载中...", "載入預覽中...")
+                } else {
+                    locale.tr("Try theme", "试穿主题", "試套主題")
+                },
+                Some(if this_trying {
+                    icons::refresh()
+                } else {
+                    icons::palette()
+                }),
+                any_busy,
                 false,
                 30.0,
                 theme,
@@ -311,6 +359,20 @@ fn render_identity_plate(
                     b.send(ManagementCommand::TryPluginTheme {
                         plugin_id: pid.clone(),
                         theme_slug: slug.clone(),
+                    })
+                },
+            ));
+            let pid_apply = plugin_id_str.clone();
+            let b_apply = bridge.clone();
+            header_actions.push(accent_cta_btn(
+                locale.tr("Apply theme", "应用主题", "套用主題"),
+                Some(icons::check()),
+                any_busy,
+                30.0,
+                theme,
+                move || {
+                    b_apply.send(ManagementCommand::ApplyPluginTheme {
+                        plugin_id: pid_apply.clone(),
                     })
                 },
             ));
@@ -329,7 +391,7 @@ fn render_identity_plate(
                 locale.tr("Pin version", "锁定当前版本", "鎖定目前版本")
             },
             None,
-            false,
+            any_busy,
             false,
             30.0,
             theme,
@@ -343,9 +405,17 @@ fn render_identity_plate(
         let pid_del = plugin_id_str.clone();
         let name_del = inst.display_name.clone();
         header_actions.push(danger_btn(
-            locale.tr("Uninstall plugin", "卸载插件", "解除安裝外掛"),
-            Some(icons::trash()),
-            false,
+            if this_uninstalling {
+                locale.tr("Uninstalling...", "卸载中...", "解除安裝中...")
+            } else {
+                locale.tr("Uninstall plugin", "卸载插件", "解除安裝外掛")
+            },
+            Some(if this_uninstalling {
+                icons::refresh()
+            } else {
+                icons::trash()
+            }),
+            any_busy,
             false,
             30.0,
             theme,
@@ -361,9 +431,17 @@ fn render_identity_plate(
             let slug = manifest.slug.clone();
             let b = bridge.clone();
             header_actions.push(secondary_btn(
-                locale.tr("Try theme", "试穿主题", "試套主題"),
-                Some(icons::palette()),
-                false,
+                if this_trying {
+                    locale.tr("Loading preview...", "试穿加载中...", "載入預覽中...")
+                } else {
+                    locale.tr("Try theme", "试穿主题", "試套主題")
+                },
+                Some(if this_trying {
+                    icons::refresh()
+                } else {
+                    icons::palette()
+                }),
+                any_busy,
                 false,
                 30.0,
                 theme,
@@ -377,9 +455,17 @@ fn render_identity_plate(
         }
         let pid = plugin_id_str;
         header_actions.push(accent_cta_btn(
-            locale.tr("Install plugin", "安装插件", "安裝外掛"),
-            Some(icons::download()),
-            false,
+            if this_installing {
+                locale.tr("Installing...", "安装中...", "安裝中...")
+            } else {
+                locale.tr("Install plugin", "安装插件", "安裝外掛")
+            },
+            Some(if this_installing {
+                icons::refresh()
+            } else {
+                icons::download()
+            }),
+            any_busy,
             30.0,
             theme,
             move || {
@@ -388,6 +474,7 @@ fn render_identity_plate(
                     version: None,
                     source_uri: None,
                     approved_permissions: Vec::new(),
+                    apply_theme: false,
                 })
             },
         ));
@@ -454,7 +541,9 @@ fn render_identity_plate(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_overview_tab(
+    plugins: &crate::bridge::PluginsSlice,
     manifest: &PluginManifest,
     installed_detail: Option<&PluginDetailResponse>,
     market_detail: Option<&PluginMarketDetail>,
@@ -470,6 +559,50 @@ fn render_overview_tab(
         let pid = manifest.id.as_str().to_string();
         let slug = manifest.slug.clone();
         let b_try = bridge.clone();
+        let any_busy = plugins.busy_action.is_some();
+        let this_trying = super::is_plugin_action_busy(plugins, &pid, "try");
+        let mut theme_btns = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(secondary_btn(
+                if this_trying {
+                    locale.tr("Loading preview...", "试穿加载中...", "載入預覽中...")
+                } else {
+                    locale.tr("Try theme", "试穿主题", "試套主題")
+                },
+                Some(if this_trying {
+                    icons::refresh()
+                } else {
+                    icons::palette()
+                }),
+                any_busy,
+                true,
+                28.0,
+                theme,
+                move || {
+                    b_try.send(ManagementCommand::TryPluginTheme {
+                        plugin_id: pid.clone(),
+                        theme_slug: slug.clone(),
+                    })
+                },
+            ));
+        if installed_detail.is_some() {
+            let pid_apply = manifest.id.as_str().to_string();
+            let b_apply = bridge.clone();
+            theme_btns = theme_btns.child(accent_cta_btn(
+                locale.tr("Apply theme", "应用主题", "套用主題"),
+                Some(icons::check()),
+                any_busy,
+                28.0,
+                theme,
+                move || {
+                    b_apply.send(ManagementCommand::ApplyPluginTheme {
+                        plugin_id: pid_apply.clone(),
+                    })
+                },
+            ));
+        }
         col = col.child(
             tonal_tile(theme).p(px(14.0)).child(
                 view()
@@ -502,20 +635,7 @@ fn render_overview_tab(
                                 .text_color(theme.fg_muted),
                             ),
                     )
-                    .child(secondary_btn(
-                        locale.tr("Try theme", "试穿主题", "試套主題"),
-                        Some(icons::palette()),
-                        false,
-                        true,
-                        28.0,
-                        theme,
-                        move || {
-                            b_try.send(ManagementCommand::TryPluginTheme {
-                                plugin_id: pid.clone(),
-                                theme_slug: slug.clone(),
-                            })
-                        },
-                    )),
+                    .child(theme_btns),
             ),
         );
     }
@@ -1091,12 +1211,14 @@ fn render_permissions_tab(
 }
 
 fn render_versions_tab(
+    plugins: &crate::bridge::PluginsSlice,
     installed_detail: Option<&PluginDetailResponse>,
     market_detail: Option<&PluginMarketDetail>,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    let any_busy = plugins.busy_action.is_some();
     let installed_plugin = installed_detail.map(|d| &d.plugin);
     let mut rows: Vec<AnyElement> = Vec::new();
 
@@ -1159,10 +1281,15 @@ fn render_versions_tab(
                 let pid = inst.plugin_id.as_str().to_string();
                 let target = ver.version.clone();
                 let b = bridge.clone();
+                let switching = super::is_plugin_action_busy(plugins, &pid, "switch");
                 secondary_btn(
-                    locale.tr("Switch to version", "切换至此版本", "切換至此版本"),
+                    if switching {
+                        locale.tr("Switching...", "切换中...", "切換中...")
+                    } else {
+                        locale.tr("Switch to version", "切换至此版本", "切換至此版本")
+                    },
                     None,
-                    false,
+                    any_busy,
                     false,
                     26.0,
                     theme,
@@ -1178,10 +1305,16 @@ fn render_versions_tab(
                 let pid = m.entry.plugin_id.as_str().to_string();
                 let target = ver.version.clone();
                 let b = bridge.clone();
+                let installing = super::is_plugin_action_busy(plugins, &pid, "install")
+                    || super::is_plugin_action_busy(plugins, &pid, "install_apply");
                 secondary_btn(
-                    locale.tr("Install", "安装", "安裝"),
+                    if installing {
+                        locale.tr("Installing...", "安装中...", "安裝中...")
+                    } else {
+                        locale.tr("Install", "安装", "安裝")
+                    },
                     None,
-                    false,
+                    any_busy,
                     false,
                     26.0,
                     theme,
@@ -1191,6 +1324,7 @@ fn render_versions_tab(
                             version: Some(target.clone()),
                             source_uri: None,
                             approved_permissions: Vec::new(),
+                            apply_theme: false,
                         })
                     },
                 )

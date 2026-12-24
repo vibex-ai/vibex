@@ -1638,6 +1638,7 @@ impl VibexWorkbench {
                         plugin_id.slug(),
                         &theme_id,
                         &theme_json,
+                        None,
                         Some(window),
                         cx,
                     );

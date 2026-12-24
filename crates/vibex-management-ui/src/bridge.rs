@@ -358,6 +358,8 @@ pub struct PluginsSlice {
     pub sub_view: PluginsSubView,
     pub loading: bool,
     pub busy_action: Option<String>,
+    pub busy_plugin_id: Option<String>,
+    pub busy_message: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub installed: Vec<InstalledPlugin>,
@@ -2394,6 +2396,7 @@ pub enum ManagementCommand {
         version: Option<String>,
         source_uri: Option<String>,
         approved_permissions: Vec<String>,
+        apply_theme: bool,
     },
     CheckLocalPlugin {
         directory: String,
@@ -2461,6 +2464,9 @@ pub enum ManagementCommand {
     TryPluginTheme {
         plugin_id: String,
         theme_slug: String,
+    },
+    ApplyPluginTheme {
+        plugin_id: String,
     },
     RevertPluginThemePreview,
     OpenPluginImportModal,

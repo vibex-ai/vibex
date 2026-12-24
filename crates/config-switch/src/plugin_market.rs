@@ -34,9 +34,10 @@ use vibex_db::PluginRepository;
 
 use crate::plugin::{
     PluginConfigService, advisory_matches_version, assert_not_blocked_by_advisory,
-    build_permission_grants, default_expose_tools, ensure_vibex_compatible,
+    build_permission_grants, copy_dir_recursive, default_expose_tools, ensure_vibex_compatible,
     first_theme_slug_in_json, is_manifest_compatible_with_vibex, is_version_compatible_with_vibex,
-    sha256_hex, sync_plugin_layer1_resources, theme_json_contains_slug, validate_plugin_theme_json,
+    resolve_theme_preview_from_dir, sha256_hex, sync_plugin_layer1_resources,
+    theme_json_contains_slug, validate_plugin_theme_json,
 };
 
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -282,6 +283,90 @@ impl PluginConfigService {
         })
     }
 
+    fn cached_marketplace_archive_path(&self, plugin_id: &PluginId, version: &str) -> PathBuf {
+        self.preview_cache_root()
+            .join("archives")
+            .join(format!("{}-{version}.vbxpkg", plugin_id.as_str()))
+    }
+
+    fn load_or_fetch_verified_marketplace_archive(
+        &self,
+        plugin_id: &PluginId,
+        version: &str,
+        download_url: &str,
+        expected_sha256: &str,
+        max_bytes: usize,
+    ) -> VibexResult<Vec<u8>> {
+        let archive_cache = self.cached_marketplace_archive_path(plugin_id, version);
+        if let Ok(cached) = fs::read(&archive_cache)
+            && cached.len() <= max_bytes
+            && sha256_hex(&cached).eq_ignore_ascii_case(expected_sha256)
+        {
+            return Ok(cached);
+        }
+        let bytes = self.fetch_public_bytes(download_url, max_bytes)?;
+        if sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256)
+            && let Some(parent) = archive_cache.parent()
+            && fs::create_dir_all(parent).is_ok()
+        {
+            let _ = fs::write(&archive_cache, &bytes);
+        }
+        Ok(bytes)
+    }
+
+    fn stage_marketplace_preview_dir(
+        &self,
+        item: &SignedCatalogItem,
+        version_info: &PluginMarketVersionInfo,
+    ) -> VibexResult<(PathBuf, PluginManifest)> {
+        let preview_dir = self
+            .preview_cache_root()
+            .join(item.entry.plugin_id.as_str())
+            .join(&version_info.version);
+        let marker_path = preview_dir.join(".vibex-preview-sha256");
+        let manifest_path = preview_dir.join("plugin.json");
+        if let Ok(marker) = fs::read_to_string(&marker_path)
+            && marker.trim().eq_ignore_ascii_case(&version_info.sha256)
+            && let Ok(raw_manifest) = fs::read_to_string(&manifest_path)
+            && let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw_manifest)
+        {
+            return Ok((preview_dir, manifest));
+        }
+
+        let max_bytes = if item.entry.category == PluginCategory::Theme {
+            PLUGIN_MAX_THEME_ARCHIVE_BYTES
+        } else {
+            PLUGIN_MAX_ARCHIVE_BYTES
+        } as usize;
+        let archive_bytes = self.load_or_fetch_verified_marketplace_archive(
+            &item.entry.plugin_id,
+            &version_info.version,
+            &version_info.download_url,
+            &version_info.sha256,
+            max_bytes,
+        )?;
+        let staged = self.stage_archive_bytes(&archive_bytes, Some(&version_info.sha256))?;
+        let manifest = staged.manifest.clone();
+
+        if let Some(parent) = preview_dir.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                VibexError::storage(
+                    "plugin_preview_cache_failed",
+                    format!("failed to prepare preview cache directory: {err}"),
+                )
+            })?;
+        }
+        if preview_dir.exists() {
+            let _ = fs::remove_dir_all(&preview_dir);
+        }
+        if fs::rename(&staged.package_root, &preview_dir).is_err() {
+            copy_dir_recursive(&staged.package_root, &preview_dir)?;
+        }
+        let _ = fs::remove_dir_all(&staged.stage_root);
+        let _ = fs::write(&marker_path, &version_info.sha256);
+        Ok((preview_dir, manifest))
+    }
+
     pub(crate) fn preview_marketplace_theme(
         &self,
         req: PluginThemePreviewRequest,
@@ -302,6 +387,31 @@ impl PluginConfigService {
                 )
             })?;
 
+        let requested_slug = req.theme_slug.trim();
+
+        // Preferred path: download & SHA-256-verify the full `.vbxpkg` archive
+        // into `plugins/preview-cache/` so live try-on renders complete Theme
+        // Pack v2 wallpapers, decorations, effects, and icon overrides before
+        // installation (and warms the verified archive cache for instant
+        // "Install & apply").
+        if let Ok(version_info) = select_market_version(&item.versions, req.version.as_deref())
+            && !version_info.download_url.trim().is_empty()
+            && !version_info.sha256.trim().is_empty()
+            && let Ok((preview_dir, manifest)) =
+                self.stage_marketplace_preview_dir(&item, version_info)
+            && let Some(payload) = resolve_theme_preview_from_dir(
+                &req.plugin_id,
+                &item.entry.slug,
+                &manifest.contributes.themes,
+                &preview_dir,
+                requested_slug,
+            )?
+        {
+            return Ok(payload);
+        }
+
+        // Fallback path when no archive is reachable: fetch raw theme JSON next
+        // to `readme_url` so palette-only preview still works.
         let raw_base = item
             .readme_url
             .as_deref()
@@ -309,13 +419,13 @@ impl PluginConfigService {
             .ok_or_else(|| {
                 VibexError::validation(
                     "plugin_theme_preview_unavailable",
-                    "marketplace entry does not expose raw theme preview files",
+                    "marketplace entry does not expose theme preview files",
                 )
             })?;
 
-        let requested_slug = req.theme_slug.trim();
         let allow_default_fallback = requested_slug.is_empty() || requested_slug == item.entry.slug;
-        let mut fallback_candidate: Option<(String, String, String)> = None;
+        let mut fallback_candidate: Option<(vibex_core::PluginThemeContribution, String, String)> =
+            None;
 
         for contribution in &item.manifest.contributes.themes {
             if !is_safe_plugin_relative_path(&contribution.path) {
@@ -342,18 +452,20 @@ impl PluginConfigService {
                     plugin_id: req.plugin_id,
                     theme_id: format!("{}--{}", item.entry.slug, requested_slug),
                     theme_json: raw,
+                    asset_dir: None,
+                    contribution: Some(contribution.clone()),
                 });
             }
             if allow_default_fallback
                 && fallback_candidate.is_none()
                 && let Some(first_slug) = first_theme_slug_in_json(&raw)
             {
-                fallback_candidate = Some((contribution.path.clone(), first_slug, raw));
+                fallback_candidate = Some((contribution.clone(), first_slug, raw));
             }
         }
-        if let Some((path, resolved_slug, raw)) = fallback_candidate {
+        if let Some((contribution, resolved_slug, raw)) = fallback_candidate {
             let mut findings = Vec::new();
-            validate_plugin_theme_json(&raw, &path, &mut findings);
+            validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
             if findings
                 .iter()
                 .any(|f| f.severity == vibex_core::PluginCheckSeverity::Error)
@@ -367,6 +479,8 @@ impl PluginConfigService {
                 plugin_id: req.plugin_id,
                 theme_id: format!("{}--{}", item.entry.slug, resolved_slug),
                 theme_json: raw,
+                asset_dir: None,
+                contribution: Some(contribution),
             });
         }
         Err(VibexError::validation(
@@ -607,7 +721,13 @@ impl PluginConfigService {
         } else {
             PLUGIN_MAX_ARCHIVE_BYTES
         } as usize;
-        let archive_bytes = self.fetch_public_bytes(&version_info.download_url, max_bytes)?;
+        let archive_bytes = self.load_or_fetch_verified_marketplace_archive(
+            &plugin_id,
+            &version_info.version,
+            &version_info.download_url,
+            &version_info.sha256,
+            max_bytes,
+        )?;
 
         self.install_from_verified_archive(
             &archive_bytes,

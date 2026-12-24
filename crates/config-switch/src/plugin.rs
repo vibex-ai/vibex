@@ -116,6 +116,10 @@ impl PluginConfigService {
         self.plugins_root().join("cache")
     }
 
+    pub fn preview_cache_root(&self) -> PathBuf {
+        self.plugins_root().join("preview-cache")
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_catalog_endpoints(
         mut self,
@@ -952,65 +956,20 @@ impl PluginConfigService {
                 .and_then(|v| versions.iter().find(|rec| rec.version == v))
                 .map(|rec| PathBuf::from(&rec.install_dir))
                 .or_else(|| active_install_dir_for_plugin(&installed, &versions));
-            if let Some(dir) = target_dir {
-                let allow_default_fallback =
-                    requested_slug.is_empty() || requested_slug == installed.slug;
-                let mut fallback_candidate: Option<(String, String, String)> = None;
-                for contribution in &installed.manifest.contributes.themes {
-                    if !is_safe_plugin_relative_path(&contribution.path) {
-                        continue;
-                    }
-                    let Ok(raw) = fs::read_to_string(dir.join(&contribution.path)) else {
-                        continue;
-                    };
-                    if !requested_slug.is_empty() && theme_json_contains_slug(&raw, requested_slug)
-                    {
-                        let mut findings = Vec::new();
-                        validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
-                        if findings
-                            .iter()
-                            .any(|f| f.severity == PluginCheckSeverity::Error)
-                        {
-                            return Err(VibexError::validation(
-                                "plugin_theme_invalid",
-                                "theme preview JSON failed validation",
-                            ));
-                        }
-                        return Ok(PluginThemePreviewPayload {
-                            plugin_id: req.plugin_id,
-                            theme_id: format!("{}--{}", installed.slug, requested_slug),
-                            theme_json: raw,
-                        });
-                    }
-                    if allow_default_fallback
-                        && fallback_candidate.is_none()
-                        && let Some(first_slug) = first_theme_slug_in_json(&raw)
-                    {
-                        fallback_candidate = Some((contribution.path.clone(), first_slug, raw));
-                    }
-                }
-                if let Some((path, resolved_slug, raw)) = fallback_candidate {
-                    let mut findings = Vec::new();
-                    validate_plugin_theme_json(&raw, &path, &mut findings);
-                    if findings
-                        .iter()
-                        .any(|f| f.severity == PluginCheckSeverity::Error)
-                    {
-                        return Err(VibexError::validation(
-                            "plugin_theme_invalid",
-                            "theme preview JSON failed validation",
-                        ));
-                    }
-                    return Ok(PluginThemePreviewPayload {
-                        plugin_id: req.plugin_id,
-                        theme_id: format!("{}--{}", installed.slug, resolved_slug),
-                        theme_json: raw,
-                    });
-                }
+            if let Some(dir) = target_dir
+                && let Some(payload) = resolve_theme_preview_from_dir(
+                    &req.plugin_id,
+                    &installed.slug,
+                    &installed.manifest.contributes.themes,
+                    &dir,
+                    requested_slug,
+                )?
+            {
+                return Ok(payload);
             }
         }
 
-        // Fall back to marketplace raw theme preview fetch.
+        // Fall back to marketplace archive / raw theme preview fetch.
         self.preview_marketplace_theme(req)
     }
 
@@ -2307,7 +2266,73 @@ fn locate_unpacked_package_root(stage_dir: &Path) -> VibexResult<PathBuf> {
     ))
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> VibexResult<()> {
+pub(crate) fn resolve_theme_preview_from_dir(
+    plugin_id: &PluginId,
+    plugin_slug: &str,
+    themes: &[PluginThemeContribution],
+    dir: &Path,
+    requested_slug: &str,
+) -> VibexResult<Option<PluginThemePreviewPayload>> {
+    let allow_default_fallback = requested_slug.is_empty() || requested_slug == plugin_slug;
+    let mut fallback_candidate: Option<(PluginThemeContribution, String, String)> = None;
+    for contribution in themes {
+        if !is_safe_plugin_relative_path(&contribution.path) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(dir.join(&contribution.path)) else {
+            continue;
+        };
+        if !requested_slug.is_empty() && theme_json_contains_slug(&raw, requested_slug) {
+            let mut findings = Vec::new();
+            validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
+            if findings
+                .iter()
+                .any(|f| f.severity == PluginCheckSeverity::Error)
+            {
+                return Err(VibexError::validation(
+                    "plugin_theme_invalid",
+                    "theme preview JSON failed validation",
+                ));
+            }
+            return Ok(Some(PluginThemePreviewPayload {
+                plugin_id: plugin_id.clone(),
+                theme_id: format!("{plugin_slug}--{requested_slug}"),
+                theme_json: raw,
+                asset_dir: Some(dir.to_string_lossy().into_owned()),
+                contribution: Some(contribution.clone()),
+            }));
+        }
+        if allow_default_fallback
+            && fallback_candidate.is_none()
+            && let Some(first_slug) = first_theme_slug_in_json(&raw)
+        {
+            fallback_candidate = Some((contribution.clone(), first_slug, raw));
+        }
+    }
+    if let Some((contribution, resolved_slug, raw)) = fallback_candidate {
+        let mut findings = Vec::new();
+        validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
+        if findings
+            .iter()
+            .any(|f| f.severity == PluginCheckSeverity::Error)
+        {
+            return Err(VibexError::validation(
+                "plugin_theme_invalid",
+                "theme preview JSON failed validation",
+            ));
+        }
+        return Ok(Some(PluginThemePreviewPayload {
+            plugin_id: plugin_id.clone(),
+            theme_id: format!("{plugin_slug}--{resolved_slug}"),
+            theme_json: raw,
+            asset_dir: Some(dir.to_string_lossy().into_owned()),
+            contribution: Some(contribution),
+        }));
+    }
+    Ok(None)
+}
+
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> VibexResult<()> {
     fs::create_dir_all(dst)
         .map_err(|err| VibexError::storage("plugin_store_copy_failed", err.to_string()))?;
     for entry in fs::read_dir(src)
