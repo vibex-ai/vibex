@@ -837,6 +837,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                                             theme,
                                             b_i.clone(),
                                             inspector_signals,
+                                            avatar_clock,
                                         )
                                         .into_element()
                                     } else {

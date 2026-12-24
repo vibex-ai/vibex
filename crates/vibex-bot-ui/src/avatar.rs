@@ -16,13 +16,16 @@ use nsh_core::{
     element::{ClaimRequest, PointerEvents, ResponderEvent, TouchClaim},
     prelude::*,
 };
-use vibex_core::{BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState};
+use vibex_core::{
+    BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState, BotId, BotRoomRecord,
+    BotStatusSnapshot, DiscoverablePeerBotSummary,
+};
 use vibex_ui::bot_avatar::{
     AvatarFrame, AvatarMood, AvatarMotionState, AvatarPose, AvatarRenderPalette, AvatarRgba,
-    BotIdlePersonality, CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, GazeTarget, ProjectedEye,
-    ProjectedRibbon, SliceFillRule, blend_poses, compute_pose_with_personality,
-    compute_static_pose, gallery_presets, get_or_build_volume, hash_seed, project_frame,
-    render_bot_avatar_svg, resolve_bot_silhouette,
+    BotIdlePersonality, CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, EyeLook, GazeTarget,
+    ProjectedEye, ProjectedRibbon, SliceFillRule, blend_poses, compute_blink,
+    compute_pose_with_personality, compute_static_pose, gallery_presets, get_or_build_volume,
+    hash_noise, hash_seed, project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
 };
 
 use crate::theme::{bot_palette, with_alpha};
@@ -425,12 +428,13 @@ pub fn paint_avatar_frame_into(
     size_px: f32,
     include_badge: bool,
 ) -> Painter {
-    paint_avatar_frame_with_outline_into(p, frame, x, y, size_px, include_badge, None)
+    paint_avatar_frame_with_outline_into(p, frame, x, y, size_px, include_badge, None, true)
 }
 
 /// Paints a projected [`AvatarFrame`] into an existing [`Painter`] at `(x, y)`
 /// scaled to `size_px × size_px`, optionally surrounded by a shape-hugging
 /// cutout outline for overlapping group avatar clusters.
+#[allow(clippy::too_many_arguments)]
 fn paint_avatar_frame_with_outline_into(
     p: Painter,
     frame: &AvatarFrame,
@@ -439,9 +443,10 @@ fn paint_avatar_frame_with_outline_into(
     size_px: f32,
     include_badge: bool,
     outline: Option<(Hsla, f32)>,
+    shrink_for_outline: bool,
 ) -> Painter {
     let (pad, span) = match outline {
-        Some((_, w)) if w > 0.1 => {
+        Some((_, w)) if shrink_for_outline && w > 0.1 => {
             let pad = (w * 0.75).clamp(4.0, 18.0);
             (pad, 100.0 + pad * 2.0)
         }
@@ -1255,6 +1260,7 @@ pub fn bot_group_avatar(
                         sub,
                         false,
                         Some((cutout_bg, outline_width)),
+                        true,
                     );
                 }
                 p
@@ -1286,6 +1292,7 @@ pub fn bot_group_avatar(
                     sub,
                     false,
                     Some((cutout_bg, outline_width)),
+                    true,
                 )
             })
             .size(px(sub))
@@ -1302,6 +1309,835 @@ pub fn bot_group_avatar(
     }
 
     container
+}
+
+fn parse_avatar_color_str(raw: &str) -> Option<BotAvatarColor> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "slate" => return Some(BotAvatarColor::Slate),
+        "indigo" => return Some(BotAvatarColor::Indigo),
+        "sky" => return Some(BotAvatarColor::Sky),
+        "teal" => return Some(BotAvatarColor::Teal),
+        "emerald" => return Some(BotAvatarColor::Emerald),
+        "amber" => return Some(BotAvatarColor::Amber),
+        "coral" => return Some(BotAvatarColor::Coral),
+        "rose" => return Some(BotAvatarColor::Rose),
+        "plum" => return Some(BotAvatarColor::Plum),
+        "obsidian" => return Some(BotAvatarColor::Obsidian),
+        "monochrome" => return Some(BotAvatarColor::Monochrome),
+        _ => {}
+    }
+    let rgb = BotAvatarColor::parse_rgb_code(trimmed)?;
+    if let Some(preset) = BotAvatarColor::ALL.into_iter().find(|c| c.rgb() == rgb) {
+        return Some(preset);
+    }
+    Some(BotAvatarColor::Custom {
+        r: rgb.0,
+        g: rgb.1,
+        b: rgb.2,
+    })
+}
+
+/// Resolves a remote peer Bot (or any Bot missing local status metadata) into a
+/// deterministic procedural 3D volumetric [`BotAvatar`].
+pub fn resolve_peer_bot_avatar(
+    seed_key: &str,
+    summary: Option<&DiscoverablePeerBotSummary>,
+) -> BotAvatar {
+    let presets = gallery_presets();
+    let seed = hash_seed(seed_key);
+    let preset = summary
+        .and_then(|s| s.avatar_id.as_deref())
+        .and_then(|id| presets.iter().find(|p| p.spec.id == id))
+        .or_else(|| presets.get((seed as usize) % presets.len().max(1)));
+
+    let (spec, default_color) = match preset {
+        Some(p) => (p.spec.clone(), p.default_color),
+        None => (
+            resolve_bot_silhouette(&BotAvatar::default()),
+            BotAvatarColor::Indigo,
+        ),
+    };
+    let tile_color = summary
+        .and_then(|s| s.avatar_color.as_deref())
+        .and_then(parse_avatar_color_str)
+        .unwrap_or(default_color);
+
+    BotAvatar {
+        kind: BotAvatarKind::Silhouette { spec },
+        tile_color,
+        outfit: None,
+        revision: 1,
+    }
+}
+
+/// Resolves any Group Room Bot sender (local Bot, federated remote peer Bot, or
+/// historical sender without live status) into a procedural 3D volumetric [`BotAvatar`].
+pub fn resolve_room_sender_avatar(
+    snap: &crate::bridge::BotSpaceSnapshot,
+    bot_id: Option<&BotId>,
+    instance_id: Option<&str>,
+    fallback_label: &str,
+) -> BotAvatar {
+    if let (Some(inst), Some(bid)) = (instance_id.filter(|s| !s.trim().is_empty()), bot_id) {
+        let summary = snap
+            .remote_peer_bots
+            .get(inst)
+            .and_then(|bots| bots.iter().find(|b| &b.bot_id == bid));
+        let seed_key = format!("peer:{inst}:{}", bid.as_str());
+        return resolve_peer_bot_avatar(&seed_key, summary);
+    }
+
+    if let Some(bid) = bot_id {
+        if let Some(st) = snap.statuses.iter().find(|s| &s.bot.id == bid) {
+            return st.bot.avatar.clone();
+        }
+        let remote_summary = snap
+            .remote_peer_bots
+            .values()
+            .flat_map(|bots| bots.iter())
+            .find(|b| &b.bot_id == bid);
+        return resolve_peer_bot_avatar(bid.as_str(), remote_summary);
+    }
+
+    resolve_peer_bot_avatar(fallback_label, None)
+}
+
+/// Resolves a Group Room's up-to-3 displayed 3D troupe members (both local and
+/// federated remote peer Bots, with the lead Bot placed front-center when 3+
+/// members are present) together with their live motion states.
+pub fn resolve_room_troupe_members_and_states(
+    snap: &crate::bridge::BotSpaceSnapshot,
+    room: &BotRoomRecord,
+    user_is_typing: bool,
+) -> (Vec<GroupTroupeMember>, Vec<GroupTroupeMemberState>) {
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let peer_online_by_id: HashMap<&str, bool> = snap
+        .peer_instances
+        .iter()
+        .map(|p| (p.instance_id.as_str(), p.online))
+        .collect();
+
+    let mut streaming_state_by_bot: HashMap<&BotId, AvatarMotionState> = HashMap::new();
+    for reply in snap
+        .room_streaming_replies
+        .iter()
+        .filter(|r| r.room_id == room.id)
+    {
+        let phase_state = if reply.text.trim().is_empty() {
+            AvatarMotionState::Thinking
+        } else {
+            AvatarMotionState::Working
+        };
+        streaming_state_by_bot.insert(&reply.bot_id, phase_state);
+    }
+
+    let mut candidates: Vec<(GroupTroupeMember, GroupTroupeMemberState, bool)> = Vec::new();
+    for member_ref in room.effective_member_refs() {
+        let is_lead = member_ref.is_local() && member_ref.bot_id == room.lead_bot_id;
+        if member_ref.is_local() {
+            let Some(st) = status_by_id.get(&member_ref.bot_id) else {
+                continue;
+            };
+            let motion_state = if let Some(&stream_state) = streaming_state_by_bot.get(&st.bot.id) {
+                stream_state
+            } else if st.bot.paused || matches!(st.expression, BotExpressionState::Paused) {
+                AvatarMotionState::Paused
+            } else if !st.needs_you.is_empty()
+                || matches!(st.expression, BotExpressionState::NeedsYou)
+            {
+                AvatarMotionState::Blocked
+            } else if matches!(st.expression, BotExpressionState::Working)
+                || !st.active_workers.is_empty()
+            {
+                AvatarMotionState::Working
+            } else {
+                AvatarMotionState::from(st.expression)
+            };
+            let mood = if motion_state == AvatarMotionState::Idle && user_is_typing {
+                AvatarMood::Eager
+            } else {
+                AvatarMood::Neutral
+            };
+            candidates.push((
+                GroupTroupeMember {
+                    seed_key: st.bot.id.as_str().to_string(),
+                    avatar: st.bot.avatar.clone(),
+                },
+                GroupTroupeMemberState { motion_state, mood },
+                is_lead,
+            ));
+        } else if let Some(inst) = member_ref.instance_id.as_deref() {
+            let summary = snap
+                .remote_peer_bots
+                .get(inst)
+                .and_then(|bots| bots.iter().find(|b| b.bot_id == member_ref.bot_id));
+            let seed_key = format!("peer:{inst}:{}", member_ref.bot_id.as_str());
+            let avatar = resolve_peer_bot_avatar(&seed_key, summary);
+            let peer_online = peer_online_by_id.get(inst).copied().unwrap_or(false);
+            let is_paused = summary.is_some_and(|s| s.paused);
+            let motion_state =
+                if let Some(&stream_state) = streaming_state_by_bot.get(&member_ref.bot_id) {
+                    stream_state
+                } else if !peer_online || is_paused {
+                    AvatarMotionState::Paused
+                } else {
+                    AvatarMotionState::Idle
+                };
+            let mood = if motion_state == AvatarMotionState::Idle && user_is_typing {
+                AvatarMood::Eager
+            } else {
+                AvatarMood::Neutral
+            };
+            candidates.push((
+                GroupTroupeMember { seed_key, avatar },
+                GroupTroupeMemberState { motion_state, mood },
+                false,
+            ));
+        }
+    }
+
+    let lead_index = candidates.iter().position(|(_, _, is_lead)| *is_lead);
+    let ordered = order_group_troupe_indices(candidates.len(), lead_index);
+    let mut members = Vec::with_capacity(ordered.len());
+    let mut states = Vec::with_capacity(ordered.len());
+    for idx in ordered {
+        let (member, state, _) = &candidates[idx];
+        members.push(member.clone());
+        states.push(*state);
+    }
+    (members, states)
+}
+
+/// Renders a passive frameless 3D volumetric Bot avatar whose live 30fps
+/// animation can be toggled reactively without unmounting the canvas node.
+///
+/// When `is_live()` returns `true` (e.g. recent visible messages in a group
+/// chat), the canvas subscribes to `clock` and animates smoothly in 3D; when
+/// `is_live()` returns `false` (older off-screen history), it paints a crisp
+/// volumetric static frame without subscribing to 30fps ticks.
+#[allow(clippy::too_many_arguments)]
+pub fn bot_avatar_live_passive_togglable(
+    seed_key: &str,
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    is_live: impl Fn() -> bool + 'static,
+    size_px: f32,
+    dark: bool,
+    clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let root = view()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .pointer_events(PointerEvents::None);
+
+    if let BotAvatarKind::Emoji { emoji } = &avatar.kind {
+        return root.child(render_emoji_avatar_badge(
+            emoji,
+            avatar.tile_color,
+            size_px,
+            dark,
+            None,
+        ));
+    }
+
+    let spec = resolve_bot_silhouette(avatar);
+    let personality = resolve_idle_personality(&spec.id);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+    let seed = hash_seed(seed_key);
+    let motion_state = AvatarMotionState::from(expression);
+
+    root.child(
+        canvas(move || {
+            let reduced = crate::effective_reduce_motion();
+            let pose = if is_live() && !reduced {
+                let t = clock.time_secs.get();
+                compute_pose_with_personality(
+                    motion_state,
+                    t,
+                    seed,
+                    AvatarMood::Neutral,
+                    None,
+                    personality,
+                    false,
+                )
+            } else {
+                compute_static_pose(motion_state, AvatarMood::Neutral, None)
+            };
+            let frame = project_frame(&volume, &pose, palette);
+            paint_avatar_frame(&frame, size_px, false)
+        })
+        .size(px(size_px)),
+    )
+}
+
+/// Stable identity of one member rendered inside a live 3D side-by-side Group Troupe.
+#[derive(Clone, PartialEq)]
+pub struct GroupTroupeMember {
+    pub seed_key: String,
+    pub avatar: BotAvatar,
+}
+
+/// Live reactive motion state & emotional accent for one member in a Group Troupe.
+#[derive(Clone, Copy, PartialEq)]
+pub struct GroupTroupeMemberState {
+    pub motion_state: AvatarMotionState,
+    pub mood: AvatarMood,
+}
+
+impl Default for GroupTroupeMemberState {
+    fn default() -> Self {
+        Self {
+            motion_state: AvatarMotionState::Idle,
+            mood: AvatarMood::Neutral,
+        }
+    }
+}
+
+/// Reactive behavior snapshot driving a [`bot_group_troupe_live_passive_reactive`] stage.
+#[derive(Clone, PartialEq, Default)]
+pub struct GroupTroupeBehavior {
+    pub member_states: Vec<GroupTroupeMemberState>,
+    /// Optional explicit shared focal point (e.g. downward toward composer while
+    /// typing, or toward the user's pointer while hovering). When `None`, the
+    /// troupe smoothly tracks a shared ambient focal point together.
+    pub shared_gaze: Option<GazeTarget>,
+}
+
+/// Selects up to 3 member indices for side-by-side display, placing the lead
+/// Bot in the prominent front-center slot when 3 or more members are present.
+pub fn order_group_troupe_indices(len: usize, lead_index: Option<usize>) -> Vec<usize> {
+    match len {
+        0 => Vec::new(),
+        1 => vec![0],
+        2 => vec![0, 1],
+        _ => {
+            let center = lead_index.filter(|&idx| idx < len).unwrap_or(0);
+            let mut sides = Vec::with_capacity(2);
+            for idx in 0..len {
+                if idx != center {
+                    sides.push(idx);
+                    if sides.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            vec![sides[0], center, sides[1]]
+        }
+    }
+}
+
+/// Paint-ordered slot geometry for a member inside a live 3D Group Troupe canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GroupTroupeSlot {
+    pub member_idx: usize,
+    pub x: f32,
+    pub y: f32,
+    pub size_px: f32,
+    pub slot_norm_x: f32,
+    pub gaze_lag_secs: f32,
+    pub is_front: bool,
+}
+
+/// Computes canvas width and paint-ordered slot geometry for 1..=3 Bots standing
+/// shoulder-to-shoulder along a shared baseline directly above a room-name pill.
+pub(crate) fn compute_group_troupe_layout(
+    count: usize,
+    height_px: f32,
+) -> (f32, Vec<GroupTroupeSlot>) {
+    // Visible silhouette bottoms sit at ~80.2% of `size_px` inside `0..100` viewBox.
+    const VISIBLE_BOTTOM_RATIO: f32 = 0.802;
+    let base_y = (height_px - 5.0).max(height_px * 0.78);
+
+    match count {
+        0 => (height_px, Vec::new()),
+        1 => {
+            let canvas_w = (height_px * 1.12).round();
+            let sz = (height_px * 1.03).round();
+            let slot = GroupTroupeSlot {
+                member_idx: 0,
+                x: (canvas_w - sz) * 0.5,
+                y: (base_y - VISIBLE_BOTTOM_RATIO * sz).max(0.0),
+                size_px: sz,
+                slot_norm_x: 0.0,
+                gaze_lag_secs: 0.0,
+                is_front: true,
+            };
+            (canvas_w, vec![slot])
+        }
+        2 => {
+            let sz_left = (height_px * 0.88).round();
+            let sz_right = (height_px * 0.86).round();
+            let step = (height_px * 0.50).round();
+            let canvas_w = (step + sz_left.max(sz_right) + 10.0).round();
+            let cx = canvas_w * 0.5;
+            let left_x = cx - step * 0.5 - sz_left * 0.5;
+            let right_x = cx + step * 0.5 - sz_right * 0.5;
+            // Paint right slightly behind, left (lead) cleanly in front.
+            let slots = vec![
+                GroupTroupeSlot {
+                    member_idx: 1,
+                    x: right_x,
+                    y: (base_y - VISIBLE_BOTTOM_RATIO * sz_right).max(0.0),
+                    size_px: sz_right,
+                    slot_norm_x: 0.32,
+                    gaze_lag_secs: 0.09,
+                    is_front: false,
+                },
+                GroupTroupeSlot {
+                    member_idx: 0,
+                    x: left_x,
+                    y: (base_y - VISIBLE_BOTTOM_RATIO * sz_left).max(0.0),
+                    size_px: sz_left,
+                    slot_norm_x: -0.32,
+                    gaze_lag_secs: 0.0,
+                    is_front: true,
+                },
+            ];
+            (canvas_w, slots)
+        }
+        _ => {
+            let center_sz = (height_px * 0.94).round();
+            let side_sz = (height_px * 0.81).round();
+            let dx = (height_px * 0.49).round();
+            let canvas_w = (dx * 2.0 + side_sz + 10.0).round();
+            let cx = canvas_w * 0.5;
+            // Paint side teammates first, then front-center lead hero last.
+            let slots = vec![
+                GroupTroupeSlot {
+                    member_idx: 0,
+                    x: cx - dx - side_sz * 0.5,
+                    y: (base_y - VISIBLE_BOTTOM_RATIO * side_sz).max(0.0),
+                    size_px: side_sz,
+                    slot_norm_x: -0.48,
+                    gaze_lag_secs: 0.085,
+                    is_front: false,
+                },
+                GroupTroupeSlot {
+                    member_idx: 2,
+                    x: cx + dx - side_sz * 0.5,
+                    y: (base_y - VISIBLE_BOTTOM_RATIO * side_sz).max(0.0),
+                    size_px: side_sz,
+                    slot_norm_x: 0.48,
+                    gaze_lag_secs: 0.13,
+                    is_front: false,
+                },
+                GroupTroupeSlot {
+                    member_idx: 1,
+                    x: cx - center_sz * 0.5,
+                    y: (base_y - VISIBLE_BOTTOM_RATIO * center_sz).max(0.0),
+                    size_px: center_sz,
+                    slot_norm_x: 0.0,
+                    gaze_lag_secs: 0.0,
+                    is_front: true,
+                },
+            ];
+            (canvas_w, slots)
+        }
+    }
+}
+
+#[inline]
+fn troupe_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Curated shared focal points so a Group Troupe smoothly shifts attention
+/// together across natural 3D directions instead of looking randomly apart.
+const GROUP_SHARED_FOCUS_WAYPOINTS: &[(f32, f32)] = &[
+    (0.56, 0.14),
+    (0.0, 0.46),
+    (-0.56, 0.14),
+    (0.42, -0.16),
+    (-0.38, 0.36),
+    (0.26, 0.22),
+];
+
+fn pick_shared_focus_waypoint(room_seed: u32, slot: u32) -> (f32, f32) {
+    let n = GROUP_SHARED_FOCUS_WAYPOINTS.len();
+    let idx = ((hash_noise(room_seed ^ 0x6A09, slot) * n as f32).floor() as usize).min(n - 1);
+    if slot == 0 {
+        return GROUP_SHARED_FOCUS_WAYPOINTS[idx];
+    }
+    let prev_idx =
+        ((hash_noise(room_seed ^ 0x6A09, slot - 1) * n as f32).floor() as usize).min(n - 1);
+    let resolved = if idx == prev_idx { (idx + 1) % n } else { idx };
+    GROUP_SHARED_FOCUS_WAYPOINTS[resolved]
+}
+
+/// Computes the smoothly drifting shared focal point `(fx, fy)` for a group
+/// troupe at timestamp `t`.
+pub(crate) fn compute_group_shared_focus(room_seed: u32, t: f32) -> (f32, f32) {
+    const HOLD_SECS: f32 = 4.0;
+    let t = t.max(0.0);
+    let slot = (t / HOLD_SECS).floor() as u32;
+    let u = (t / HOLD_SECS).fract();
+    let curr = pick_shared_focus_waypoint(room_seed, slot);
+    let prev = if slot == 0 {
+        GROUP_SHARED_FOCUS_WAYPOINTS[GROUP_SHARED_FOCUS_WAYPOINTS.len() - 1]
+    } else {
+        pick_shared_focus_waypoint(room_seed, slot - 1)
+    };
+    let ease = troupe_smoothstep(0.0, 0.22, u);
+    let base_x = prev.0 + (curr.0 - prev.0) * ease;
+    let base_y = prev.1 + (curr.1 - prev.1) * ease;
+    let micro_x = (t * 0.85 + (room_seed & 0xFF) as f32 * 0.05).sin() * 0.035;
+    let micro_y = (t * 1.15 + (room_seed & 0xFF) as f32 * 0.07).cos() * 0.025;
+    (
+        (base_x + micro_x).clamp(-0.85, 0.85),
+        (base_y + micro_y).clamp(-0.65, 0.72),
+    )
+}
+
+/// Computes an individual member's 3D [`GazeTarget`] converging from its
+/// horizontal slot `slot_norm_x` onto the troupe's shared focal point `focus`.
+pub(crate) fn compute_group_member_gaze(focus: (f32, f32), slot_norm_x: f32) -> GazeTarget {
+    GazeTarget {
+        x: (focus.0 - slot_norm_x * 0.46).clamp(-0.92, 0.92),
+        y: focus.1.clamp(-0.74, 0.74),
+    }
+}
+
+/// Evaluates an expressive 3D pose for one Bot inside a side-by-side Group
+/// Troupe so all teammates breathe, blink, and turn their 3D volumes together
+/// toward one shared focal point.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_group_troupe_member_pose(
+    motion_state: AvatarMotionState,
+    mood: AvatarMood,
+    member_gaze: GazeTarget,
+    personality: BotIdlePersonality,
+    member_seed: u32,
+    t: f32,
+    gaze_lag_secs: f32,
+    reduced_motion: bool,
+) -> AvatarPose {
+    if reduced_motion {
+        let static_gaze = GazeTarget {
+            x: member_gaze.x,
+            y: member_gaze.y,
+        };
+        let mut pose = compute_static_pose(motion_state, mood, Some(static_gaze));
+        if pose.body_presence > 0.4 {
+            pose.yaw = static_gaze.x * 0.36;
+            pose.pitch = static_gaze.y * 0.22;
+            pose.roll = static_gaze.x * 0.05;
+        }
+        return pose;
+    }
+
+    if motion_state != AvatarMotionState::Idle {
+        return compute_pose_with_personality(
+            motion_state,
+            t,
+            member_seed,
+            mood,
+            Some(member_gaze),
+            personality,
+            false,
+        );
+    }
+
+    let phase = hash_noise(member_seed, 0) * std::f32::consts::TAU;
+    let breath = (t * 1.85 + phase).sin();
+    let sway = (t * 0.92 + phase * 1.3).sin();
+    let nod = (t * 1.12 + phase * 0.7).cos();
+
+    let gx = member_gaze.x.clamp(-0.95, 0.95);
+    let gy = member_gaze.y.clamp(-0.78, 0.78);
+
+    // Occasional gentle warm smile beat staggered per Bot so teammates feel
+    // affectionate and expressive while still watching the same point.
+    let smile_slot = ((t + hash_noise(member_seed ^ 0x51A1, 1) * 19.0) / 7.5).floor() as u32;
+    let smile_u = ((t + hash_noise(member_seed ^ 0x51A1, 1) * 19.0) / 7.5).fract();
+    let ambient_smile = if hash_noise(member_seed ^ 0x77C3, smile_slot) > 0.74 {
+        troupe_smoothstep(0.08, 0.22, smile_u) * (1.0 - troupe_smoothstep(0.62, 0.78, smile_u))
+    } else {
+        0.0
+    };
+
+    let mut pose = AvatarPose {
+        yaw: gx * 0.44 + sway * 0.045,
+        pitch: gy * 0.28 + nod * 0.032,
+        roll: gx * 0.075 + sway * 0.042,
+        offset_x: gx * 1.2 + sway * 0.55,
+        offset_y: -1.0 + breath * 1.35,
+        scale_x: 1.0 + breath * 0.022,
+        scale_y: 1.0 - breath * 0.022,
+        body_presence: 1.0,
+        gaze: [gx, gy],
+        eyes: EyeLook {
+            blink: compute_blink(t, member_seed) * (1.0 - ambient_smile * 0.85),
+            arc: ambient_smile * 0.92,
+            ..EyeLook::default()
+        },
+        ribbons: Vec::new(),
+        mark: vibex_ui::bot_avatar::StateMarkPose::None,
+    };
+
+    match mood {
+        AvatarMood::Neutral => {}
+        AvatarMood::Happy => {
+            let wave_t = (t - gaze_lag_secs * 0.6).max(0.0);
+            let hop = (wave_t * 5.6).sin().abs();
+            pose.eyes.arc = 1.0;
+            pose.eyes.blink = 0.0;
+            pose.offset_y -= 2.2 + hop * 2.6;
+            pose.scale_x -= hop * 0.03;
+            pose.scale_y += hop * 0.045;
+        }
+        AvatarMood::Eager => {
+            let bounce = (t * 5.8 + phase).sin().abs();
+            pose.offset_y -= 1.5 + bounce * 1.9;
+            pose.scale_x -= bounce * 0.025;
+            pose.scale_y += 0.02 + bounce * 0.035;
+            pose.eyes.perk = 0.96;
+            pose.eyes.arc = 0.0;
+            pose.eyes.blink *= 0.2;
+        }
+        AvatarMood::Cheering => {
+            let hop = (t * 6.4 + phase).sin().abs();
+            pose.eyes.arc = 1.0;
+            pose.eyes.blink = 0.0;
+            pose.offset_y -= 3.2 + hop * 3.4;
+            pose.roll += (t * 6.4 + phase).sin() * 0.12;
+        }
+    }
+
+    pose
+}
+
+/// Renders a live 30fps side-by-side troupe of up to 3 volumetric 3D Bots
+/// perched cleanly above a group-chat nameplate pill, animating gently in 3D
+/// while turning and gazing together toward one shared focal point.
+#[allow(clippy::too_many_arguments)]
+pub fn bot_group_troupe_live_passive_reactive(
+    room_seed_key: &str,
+    members: &[GroupTroupeMember],
+    behavior: impl Fn() -> GroupTroupeBehavior + 'static,
+    height_px: f32,
+    cutout_bg: Hsla,
+    dark: bool,
+    clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let visible_count = members.len().min(3);
+    if visible_count == 0 {
+        let badge_size = (height_px * 0.78).round();
+        return view()
+            .size(px(badge_size))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg_linear_to_br()
+            .gradient_from(rgb(0x818CF8))
+            .gradient_to(rgb(0x4F46E5))
+            .items_center()
+            .justify_center()
+            .pointer_events(PointerEvents::None)
+            .child(
+                svg(crate::icons::users())
+                    .size(px(badge_size * 0.48))
+                    .text_color(rgb(0xFFFFFF)),
+            );
+    }
+
+    let (canvas_w, slots) = compute_group_troupe_layout(visible_count, height_px);
+    let visible_members = &members[..visible_count];
+    let all_volumetric = visible_members
+        .iter()
+        .all(|m| !matches!(m.avatar.kind, BotAvatarKind::Emoji { .. }));
+
+    if !all_volumetric {
+        let behavior = std::rc::Rc::new(behavior);
+        let room_seed = hash_seed(room_seed_key);
+        let mut container = view()
+            .relative()
+            .w(px(canvas_w))
+            .h(px(height_px))
+            .flex_shrink_0()
+            .pointer_events(PointerEvents::None);
+        for slot in slots {
+            let member = &visible_members[slot.member_idx];
+            let el: AnyElement = if let BotAvatarKind::Emoji { emoji } = &member.avatar.kind {
+                render_emoji_avatar_badge(
+                    emoji,
+                    member.avatar.tile_color,
+                    slot.size_px,
+                    dark,
+                    slot.is_front.then_some((cutout_bg, 1.8)),
+                )
+                .into_element()
+            } else {
+                let beh = behavior.clone();
+                let member_idx = slot.member_idx;
+                let slot_norm_x = slot.slot_norm_x;
+                let lag = slot.gaze_lag_secs;
+                bot_avatar_live_passive_reactive_behavior(
+                    &format!("troupe:{room_seed_key}:{}", member.seed_key),
+                    &member.avatar,
+                    move || {
+                        let b = beh();
+                        let st = b.member_states.get(member_idx).copied().unwrap_or_default();
+                        let t = clock.peek_time_secs();
+                        let focus = b
+                            .shared_gaze
+                            .map(|g| (g.x, g.y))
+                            .unwrap_or_else(|| compute_group_shared_focus(room_seed, t - lag));
+                        let gaze = compute_group_member_gaze(focus, slot_norm_x);
+                        (st.motion_state, st.mood, Some(gaze))
+                    },
+                    slot.size_px,
+                    dark,
+                    false,
+                    clock,
+                )
+                .into_element()
+            };
+            container = container.child(
+                view()
+                    .absolute()
+                    .left(px(slot.x))
+                    .top(px(slot.y))
+                    .size(px(slot.size_px))
+                    .child(el),
+            );
+        }
+        return container;
+    }
+
+    struct PreparedTroupeSlot {
+        slot: GroupTroupeSlot,
+        volume: std::sync::Arc<vibex_ui::bot_avatar::AvatarVolume>,
+        palette: AvatarRenderPalette,
+        personality: BotIdlePersonality,
+        member_seed: u32,
+        transition_key: String,
+    }
+
+    let room_seed = hash_seed(room_seed_key);
+    let prepared: Vec<PreparedTroupeSlot> = slots
+        .into_iter()
+        .map(|slot| {
+            let member = &visible_members[slot.member_idx];
+            let spec = resolve_bot_silhouette(&member.avatar);
+            let personality = resolve_idle_personality(&spec.id);
+            let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+            let palette = AvatarRenderPalette::from_bot_color(member.avatar.tile_color, dark);
+            let member_seed = hash_seed(&format!("{room_seed_key}:{}", member.seed_key));
+            let transition_key = format!(
+                "c{}:troupe:{room_seed_key}:{}:{}",
+                clock.clock_id, member.seed_key, spec.id
+            );
+            PreparedTroupeSlot {
+                slot,
+                volume,
+                palette,
+                personality,
+                member_seed,
+                transition_key,
+            }
+        })
+        .collect();
+
+    let use_front_separation = visible_count >= 2;
+    view()
+        .relative()
+        .w(px(canvas_w))
+        .h(px(height_px))
+        .flex_shrink_0()
+        .pointer_events(PointerEvents::None)
+        .child(
+            canvas(move || {
+                let reduced = crate::effective_reduce_motion();
+                let t = clock.time_secs.get();
+                clock.observe_repaint();
+                let beh = behavior();
+                let happy_active = !reduced && t < clock.happy_until.get();
+                let cheering_active = !reduced && t < clock.cheering_until.get();
+
+                let mut p = Painter::new();
+                for entry in &prepared {
+                    let st = beh
+                        .member_states
+                        .get(entry.slot.member_idx)
+                        .copied()
+                        .unwrap_or_default();
+                    let mood = if cheering_active {
+                        AvatarMood::Cheering
+                    } else if happy_active {
+                        AvatarMood::Happy
+                    } else {
+                        st.mood
+                    };
+                    let focus = if reduced {
+                        beh.shared_gaze.map(|g| (g.x, g.y)).unwrap_or((0.26, 0.14))
+                    } else if let Some(explicit) = beh.shared_gaze {
+                        (explicit.x, explicit.y)
+                    } else {
+                        compute_group_shared_focus(
+                            room_seed,
+                            (t - entry.slot.gaze_lag_secs).max(0.0),
+                        )
+                    };
+                    let member_gaze = compute_group_member_gaze(focus, entry.slot.slot_norm_x);
+
+                    let (prev_state, progress) = if reduced {
+                        (None, 1.0)
+                    } else {
+                        evaluate_blended_transition(&entry.transition_key, st.motion_state, t)
+                    };
+                    let curr_pose = compute_group_troupe_member_pose(
+                        st.motion_state,
+                        mood,
+                        member_gaze,
+                        entry.personality,
+                        entry.member_seed,
+                        t,
+                        entry.slot.gaze_lag_secs,
+                        reduced,
+                    );
+                    let pose = if let Some(prev) = prev_state {
+                        let prev_pose = compute_group_troupe_member_pose(
+                            prev,
+                            mood,
+                            member_gaze,
+                            entry.personality,
+                            entry.member_seed,
+                            t,
+                            entry.slot.gaze_lag_secs,
+                            reduced,
+                        );
+                        blend_poses(&prev_pose, &curr_pose, progress)
+                    } else {
+                        curr_pose
+                    };
+                    let frame = project_frame(&entry.volume, &pose, entry.palette);
+                    let outline =
+                        (use_front_separation && entry.slot.is_front).then_some((cutout_bg, 3.2));
+                    p = paint_avatar_frame_with_outline_into(
+                        p,
+                        &frame,
+                        entry.slot.x,
+                        entry.slot.y,
+                        entry.slot.size_px,
+                        false,
+                        outline,
+                        false,
+                    );
+                }
+                p
+            })
+            .w(px(canvas_w))
+            .h(px(height_px)),
+        )
 }
 
 #[cfg(test)]
@@ -1495,5 +2331,139 @@ mod tests {
             image_count, 0,
             "static Bot & Group avatars must not mount deferred ViewKind::Image SVGs"
         );
+    }
+
+    #[test]
+    fn group_troupe_ordering_centers_lead_bot_for_three_or_more_members() {
+        assert_eq!(
+            super::order_group_troupe_indices(0, None),
+            Vec::<usize>::new()
+        );
+        assert_eq!(super::order_group_troupe_indices(1, Some(0)), vec![0]);
+        assert_eq!(super::order_group_troupe_indices(2, Some(0)), vec![0, 1]);
+        assert_eq!(super::order_group_troupe_indices(3, Some(0)), vec![1, 0, 2]);
+        assert_eq!(super::order_group_troupe_indices(3, Some(1)), vec![0, 1, 2]);
+        assert_eq!(super::order_group_troupe_indices(3, Some(2)), vec![0, 2, 1]);
+        assert_eq!(super::order_group_troupe_indices(5, Some(4)), vec![0, 4, 1]);
+    }
+
+    #[test]
+    fn group_troupe_layout_aligns_bases_horizontally_and_paints_center_in_front() {
+        let (canvas_w, slots) = super::compute_group_troupe_layout(3, 62.0);
+        assert!(canvas_w > 100.0);
+        assert_eq!(slots.len(), 3);
+
+        // Paint order: left and right teammates first, front-center hero last.
+        let left = slots.iter().find(|s| s.member_idx == 0).unwrap();
+        let center = slots.iter().find(|s| s.member_idx == 1).unwrap();
+        let right = slots.iter().find(|s| s.member_idx == 2).unwrap();
+        assert!(slots[2].is_front && slots[2].member_idx == 1);
+        assert!(center.size_px > left.size_px);
+        assert!((left.size_px - right.size_px).abs() < 1e-3);
+
+        // Strictly left-to-right horizontal row.
+        let left_cx = left.x + left.size_px * 0.5;
+        let center_cx = center.x + center.size_px * 0.5;
+        let right_cx = right.x + right.size_px * 0.5;
+        assert!(left_cx < center_cx && center_cx < right_cx);
+
+        // Visible bottoms align evenly along the top of the group-name pill.
+        let left_bottom = left.y + 0.802 * left.size_px;
+        let center_bottom = center.y + 0.802 * center.size_px;
+        let right_bottom = right.y + 0.802 * right.size_px;
+        assert!((left_bottom - center_bottom).abs() < 1.0);
+        assert!((right_bottom - center_bottom).abs() < 1.0);
+    }
+
+    #[test]
+    fn group_troupe_gaze_converges_all_bots_toward_one_shared_focus() {
+        // Looking downward at center-bottom (e.g. composer): left looks right-down,
+        // center looks straight down, right looks left-down.
+        let left_gaze = super::compute_group_member_gaze((0.0, 0.58), -0.48);
+        let center_gaze = super::compute_group_member_gaze((0.0, 0.58), 0.0);
+        let right_gaze = super::compute_group_member_gaze((0.0, 0.58), 0.48);
+        assert!(left_gaze.x > 0.15);
+        assert!(center_gaze.x.abs() < 1e-4);
+        assert!(right_gaze.x < -0.15);
+        assert!((left_gaze.y - 0.58).abs() < 1e-4);
+        assert!((right_gaze.y - 0.58).abs() < 1e-4);
+
+        // Looking together to the right: all three turn their 3D heads rightward.
+        let focus = (0.58, 0.12);
+        for slot_x in [-0.48_f32, 0.0, 0.48] {
+            let g = super::compute_group_member_gaze(focus, slot_x);
+            assert!(
+                g.x > 0.25,
+                "expected rightward gaze for slot {slot_x}, got {g:?}"
+            );
+            let pose = super::compute_group_troupe_member_pose(
+                super::AvatarMotionState::Idle,
+                super::AvatarMood::Neutral,
+                g,
+                super::BotIdlePersonality::Default,
+                42,
+                1.0,
+                0.0,
+                false,
+            );
+            assert!(
+                pose.yaw > 0.08,
+                "expected 3D rightward yaw for slot {slot_x}, got {}",
+                pose.yaw
+            );
+        }
+
+        // Reduced motion keeps stable converged 3D gaze across timestamps.
+        let g = super::compute_group_member_gaze((0.26, 0.14), -0.48);
+        let p1 = super::compute_group_troupe_member_pose(
+            super::AvatarMotionState::Idle,
+            super::AvatarMood::Neutral,
+            g,
+            super::BotIdlePersonality::Default,
+            7,
+            0.5,
+            0.0,
+            true,
+        );
+        let p2 = super::compute_group_troupe_member_pose(
+            super::AvatarMotionState::Idle,
+            super::AvatarMood::Neutral,
+            g,
+            super::BotIdlePersonality::Default,
+            7,
+            9.5,
+            0.0,
+            true,
+        );
+        assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn peer_bot_avatar_resolves_deterministic_3d_silhouette_and_color() {
+        use vibex_core::{BotAvatarColor, BotAvatarKind, BotId, DiscoverablePeerBotSummary};
+
+        let explicit = DiscoverablePeerBotSummary {
+            bot_id: BotId::parse("bot_remote_clover").unwrap(),
+            slug: "clover".into(),
+            name: "四叶".into(),
+            description: String::new(),
+            avatar_id: Some("preset-orb".into()),
+            avatar_color: Some("#10B981".into()),
+            paused: false,
+            autonomy_preset: Default::default(),
+            execution_policy: Default::default(),
+        };
+        let resolved =
+            super::resolve_peer_bot_avatar("peer:box:bot_remote_clover", Some(&explicit));
+        assert_eq!(resolved.tile_color, BotAvatarColor::Emerald);
+        assert!(matches!(
+            resolved.kind,
+            BotAvatarKind::Silhouette { ref spec } if spec.id == "preset-orb"
+        ));
+
+        let fallback_a = super::resolve_peer_bot_avatar("peer:box:bot_unknown", None);
+        let fallback_b = super::resolve_peer_bot_avatar("peer:box:bot_unknown", None);
+        assert_eq!(fallback_a, fallback_b);
+        assert!(matches!(fallback_a.kind, BotAvatarKind::Silhouette { .. }));
     }
 }

@@ -2366,12 +2366,13 @@ mod tests {
         let mut mounted = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
             Some(
                 view()
                     .w(px(340.0))
                     .h(px(720.0))
                     .child(render_room_inspector(
-                        &snap_c, &room_c, theme, bridge_c, sig,
+                        &snap_c, &room_c, theme, bridge_c, sig, clock,
                     )),
             )
         })
@@ -2447,6 +2448,7 @@ mod tests {
         let mounted_dd = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
             sig.room_synced_id.set(Some(room_dd.id.clone()));
             sig.room_member_dropdown_open.set(true);
             Some(
@@ -2454,7 +2456,7 @@ mod tests {
                     .w(px(340.0))
                     .h(px(720.0))
                     .child(render_room_inspector(
-                        &snap_dd, &room_dd, theme, bridge_dd, sig,
+                        &snap_dd, &room_dd, theme, bridge_dd, sig, clock,
                     )),
             )
         })
@@ -2472,6 +2474,7 @@ mod tests {
         let mounted_cfg = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
             sig.room_synced_id.set(Some(room_cfg.id.clone()));
             sig.room_title.set(room_cfg.title.clone());
             sig.room_settings_open.set(true);
@@ -2480,7 +2483,7 @@ mod tests {
                     .w(px(340.0))
                     .h(px(720.0))
                     .child(render_room_inspector(
-                        &snap_cfg, &room_cfg, theme, bridge_cfg, sig,
+                        &snap_cfg, &room_cfg, theme, bridge_cfg, sig, clock,
                     )),
             )
         })

@@ -38,9 +38,12 @@ use vibex_ui::{
 
 use crate::{
     avatar::{
-        AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive,
-        bot_avatar_live_passive_motion, bot_avatar_live_passive_reactive_behavior,
-        bot_avatar_live_passive_reactive_motion, bot_group_avatar,
+        AvatarLiveClock, GroupTroupeBehavior, GroupTroupeMember, bot_avatar_circle,
+        bot_avatar_live_passive, bot_avatar_live_passive_motion,
+        bot_avatar_live_passive_reactive_behavior, bot_avatar_live_passive_reactive_motion,
+        bot_avatar_live_passive_togglable, bot_group_avatar,
+        bot_group_troupe_live_passive_reactive, resolve_room_sender_avatar,
+        resolve_room_troupe_members_and_states,
     },
     bridge::{
         BotBrandIcon, BotComposerQueueItem, BotDeviceAttentionState, BotLiveDeviceControl,
@@ -5258,6 +5261,12 @@ fn room_stream_memo(
     })
 }
 
+/// Maximum number of recent persisted Bot message turns in a Group Room whose
+/// left 3D avatar stays subscribed to the live 30fps animation clock at once.
+/// Older scrolled-away messages automatically render a crisp static 3D frame
+/// in the same canvas node without remounting or ticking off-screen.
+const ROOM_MAX_LIVE_MESSAGE_AVATARS: usize = 16;
+
 /// Keyed persisted room message entry isolated from live streaming updates so
 /// streaming token deltas never rebuild historical message rows or avatars.
 #[derive(Clone, PartialEq)]
@@ -5266,6 +5275,7 @@ struct RoomPersistedMessageItem {
     show_time: bool,
     same_as_prev: bool,
     same_as_next: bool,
+    live_avatar: bool,
     top_gap_px: f32,
     sender_visual: Option<BotVisualRef>,
     known_entities: Vec<KnownInlineEntity>,
@@ -5632,20 +5642,43 @@ fn room_persisted_items_memo(
             13.0
         };
 
-        let sender_visual = msg
-            .sender_bot_id
-            .as_ref()
-            .and_then(|bid| status_by_id.get(bid))
-            .map(|st| BotVisualRef {
-                name: st.bot.name.clone(),
-                avatar: st.bot.avatar.clone(),
-            });
+        let sender_visual = if msg.sender_kind == BotRoomSenderKind::Bot {
+            if let Some(st) = msg
+                .sender_bot_id
+                .as_ref()
+                .filter(|_| {
+                    msg.sender_instance_id
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                })
+                .and_then(|bid| status_by_id.get(bid))
+            {
+                Some(BotVisualRef {
+                    name: st.bot.name.clone(),
+                    avatar: st.bot.avatar.clone(),
+                })
+            } else {
+                let avatar = resolve_room_sender_avatar(
+                    snap,
+                    msg.sender_bot_id.as_ref(),
+                    msg.sender_instance_id.as_deref(),
+                    &msg.sender_label,
+                );
+                Some(BotVisualRef {
+                    name: msg.sender_label.clone(),
+                    avatar,
+                })
+            }
+        } else {
+            None
+        };
 
         items.push(RoomPersistedMessageItem {
             msg: msg.clone(),
             show_time,
             same_as_prev,
             same_as_next,
+            live_avatar: false,
             top_gap_px,
             sender_visual,
             known_entities: known_entities.clone(),
@@ -5654,6 +5687,17 @@ fn room_persisted_items_memo(
             locale: snap.locale,
             theme,
         });
+    }
+
+    let mut live_budget = ROOM_MAX_LIVE_MESSAGE_AVATARS;
+    for item in items.iter_mut().rev() {
+        if live_budget == 0 {
+            break;
+        }
+        if item.msg.sender_kind == BotRoomSenderKind::Bot && !item.same_as_prev {
+            item.live_avatar = true;
+            live_budget -= 1;
+        }
     }
 
     Some(items)
@@ -5795,9 +5839,14 @@ fn room_live_rows_memo(
         if !is_thinking_placeholder && split_bot_message_bubbles_streaming(&reply.text).is_empty() {
             continue;
         }
-        let sender_avatar = status_by_id
-            .get(&reply.bot_id)
-            .map(|st| st.bot.avatar.clone());
+        let sender_avatar = Some(
+            status_by_id
+                .get(&reply.bot_id)
+                .map(|st| st.bot.avatar.clone())
+                .unwrap_or_else(|| {
+                    resolve_room_sender_avatar(snap, Some(&reply.bot_id), None, &reply.sender_label)
+                }),
+        );
         let accent = sender_avatar
             .as_ref()
             .map(|av| bot_palette(av.tile_color, theme.dark).accent)
@@ -13899,10 +13948,21 @@ fn same_room_sender(a: &BotRoomMessage, b: &BotRoomMessage) -> bool {
 }
 
 #[derive(Clone, PartialEq)]
-struct RoomHeaderMemo {
+struct RoomHeaderIdentityMemo {
+    room_id: String,
     title: String,
-    members: Vec<(BotAvatar, BotExpressionState)>,
+    members: Vec<GroupTroupeMember>,
     theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomHeaderStatusMemo {
+    is_busy: bool,
+    has_needs_you: bool,
+    all_paused: bool,
+    success: Hsla,
+    warning: Hsla,
+    fg_muted: Hsla,
 }
 
 /// Renders the Multi-Bot Group Room IM conversation stage with a persistent
@@ -14152,38 +14212,19 @@ pub fn render_room_chat_stage(
         })
     };
 
-    // Floating standalone group avatar above a compact room-name capsule pill.
-    // The outer animated wrapper stays permanently mounted so opening or closing
-    // the right inspector animates smoothly even during streaming.
-    let header_memo = {
+    // Floating live 3D side-by-side Bot troupe perched directly above the
+    // compact group-name capsule pill. Identity is isolated from live motion
+    // state so the 3D troupe canvas never remounts during streaming or typing.
+    let header_hover_gaze = signal(Option::<GazeTarget>::None);
+    let header_identity_memo = {
         let room_id = room_id.clone();
         computed(move || {
             let theme = theme_memo.get();
             snapshot.with(|snap| {
                 let room = snap.rooms.iter().find(|r| r.id == room_id)?;
-                let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
-                    snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-                let streaming_bot_ids: Vec<&BotId> = snap
-                    .room_streaming_replies
-                    .iter()
-                    .filter(|r| r.room_id == room.id)
-                    .map(|r| &r.bot_id)
-                    .collect();
-                let members: Vec<(BotAvatar, BotExpressionState)> = room
-                    .member_bot_ids
-                    .iter()
-                    .filter_map(|id| status_by_id.get(id))
-                    .take(3)
-                    .map(|s| {
-                        let expr = if streaming_bot_ids.contains(&&s.bot.id) {
-                            BotExpressionState::Working
-                        } else {
-                            s.expression
-                        };
-                        (s.bot.avatar.clone(), expr)
-                    })
-                    .collect();
-                Some(RoomHeaderMemo {
+                let (members, _) = resolve_room_troupe_members_and_states(snap, room, false);
+                Some(RoomHeaderIdentityMemo {
+                    room_id: room.id.clone(),
                     title: room.title.clone(),
                     members,
                     theme,
@@ -14191,29 +14232,71 @@ pub fn render_room_chat_stage(
             })
         })
     };
-    let header_active_memo = {
+    let header_troupe_behavior_memo = {
         let room_id = room_id.clone();
         computed(move || {
+            let user_is_typing = composer_text.with(|t| !t.trim().is_empty());
+            let hover_gaze = header_hover_gaze.get();
+            snapshot
+                .with(|snap| {
+                    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+                    let (_, member_states) =
+                        resolve_room_troupe_members_and_states(snap, room, user_is_typing);
+                    let shared_gaze = hover_gaze
+                        .or_else(|| user_is_typing.then_some(GazeTarget { x: 0.0, y: 0.60 }));
+                    Some(GroupTroupeBehavior {
+                        member_states,
+                        shared_gaze,
+                    })
+                })
+                .unwrap_or_default()
+        })
+    };
+    let header_status_memo = {
+        let room_id = room_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
             snapshot.with(|snap| {
-                let Some(room) = snap.rooms.iter().find(|r| r.id == room_id) else {
-                    return false;
-                };
+                let room = snap.rooms.iter().find(|r| r.id == room_id)?;
                 let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
                     snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
-                let working_count = room
-                    .member_bot_ids
-                    .iter()
-                    .filter_map(|id| status_by_id.get(id))
-                    .filter(|s| {
-                        matches!(s.expression, BotExpressionState::Working)
+                let mut local_count = 0usize;
+                let mut paused_count = 0usize;
+                let mut working_count = 0usize;
+                let mut has_needs_you = false;
+                for id in &room.member_bot_ids {
+                    if let Some(s) = status_by_id.get(id) {
+                        local_count += 1;
+                        if s.bot.paused || matches!(s.expression, BotExpressionState::Paused) {
+                            paused_count += 1;
+                        }
+                        if matches!(s.expression, BotExpressionState::Working)
                             || !s.active_workers.is_empty()
-                    })
-                    .count();
+                        {
+                            working_count += 1;
+                        }
+                        if !s.needs_you.is_empty()
+                            || matches!(s.expression, BotExpressionState::NeedsYou)
+                        {
+                            has_needs_you = true;
+                        }
+                    }
+                }
                 let has_streaming = snap
                     .room_streaming_replies
                     .iter()
                     .any(|r| r.room_id == room.id);
-                working_count > 0 || has_streaming || snap.is_sending_room(&room_id)
+                let is_busy = working_count > 0 || has_streaming || snap.is_sending_room(&room_id);
+                let all_paused =
+                    local_count > 0 && paused_count == local_count && !room.has_remote_members();
+                Some(RoomHeaderStatusMemo {
+                    is_busy,
+                    has_needs_you,
+                    all_paused,
+                    success: theme.success,
+                    warning: theme.warning,
+                    fg_muted: theme.fg_muted,
+                })
             })
         })
     };
@@ -14252,15 +14335,24 @@ pub fn render_room_chat_stage(
         .duration(180.0)
         .ease_out()
         .child(dynamic(move || {
-            let Some(hdr) = header_memo.get() else {
+            let Some(hdr) = header_identity_memo.get() else {
                 return view().into_element();
             };
             let theme = hdr.theme;
             button()
                 .on_press(move || {
                     if !inspector_open.get() {
+                        avatar_clock.trigger_happy();
                         inspector_open.set(true);
                     }
+                })
+                .on_mouse_move(move |ev: &MouseEvent| {
+                    let gx = ((ev.position.x.0 - 76.0) / 76.0).clamp(-0.78, 0.78);
+                    let gy = ((ev.position.y.0 - 32.0) / 48.0).clamp(-0.45, 0.62);
+                    header_hover_gaze.set(Some(GazeTarget { x: gx, y: gy }));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    header_hover_gaze.set(None);
                 })
                 .pointer_events(move || {
                     if inspector_open.get() {
@@ -14277,11 +14369,14 @@ pub fn render_room_chat_stage(
                 .ease_out()
                 .hover(|s| s.scale(1.035))
                 .active(|s| s.scale(0.96))
-                .child(bot_group_avatar(
+                .child(bot_group_troupe_live_passive_reactive(
+                    &hdr.room_id,
                     &hdr.members,
-                    64.0,
+                    move || header_troupe_behavior_memo.get(),
+                    62.0,
                     theme.canvas_bg,
                     theme.dark,
+                    avatar_clock,
                 ))
                 .child(
                     view()
@@ -14292,6 +14387,8 @@ pub fn render_room_chat_stage(
                         .px(px(13.0))
                         .rounded_full()
                         .bg(with_alpha(theme.surface_elevated, 0.96))
+                        .border(px(1.0))
+                        .border_color(with_alpha(theme.border_subtle, 0.85))
                         .shadow_md()
                         .flex_row()
                         .items_center()
@@ -14304,8 +14401,28 @@ pub fn render_room_chat_stage(
                                 .text_color(theme.fg)
                                 .truncate(),
                         )
-                        .child(when(header_active_memo, move || {
-                            render_live_status_dot_canvas(theme.primary, true, avatar_clock)
+                        .child(dynamic(move || {
+                            let Some(st) = header_status_memo.get() else {
+                                return view().into_element();
+                            };
+                            if st.is_busy {
+                                render_live_status_dot_canvas(st.success, true, avatar_clock)
+                                    .into_element()
+                            } else {
+                                let dot_color = if st.has_needs_you {
+                                    st.warning
+                                } else if st.all_paused {
+                                    st.fg_muted
+                                } else {
+                                    st.success
+                                };
+                                view()
+                                    .size(px(6.5))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(dot_color)
+                                    .into_element()
+                            }
                         })),
                 )
                 .into_element()
@@ -14386,6 +14503,7 @@ pub fn render_room_chat_stage(
                 let animate = tracker.take_persisted_entrance(&msg_id);
                 let body_memo = computed(move || item_sig.with(RoomPersistedMessageItem::body_key));
                 let same_as_next_memo = computed(move || item_sig.with(|i| i.same_as_next));
+                let live_avatar_memo = computed(move || item_sig.with(|i| i.live_avatar));
                 let bridge = bridge.clone();
 
                 let inner = dynamic(move || {
@@ -14406,6 +14524,8 @@ pub fn render_room_chat_stage(
                                 &body.msg,
                                 body.same_as_prev,
                                 same_as_next_memo,
+                                live_avatar_memo,
+                                avatar_clock,
                                 body.sender_visual.as_ref(),
                                 &body.known_entities,
                                 &body.bot_visuals,
@@ -15759,7 +15879,7 @@ pub fn render_room_chat_stage(
         .child(composer_overlay)
 }
 
-const ROOM_BOT_AVATAR_SIZE: f32 = 30.0;
+const ROOM_BOT_AVATAR_SIZE: f32 = 34.0;
 
 fn room_bot_fallback_monogram(sender_label: &str) -> String {
     sender_label
@@ -15771,11 +15891,14 @@ fn room_bot_fallback_monogram(sender_label: &str) -> String {
         .unwrap_or_else(|| "B".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_room_bot_avatar_badge(
+    seed_key: &str,
     sender_avatar: Option<&BotAvatar>,
     sender_label: &str,
     expression: BotExpressionState,
-    show_working_halo: bool,
+    live_avatar_memo: Memo<bool>,
+    avatar_clock: AvatarLiveClock,
     accent: Hsla,
     theme: SpaceTheme,
 ) -> impl IntoElement {
@@ -15785,12 +15908,14 @@ fn render_room_bot_avatar_badge(
         .items_center()
         .justify_center();
     if let Some(avatar) = sender_avatar {
-        container.child(bot_avatar_circle(
+        container.child(bot_avatar_live_passive_togglable(
+            seed_key,
             avatar,
             expression,
+            move || live_avatar_memo.get(),
             ROOM_BOT_AVATAR_SIZE,
             theme.dark,
-            show_working_halo,
+            avatar_clock,
         ))
     } else {
         container.rounded_full().bg(with_alpha(accent, 0.16)).child(
@@ -16069,6 +16194,8 @@ fn render_room_message_row_reactive(
     msg: &BotRoomMessage,
     same_as_prev: bool,
     same_as_next_memo: Memo<bool>,
+    live_avatar_memo: Memo<bool>,
+    avatar_clock: AvatarLiveClock,
     sender_visual: Option<&BotVisualRef>,
     known_entities: &[vibex_ui::inline_token::KnownInlineEntity],
     bot_visuals: &[BotTokenVisual],
@@ -16298,10 +16425,19 @@ fn render_room_message_row_reactive(
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.85))
                             .child(render_room_bot_avatar_badge(
+                                &format!(
+                                    "room-msg:{}:{}",
+                                    msg.room_id,
+                                    msg.sender_bot_id
+                                        .as_ref()
+                                        .map(|id| id.as_str())
+                                        .unwrap_or(msg.id.as_str()),
+                                ),
                                 sender_visual.map(|v| &v.avatar),
                                 &msg.sender_label,
                                 BotExpressionState::Idle,
-                                false,
+                                live_avatar_memo,
+                                avatar_clock,
                                 accent,
                                 theme,
                             )),
@@ -29669,6 +29805,7 @@ mod tests {
             show_time: false,
             same_as_prev: false,
             same_as_next: false,
+            live_avatar: false,
             top_gap_px: 4.0,
             sender_visual: None,
             known_entities: Vec::new(),

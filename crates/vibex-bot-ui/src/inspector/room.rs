@@ -16,13 +16,18 @@ use std::{
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    AgentSessionState, BotAvatar, BotExpressionState, BotId, BotItem, BotItemId, BotItemStatus,
+    AgentSessionState, BotExpressionState, BotId, BotItem, BotItemId, BotItemStatus,
     BotManagedSessionState, BotManagedSessionSummary, BotNeedsYouEntry, BotRoomRecord,
     BotRoomReplyMode, BotStatusSnapshot, BotWorkerSummary, QualifiedBotRef, unix_timestamp_ms,
 };
+use vibex_ui::bot_avatar::GazeTarget;
 
 use crate::{
-    avatar::{bot_avatar_circle, bot_group_avatar},
+    avatar::{
+        AvatarLiveClock, GroupTroupeBehavior, bot_avatar_circle,
+        bot_group_troupe_live_passive_reactive, resolve_room_sender_avatar,
+        resolve_room_troupe_members_and_states,
+    },
     bridge::{
         BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, RevealInspectorRequest,
         RevealInspectorTarget,
@@ -209,6 +214,7 @@ pub fn render_room_inspector(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
+    avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement + use<> {
     sig.sync_for_room(room);
 
@@ -225,13 +231,20 @@ pub fn render_room_inspector(
     let effective_refs = room.effective_member_refs();
     let total_member_count = effective_refs.len();
 
-    let hero_members: Vec<(BotAvatar, BotExpressionState)> = room
-        .member_bot_ids
+    let (hero_troupe_members, hero_troupe_states) =
+        resolve_room_troupe_members_and_states(snap, room, false);
+    let all_local_paused = !room.member_bot_ids.is_empty()
+        && !room.has_remote_members()
+        && room
+            .member_bot_ids
+            .iter()
+            .filter_map(|id| status_by_id.get(id))
+            .all(|s| s.bot.paused || matches!(s.expression, BotExpressionState::Paused));
+    let has_streaming = snap
+        .room_streaming_replies
         .iter()
-        .filter_map(|id| status_by_id.get(id))
-        .take(3)
-        .map(|s| (s.bot.avatar.clone(), s.expression))
-        .collect();
+        .any(|r| r.room_id == room.id)
+        || snap.is_sending_room(&room.id);
 
     let filter_member = sig.room_filter_member.get();
     let needs_you_only = sig.room_needs_you_only.get();
@@ -302,20 +315,42 @@ pub fn render_room_inspector(
     let dropdown_open = sig.room_member_dropdown_open.get();
     let name_editing = sig.room_name_editing.get();
 
-    let title_node: AnyElement = if name_editing {
+    let is_room_busy = activity.total_running > 0 || has_streaming;
+    let hero_dot_color = if is_room_busy {
+        theme.success
+    } else if activity.total_needs_you > 0 {
+        theme.warning
+    } else if all_local_paused {
+        theme.fg_muted
+    } else {
+        theme.success
+    };
+    let mut hero_status_dot = view()
+        .size(px(6.5))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(hero_dot_color);
+    if is_room_busy && !crate::effective_reduce_motion() {
+        hero_status_dot = hero_status_dot.animate_pulse();
+    }
+
+    let title_pill: AnyElement = if name_editing {
         let rid_submit = room.id.clone();
         let rid_save = room.id.clone();
         let b_submit = bridge.clone();
         let b_save = bridge.clone();
         view()
+            .mt(px(-7.0))
+            .z_index(1)
             .w_full()
-            .max_w(px(230.0))
-            .px(px(6.0))
-            .py(px(3.0))
-            .rounded(px(8.0))
-            .bg(theme.surface_subtle)
+            .max_w(px(236.0))
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded_full()
+            .bg(with_alpha(theme.surface_elevated, 0.96))
             .border_1()
             .border_color(theme.primary)
+            .shadow_md()
             .flex_row()
             .items_center()
             .gap(px(4.0))
@@ -327,8 +362,8 @@ pub fn render_room_inspector(
                     .placeholder(locale.tr("Group name", "群聊名称", "群聊名稱"))
                     .placeholder_color(theme.fg_muted)
                     .caret_color(theme.primary)
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg)
                     .on_change(move |v: &str| sig.room_title.set(v.to_string()))
                     .on_key_press(move |key: &str| {
@@ -395,22 +430,30 @@ pub fn render_room_inspector(
             })
             .on_mouse_enter(move |_ev: &MouseEvent| title_hovered.set(true))
             .on_mouse_leave(move |_ev: &MouseEvent| title_hovered.set(false))
-            .max_w(relative(1.0))
-            .px(px(6.0))
-            .py(px(1.5))
-            .rounded(px(7.0))
+            .mt(px(-7.0))
+            .z_index(1)
+            .h(px(28.0))
+            .max_w(px(252.0))
+            .px(px(13.0))
+            .rounded_full()
+            .bg(with_alpha(theme.surface_elevated, 0.96))
+            .border_1()
+            .border_color(with_alpha(theme.border_subtle, 0.9))
+            .shadow_md()
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(4.5))
+            .gap(px(6.0))
             .cursor_pointer()
+            .transition_colors()
+            .duration(120.0)
             .hover(move |s| s.bg(theme.surface_hover))
             .child(
                 text(room.title.clone())
                     .flex_shrink(1.0)
                     .min_w(px(0.0))
-                    .text_size(px(15.5))
-                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg)
                     .truncate(),
             )
@@ -418,13 +461,18 @@ pub fn render_room_inspector(
                 move || title_hovered.get(),
                 move || {
                     svg(icons::edit_pencil())
-                        .size(px(11.0))
+                        .size(px(10.5))
                         .flex_shrink_0()
                         .text_color(theme.fg_muted)
                 },
             ))
+            .child(hero_status_dot)
             .into_element()
     };
+
+    let hero_hover_gaze = signal(Option::<GazeTarget>::None);
+    let troupe_height = if sig.is_narrow() { 58.0 } else { 66.0 };
+    let troupe_states = hero_troupe_states;
 
     let mut hero = view()
         .w_full()
@@ -473,61 +521,84 @@ pub fn render_room_inspector(
                 )),
         )
         .child(
-            button()
-                .on_press(move || {
-                    sig.room_member_dropdown_open.set(!dropdown_open);
-                })
-                .relative()
-                .p(px(4.0))
-                .rounded_full()
-                .bg(if dropdown_open {
-                    theme.surface_active
-                } else {
-                    Hsla::transparent_black()
-                })
-                .hover(move |s| s.bg(theme.surface_hover))
-                .cursor_pointer()
-                .child(bot_group_avatar(
-                    &hero_members,
-                    52.0,
-                    theme.inspector_bg,
-                    theme.dark,
-                ))
+            view()
+                .w_full()
+                .flex_col()
+                .items_center()
                 .child(
-                    view()
-                        .absolute()
-                        .bottom(px(1.0))
-                        .right(px(1.0))
-                        .size(px(16.0))
+                    button()
+                        .on_press(move || {
+                            avatar_clock.trigger_happy();
+                            sig.room_member_dropdown_open.set(!dropdown_open);
+                        })
+                        .on_mouse_move(move |ev: &MouseEvent| {
+                            let gx = ((ev.position.x.0 - 64.0) / 64.0).clamp(-0.78, 0.78);
+                            let gy = ((ev.position.y.0 - 32.0) / 42.0).clamp(-0.45, 0.62);
+                            hero_hover_gaze.set(Some(GazeTarget { x: gx, y: gy }));
+                        })
+                        .on_mouse_leave(move |_ev: &MouseEvent| {
+                            hero_hover_gaze.set(None);
+                        })
+                        .px(px(6.0))
+                        .pt(px(2.0))
+                        .rounded(px(14.0))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(140.0)
+                        .ease_out()
+                        .hover(|s| s.scale(1.03))
+                        .active(|s| s.scale(0.97))
+                        .child(bot_group_troupe_live_passive_reactive(
+                            &format!("inspector:{}", room.id),
+                            &hero_troupe_members,
+                            move || GroupTroupeBehavior {
+                                member_states: troupe_states.clone(),
+                                shared_gaze: hero_hover_gaze.get(),
+                            },
+                            troupe_height,
+                            theme.inspector_bg,
+                            theme.dark,
+                            avatar_clock,
+                        )),
+                )
+                .child(title_pill)
+                .child(
+                    button()
+                        .on_press(move || {
+                            sig.room_member_dropdown_open.set(!dropdown_open);
+                        })
+                        .mt(px(5.0))
+                        .px(px(7.0))
+                        .py(px(2.0))
                         .rounded_full()
-                        .bg(theme.surface_card)
-                        .border_1()
-                        .border_color(theme.border_subtle)
+                        .bg(if dropdown_open {
+                            theme.surface_active
+                        } else {
+                            Hsla::transparent_black()
+                        })
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(px(4.0))
+                        .cursor_pointer()
+                        .child(
+                            text(status_line_text)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(status_line_color)
+                                .truncate(),
+                        )
                         .child(
                             svg(if dropdown_open {
                                 icons::chevron_up()
                             } else {
                                 icons::chevron_down()
                             })
-                            .size(px(9.5))
+                            .size(px(10.0))
+                            .flex_shrink_0()
                             .text_color(theme.fg_muted),
                         ),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .items_center()
-                .gap(px(2.5))
-                .child(title_node)
-                .child(
-                    text(status_line_text)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_line_color)
-                        .truncate(),
                 ),
         );
 
@@ -692,10 +763,21 @@ fn render_member_status_dropdown(
                 .unwrap_or_else(|| member_ref.bot_id.as_str())
                 .to_string();
             let peer_online = peer_online_by_id.get(inst).copied().unwrap_or(false);
+            let remote_avatar = resolve_room_sender_avatar(
+                snap,
+                Some(&member_ref.bot_id),
+                Some(inst),
+                &display_name,
+            );
+            let remote_expr = if peer_online {
+                BotExpressionState::Idle
+            } else {
+                BotExpressionState::Paused
+            };
             panel = panel.child(
                 view()
                     .w_full()
-                    .h(px(28.0))
+                    .h(px(30.0))
                     .px(px(6.0))
                     .flex_row()
                     .items_center()
@@ -708,11 +790,13 @@ fn render_member_status_dropdown(
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(view().size(px(6.5)).rounded_full().bg(if peer_online {
-                                theme.success
-                            } else {
-                                theme.fg_muted
-                            }))
+                            .child(bot_avatar_circle(
+                                &remote_avatar,
+                                remote_expr,
+                                20.0,
+                                theme.dark,
+                                false,
+                            ))
                             .child(
                                 text(display_name)
                                     .flex_shrink(1.0)
