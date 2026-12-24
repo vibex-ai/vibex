@@ -1097,20 +1097,38 @@ fn file_viewer(
             };
             let force_source = find.get() || jump.get() || preview.line.is_some();
             let body = match preview.kind {
-                FilePreviewKindView::Markdown if !force_source => scroll()
-                    .flex_1()
-                    .child(
-                        view()
-                            .w_full()
-                            .px(px(theme::SPACING_LG))
-                            .py(px(theme::SPACING_SM))
-                            .child(markdown::static_block(
-                                preview.body,
-                                theme::font_body(),
-                                theme::foreground,
-                            )),
-                    )
-                    .into_element(),
+                FilePreviewKindView::Markdown if !force_source => {
+                    let current_file = path.get_untracked();
+                    let on_open_file = host.on_open_file.clone();
+                    scroll()
+                        .flex_1()
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(theme::SPACING_LG))
+                                .py(px(theme::SPACING_SM))
+                                .child(markdown::static_block_with_link_handler(
+                                    preview.body,
+                                    theme::font_body(),
+                                    theme::foreground,
+                                    move |url| match markdown::classify_markdown_link(
+                                        url,
+                                        current_file.as_deref(),
+                                    ) {
+                                        markdown::MarkdownLinkTarget::External(external) => {
+                                            markdown::open_external_link_if_allowed(&external);
+                                        }
+                                        markdown::MarkdownLinkTarget::LocalPath { path, line } => {
+                                            on_open_file(&path, line);
+                                        }
+                                        markdown::MarkdownLinkTarget::Anchor(_)
+                                        | markdown::MarkdownLinkTarget::VibexUri(_)
+                                        | markdown::MarkdownLinkTarget::Unsupported => {}
+                                    },
+                                )),
+                        )
+                        .into_element()
+                }
                 FilePreviewKindView::Image => view()
                     .flex_1()
                     .min_h(px(0.0))
@@ -1486,5 +1504,55 @@ mod tests {
     fn split_source_lines_preserves_empty_lines_and_handles_empty_file() {
         assert_eq!(split_source_lines(""), vec![String::new()]);
         assert_eq!(split_source_lines("a\n\nb"), vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn markdown_preview_routes_relative_links_to_in_app_file_viewer() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        #[component]
+        fn MarkdownFileLinkRoot() -> impl IntoElement {
+            markdown::install_text_view_parts();
+            let opened = signal(String::new());
+            let host = FilesHost {
+                entries: signal(Vec::new()),
+                search: signal(Vec::new()),
+                searching: signal(false),
+                path: signal(Some("docs/architecture/README.md".to_owned())),
+                file: signal(Some(FilePreview {
+                    title: "README.md".to_owned(),
+                    body: "See [Baseline Doc](../specs/baseline.md#L24) for details.".to_owned(),
+                    truncated: false,
+                    language: "markdown".to_owned(),
+                    kind: FilePreviewKindView::Markdown,
+                    image_uri: None,
+                    line: None,
+                })),
+                error: signal(None),
+                on_search: Rc::new(|_, _| {}),
+                on_refresh: Rc::new(|| {}),
+                on_collapse: Rc::new(|| {}),
+                on_open_dir: Rc::new(|_| {}),
+                on_open_file: Rc::new(move |path, line| {
+                    opened.set(format!("Opened: {path}:{line:?}"));
+                }),
+                on_back: Rc::new(|| {}),
+            };
+            view()
+                .size_full()
+                .flex_col()
+                .child(files(host))
+                .child(text(move || opened.get()))
+        }
+
+        let mut config = EngineConfig::new(Root::of::<MarkdownFileLinkRoot>());
+        config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("Baseline Doc").unwrap();
+        app.press("Baseline Doc").unwrap();
+        app.wait_for("Opened: docs/specs/baseline.md:Some(24)")
+            .unwrap();
     }
 }

@@ -148,6 +148,7 @@ pub fn App() -> impl IntoElement {
     let settings = SettingsState::new(&data);
     settings.apply();
     register_terminal_fonts();
+    vibex_mobile_ui::ui::markdown::install_text_view_parts();
     vibex_mobile_ui::update::watch();
 
     let connected = pairing.connected();

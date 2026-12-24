@@ -7234,7 +7234,14 @@ pub(crate) fn bot_agent_bubble(
                         streaming,
                         known_entities,
                         on_activate_inline_token,
-                        |view| view.selectable(true),
+                        |view| {
+                            view.w_full()
+                                .min_w(px(0.0))
+                                .selectable(true)
+                                .text_size(px(theme::font_body()))
+                                .line_height(theme::line_height_for(theme::font_body()))
+                                .text_color(theme::foreground)
+                        },
                     ),
                 )
                 .child(when(

@@ -494,6 +494,33 @@ pub fn hairline() -> Hsla {
     border_subtle().opacity(0.6)
 }
 
+/// Adaptive hairline stroke for subtle borders such as Markdown code blocks.
+pub fn hairline_adaptive() -> AdaptiveColor {
+    adaptive_token("sidebar-border").opacity(0.6)
+}
+
+/// Adaptive recessed wash for fenced Markdown code blocks.
+///
+/// Uses a translucent foreground wash rather than `muted` (`block_inset`) so
+/// fenced code blocks keep clear layering on pages, cards, and nested
+/// `block_inset` / `fill` document wells in both light and dark appearances.
+pub fn code_surface_adaptive() -> AdaptiveColor {
+    let fg = theme().foreground;
+    AdaptiveColor {
+        light: fg.light.alpha(0.045),
+        dark: fg.dark.alpha(0.075),
+    }
+}
+
+/// Adaptive subtle wash behind inline Markdown `code` spans and `<kbd>` keys.
+pub fn inline_code_bg_adaptive() -> AdaptiveColor {
+    let fg = theme().foreground;
+    AdaptiveColor {
+        light: fg.light.alpha(0.065),
+        dark: fg.dark.alpha(0.11),
+    }
+}
+
 /// The chosen segment of a track, raised off it: the card surface in the
 /// light appearance, a stronger wash in the dark one, where a card would sink
 /// into the track instead.

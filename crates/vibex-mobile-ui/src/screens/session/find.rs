@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use nsh_base::text_view::{
     Block, Document, Inline, ListItem, MarkdownOptions, MarkdownStream, Parser, Table, TableCell,
-    TextViewLinks, TextViewSelectionEvent,
+    TextViewLinkPressEvent, TextViewLinks, TextViewSelectionEvent,
 };
 use nsh_core::{element::TextSelectionEvent, prelude::*};
 
@@ -307,7 +307,11 @@ pub fn marked_markdown_view(
                 streaming: streaming.get(),
                 ..MarkdownOptions::default()
             })
-            .links(TextViewLinks::Open)
+            .links(TextViewLinks::Report)
+            .code_block_actions(markdown::default_code_block_actions)
+            .on_link_press(|event: &TextViewLinkPressEvent| {
+                markdown::open_external_link_if_allowed(&event.url);
+            })
             .on_selection_change(move |event: &TextViewSelectionEvent| {
                 selection.set_active(!event.text.is_empty());
             }),
@@ -349,7 +353,11 @@ pub fn marked_markdown_view_with_tokens(
                 streaming: streaming.get(),
                 ..MarkdownOptions::default()
             })
-            .links(TextViewLinks::Open)
+            .links(TextViewLinks::Report)
+            .code_block_actions(markdown::default_code_block_actions)
+            .on_link_press(|event: &TextViewLinkPressEvent| {
+                markdown::open_external_link_if_allowed(&event.url);
+            })
             .render_custom(move |node| {
                 known.with_untracked(|entities| {
                     crate::ui::inline_token::render_custom_inline_token(
@@ -435,8 +443,17 @@ pub fn marked_user_message_view(
         let document = marked_document(doc, &query, &color);
         let activate = on_activate.clone();
         nsh_base::text_view::text_view()
+            .w_full()
+            .min_w(px(0.0))
             .document(Some(document))
+            .links(TextViewLinks::Report)
             .selectable(true)
+            .text_size(px(theme::font_body()))
+            .line_height(theme::line_height_for(theme::font_body()))
+            .text_color(theme::foreground)
+            .on_link_press(|event: &TextViewLinkPressEvent| {
+                markdown::open_external_link_if_allowed(&event.url);
+            })
             .on_selection_change(move |event: &TextViewSelectionEvent| {
                 selection.set_active(!event.text.is_empty());
             })
