@@ -5629,9 +5629,9 @@ impl ManagementCenter {
     }
 
     fn present_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let error = self.error.take();
+        let error = self.error.take().or_else(|| self.plugins.error.take());
         let agent_auth_error = self.agent_auth_error.take();
-        let notice = self.notice.take();
+        let notice = self.notice.take().or_else(|| self.plugins.notice.take());
 
         if let Some(ref err) = error {
             self.nsh.inline_error = Some(err.clone());

@@ -409,22 +409,6 @@ fn render_plugins_overview(
 
     if let Some(busy_msg) = plugins.busy_message.as_deref() {
         stage_col = stage_col.child(render_busy_progress_banner(busy_msg, theme));
-    } else if let Some(error) = plugins.error.as_deref() {
-        stage_col = stage_col.child(callout_banner(
-            icons::alert_triangle(),
-            error,
-            theme.danger,
-            None,
-            theme,
-        ));
-    } else if let Some(notice) = plugins.notice.as_deref() {
-        stage_col = stage_col.child(callout_banner(
-            icons::info(),
-            notice,
-            theme.info,
-            None,
-            theme,
-        ));
     }
 
     let sub_content = match plugins.sub_view {

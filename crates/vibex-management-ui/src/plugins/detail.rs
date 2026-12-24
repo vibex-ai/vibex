@@ -215,22 +215,6 @@ pub fn render_plugin_detail_workbench(
         .gap(px(18.0));
     if let Some(busy_msg) = plugins.busy_message.as_deref() {
         stage_col = stage_col.child(super::render_busy_progress_banner(busy_msg, theme));
-    } else if let Some(error) = plugins.error.as_deref() {
-        stage_col = stage_col.child(callout_banner(
-            icons::alert_triangle(),
-            error,
-            theme.danger,
-            None,
-            theme,
-        ));
-    } else if let Some(notice) = plugins.notice.as_deref() {
-        stage_col = stage_col.child(callout_banner(
-            icons::info(),
-            notice,
-            theme.info,
-            None,
-            theme,
-        ));
     }
     stage_col = stage_col
         .child(identity)
