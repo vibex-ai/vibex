@@ -171,9 +171,10 @@ impl Component for ManagementRoot {
         let b_main = bridge.clone();
         let b_modal = bridge;
 
-        // Lightweight snapshot sync driver: updates section local state and
-        // coarse shell routing without tearing down focused inputs.
-        let sync_driver = dynamic(move || {
+        // Lightweight snapshot sync effect: updates section local state and
+        // coarse shell routing outside view evaluation so focused inputs stay
+        // mounted and theme transitions never mutate signals mid-render.
+        effect(move || {
             let snap = snap_sig.get();
             agents_local.sync_from_snapshot(&snap);
             providers_local.sync_from_snapshot(&snap);
@@ -197,7 +198,6 @@ impl Component for ManagementRoot {
             if modal_chrome_key.get_untracked() != next_modal_chrome {
                 modal_chrome_key.set(next_modal_chrome);
             }
-            view().size(px(0.0)).into_element()
         });
 
         let shell = dynamic(move || {
@@ -477,7 +477,6 @@ impl Component for ManagementRoot {
         view()
             .size_full()
             .relative()
-            .child(sync_driver)
             .child(shell)
             .child(modal_layer)
     }

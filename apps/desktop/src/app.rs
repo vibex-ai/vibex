@@ -18141,9 +18141,11 @@ impl VibexWorkbench {
             .is_some(),
         );
         theme::apply_appearance(&ui_state.appearance, backdrop, Some(window), cx);
+        let effective_has_wallpaper = backdrop.is_wallpaper()
+            || crate::plugin_theme_visuals::active_wallpaper(cx.theme().is_dark()).is_some();
         theme::apply_workbench_window_backdrop(
             &ui_state.appearance,
-            backdrop.is_wallpaper(),
+            effective_has_wallpaper,
             window,
         );
         Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
@@ -18702,6 +18704,7 @@ impl VibexWorkbench {
                 ManagementEvent::PluginsCatalogChanged => {
                     this.refresh_plugin_slots(cx);
                 }
+                ManagementEvent::ThemeAppearanceChanged => {}
                 ManagementEvent::RouteGroupOrderChanged {
                     agent_id,
                     ordered_route_ids,
@@ -18759,6 +18762,14 @@ impl VibexWorkbench {
                 }
                 ManagementEvent::OpenPluginView { plugin_id, view_id } => {
                     this.open_plugin_view_by_id(plugin_id, view_id, window, cx);
+                }
+                ManagementEvent::PluginsCatalogChanged
+                | ManagementEvent::ThemeAppearanceChanged => {
+                    this.sync_workbench_window_backdrop(window, cx);
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.reload_theme_palette_cards(cx);
+                    });
+                    cx.notify();
                 }
                 _ => {}
             },
@@ -19680,17 +19691,17 @@ impl VibexWorkbench {
 
     pub(crate) fn bind_to_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_handle = Some(window.window_handle());
-        let has_wallpaper = self.background_image_path().is_some();
-        theme::apply_workbench_window_backdrop(&self.ui_state.appearance, has_wallpaper, window);
         if self.ui_state.appearance.theme == ModelThemeMode::System {
             let backdrop = self.backdrop();
             theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
         }
+        self.sync_workbench_window_backdrop(window, cx);
         self.appearance_subscription =
             Some(cx.observe_window_appearance(window, |this, window, cx| {
                 if this.ui_state.appearance.theme == ModelThemeMode::System {
                     let backdrop = this.backdrop();
                     theme::apply_appearance(&this.ui_state.appearance, backdrop, Some(window), cx);
+                    this.sync_workbench_window_backdrop(window, cx);
                     cx.notify();
                 }
             }));
@@ -79078,6 +79089,7 @@ impl VibexWorkbench {
         self.ui_state.appearance.theme = mode;
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
     }
@@ -79098,6 +79110,7 @@ impl VibexWorkbench {
         }
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
     }
@@ -79116,6 +79129,7 @@ impl VibexWorkbench {
         selection.select_dark(dark_id);
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
     }
@@ -80625,7 +80639,6 @@ impl VibexWorkbench {
             self.config.as_ref().map(|config| config.home_dir.as_path()),
             &self.ui_state.appearance.background_image,
         )
-        .or_else(crate::plugin_theme_visuals::any_active_wallpaper_path)
     }
 
     /// Resolves the effective wallpaper path and settings for the current
@@ -80647,6 +80660,40 @@ impl VibexWorkbench {
         crate::plugin_theme_visuals::active_wallpaper(is_dark)
     }
 
+    /// Returns `true` when either a personal background image or the active
+    /// theme pack provides a wallpaper for the current light/dark appearance.
+    pub(crate) fn has_effective_wallpaper(&self, cx: &App) -> bool {
+        self.effective_wallpaper(cx.theme().is_dark()).is_some()
+    }
+
+    /// Synchronizes the OS window backdrop (`Blurred` vs opaque/transparent)
+    /// against both the personal wallpaper and any active Theme Pack v2
+    /// wallpaper.
+    pub(crate) fn sync_workbench_window_backdrop(&self, window: &mut Window, cx: &App) {
+        theme::apply_workbench_window_backdrop(
+            &self.ui_state.appearance,
+            self.has_effective_wallpaper(cx),
+            window,
+        );
+    }
+
+    pub(crate) fn sync_workbench_window_backdrop_from_handle(&self, cx: &mut Context<Self>) {
+        if let Some(window_handle) = self.window_handle {
+            let wb = cx.weak_entity();
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = wb.update(cx, |this, cx| {
+                    this.sync_workbench_window_backdrop(window, cx);
+                });
+            });
+        }
+    }
+
+    pub(crate) fn reload_settings_theme_palette_cards(&self, cx: &mut App) {
+        self.settings_view.update(cx, |settings, cx| {
+            settings.reload_theme_palette_cards(cx);
+        });
+    }
+
     /// What the appearance pass paints behind the workbench's surfaces.
     fn backdrop(&self) -> theme::Backdrop {
         theme::Backdrop::for_wallpaper(self.background_image_path().is_some())
@@ -80660,11 +80707,7 @@ impl VibexWorkbench {
     fn apply_background_image_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
-        theme::apply_workbench_window_backdrop(
-            &self.ui_state.appearance,
-            backdrop.is_wallpaper(),
-            window,
-        );
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
     }
@@ -80877,15 +80920,14 @@ impl VibexWorkbench {
             return;
         }
         self.ui_state.appearance.sidebar_frosted_glass = enabled;
-        let has_wallpaper = self.background_image_path().is_some();
-        if enabled && has_wallpaper {
+        if enabled && self.background_image_path().is_some() {
             let sidebar_blur = appearance_background::effective_sidebar_blur_percent(
                 &self.ui_state.appearance.background_image,
                 true,
             );
             let _ = self.resolve_blurred_wallpaper_path(sidebar_blur, cx);
         }
-        theme::apply_workbench_window_backdrop(&self.ui_state.appearance, has_wallpaper, window);
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
     }
@@ -81123,11 +81165,7 @@ impl VibexWorkbench {
         });
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
-        theme::apply_workbench_window_backdrop(
-            &self.ui_state.appearance,
-            backdrop.is_wallpaper(),
-            window,
-        );
+        self.sync_workbench_window_backdrop(window, cx);
         locale::apply_locale(self.ui_state.appearance.locale);
         self.sync_locale_dependents(window, cx);
         crate::system_tray::update_locale(self.resolved_locale(), cx);
@@ -99217,10 +99255,13 @@ impl VibexWorkbench {
                                     )
                                     .when_some(
                                         crate::plugin_theme_visuals::render_composer_border_shimmer(
+                                            "new-session",
                                             cx.theme().is_dark(),
                                             false,
                                             self.plugin_reduced_motion(),
                                             20.0,
+                                            window,
+                                            cx,
                                         ),
                                         |this, shimmer| this.child(shimmer),
                                     )
@@ -118975,10 +119016,13 @@ impl VibexWorkbench {
                             )
                             .when_some(
                                 crate::plugin_theme_visuals::render_composer_border_shimmer(
+                                    "session",
                                     is_dark,
                                     pane_focused || composer_input_focused,
                                     self.plugin_reduced_motion(),
                                     composer_surface_radius,
+                                    window,
+                                    cx,
                                 ),
                                 |this, shimmer| this.child(shimmer),
                             )
@@ -122917,7 +122961,7 @@ impl VibexWorkbench {
         // The panel spans what the sidebar leaves and lifts every column above
         // it, the rail included, instead of stopping at the conversation's own
         // right edge.
-        let has_wallpaper = self.background_image_path().is_some();
+        let has_wallpaper = self.has_effective_wallpaper(cx);
         let frosted_window_blur =
             theme::sidebar_window_blur_active(&self.ui_state.appearance, has_wallpaper);
         let window_radii = gpui_component::window_corner_radii(window, cx);
@@ -135346,10 +135390,16 @@ impl FoundationSettings {
         self.open_seq = self.open_seq.wrapping_add(1);
         self.shortcut_note = None;
         self.scroll_to_target = None;
+        self.theme_palette_cards = build_theme_palette_cards();
         self.operator_access.reset_loaded();
         self.im_channels.reset_loaded();
         self.phone_devices.stop_polling();
         self.activate_settings_section(SettingsSection::General, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reload_theme_palette_cards(&mut self, cx: &mut Context<Self>) {
+        self.theme_palette_cards = build_theme_palette_cards();
         cx.notify();
     }
 
@@ -139482,7 +139532,9 @@ impl FoundationSettings {
                             this.handle_nsh_command(cmd, window, cx);
                         })
                     });
-                    if updated.is_err() || matches!(updated, Ok(Err(_))) {
+                    if (updated.is_err() || matches!(updated, Ok(Err(_))))
+                        && this.upgrade().is_none()
+                    {
                         break;
                     }
                 }
@@ -141276,7 +141328,7 @@ impl Render for VibexWorkbench {
             let appearance = self.ui_state.appearance.clone();
             let backdrop = self.backdrop();
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
-            theme::apply_workbench_window_backdrop(&appearance, backdrop.is_wallpaper(), window);
+            self.sync_workbench_window_backdrop(window, cx);
             locale::apply_locale(appearance.locale);
             self.sync_locale_dependents(window, cx);
             self.settings_view.update(cx, |settings, cx| {
@@ -141507,6 +141559,8 @@ impl Render for VibexWorkbench {
                 crate::plugin_theme_visuals::render_ambient_effect_layer(
                     is_dark,
                     self.plugin_reduced_motion(),
+                    window,
+                    cx,
                 )
             })
             .flatten();

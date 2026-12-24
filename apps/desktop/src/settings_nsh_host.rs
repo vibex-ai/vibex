@@ -80,18 +80,49 @@ pub(crate) fn hsla_to_css_hex(color: Hsla) -> String {
 
 pub(crate) fn build_settings_theme_palette<T>(cx: &Context<T>) -> SettingsThemePalette {
     let p = crate::nsh_host::build_nsh_theme_palette(cx);
+    let is_dark = p.dark;
+    let mode = if is_dark {
+        vibex_ui::GpuiThemeMode::Dark
+    } else {
+        vibex_ui::GpuiThemeMode::Light
+    };
+    // Settings is presented inside a floating modal Dialog whose GPUI wrapper
+    // is transparent so NSH draws the rounded modal shell. Resolve structural
+    // modal surfaces from the authored opaque palette rather than the
+    // wallpaper-faded theme colors so Settings stays crisp and solid even when
+    // a personal or theme-pack wallpaper is active behind the workbench.
+    let def = theme::active_theme(mode);
+    let background = theme::semantic_color_for(def, "background").alpha(1.0);
+    let sidebar = theme::semantic_color_for(def, "sidebar").alpha(1.0);
+    let card = theme::semantic_color_for(def, "card").alpha(1.0);
+    let muted = theme::semantic_color_for(def, "muted").alpha(1.0);
+    let popover = theme::semantic_color_for(def, "popover").alpha(1.0);
+    let foreground = theme::semantic_color_for(def, "foreground");
+    let composer_surface = theme::semantic_color_for(def, "composer-surface").alpha(1.0);
+    let module_surface = if is_dark {
+        background.blend(card.opacity(0.35))
+    } else {
+        muted
+    };
+    let pill_track = background.blend(muted.opacity(0.60));
+    let input_bg = if is_dark {
+        crate::motion::mix(composer_surface, foreground, 0.055)
+    } else {
+        composer_surface
+    };
+
     SettingsThemePalette {
         dark: p.dark,
-        canvas_bg: p.canvas_bg,
-        sidebar_bg: p.sidebar_bg,
-        surface_card: p.surface_card,
-        surface_tile: p.surface_tile,
-        surface_elevated: p.surface_elevated,
+        canvas_bg: hsla_to_theme_rgba(background),
+        sidebar_bg: hsla_to_theme_rgba(sidebar),
+        surface_card: hsla_to_theme_rgba(module_surface),
+        surface_tile: hsla_to_theme_rgba(card),
+        surface_elevated: hsla_to_theme_rgba(popover),
         surface_subtle: p.surface_subtle,
         surface_hover: p.surface_hover,
         surface_active: p.surface_active,
-        pill_track: p.pill_track,
-        input_bg: p.input_bg,
+        pill_track: hsla_to_theme_rgba(pill_track),
+        input_bg: hsla_to_theme_rgba(input_bg),
         fg: p.fg,
         fg_secondary: p.fg_secondary,
         fg_muted: p.fg_muted,
@@ -110,10 +141,29 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
 ) -> String {
     let t = cx.theme();
     let is_dark = t.is_dark();
+    let mode = if is_dark {
+        vibex_ui::GpuiThemeMode::Dark
+    } else {
+        vibex_ui::GpuiThemeMode::Light
+    };
+    let def = theme::active_theme(mode);
+    let background = theme::semantic_color_for(def, "background").alpha(1.0);
+    let card = theme::semantic_color_for(def, "card").alpha(1.0);
+    let muted = theme::semantic_color_for(def, "muted").alpha(1.0);
+    let secondary = theme::semantic_color_for(def, "secondary").alpha(1.0);
+    let popover = theme::semantic_color_for(def, "popover").alpha(1.0);
+    let sidebar = theme::semantic_color_for(def, "sidebar").alpha(1.0);
+    let composer_surface = theme::semantic_color_for(def, "composer-surface").alpha(1.0);
+    let module_surface = if is_dark {
+        background.blend(card.opacity(0.35))
+    } else {
+        muted
+    };
+
     let mut theme_map = serde_json::Map::new();
     theme_map.insert(
         "background".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.background)),
+        serde_json::Value::String(hsla_to_css_hex(background)),
     );
     theme_map.insert(
         "foreground".to_string(),
@@ -121,7 +171,7 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
     );
     theme_map.insert(
         "card".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(theme::module_surface(is_dark))),
+        serde_json::Value::String(hsla_to_css_hex(module_surface)),
     );
     theme_map.insert(
         "card-foreground".to_string(),
@@ -129,7 +179,7 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
     );
     theme_map.insert(
         "popover".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover)),
+        serde_json::Value::String(hsla_to_css_hex(popover)),
     );
     theme_map.insert(
         "popover-foreground".to_string(),
@@ -145,7 +195,7 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
     );
     theme_map.insert(
         "secondary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary)),
+        serde_json::Value::String(hsla_to_css_hex(secondary)),
     );
     theme_map.insert(
         "secondary-foreground".to_string(),
@@ -153,7 +203,7 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
     );
     theme_map.insert(
         "muted".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted)),
+        serde_json::Value::String(hsla_to_css_hex(muted)),
     );
     theme_map.insert(
         "muted-foreground".to_string(),
@@ -181,10 +231,7 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
     );
     theme_map.insert(
         "input".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(theme::semantic_color(
-            "composer-surface",
-            is_dark,
-        ))),
+        serde_json::Value::String(hsla_to_css_hex(composer_surface)),
     );
     theme_map.insert(
         "ring".to_string(),
@@ -192,7 +239,7 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
     );
     theme_map.insert(
         "sidebar".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.sidebar)),
+        serde_json::Value::String(hsla_to_css_hex(sidebar)),
     );
     theme_map.insert(
         "sidebar-foreground".to_string(),
@@ -214,7 +261,12 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
             serde_json::Value::String(code_font.to_string()),
         );
     }
-    serde_json::Value::Object(theme_map).to_string()
+    serde_json::json!({
+        "cssVars": {
+            "theme": theme_map,
+        }
+    })
+    .to_string()
 }
 
 pub(crate) fn swatch_for_definition(def: &GpuiThemeDefinition) -> ThemeSwatchColors {

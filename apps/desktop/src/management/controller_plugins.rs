@@ -201,7 +201,7 @@ impl ManagementCenter {
     pub(super) fn handle_nsh_plugin_command(
         &mut self,
         cmd: ManagementCommand,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ManagementCommand> {
         match cmd {
@@ -397,11 +397,11 @@ impl ManagementCenter {
                 plugin_id,
                 theme_slug,
             } => {
-                self.run_try_plugin_theme(plugin_id, theme_slug, cx);
+                self.run_try_plugin_theme(plugin_id, theme_slug, window, cx);
                 None
             }
             ManagementCommand::RevertPluginThemePreview => {
-                self.revert_plugin_theme_preview(cx);
+                self.revert_plugin_theme_preview(Some(window), cx);
                 None
             }
             ManagementCommand::OpenPluginView { plugin_id, view_id } => {
@@ -494,11 +494,12 @@ impl ManagementCenter {
         }
     }
 
-    fn reload_desktop_plugin_themes(&self, cx: &mut Context<Self>) {
+    fn reload_desktop_plugin_themes(&self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(runtime) = self.runtime.as_ref() {
-            crate::theme::reapply_installed_themes(&runtime.config().home_dir, cx);
+            crate::theme::reapply_installed_themes(&runtime.config().home_dir, window, cx);
         }
         cx.emit(ManagementEvent::PluginsCatalogChanged);
+        cx.emit(ManagementEvent::ThemeAppearanceChanged);
     }
 
     fn refresh_plugins_installed(&mut self, cx: &mut Context<Self>) {
@@ -811,7 +812,7 @@ impl ManagementCenter {
                             "Loaded {} v{}",
                             installed.display_name, installed.installed_version
                         ));
-                        this.reload_desktop_plugin_themes(cx);
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
                     }
@@ -871,7 +872,7 @@ impl ManagementCenter {
                             "Installed {} v{}",
                             installed.display_name, installed.installed_version
                         ));
-                        this.reload_desktop_plugin_themes(cx);
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         if this.plugins.selected_detail_id.as_deref()
                             == Some(installed.plugin_id.as_str())
@@ -895,7 +896,7 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let Ok(parsed_id) = PluginId::parse(plugin_id) else {
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
@@ -912,7 +913,16 @@ impl ManagementCenter {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(_) => {
-                        this.reload_desktop_plugin_themes(cx);
+                        if !enabled
+                            && this
+                                .plugins
+                                .theme_preview
+                                .as_ref()
+                                .is_some_and(|p| p.plugin_id == plugin_id)
+                        {
+                            this.plugins.theme_preview = None;
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
                     }
@@ -1199,7 +1209,7 @@ impl ManagementCenter {
                             "Updated {} to v{}",
                             updated.display_name, updated.installed_version
                         ));
-                        this.reload_desktop_plugin_themes(cx);
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         if this.plugins.selected_detail_id.as_deref() == Some(plugin_id.as_str()) {
                             this.open_plugin_detail(plugin_id, false, cx);
@@ -1245,7 +1255,7 @@ impl ManagementCenter {
                             "Switched {} to v{} (pinned)",
                             updated.display_name, updated.installed_version
                         ));
-                        this.reload_desktop_plugin_themes(cx);
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.open_plugin_detail(plugin_id, false, cx);
                     }
@@ -1322,7 +1332,15 @@ impl ManagementCenter {
                             this.plugins.selected_detail_id = None;
                             this.plugins.installed_detail = None;
                         }
-                        this.reload_desktop_plugin_themes(cx);
+                        if this
+                            .plugins
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| p.plugin_id == plugin_id)
+                        {
+                            this.plugins.theme_preview = None;
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
                     }
@@ -1365,6 +1383,7 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let raw_ids = plugin_ids.clone();
         let parsed: Vec<PluginId> = plugin_ids
             .into_iter()
             .filter_map(|s| PluginId::parse(s).ok())
@@ -1382,7 +1401,15 @@ impl ManagementCenter {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(_) => {
-                        this.reload_desktop_plugin_themes(cx);
+                        if this
+                            .plugins
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| raw_ids.iter().any(|id| id == &p.plugin_id))
+                        {
+                            this.plugins.theme_preview = None;
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
                     }
@@ -1397,6 +1424,7 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let raw_ids = plugin_ids.clone();
         let parsed: Vec<PluginId> = plugin_ids
             .into_iter()
             .filter_map(|s| PluginId::parse(s).ok())
@@ -1414,7 +1442,15 @@ impl ManagementCenter {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(_) => {
-                        this.reload_desktop_plugin_themes(cx);
+                        if this
+                            .plugins
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| raw_ids.iter().any(|id| id == &p.plugin_id))
+                        {
+                            this.plugins.theme_preview = None;
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
                     }
@@ -1429,6 +1465,7 @@ impl ManagementCenter {
         &mut self,
         plugin_id: String,
         theme_slug: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = self.backend.clone() else {
@@ -1457,7 +1494,7 @@ impl ManagementCenter {
             .iter()
             .any(|p| p.plugin_id == parsed_id);
 
-        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+        self.plugins.action_task = Some(cx.spawn_in(window, async move |this, cx| {
             let id_req = parsed_id.clone();
             let res = management_off_thread(cx, async move {
                 backend
@@ -1470,7 +1507,7 @@ impl ManagementCenter {
                     .await
             })
             .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 match res {
                     Ok(payload) => {
                         if let Some(runtime) = this.runtime.as_ref() {
@@ -1480,6 +1517,7 @@ impl ManagementCenter {
                                 payload.plugin_id.slug(),
                                 &payload.theme_id,
                                 &payload.theme_json,
+                                Some(window),
                                 cx,
                             ) {
                                 Ok(()) => {
@@ -1491,6 +1529,7 @@ impl ManagementCenter {
                                             theme_name: plugin_name,
                                             installed: is_installed,
                                         });
+                                    cx.emit(ManagementEvent::ThemeAppearanceChanged);
                                 }
                                 Err(err) => this.plugins.error = Some(err),
                             }
@@ -1503,11 +1542,16 @@ impl ManagementCenter {
         }));
     }
 
-    pub(super) fn revert_plugin_theme_preview(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn revert_plugin_theme_preview(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.plugins.theme_preview = None;
         if let Some(runtime) = self.runtime.as_ref() {
-            crate::theme::revert_live_plugin_theme_preview(&runtime.config().home_dir, cx);
+            crate::theme::revert_live_plugin_theme_preview(&runtime.config().home_dir, window, cx);
         }
+        cx.emit(ManagementEvent::ThemeAppearanceChanged);
         cx.notify();
     }
 
@@ -1583,7 +1627,7 @@ impl ManagementCenter {
                             "Created `{}` in {} and attached in local dev mode with live hot reload.",
                             installed.display_name, scaffolded.directory
                         ));
-                        this.reload_desktop_plugin_themes(cx);
+                        this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.open_plugin_detail(installed.plugin_id.as_str().to_owned(), false, cx);
                     }

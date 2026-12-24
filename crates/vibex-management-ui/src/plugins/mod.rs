@@ -1489,10 +1489,12 @@ fn render_theme_preview_pill(
         .bottom(px(16.0))
         .left(px(0.0))
         .right(px(0.0))
+        .pointer_events(PointerEvents::BoxNone)
         .flex_row()
         .justify_center()
         .child(
             view()
+                .pointer_events(PointerEvents::Auto)
                 .px(px(14.0))
                 .py(px(8.0))
                 .rounded_full()

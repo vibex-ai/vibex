@@ -191,7 +191,7 @@ impl SystemTray {
                 let wb = workbench.read(cx);
                 (
                     wb.ui_state().appearance.clone(),
-                    wb.background_image_path().is_some(),
+                    wb.has_effective_wallpaper(cx),
                 )
             };
             crate::theme::apply_workbench_window_backdrop(&appearance, has_wallpaper, window);

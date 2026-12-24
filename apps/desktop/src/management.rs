@@ -217,6 +217,10 @@ pub(crate) enum ManagementEvent {
     /// Installed plugins or their permissions/lifecycle changed and the
     /// desktop `PluginSlotManager` should synchronize active slots & watchers.
     PluginsCatalogChanged,
+    /// A theme plugin was installed, toggled, uninstalled, previewed, or
+    /// reverted so the workbench must refresh its window backdrop and Settings
+    /// theme catalog cards.
+    ThemeAppearanceChanged,
 }
 
 /// Why the MCP market is asking the runtime for a window of the registry.
@@ -3616,7 +3620,7 @@ impl ManagementCenter {
         }
         if section != previous {
             if previous == ManagementSection::Plugins && self.plugins.theme_preview.is_some() {
-                self.revert_plugin_theme_preview(cx);
+                self.revert_plugin_theme_preview(None, cx);
             }
             match section {
                 ManagementSection::Mcp => self.open_mcp_market(cx),

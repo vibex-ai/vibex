@@ -415,7 +415,9 @@ impl ManagementCenter {
                             this.handle_nsh_management_command(cmd, window, cx);
                         })
                     });
-                    if updated.is_err() || matches!(updated, Ok(Err(_))) {
+                    if (updated.is_err() || matches!(updated, Ok(Err(_))))
+                        && this.upgrade().is_none()
+                    {
                         break;
                     }
                 }

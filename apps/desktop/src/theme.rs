@@ -345,14 +345,14 @@ static LAST_APPLIED_APPEARANCE: std::sync::LazyLock<
 
 /// Reloads user + enabled plugin themes from disk and immediately reapplies
 /// the active desktop appearance across GPUI and all mounted NSH views.
-pub fn reapply_installed_themes(home: &std::path::Path, cx: &mut App) {
+pub fn reapply_installed_themes(home: &std::path::Path, window: Option<&mut Window>, cx: &mut App) {
     let _ = reload_installed_themes(home);
     let saved = LAST_APPLIED_APPEARANCE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     if let Some((appearance, backdrop)) = saved {
-        apply_appearance_inner(&appearance, backdrop, None, cx, false);
+        apply_appearance_inner(&appearance, backdrop, window, cx, false);
     }
 }
 
@@ -365,6 +365,7 @@ pub fn preview_live_plugin_theme(
     plugin_slug: &str,
     theme_id: &str,
     theme_json: &str,
+    window: Option<&mut Window>,
     cx: &mut App,
 ) -> Result<(), String> {
     let (compiled, errors) =
@@ -413,13 +414,17 @@ pub fn preview_live_plugin_theme(
         .unwrap_or_else(|| (AppearanceUiState::default(), Backdrop::Theme));
     appearance.theme_selection.light = Some(light_id);
     appearance.theme_selection.dark = Some(dark_id);
-    apply_appearance_inner(&appearance, backdrop, None, cx, false);
+    apply_appearance_inner(&appearance, backdrop, window, cx, false);
     Ok(())
 }
 
 /// Restores the saved desktop theme and removes any transient preview palette.
-pub fn revert_live_plugin_theme_preview(home: &std::path::Path, cx: &mut App) {
-    reapply_installed_themes(home, cx);
+pub fn revert_live_plugin_theme_preview(
+    home: &std::path::Path,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    reapply_installed_themes(home, window, cx);
 }
 
 /// Injects a transient candidate theme plugin payload into the live catalog so
@@ -811,7 +816,18 @@ fn apply_appearance_inner(
     match appearance.theme {
         ThemeMode::Light => Theme::change(ComponentThemeMode::Light, window, cx),
         ThemeMode::Dark => Theme::change(ComponentThemeMode::Dark, window, cx),
-        ThemeMode::System => Theme::sync_system_appearance(window, cx),
+        ThemeMode::System => {
+            if window.is_some() || !cx.has_global::<Theme>() {
+                Theme::sync_system_appearance(window, cx);
+            } else {
+                // On Linux `cx.window_appearance()` falls back to Light when no
+                // `Window` handle is supplied, which would spuriously flip a
+                // Dark Wayland/X11 session into Light during background theme
+                // reloads or plugin previews. Preserve the already-resolved mode.
+                let current_mode = Theme::global(cx).mode;
+                Theme::change(current_mode, None, cx);
+            }
+        }
     }
     // Install the selection before any token is read: everything below — the
     // highlight theme, the component colors, the washes — resolves against the
@@ -970,7 +986,7 @@ fn apply_appearance_inner(
         // own container roles from the ones mapped above. The roles the catalog
         // owns rather than the framework have already faded, on the way through
         // `semantic_color`; setting the same alpha again lands on one color.
-        if backdrop.is_wallpaper() {
+        if effective_backdrop.is_wallpaper() {
             vibex_ui::let_wallpaper_through(theme, is_dark);
         }
         // Unified modal entrance & exit motion: calm 220ms quintic ease-out
@@ -981,7 +997,7 @@ fn apply_appearance_inner(
             .expect("static dialog enter curve is valid");
         theme.motion.distance_short = gpui::rems(0.375);
     });
-    if backdrop.is_wallpaper() {
+    if effective_backdrop.is_wallpaper() {
         restore_window_plate(cx);
     }
     apply_code_font_weight(appearance.code_font.weight, cx);
@@ -1983,5 +1999,113 @@ mod tests {
                     > sidebar_frosted_section_surface(is_dark, true, false).a
             );
         }
+    }
+
+    #[gpui::test]
+    fn system_theme_without_window_preserves_resolved_dark_mode(cx: &mut gpui::TestAppContext) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        let _native = NativeAppearanceRestore::capture();
+        cx.update(gpui_component::init);
+
+        cx.update(|cx| {
+            Theme::change(ComponentThemeMode::Dark, None, cx);
+            assert!(Theme::global(cx).is_dark());
+
+            let system_appearance = AppearanceUiState {
+                theme: ThemeMode::System,
+                ..Default::default()
+            };
+            apply_appearance(&system_appearance, Backdrop::Theme, None, cx);
+            assert!(
+                Theme::global(cx).is_dark(),
+                "background system-mode reapply without a window must not flip Dark to Light"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn plugin_theme_wallpaper_activates_and_reverts_backdrop_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        let _native = NativeAppearanceRestore::capture();
+        cx.update(gpui_component::init);
+
+        let dir = tempfile::tempdir().unwrap();
+        let wp_path = dir.path().join("wp.png");
+        std::fs::write(&wp_path, b"fake-png").unwrap();
+
+        let (compiled, errs) = vibex_ui::load_plugin_themes_str(
+            "vibex-ai.wp-test",
+            "wp-test",
+            "0.1.0",
+            r##"{"schemaVersion":"vibex-theme-file.v1","themes":[{"id":"pine-dark","name":"Pine Dark","mode":"dark","semanticColors":{"background":"#0d1612","foreground":"#f4efe4"}}]}"##,
+        )
+        .unwrap();
+        assert!(errs.is_empty());
+
+        let contrib = vibex_core::PluginThemeContribution {
+            path: "themes/pine.json".to_owned(),
+            wallpaper: Some(vibex_core::PluginThemeWallpaper {
+                dark: Some("wp.png".to_owned()),
+                dim_percent: Some(50),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut visuals = crate::plugin_theme_visuals::ThemeVisualsRegistry::default();
+        crate::plugin_theme_visuals::collect_visuals_for_source(
+            &mut visuals,
+            dir.path(),
+            &contrib,
+            &compiled,
+        );
+        let _ = vibex_ui::reload_dynamic_themes(Vec::new(), compiled);
+        crate::plugin_theme_visuals::replace_all_visuals(visuals);
+
+        let mut appearance = AppearanceUiState {
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        appearance.theme_selection.select_dark("wp-test--pine-dark");
+
+        cx.update(|cx| {
+            apply_appearance(&appearance, Backdrop::Theme, None, cx);
+            assert!(
+                wallpaper_backdrop(),
+                "plugin wallpaper must activate wallpaper backdrop even without a personal wallpaper"
+            );
+            let theme = Theme::global(cx);
+            assert!(
+                theme.background.a < 1.0,
+                "page container should fade to reveal the plugin wallpaper"
+            );
+            assert_eq!(
+                theme.tokens.background.color.a, 1.0,
+                "window base plate must stay opaque via restore_window_plate"
+            );
+        });
+
+        // Clearing plugin visuals and reapplying saved Backdrop::Theme must
+        // restore opaque surfaces immediately without lingering translucency.
+        crate::plugin_theme_visuals::replace_all_visuals(
+            crate::plugin_theme_visuals::ThemeVisualsRegistry::default(),
+        );
+        let _ = vibex_ui::reload_dynamic_themes(Vec::new(), Vec::new());
+
+        cx.update(|cx| {
+            reapply_installed_themes(dir.path(), None, cx);
+            assert!(
+                !wallpaper_backdrop(),
+                "uninstalling the wallpaper plugin must clear wallpaper backdrop"
+            );
+            assert_eq!(
+                Theme::global(cx).background.a,
+                1.0,
+                "page background must return to full opacity after plugin uninstall"
+            );
+        });
     }
 }

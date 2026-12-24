@@ -1467,7 +1467,9 @@ impl VibexWorkbench {
                     installed.manifest = *manifest;
                 }
                 if themes_changed && let Some(runtime) = self.plugin_runtime() {
-                    crate::theme::reapply_installed_themes(&runtime.config().home_dir, cx);
+                    crate::theme::reapply_installed_themes(&runtime.config().home_dir, None, cx);
+                    self.reload_settings_theme_palette_cards(cx);
+                    self.sync_workbench_window_backdrop_from_handle(cx);
                 }
                 let keys: Vec<PluginSlotKey> = self
                     .plugin_slots
@@ -1636,13 +1638,22 @@ impl VibexWorkbench {
                         plugin_id.slug(),
                         &theme_id,
                         &theme_json,
+                        Some(window),
                         cx,
                     );
+                    self.sync_workbench_window_backdrop(window, cx);
+                    self.reload_settings_theme_palette_cards(cx);
                 }
             }
             PluginUiHostAction::ThemeClearPreview { .. } => {
                 if let Some(runtime) = self.plugin_runtime() {
-                    crate::theme::revert_live_plugin_theme_preview(&runtime.config().home_dir, cx);
+                    crate::theme::revert_live_plugin_theme_preview(
+                        &runtime.config().home_dir,
+                        Some(window),
+                        cx,
+                    );
+                    self.sync_workbench_window_backdrop(window, cx);
+                    self.reload_settings_theme_palette_cards(cx);
                 }
             }
             PluginUiHostAction::ConfirmOpenUrl {

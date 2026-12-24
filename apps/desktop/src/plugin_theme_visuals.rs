@@ -13,9 +13,9 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Bounds, BoxShadow, ElementId, Hsla, IntoElement,
-    ObjectFit, ParentElement as _, Rgba, Styled as _, StyledImage as _, canvas, div, fill, img,
-    point, px, size,
+    AnyElement, App, Bounds, BoxShadow, ElementId, Hsla, IntoElement, ObjectFit,
+    ParentElement as _, Rgba, StyleRefinement, Styled as _, StyledImage as _, Window, canvas, div,
+    fill, img, point, px, size,
 };
 use gpui_component::Icon;
 use vibex_core::{
@@ -321,14 +321,6 @@ pub fn active_wallpaper(is_dark: bool) -> Option<(PathBuf, BackgroundImageUiStat
     .flatten()
 }
 
-/// Returns `true` when either the active light or dark theme contributes a
-/// wallpaper file on disk.
-pub fn any_active_wallpaper_path() -> Option<PathBuf> {
-    active_wallpaper(true)
-        .or_else(|| active_wallpaper(false))
-        .map(|(path, _)| path)
-}
-
 /// Resolves an overridden SVG asset path for a whitelisted UI icon slot when
 /// the active plugin theme provides one.
 pub fn themed_icon_path(slot: &str, is_dark: bool) -> Option<String> {
@@ -536,11 +528,18 @@ pub fn composer_glow_shadows(is_dark: bool, focused: bool) -> Option<Vec<BoxShad
 /// Renders a subtle animated festive border sheen overlay inside the composer
 /// wrapper when `effects.composerBorder.animated == true` and `reduced_motion`
 /// is disabled.
+///
+/// Mounted inside an isolated `motion::animated_host_cached` view on a shared
+/// 20 FPS grid so ticking the shimmer never invalidates or rebuilds the parent
+/// workbench view.
 pub fn render_composer_border_shimmer(
+    slot_key: &'static str,
     is_dark: bool,
     focused: bool,
     reduced_motion: bool,
     radius_px: f32,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Option<AnyElement> {
     let effect = with_active_visuals(is_dark, |vis| vis.composer_border.clone()).flatten()?;
     if !effect.animated || reduced_motion {
@@ -550,35 +549,53 @@ pub fn render_composer_border_shimmer(
     let c1 = effect.colors.get(1).copied().unwrap_or(c0);
     let intensity = effect.intensity * if focused { 0.85 } else { 0.48 };
     let theme_id = current_theme_id(is_dark);
-    let anim_id = ElementId::Name(format!("plugin-theme-composer-shimmer-{theme_id}").into());
+    let host_key =
+        ElementId::Name(format!("plugin-theme-composer-shimmer-host-{slot_key}-{theme_id}").into());
+    let anim_id =
+        ElementId::Name(format!("plugin-theme-composer-shimmer-{slot_key}-{theme_id}").into());
 
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(px(radius_px))
-            .with_animation(
-                anim_id,
-                Animation::new(Duration::from_secs(4)).repeat(),
-                move |this, delta| {
-                    let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
-                    let blended = Hsla {
-                        h: c0.h + (c1.h - c0.h) * wave,
-                        s: c0.s + (c1.s - c0.s) * wave,
-                        l: c0.l + (c1.l - c0.l) * wave,
-                        a: ((0.22 + 0.42 * wave) * intensity).clamp(0.08, 0.72),
-                    };
-                    this.border_1().border_color(blended)
-                },
-            )
-            .into_any_element(),
-    )
+    Some(crate::motion::animated_host_cached(
+        window,
+        cx,
+        host_key,
+        StyleRefinement::default().absolute().inset_0(),
+        crate::motion::AnimatedHost::new(
+            StyleRefinement::default().size_full(),
+            None,
+            anim_id,
+            crate::motion::synced_repeating_animation(Duration::from_secs(4), 20.0),
+            move |delta| {
+                let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                let blended = Hsla {
+                    h: c0.h + (c1.h - c0.h) * wave,
+                    s: c0.s + (c1.s - c0.s) * wave,
+                    l: c0.l + (c1.l - c0.l) * wave,
+                    a: ((0.22 + 0.42 * wave) * intensity).clamp(0.08, 0.72),
+                };
+                div()
+                    .size_full()
+                    .rounded(px(radius_px))
+                    .border_1()
+                    .border_color(blended)
+                    .into_any_element()
+            },
+        ),
+    ))
 }
 
 /// Renders an optional animated ambient atmosphere layer (`snowfall`,
 /// `stardust`, `aurora`) behind workbench content, automatically becoming
 /// static when `reduced_motion == true`.
-pub fn render_ambient_effect_layer(is_dark: bool, reduced_motion: bool) -> Option<AnyElement> {
+///
+/// Mounted inside an isolated `motion::animated_host_cached` view on a shared
+/// 20 FPS grid so ambient particle ticks splice only the atmosphere canvas
+/// rather than rebuilding the entire workbench every frame.
+pub fn render_ambient_effect_layer(
+    is_dark: bool,
+    reduced_motion: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
     let effect = with_active_visuals(is_dark, |vis| vis.ambient.clone()).flatten()?;
     let theme_id = current_theme_id(is_dark);
 
@@ -587,19 +604,21 @@ pub fn render_ambient_effect_layer(is_dark: bool, reduced_motion: bool) -> Optio
     }
 
     let duration_secs = (18.0 / effect.speed.clamp(0.25, 2.0)).clamp(6.0, 45.0);
+    let host_key = ElementId::Name(format!("plugin-theme-ambient-host-{theme_id}").into());
     let anim_id = ElementId::Name(format!("plugin-theme-ambient-{theme_id}").into());
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .overflow_hidden()
-            .with_animation(
-                anim_id,
-                Animation::new(Duration::from_secs_f32(duration_secs)).repeat(),
-                move |this, delta| this.child(paint_ambient_canvas(effect.clone(), delta)),
-            )
-            .into_any_element(),
-    )
+    Some(crate::motion::animated_host_cached(
+        window,
+        cx,
+        host_key,
+        StyleRefinement::default().absolute().inset_0(),
+        crate::motion::AnimatedHost::new(
+            StyleRefinement::default().size_full().overflow_hidden(),
+            None,
+            anim_id,
+            crate::motion::synced_repeating_animation(Duration::from_secs_f32(duration_secs), 20.0),
+            move |delta| paint_ambient_canvas(effect.clone(), delta).into_any_element(),
+        ),
+    ))
 }
 
 fn paint_ambient_canvas(effect: ResolvedAmbientEffect, delta: f32) -> impl IntoElement {
