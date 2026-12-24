@@ -628,29 +628,93 @@ fn render_overview_tab(
     let c = &manifest.contributes;
     let mut asset_pills: Vec<AnyElement> = Vec::new();
     if !c.views.is_empty() {
-        asset_pills
-            .push(muted_pill(format!("{} UI Views", c.views.len()), false, theme).into_element());
+        asset_pills.push(
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} UI views",
+                    "{count} 个原生视图",
+                    "{count} 個原生檢視",
+                    &[("count", c.views.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        );
     }
     if !c.themes.is_empty() {
-        asset_pills
-            .push(muted_pill(format!("{} Themes", c.themes.len()), false, theme).into_element());
+        asset_pills.push(
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} themes",
+                    "{count} 套主题",
+                    "{count} 套主題",
+                    &[("count", c.themes.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        );
     }
     if !c.mcp_servers.is_empty() {
         asset_pills.push(
-            muted_pill(format!("{} MCP Servers", c.mcp_servers.len()), false, theme).into_element(),
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} MCP servers",
+                    "{count} 个 MCP 服务",
+                    "{count} 個 MCP 服務",
+                    &[("count", c.mcp_servers.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
         );
     }
     if !c.skills.is_empty() {
-        asset_pills
-            .push(muted_pill(format!("{} Skills", c.skills.len()), false, theme).into_element());
+        asset_pills.push(
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} Skills",
+                    "{count} 个 Skill",
+                    "{count} 個 Skill",
+                    &[("count", c.skills.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        );
     }
     if !c.prompts.is_empty() {
-        asset_pills
-            .push(muted_pill(format!("{} Prompts", c.prompts.len()), false, theme).into_element());
+        asset_pills.push(
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} Prompts",
+                    "{count} 条提示词",
+                    "{count} 條提示詞",
+                    &[("count", c.prompts.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        );
     }
     if !c.agent_tools.is_empty() {
         asset_pills.push(
-            muted_pill(format!("{} Agent Tools", c.agent_tools.len()), false, theme).into_element(),
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} Agent tools",
+                    "{count} 个 Agent 工具",
+                    "{count} 個 Agent 工具",
+                    &[("count", c.agent_tools.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
         );
     }
     if !asset_pills.is_empty() {
@@ -913,7 +977,14 @@ fn render_settings_tab(
                 let existing_secret = detail.secrets.iter().find(|s| s.setting_key == *key);
                 let hint = existing_secret
                     .filter(|s| s.setup_state == "configured")
-                    .map(|s| format!("OS Keychain ({})", s.redacted_hint))
+                    .map(|s| {
+                        locale.tr_fmt(
+                            "OS Keychain ({hint})",
+                            "系统密钥链 ({hint})",
+                            "系統鑰匙圈 ({hint})",
+                            &[("hint", s.redacted_hint.clone())],
+                        )
+                    })
                     .unwrap_or_else(|| {
                         locale
                             .tr("Not configured", "未配置密钥", "未設定金鑰")
@@ -1449,7 +1520,15 @@ fn render_diagnostics_tab(
     if let Some(rt) = runtime_diagnostics {
         rows.push(kv_row(
             locale.tr("Active mounted views", "活跃视图数", "活躍檢視數"),
-            format!("{} (total {})", rt.active_mounts, rt.total_mounts),
+            locale.tr_fmt(
+                "{active} (total {total})",
+                "{active}（累计 {total}）",
+                "{active}（累計 {total}）",
+                &[
+                    ("active", rt.active_mounts.to_string()),
+                    ("total", rt.total_mounts.to_string()),
+                ],
+            ),
             true,
             theme,
         ));
@@ -1459,9 +1538,14 @@ fn render_diagnostics_tab(
                 "HostChannel RPC 统计",
                 "HostChannel RPC 統計",
             ),
-            format!(
-                "{} allowed / {} denied",
-                rt.rpc_allowed_count, rt.rpc_denied_count
+            locale.tr_fmt(
+                "{allowed} allowed / {denied} denied",
+                "{allowed} 次放行 / {denied} 次拒绝",
+                "{allowed} 次放行 / {denied} 次拒絕",
+                &[
+                    ("allowed", rt.rpc_allowed_count.to_string()),
+                    ("denied", rt.rpc_denied_count.to_string()),
+                ],
             ),
             true,
             theme,
@@ -1472,7 +1556,15 @@ fn render_diagnostics_tab(
                 "热重载 / 异常次数",
                 "熱重載 / 異常次數",
             ),
-            format!("{} reloads / {} errors", rt.reload_count, rt.error_count),
+            locale.tr_fmt(
+                "{reloads} reloads / {errors} errors",
+                "{reloads} 次重载 / {errors} 次异常",
+                "{reloads} 次重載 / {errors} 次異常",
+                &[
+                    ("reloads", rt.reload_count.to_string()),
+                    ("errors", rt.error_count.to_string()),
+                ],
+            ),
             true,
             theme,
         ));

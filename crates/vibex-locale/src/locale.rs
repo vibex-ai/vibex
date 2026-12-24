@@ -1023,4 +1023,135 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn copy_rows_cover_plugins_marketplace_surface() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let shared_brand_or_cognate_keys = [
+            "Plugins",
+            "Marketplace",
+            "Public",
+            "Versions",
+            "Destination host",
+        ];
+        for key in shared_brand_or_cognate_keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for plugin key {key:?}"));
+            for locale in added_locales {
+                assert!(
+                    !row.get(locale).trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+            }
+        }
+
+        let translated_keys = [
+            "Import plugin",
+            "Create with AI",
+            "Create plugin with AI",
+            "Official & Verified",
+            "Community",
+            "Native UI",
+            "MCP Bundles",
+            "Bot Extensions",
+            "Development",
+            "Productivity",
+            "Try theme",
+            "Apply theme",
+            "Install & apply",
+            "Install plugin",
+            "Uninstall plugin",
+            "Check updates",
+            "Review plugin update",
+            "Approve & update",
+            "Auto-update",
+            "Manual only",
+            "Pin version",
+            "Resume updates",
+            "Connect GitHub",
+            "Publish plugin",
+            "Publish to GitHub",
+            "Upload private plugin",
+            "Validate package",
+            "Runtime diagnostics",
+            "HostChannel RPC calls",
+            "Permissions",
+            "No special permissions required",
+            "Open external link",
+            "A plugin asked to open an external link. Verify the destination host before continuing.",
+            "Discover themes, native UI panels, and MCP/Skill bundles or create your own",
+            "Installing \"{name}\"...",
+            "Previewing \"{name}\"",
+            "Uninstall \"{name}\"? Projected MCP servers, Skills, Prompts, and theme registrations from this plugin will be removed.",
+            "{enabled} active of {total} installed · themes, native UI & tool bundles",
+            "{count} plugin update(s) available",
+            "{count} UI views",
+            "{count} themes",
+            "{count} MCP servers",
+            "{count} Skills",
+            "{count} Prompts",
+            "{count} Agent tools",
+            "OS Keychain ({hint})",
+            "{active} (total {total})",
+            "{allowed} allowed / {denied} denied",
+            "{reloads} reloads / {errors} errors",
+            "Views: {views} · Themes: {themes} · MCP: {mcp} · Skills: {skills} · Permissions: {perms}",
+            "Published v{version} · {url} (SHA-256: {sha})",
+            "Updated {name} to v{version}",
+            "Switched {name} to v{version} (pinned)",
+            "Updated visibility for `{slug}` to {visibility}",
+            "Created `{name}` in {dir} and attached in local dev mode with live hot reload.",
+        ];
+        let placeholders = [
+            "{name}",
+            "{enabled}",
+            "{total}",
+            "{count}",
+            "{hint}",
+            "{active}",
+            "{allowed}",
+            "{denied}",
+            "{reloads}",
+            "{errors}",
+            "{views}",
+            "{themes}",
+            "{mcp}",
+            "{skills}",
+            "{perms}",
+            "{version}",
+            "{url}",
+            "{sha}",
+            "{slug}",
+            "{visibility}",
+            "{dir}",
+        ];
+        for key in translated_keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for plugin key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                for placeholder in placeholders {
+                    if key.contains(placeholder) {
+                        assert!(
+                            translated.contains(placeholder),
+                            "{key:?} must preserve {placeholder} for {locale:?}: {translated:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

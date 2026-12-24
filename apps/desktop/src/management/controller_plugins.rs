@@ -879,10 +879,15 @@ impl ManagementCenter {
                         this.plugins.import_modal_open = false;
                         this.plugins.import_report = None;
                         this.plugins.sub_view = PluginsSubView::Installed;
-                        this.plugins.notice = Some(format!(
-                            "Loaded {} v{}",
-                            installed.display_name, installed.installed_version
-                        ));
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Loaded {name} v{version}",
+                                "已加载 {name} v{version}",
+                                "已載入 {name} v{version}",
+                            )
+                            .replace("{name}", &installed.display_name)
+                            .replace("{version}", &installed.installed_version),
+                        );
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
@@ -997,10 +1002,15 @@ impl ManagementCenter {
                                 installed.installed_version
                             ));
                         } else {
-                            this.plugins.notice = Some(format!(
-                                "Installed {} v{}",
-                                installed.display_name, installed.installed_version
-                            ));
+                            this.plugins.notice = Some(
+                                management_locale_text(
+                                    "Installed {name} v{version}",
+                                    "已安装 {name} v{version}",
+                                    "已安裝 {name} v{version}",
+                                )
+                                .replace("{name}", &installed.display_name)
+                                .replace("{version}", &installed.installed_version),
+                            );
                         }
                         this.refresh_plugins_installed(cx);
                         if this.plugins.selected_detail_id.as_deref()
@@ -1310,7 +1320,12 @@ impl ManagementCenter {
                                 )
                                 .to_string()
                             } else {
-                                format!("{count} plugin update(s) available")
+                                management_locale_text(
+                                    "{count} plugin update(s) available",
+                                    "发现 {count} 个插件可更新",
+                                    "發現 {count} 個外掛可更新",
+                                )
+                                .replace("{count}", &count.to_string())
                             });
                         }
                         Err(err) => this.plugins.error = Some(err.message),
@@ -1367,10 +1382,15 @@ impl ManagementCenter {
                         this.plugins
                             .update_candidates
                             .retain(|c| c.plugin_id != updated.plugin_id);
-                        this.plugins.notice = Some(format!(
-                            "Updated {} to v{}",
-                            updated.display_name, updated.installed_version
-                        ));
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Updated {name} to v{version}",
+                                "已将 {name} 更新至 v{version}",
+                                "已將 {name} 更新至 v{version}",
+                            )
+                            .replace("{name}", &updated.display_name)
+                            .replace("{version}", &updated.installed_version),
+                        );
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         if this.plugins.selected_detail_id.as_deref() == Some(plugin_id.as_str()) {
@@ -1424,10 +1444,15 @@ impl ManagementCenter {
                 this.clear_plugin_busy();
                 match res {
                     Ok(updated) => {
-                        this.plugins.notice = Some(format!(
-                            "Switched {} to v{} (pinned)",
-                            updated.display_name, updated.installed_version
-                        ));
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Switched {name} to v{version} (pinned)",
+                                "已将 {name} 切换至 v{version}（已锁定版本）",
+                                "已將 {name} 切換至 v{version}（已鎖定版本）",
+                            )
+                            .replace("{name}", &updated.display_name)
+                            .replace("{version}", &updated.installed_version),
+                        );
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.open_plugin_detail(plugin_id, false, cx);
@@ -1827,7 +1852,14 @@ impl ManagementCenter {
         cx: &mut Context<Self>,
     ) {
         let Some(runtime) = self.runtime.clone() else {
-            self.plugins.error = Some("Local runtime required to scaffold a plugin".to_owned());
+            self.plugins.error = Some(
+                management_locale_text(
+                    "Local runtime required to scaffold a plugin",
+                    "创建插件脚手架需要本地运行时",
+                    "建立外掛鷹架需要本機執行階段",
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         };
@@ -1882,10 +1914,15 @@ impl ManagementCenter {
                     Ok((scaffolded, installed)) => {
                         this.plugins.create_ai_modal_open = false;
                         this.plugins.sub_view = PluginsSubView::Installed;
-                        this.plugins.notice = Some(format!(
-                            "Created `{}` in {} and attached in local dev mode with live hot reload.",
-                            installed.display_name, scaffolded.directory
-                        ));
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Created `{name}` in {dir} and attached in local dev mode with live hot reload.",
+                                "已在 {dir} 创建“{name}”并以本地开发热重载模式挂载。",
+                                "已在 {dir} 建立「{name}」並以本機開發熱重載模式掛載。",
+                            )
+                            .replace("{name}", &installed.display_name)
+                            .replace("{dir}", &scaffolded.directory),
+                        );
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.open_plugin_detail(installed.plugin_id.as_str().to_owned(), false, cx);
@@ -2217,10 +2254,16 @@ impl ManagementCenter {
                     modal.busy = false;
                     match res {
                         Ok(published) => {
-                            this.plugins.notice = Some(format!(
-                                "Published {} v{} to {}",
-                                published.plugin_id, published.version, published.release_url
-                            ));
+                            this.plugins.notice = Some(
+                                management_locale_text(
+                                    "Published {name} v{version} to {url}",
+                                    "已发布 {name} v{version} 至 {url}",
+                                    "已發佈 {name} v{version} 至 {url}",
+                                )
+                                .replace("{name}", published.plugin_id.as_str())
+                                .replace("{version}", &published.version)
+                                .replace("{url}", &published.release_url),
+                            );
                             modal.published_result = Some(published);
                             this.refresh_published_plugins(cx);
                         }
@@ -2260,10 +2303,26 @@ impl ManagementCenter {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(summary) => {
-                        this.plugins.notice = Some(format!(
-                            "Updated visibility for `{}` to {:?}",
-                            summary.slug, summary.visibility
-                        ));
+                        let visibility_label = match summary.visibility {
+                            PluginVisibility::Public => {
+                                management_locale_text("Public", "公开", "公開")
+                            }
+                            PluginVisibility::Private => {
+                                management_locale_text("Only me", "仅自己可见", "僅自己可見")
+                            }
+                            PluginVisibility::Unlisted => {
+                                management_locale_text("Unlisted", "已下架", "已下架")
+                            }
+                        };
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Updated visibility for `{slug}` to {visibility}",
+                                "已将“{slug}”的可见性更新为{visibility}",
+                                "已將「{slug}」的可見性更新為{visibility}",
+                            )
+                            .replace("{slug}", &summary.slug)
+                            .replace("{visibility}", visibility_label),
+                        );
                         this.refresh_published_plugins(cx);
                     }
                     Err(err) => this.plugins.error = Some(err.message),

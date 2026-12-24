@@ -832,10 +832,14 @@ pub fn render_publish_confirmation_modal(
                     theme,
                 ))
                 .child(
-                    text(format!(
-                        "{} files · {}",
-                        report.file_count,
-                        format_bytes(report.total_bytes)
+                    text(locale.tr_fmt(
+                        "{count} files · {size}",
+                        "{count} 个文件 · {size}",
+                        "{count} 個檔案 · {size}",
+                        &[
+                            ("count", report.file_count.to_string()),
+                            ("size", format_bytes(report.total_bytes)),
+                        ],
                     ))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
@@ -856,13 +860,17 @@ pub fn render_publish_confirmation_modal(
                     .text_color(theme.fg),
                 )
                 .child(
-                    text(format!(
-                        "Views: {} · Themes: {} · MCP: {} · Skills: {} · Permissions: {}",
-                        manifest.contributes.views.len(),
-                        manifest.contributes.themes.len(),
-                        manifest.contributes.mcp_servers.len(),
-                        manifest.contributes.skills.len(),
-                        perms.len()
+                    text(locale.tr_fmt(
+                        "Views: {views} · Themes: {themes} · MCP: {mcp} · Skills: {skills} · Permissions: {perms}",
+                        "视图：{views} · 主题：{themes} · MCP：{mcp} · Skills：{skills} · 权限：{perms}",
+                        "檢視：{views} · 主題：{themes} · MCP：{mcp} · Skills：{skills} · 權限：{perms}",
+                        &[
+                            ("views", manifest.contributes.views.len().to_string()),
+                            ("themes", manifest.contributes.themes.len().to_string()),
+                            ("mcp", manifest.contributes.mcp_servers.len().to_string()),
+                            ("skills", manifest.contributes.skills.len().to_string()),
+                            ("perms", perms.len().to_string()),
+                        ],
                     ))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
@@ -965,11 +973,15 @@ pub fn render_publish_confirmation_modal(
     if let Some(done) = modal.published_result.as_ref() {
         body = body.child(callout_banner(
             icons::check(),
-            format!(
-                "Published v{} · {} (SHA-256: {})",
-                done.version,
-                done.release_url,
-                &done.sha256[..done.sha256.len().min(12)]
+            locale.tr_fmt(
+                "Published v{version} · {url} (SHA-256: {sha})",
+                "已发布 v{version} · {url}（SHA-256：{sha}）",
+                "已發佈 v{version} · {url}（SHA-256：{sha}）",
+                &[
+                    ("version", done.version.clone()),
+                    ("url", done.release_url.clone()),
+                    ("sha", done.sha256[..done.sha256.len().min(12)].to_owned()),
+                ],
             ),
             theme.success,
             None,
@@ -985,14 +997,24 @@ pub fn render_publish_confirmation_modal(
                 .tr("Upload private plugin", "上传私有插件", "上傳私有外掛")
                 .to_owned()
         } else {
-            format!("Upload private v{version_tag}")
+            locale.tr_fmt(
+                "Upload private v{version}",
+                "上传私有版 v{version}",
+                "上傳私有版 v{version}",
+                &[("version", version_tag.clone())],
+            )
         }
     } else if version_tag.is_empty() {
         locale
             .tr("Publish to GitHub", "发布到 GitHub", "發佈至 GitHub")
             .to_owned()
     } else {
-        format!("Publish v{version_tag} to GitHub")
+        locale.tr_fmt(
+            "Publish v{version} to GitHub",
+            "发布 v{version} 到 GitHub",
+            "發佈 v{version} 至 GitHub",
+            &[("version", version_tag.clone())],
+        )
     };
 
     let footer = view()

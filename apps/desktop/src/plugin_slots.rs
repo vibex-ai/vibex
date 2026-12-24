@@ -1682,7 +1682,7 @@ impl VibexWorkbench {
                         "插件请求打开外部链接，请在继续前核对目标域名。",
                         "外掛請求開啟外部連結，請繼續前核對目標網域。",
                     ),
-                    locale::text("Host", "目标主机", "目標主機"),
+                    locale::text("Destination host", "目标主机", "目標主機"),
                     host_label,
                     display_url
                 );

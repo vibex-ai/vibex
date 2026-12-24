@@ -1057,10 +1057,9 @@ fn render_installed_view(
                 "{} v{} — {}",
                 blocked.display_name,
                 blocked.installed_version,
-                blocked
-                    .last_error_message
-                    .as_deref()
-                    .unwrap_or("Blocked by active security advisory")
+                blocked.last_error_message.as_deref().unwrap_or_else(|| {
+                    locale.tr("Blocked for safety", "已因安全通告停用", "已因安全通告停用")
+                })
             )
         };
         let pid_del = blocked.plugin_id.as_str().to_string();
@@ -1723,10 +1722,14 @@ fn render_import_modal(
                     theme,
                 ))
                 .child(
-                    text(format!(
-                        "{} files · {}",
-                        report.file_count,
-                        format_bytes(report.total_bytes)
+                    text(locale.tr_fmt(
+                        "{count} files · {size}",
+                        "{count} 个文件 · {size}",
+                        "{count} 個檔案 · {size}",
+                        &[
+                            ("count", report.file_count.to_string()),
+                            ("size", format_bytes(report.total_bytes)),
+                        ],
                     ))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
@@ -1867,23 +1870,53 @@ fn render_update_delta_modal(
 
     let mut added_items: Vec<String> = Vec::new();
     for p in &delta.added_permissions {
-        added_items.push(format!("+ permission: {p}"));
+        added_items.push(locale.tr_fmt(
+            "+ permission: {name}",
+            "+ 权限：{name}",
+            "+ 權限：{name}",
+            &[("name", p.clone())],
+        ));
     }
     for m in &delta.added_mcp_servers {
-        added_items.push(format!("+ MCP: {m}"));
+        added_items.push(locale.tr_fmt(
+            "+ MCP: {name}",
+            "+ MCP：{name}",
+            "+ MCP：{name}",
+            &[("name", m.clone())],
+        ));
     }
     for t in &delta.added_agent_tools {
-        added_items.push(format!("+ tool: {t}"));
+        added_items.push(locale.tr_fmt(
+            "+ tool: {name}",
+            "+ 工具：{name}",
+            "+ 工具：{name}",
+            &[("name", t.clone())],
+        ));
     }
     for th in &delta.added_themes {
-        added_items.push(format!("+ theme: {th}"));
+        added_items.push(locale.tr_fmt(
+            "+ theme: {name}",
+            "+ 主题：{name}",
+            "+ 主題：{name}",
+            &[("name", th.clone())],
+        ));
     }
     let mut removed_items: Vec<String> = Vec::new();
     for p in &delta.removed_permissions {
-        removed_items.push(format!("- permission: {p}"));
+        removed_items.push(locale.tr_fmt(
+            "- permission: {name}",
+            "- 权限：{name}",
+            "- 權限：{name}",
+            &[("name", p.clone())],
+        ));
     }
     for m in &delta.removed_mcp_servers {
-        removed_items.push(format!("- MCP: {m}"));
+        removed_items.push(locale.tr_fmt(
+            "- MCP: {name}",
+            "- MCP：{name}",
+            "- MCP：{name}",
+            &[("name", m.clone())],
+        ));
     }
 
     if !added_items.is_empty() {
