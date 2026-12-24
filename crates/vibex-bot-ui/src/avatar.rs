@@ -22,10 +22,10 @@ use vibex_core::{
 };
 use vibex_ui::bot_avatar::{
     AvatarFrame, AvatarMood, AvatarMotionState, AvatarPose, AvatarRenderPalette, AvatarRgba,
-    BotIdlePersonality, CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, EyeLook, GazeTarget,
-    ProjectedEye, ProjectedRibbon, SliceFillRule, blend_poses, compute_blink,
-    compute_pose_with_personality, compute_static_pose, gallery_presets, get_or_build_volume,
-    hash_noise, hash_seed, project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
+    BotIdlePersonality, CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, GazeTarget, ProjectedEye,
+    ProjectedRibbon, SliceFillRule, blend_poses, compute_pose_with_personality,
+    compute_static_pose, gallery_presets, get_or_build_volume, hash_seed, project_frame,
+    render_bot_avatar_svg, resolve_bot_silhouette,
 };
 
 use crate::theme::{bot_palette, with_alpha};
@@ -1643,45 +1643,43 @@ pub(crate) struct GroupTroupeSlot {
     pub y: f32,
     pub size_px: f32,
     pub slot_norm_x: f32,
-    pub gaze_lag_secs: f32,
     pub is_front: bool,
 }
 
 /// Computes canvas width and paint-ordered slot geometry for 1..=3 Bots standing
-/// shoulder-to-shoulder along a shared baseline directly above a room-name pill.
+/// side-by-side with airy, non-overlapping breathing space along a shared
+/// baseline directly above a room-name capsule pill.
 pub(crate) fn compute_group_troupe_layout(
     count: usize,
     height_px: f32,
 ) -> (f32, Vec<GroupTroupeSlot>) {
     // Visible silhouette bottoms sit at ~80.2% of `size_px` inside `0..100` viewBox.
     const VISIBLE_BOTTOM_RATIO: f32 = 0.802;
-    let base_y = (height_px - 5.0).max(height_px * 0.78);
+    let base_y = (height_px - 7.0).max(height_px * 0.78);
 
     match count {
         0 => (height_px, Vec::new()),
         1 => {
-            let canvas_w = (height_px * 1.12).round();
-            let sz = (height_px * 1.03).round();
+            let sz = (height_px * 0.96).round();
+            let canvas_w = (sz + 14.0).round();
             let slot = GroupTroupeSlot {
                 member_idx: 0,
                 x: (canvas_w - sz) * 0.5,
                 y: (base_y - VISIBLE_BOTTOM_RATIO * sz).max(0.0),
                 size_px: sz,
                 slot_norm_x: 0.0,
-                gaze_lag_secs: 0.0,
                 is_front: true,
             };
             (canvas_w, vec![slot])
         }
         2 => {
-            let sz_left = (height_px * 0.88).round();
-            let sz_right = (height_px * 0.86).round();
-            let step = (height_px * 0.50).round();
-            let canvas_w = (step + sz_left.max(sz_right) + 10.0).round();
+            let sz_left = (height_px * 0.84).round();
+            let sz_right = (height_px * 0.82).round();
+            let step = (height_px * 0.64).round();
+            let canvas_w = (step + sz_left.max(sz_right) + 14.0).round();
             let cx = canvas_w * 0.5;
             let left_x = cx - step * 0.5 - sz_left * 0.5;
             let right_x = cx + step * 0.5 - sz_right * 0.5;
-            // Paint right slightly behind, left (lead) cleanly in front.
             let slots = vec![
                 GroupTroupeSlot {
                     member_idx: 1,
@@ -1689,7 +1687,6 @@ pub(crate) fn compute_group_troupe_layout(
                     y: (base_y - VISIBLE_BOTTOM_RATIO * sz_right).max(0.0),
                     size_px: sz_right,
                     slot_norm_x: 0.32,
-                    gaze_lag_secs: 0.09,
                     is_front: false,
                 },
                 GroupTroupeSlot {
@@ -1698,17 +1695,16 @@ pub(crate) fn compute_group_troupe_layout(
                     y: (base_y - VISIBLE_BOTTOM_RATIO * sz_left).max(0.0),
                     size_px: sz_left,
                     slot_norm_x: -0.32,
-                    gaze_lag_secs: 0.0,
                     is_front: true,
                 },
             ];
             (canvas_w, slots)
         }
         _ => {
-            let center_sz = (height_px * 0.94).round();
-            let side_sz = (height_px * 0.81).round();
-            let dx = (height_px * 0.49).round();
-            let canvas_w = (dx * 2.0 + side_sz + 10.0).round();
+            let center_sz = (height_px * 0.86).round();
+            let side_sz = (height_px * 0.77).round();
+            let dx = (height_px * 0.635).round();
+            let canvas_w = (dx * 2.0 + side_sz + 14.0).round();
             let cx = canvas_w * 0.5;
             // Paint side teammates first, then front-center lead hero last.
             let slots = vec![
@@ -1718,7 +1714,6 @@ pub(crate) fn compute_group_troupe_layout(
                     y: (base_y - VISIBLE_BOTTOM_RATIO * side_sz).max(0.0),
                     size_px: side_sz,
                     slot_norm_x: -0.48,
-                    gaze_lag_secs: 0.085,
                     is_front: false,
                 },
                 GroupTroupeSlot {
@@ -1727,7 +1722,6 @@ pub(crate) fn compute_group_troupe_layout(
                     y: (base_y - VISIBLE_BOTTOM_RATIO * side_sz).max(0.0),
                     size_px: side_sz,
                     slot_norm_x: 0.48,
-                    gaze_lag_secs: 0.13,
                     is_front: false,
                 },
                 GroupTroupeSlot {
@@ -1736,7 +1730,6 @@ pub(crate) fn compute_group_troupe_layout(
                     y: (base_y - VISIBLE_BOTTOM_RATIO * center_sz).max(0.0),
                     size_px: center_sz,
                     slot_norm_x: 0.0,
-                    gaze_lag_secs: 0.0,
                     is_front: true,
                 },
             ];
@@ -1745,193 +1738,58 @@ pub(crate) fn compute_group_troupe_layout(
     }
 }
 
-#[inline]
-fn troupe_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Curated shared focal points so a Group Troupe smoothly shifts attention
-/// together across natural 3D directions instead of looking randomly apart.
-const GROUP_SHARED_FOCUS_WAYPOINTS: &[(f32, f32)] = &[
-    (0.56, 0.14),
-    (0.0, 0.46),
-    (-0.56, 0.14),
-    (0.42, -0.16),
-    (-0.38, 0.36),
-    (0.26, 0.22),
-];
-
-fn pick_shared_focus_waypoint(room_seed: u32, slot: u32) -> (f32, f32) {
-    let n = GROUP_SHARED_FOCUS_WAYPOINTS.len();
-    let idx = ((hash_noise(room_seed ^ 0x6A09, slot) * n as f32).floor() as usize).min(n - 1);
-    if slot == 0 {
-        return GROUP_SHARED_FOCUS_WAYPOINTS[idx];
-    }
-    let prev_idx =
-        ((hash_noise(room_seed ^ 0x6A09, slot - 1) * n as f32).floor() as usize).min(n - 1);
-    let resolved = if idx == prev_idx { (idx + 1) % n } else { idx };
-    GROUP_SHARED_FOCUS_WAYPOINTS[resolved]
-}
-
-/// Computes the smoothly drifting shared focal point `(fx, fy)` for a group
-/// troupe at timestamp `t`.
-pub(crate) fn compute_group_shared_focus(room_seed: u32, t: f32) -> (f32, f32) {
-    const HOLD_SECS: f32 = 4.0;
-    let t = t.max(0.0);
-    let slot = (t / HOLD_SECS).floor() as u32;
-    let u = (t / HOLD_SECS).fract();
-    let curr = pick_shared_focus_waypoint(room_seed, slot);
-    let prev = if slot == 0 {
-        GROUP_SHARED_FOCUS_WAYPOINTS[GROUP_SHARED_FOCUS_WAYPOINTS.len() - 1]
-    } else {
-        pick_shared_focus_waypoint(room_seed, slot - 1)
-    };
-    let ease = troupe_smoothstep(0.0, 0.22, u);
-    let base_x = prev.0 + (curr.0 - prev.0) * ease;
-    let base_y = prev.1 + (curr.1 - prev.1) * ease;
-    let micro_x = (t * 0.85 + (room_seed & 0xFF) as f32 * 0.05).sin() * 0.035;
-    let micro_y = (t * 1.15 + (room_seed & 0xFF) as f32 * 0.07).cos() * 0.025;
-    (
-        (base_x + micro_x).clamp(-0.85, 0.85),
-        (base_y + micro_y).clamp(-0.65, 0.72),
-    )
-}
-
-/// Computes an individual member's 3D [`GazeTarget`] converging from its
-/// horizontal slot `slot_norm_x` onto the troupe's shared focal point `focus`.
+/// Applies gentle horizontal parallax for an explicit external gaze target
+/// (e.g. pointer hover or composer typing) so side teammates converge naturally.
 pub(crate) fn compute_group_member_gaze(focus: (f32, f32), slot_norm_x: f32) -> GazeTarget {
     GazeTarget {
-        x: (focus.0 - slot_norm_x * 0.46).clamp(-0.92, 0.92),
-        y: focus.1.clamp(-0.74, 0.74),
+        x: (focus.0 - slot_norm_x * 0.34).clamp(-0.88, 0.88),
+        y: focus.1.clamp(-0.70, 0.70),
     }
 }
 
-/// Evaluates an expressive 3D pose for one Bot inside a side-by-side Group
-/// Troupe so all teammates breathe, blink, and turn their 3D volumes together
-/// toward one shared focal point.
+/// Evaluates a natural, lively 3D pose for one Bot inside a side-by-side Group
+/// Troupe using Vibex's full personality motion engine so every Bot breathes,
+/// blinks, tilts, and reacts organically instead of staring in lockstep.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_group_troupe_member_pose(
     motion_state: AvatarMotionState,
     mood: AvatarMood,
-    member_gaze: GazeTarget,
+    explicit_gaze: Option<GazeTarget>,
     personality: BotIdlePersonality,
     member_seed: u32,
     t: f32,
-    gaze_lag_secs: f32,
     reduced_motion: bool,
 ) -> AvatarPose {
     if reduced_motion {
-        let static_gaze = GazeTarget {
-            x: member_gaze.x,
-            y: member_gaze.y,
-        };
-        let mut pose = compute_static_pose(motion_state, mood, Some(static_gaze));
-        if pose.body_presence > 0.4 {
-            pose.yaw = static_gaze.x * 0.36;
-            pose.pitch = static_gaze.y * 0.22;
-            pose.roll = static_gaze.x * 0.05;
-        }
-        return pose;
+        return compute_static_pose(motion_state, mood, explicit_gaze);
     }
 
-    if motion_state != AvatarMotionState::Idle {
-        return compute_pose_with_personality(
-            motion_state,
-            t,
-            member_seed,
-            mood,
-            Some(member_gaze),
-            personality,
-            false,
-        );
-    }
-
-    let phase = hash_noise(member_seed, 0) * std::f32::consts::TAU;
-    let breath = (t * 1.85 + phase).sin();
-    let sway = (t * 0.92 + phase * 1.3).sin();
-    let nod = (t * 1.12 + phase * 0.7).cos();
-
-    let gx = member_gaze.x.clamp(-0.95, 0.95);
-    let gy = member_gaze.y.clamp(-0.78, 0.78);
-
-    // Occasional gentle warm smile beat staggered per Bot so teammates feel
-    // affectionate and expressive while still watching the same point.
-    let smile_slot = ((t + hash_noise(member_seed ^ 0x51A1, 1) * 19.0) / 7.5).floor() as u32;
-    let smile_u = ((t + hash_noise(member_seed ^ 0x51A1, 1) * 19.0) / 7.5).fract();
-    let ambient_smile = if hash_noise(member_seed ^ 0x77C3, smile_slot) > 0.74 {
-        troupe_smoothstep(0.08, 0.22, smile_u) * (1.0 - troupe_smoothstep(0.62, 0.78, smile_u))
-    } else {
-        0.0
-    };
-
-    let mut pose = AvatarPose {
-        yaw: gx * 0.44 + sway * 0.045,
-        pitch: gy * 0.28 + nod * 0.032,
-        roll: gx * 0.075 + sway * 0.042,
-        offset_x: gx * 1.2 + sway * 0.55,
-        offset_y: -1.0 + breath * 1.35,
-        scale_x: 1.0 + breath * 0.022,
-        scale_y: 1.0 - breath * 0.022,
-        body_presence: 1.0,
-        gaze: [gx, gy],
-        eyes: EyeLook {
-            blink: compute_blink(t, member_seed) * (1.0 - ambient_smile * 0.85),
-            arc: ambient_smile * 0.92,
-            ..EyeLook::default()
-        },
-        ribbons: Vec::new(),
-        mark: vibex_ui::bot_avatar::StateMarkPose::None,
-    };
-
-    match mood {
-        AvatarMood::Neutral => {}
-        AvatarMood::Happy => {
-            let wave_t = (t - gaze_lag_secs * 0.6).max(0.0);
-            let hop = (wave_t * 5.6).sin().abs();
-            pose.eyes.arc = 1.0;
-            pose.eyes.blink = 0.0;
-            pose.offset_y -= 2.2 + hop * 2.6;
-            pose.scale_x -= hop * 0.03;
-            pose.scale_y += hop * 0.045;
-        }
-        AvatarMood::Eager => {
-            let bounce = (t * 5.8 + phase).sin().abs();
-            pose.offset_y -= 1.5 + bounce * 1.9;
-            pose.scale_x -= bounce * 0.025;
-            pose.scale_y += 0.02 + bounce * 0.035;
-            pose.eyes.perk = 0.96;
-            pose.eyes.arc = 0.0;
-            pose.eyes.blink *= 0.2;
-        }
-        AvatarMood::Cheering => {
-            let hop = (t * 6.4 + phase).sin().abs();
-            pose.eyes.arc = 1.0;
-            pose.eyes.blink = 0.0;
-            pose.offset_y -= 3.2 + hop * 3.4;
-            pose.roll += (t * 6.4 + phase).sin() * 0.12;
-        }
-    }
-
-    pose
+    compute_pose_with_personality(
+        motion_state,
+        t,
+        member_seed,
+        mood,
+        explicit_gaze,
+        personality,
+        false,
+    )
 }
 
 /// Renders a live 30fps side-by-side troupe of up to 3 volumetric 3D Bots
-/// perched cleanly above a group-chat nameplate pill, animating gently in 3D
-/// while turning and gazing together toward one shared focal point.
+/// perched cleanly above a group-chat nameplate pill, each animating naturally
+/// with its own 3D personality and responding gently to hover or typing.
 #[allow(clippy::too_many_arguments)]
 pub fn bot_group_troupe_live_passive_reactive(
     room_seed_key: &str,
     members: &[GroupTroupeMember],
     behavior: impl Fn() -> GroupTroupeBehavior + 'static,
     height_px: f32,
-    cutout_bg: Hsla,
     dark: bool,
     clock: AvatarLiveClock,
 ) -> impl IntoElement {
     let visible_count = members.len().min(3);
     if visible_count == 0 {
-        let badge_size = (height_px * 0.78).round();
+        let badge_size = (height_px * 0.76).round();
         return view()
             .size(px(badge_size))
             .flex_shrink_0()
@@ -1957,7 +1815,6 @@ pub fn bot_group_troupe_live_passive_reactive(
 
     if !all_volumetric {
         let behavior = std::rc::Rc::new(behavior);
-        let room_seed = hash_seed(room_seed_key);
         let mut container = view()
             .relative()
             .w(px(canvas_w))
@@ -1967,32 +1824,22 @@ pub fn bot_group_troupe_live_passive_reactive(
         for slot in slots {
             let member = &visible_members[slot.member_idx];
             let el: AnyElement = if let BotAvatarKind::Emoji { emoji } = &member.avatar.kind {
-                render_emoji_avatar_badge(
-                    emoji,
-                    member.avatar.tile_color,
-                    slot.size_px,
-                    dark,
-                    slot.is_front.then_some((cutout_bg, 1.8)),
-                )
-                .into_element()
+                render_emoji_avatar_badge(emoji, member.avatar.tile_color, slot.size_px, dark, None)
+                    .into_element()
             } else {
                 let beh = behavior.clone();
                 let member_idx = slot.member_idx;
                 let slot_norm_x = slot.slot_norm_x;
-                let lag = slot.gaze_lag_secs;
                 bot_avatar_live_passive_reactive_behavior(
                     &format!("troupe:{room_seed_key}:{}", member.seed_key),
                     &member.avatar,
                     move || {
                         let b = beh();
                         let st = b.member_states.get(member_idx).copied().unwrap_or_default();
-                        let t = clock.peek_time_secs();
-                        let focus = b
+                        let gaze = b
                             .shared_gaze
-                            .map(|g| (g.x, g.y))
-                            .unwrap_or_else(|| compute_group_shared_focus(room_seed, t - lag));
-                        let gaze = compute_group_member_gaze(focus, slot_norm_x);
-                        (st.motion_state, st.mood, Some(gaze))
+                            .map(|g| compute_group_member_gaze((g.x, g.y), slot_norm_x));
+                        (st.motion_state, st.mood, gaze)
                     },
                     slot.size_px,
                     dark,
@@ -2022,7 +1869,6 @@ pub fn bot_group_troupe_live_passive_reactive(
         transition_key: String,
     }
 
-    let room_seed = hash_seed(room_seed_key);
     let prepared: Vec<PreparedTroupeSlot> = slots
         .into_iter()
         .map(|slot| {
@@ -2047,7 +1893,6 @@ pub fn bot_group_troupe_live_passive_reactive(
         })
         .collect();
 
-    let use_front_separation = visible_count >= 2;
     view()
         .relative()
         .w(px(canvas_w))
@@ -2077,17 +1922,9 @@ pub fn bot_group_troupe_live_passive_reactive(
                     } else {
                         st.mood
                     };
-                    let focus = if reduced {
-                        beh.shared_gaze.map(|g| (g.x, g.y)).unwrap_or((0.26, 0.14))
-                    } else if let Some(explicit) = beh.shared_gaze {
-                        (explicit.x, explicit.y)
-                    } else {
-                        compute_group_shared_focus(
-                            room_seed,
-                            (t - entry.slot.gaze_lag_secs).max(0.0),
-                        )
-                    };
-                    let member_gaze = compute_group_member_gaze(focus, entry.slot.slot_norm_x);
+                    let explicit_gaze = beh
+                        .shared_gaze
+                        .map(|g| compute_group_member_gaze((g.x, g.y), entry.slot.slot_norm_x));
 
                     let (prev_state, progress) = if reduced {
                         (None, 1.0)
@@ -2097,22 +1934,20 @@ pub fn bot_group_troupe_live_passive_reactive(
                     let curr_pose = compute_group_troupe_member_pose(
                         st.motion_state,
                         mood,
-                        member_gaze,
+                        explicit_gaze,
                         entry.personality,
                         entry.member_seed,
                         t,
-                        entry.slot.gaze_lag_secs,
                         reduced,
                     );
                     let pose = if let Some(prev) = prev_state {
                         let prev_pose = compute_group_troupe_member_pose(
                             prev,
                             mood,
-                            member_gaze,
+                            explicit_gaze,
                             entry.personality,
                             entry.member_seed,
                             t,
-                            entry.slot.gaze_lag_secs,
                             reduced,
                         );
                         blend_poses(&prev_pose, &curr_pose, progress)
@@ -2120,16 +1955,12 @@ pub fn bot_group_troupe_live_passive_reactive(
                         curr_pose
                     };
                     let frame = project_frame(&entry.volume, &pose, entry.palette);
-                    let outline =
-                        (use_front_separation && entry.slot.is_front).then_some((cutout_bg, 3.2));
-                    p = paint_avatar_frame_with_outline_into(
+                    p = paint_avatar_frame_into(
                         p,
                         &frame,
                         entry.slot.x,
                         entry.slot.y,
                         entry.slot.size_px,
-                        false,
-                        outline,
                         false,
                     );
                 }
@@ -2348,9 +2179,9 @@ mod tests {
     }
 
     #[test]
-    fn group_troupe_layout_aligns_bases_horizontally_and_paints_center_in_front() {
-        let (canvas_w, slots) = super::compute_group_troupe_layout(3, 62.0);
-        assert!(canvas_w > 100.0);
+    fn group_troupe_layout_aligns_bases_horizontally_with_non_overlapping_spacing() {
+        let (canvas_w, slots) = super::compute_group_troupe_layout(3, 66.0);
+        assert!(canvas_w > 130.0);
         assert_eq!(slots.len(), 3);
 
         // Paint order: left and right teammates first, front-center hero last.
@@ -2361,11 +2192,16 @@ mod tests {
         assert!(center.size_px > left.size_px);
         assert!((left.size_px - right.size_px).abs() < 1e-3);
 
-        // Strictly left-to-right horizontal row.
+        // Strictly left-to-right horizontal row with airy non-overlapping visible bodies.
         let left_cx = left.x + left.size_px * 0.5;
         let center_cx = center.x + center.size_px * 0.5;
         let right_cx = right.x + right.size_px * 0.5;
         assert!(left_cx < center_cx && center_cx < right_cx);
+        let min_visible_clear_step = 0.305 * center.size_px + 0.305 * left.size_px;
+        assert!(
+            (center_cx - left_cx) > min_visible_clear_step + 4.0,
+            "side and center visible bodies should have clean breathing room"
+        );
 
         // Visible bottoms align evenly along the top of the group-name pill.
         let left_bottom = left.y + 0.802 * left.size_px;
@@ -2376,63 +2212,54 @@ mod tests {
     }
 
     #[test]
-    fn group_troupe_gaze_converges_all_bots_toward_one_shared_focus() {
-        // Looking downward at center-bottom (e.g. composer): left looks right-down,
-        // center looks straight down, right looks left-down.
-        let left_gaze = super::compute_group_member_gaze((0.0, 0.58), -0.48);
-        let center_gaze = super::compute_group_member_gaze((0.0, 0.58), 0.0);
-        let right_gaze = super::compute_group_member_gaze((0.0, 0.58), 0.48);
-        assert!(left_gaze.x > 0.15);
+    fn group_troupe_animates_independently_at_rest_and_converges_on_explicit_gaze() {
+        // At rest (no explicit gaze), teammates animate independently rather than locking eyes.
+        let pose_a = super::compute_group_troupe_member_pose(
+            super::AvatarMotionState::Idle,
+            super::AvatarMood::Neutral,
+            None,
+            super::BotIdlePersonality::GentleRoll,
+            101,
+            2.4,
+            false,
+        );
+        let pose_b = super::compute_group_troupe_member_pose(
+            super::AvatarMotionState::Idle,
+            super::AvatarMood::Neutral,
+            None,
+            super::BotIdlePersonality::CuriousTilt,
+            202,
+            2.4,
+            false,
+        );
+        assert_ne!(pose_a, pose_b);
+
+        // With an explicit shared gaze (typing/hover), horizontal parallax converges gently.
+        let left_gaze = super::compute_group_member_gaze((0.0, 0.48), -0.48);
+        let center_gaze = super::compute_group_member_gaze((0.0, 0.48), 0.0);
+        let right_gaze = super::compute_group_member_gaze((0.0, 0.48), 0.48);
+        assert!(left_gaze.x > 0.10);
         assert!(center_gaze.x.abs() < 1e-4);
-        assert!(right_gaze.x < -0.15);
-        assert!((left_gaze.y - 0.58).abs() < 1e-4);
-        assert!((right_gaze.y - 0.58).abs() < 1e-4);
+        assert!(right_gaze.x < -0.10);
+        assert!((left_gaze.y - 0.48).abs() < 1e-4);
 
-        // Looking together to the right: all three turn their 3D heads rightward.
-        let focus = (0.58, 0.12);
-        for slot_x in [-0.48_f32, 0.0, 0.48] {
-            let g = super::compute_group_member_gaze(focus, slot_x);
-            assert!(
-                g.x > 0.25,
-                "expected rightward gaze for slot {slot_x}, got {g:?}"
-            );
-            let pose = super::compute_group_troupe_member_pose(
-                super::AvatarMotionState::Idle,
-                super::AvatarMood::Neutral,
-                g,
-                super::BotIdlePersonality::Default,
-                42,
-                1.0,
-                0.0,
-                false,
-            );
-            assert!(
-                pose.yaw > 0.08,
-                "expected 3D rightward yaw for slot {slot_x}, got {}",
-                pose.yaw
-            );
-        }
-
-        // Reduced motion keeps stable converged 3D gaze across timestamps.
-        let g = super::compute_group_member_gaze((0.26, 0.14), -0.48);
+        // Reduced motion keeps a stable static pose across timestamps.
         let p1 = super::compute_group_troupe_member_pose(
             super::AvatarMotionState::Idle,
             super::AvatarMood::Neutral,
-            g,
+            None,
             super::BotIdlePersonality::Default,
             7,
             0.5,
-            0.0,
             true,
         );
         let p2 = super::compute_group_troupe_member_pose(
             super::AvatarMotionState::Idle,
             super::AvatarMood::Neutral,
-            g,
+            None,
             super::BotIdlePersonality::Default,
             7,
             9.5,
-            0.0,
             true,
         );
         assert_eq!(p1, p2);

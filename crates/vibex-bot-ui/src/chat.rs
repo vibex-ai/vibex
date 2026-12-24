@@ -6425,11 +6425,17 @@ fn render_room_loading_skeleton(
                 .opacity(pulse_opacity)
                 .child(
                     view()
-                        .size(px(ROOM_BOT_AVATAR_SIZE))
-                        .mt(px(2.0))
-                        .rounded_full()
-                        .bg(theme.surface_subtle)
-                        .flex_shrink_0(),
+                        .w(px(ROOM_BOT_AVATAR_SIZE))
+                        .h(px(ROOM_BOT_AVATAR_SIZE))
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            view()
+                                .size(px(30.0))
+                                .rounded_full()
+                                .bg(theme.surface_subtle),
+                        ),
                 )
                 .child(
                     view()
@@ -14980,7 +14986,7 @@ pub fn render_room_chat_stage(
                     let (_, member_states) =
                         resolve_room_troupe_members_and_states(snap, room, user_is_typing);
                     let shared_gaze = hover_gaze
-                        .or_else(|| user_is_typing.then_some(GazeTarget { x: 0.0, y: 0.60 }));
+                        .or_else(|| user_is_typing.then_some(GazeTarget { x: 0.0, y: 0.48 }));
                     Some(GroupTroupeBehavior {
                         member_states,
                         shared_gaze,
@@ -15084,8 +15090,8 @@ pub fn render_room_chat_stage(
                     }
                 })
                 .on_mouse_move(move |ev: &MouseEvent| {
-                    let gx = ((ev.position.x.0 - 76.0) / 76.0).clamp(-0.78, 0.78);
-                    let gy = ((ev.position.y.0 - 32.0) / 48.0).clamp(-0.45, 0.62);
+                    let gx = ((ev.position.x.0 - 80.0) / 80.0).clamp(-0.72, 0.72);
+                    let gy = ((ev.position.y.0 - 34.0) / 48.0).clamp(-0.42, 0.56);
                     header_hover_gaze.set(Some(GazeTarget { x: gx, y: gy }));
                 })
                 .on_mouse_leave(move |_ev: &MouseEvent| {
@@ -15110,22 +15116,19 @@ pub fn render_room_chat_stage(
                     &hdr.room_id,
                     &hdr.members,
                     move || header_troupe_behavior_memo.get(),
-                    62.0,
-                    theme.canvas_bg,
+                    66.0,
                     theme.dark,
                     avatar_clock,
                 ))
                 .child(
                     view()
-                        .mt(px(-7.0))
+                        .mt(px(-6.0))
                         .z_index(1)
                         .h(px(26.0))
                         .max_w(px(260.0))
                         .px(px(13.0))
                         .rounded_full()
                         .bg(with_alpha(theme.surface_elevated, 0.96))
-                        .border(px(1.0))
-                        .border_color(with_alpha(theme.border_subtle, 0.85))
                         .shadow_md()
                         .flex_row()
                         .items_center()
@@ -15428,7 +15431,7 @@ pub fn render_room_chat_stage(
         .min_w(px(0.0))
         .max_w(move || content_max_w_length(&stream_appearance_memo.get()))
         .px(px(24.0))
-        .pt(px(104.0))
+        .pt(px(108.0))
         .pb(px(18.0))
         .child(persisted_messages_view)
         .child(optimistic_messages_view)
@@ -16616,7 +16619,7 @@ pub fn render_room_chat_stage(
         .child(composer_overlay)
 }
 
-const ROOM_BOT_AVATAR_SIZE: f32 = 34.0;
+const ROOM_BOT_AVATAR_SIZE: f32 = 44.0;
 
 fn room_bot_fallback_monogram(sender_label: &str) -> String {
     sender_label
@@ -16689,7 +16692,6 @@ fn render_room_live_row(
     let avatar_slot = view()
         .w(px(ROOM_BOT_AVATAR_SIZE))
         .flex_shrink_0()
-        .pt(px(2.0))
         .child(dynamic(move || {
             let av = avatar_memo.get();
             match av.avatar_spec {
@@ -17145,40 +17147,36 @@ fn render_room_message_row_reactive(
             );
 
             let avatar_slot = if !same_as_prev {
-                view()
-                    .w(px(ROOM_BOT_AVATAR_SIZE))
-                    .flex_shrink_0()
-                    .pt(px(2.0))
-                    .child(
-                        button()
-                            .on_press(move || {
-                                let mut cur = composer_text.get();
-                                if !cur.is_empty() && !cur.ends_with(' ') {
-                                    cur.push(' ');
-                                }
-                                cur.push_str(&mention_for_avatar);
-                                composer_text.set(cur);
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.85))
-                            .child(render_room_bot_avatar_badge(
-                                &format!(
-                                    "room-msg:{}:{}",
-                                    msg.room_id,
-                                    msg.sender_bot_id
-                                        .as_ref()
-                                        .map(|id| id.as_str())
-                                        .unwrap_or(msg.id.as_str()),
-                                ),
-                                sender_visual.map(|v| &v.avatar),
-                                &msg.sender_label,
-                                BotExpressionState::Idle,
-                                live_avatar_memo,
-                                avatar_clock,
-                                accent,
-                                theme,
-                            )),
-                    )
+                view().w(px(ROOM_BOT_AVATAR_SIZE)).flex_shrink_0().child(
+                    button()
+                        .on_press(move || {
+                            let mut cur = composer_text.get();
+                            if !cur.is_empty() && !cur.ends_with(' ') {
+                                cur.push(' ');
+                            }
+                            cur.push_str(&mention_for_avatar);
+                            composer_text.set(cur);
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.85))
+                        .child(render_room_bot_avatar_badge(
+                            &format!(
+                                "room-msg:{}:{}",
+                                msg.room_id,
+                                msg.sender_bot_id
+                                    .as_ref()
+                                    .map(|id| id.as_str())
+                                    .unwrap_or(msg.id.as_str()),
+                            ),
+                            sender_visual.map(|v| &v.avatar),
+                            &msg.sender_label,
+                            BotExpressionState::Idle,
+                            live_avatar_memo,
+                            avatar_clock,
+                            accent,
+                            theme,
+                        )),
+                )
             } else {
                 view().w(px(ROOM_BOT_AVATAR_SIZE)).flex_shrink_0()
             };

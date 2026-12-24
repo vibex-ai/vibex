@@ -343,7 +343,7 @@ pub fn render_room_inspector(
         let b_submit = bridge.clone();
         let b_save = bridge.clone();
         view()
-            .mt(px(-7.0))
+            .mt(px(-6.0))
             .z_index(1)
             .w_full()
             .max_w(px(236.0))
@@ -433,15 +433,13 @@ pub fn render_room_inspector(
             })
             .on_mouse_enter(move |_ev: &MouseEvent| title_hovered.set(true))
             .on_mouse_leave(move |_ev: &MouseEvent| title_hovered.set(false))
-            .mt(px(-7.0))
+            .mt(px(-6.0))
             .z_index(1)
             .h(px(28.0))
             .max_w(px(252.0))
             .px(px(13.0))
             .rounded_full()
             .bg(with_alpha(theme.surface_elevated, 0.96))
-            .border_1()
-            .border_color(with_alpha(theme.border_subtle, 0.9))
             .shadow_md()
             .flex_row()
             .items_center()
@@ -474,7 +472,7 @@ pub fn render_room_inspector(
     };
 
     let hero_hover_gaze = signal(Option::<GazeTarget>::None);
-    let troupe_height = if sig.is_narrow() { 58.0 } else { 66.0 };
+    let troupe_height = if sig.is_narrow() { 60.0 } else { 68.0 };
     let troupe_states = hero_troupe_states;
 
     let mut hero = view()
@@ -535,8 +533,8 @@ pub fn render_room_inspector(
                             sig.room_member_dropdown_open.set(!dropdown_open);
                         })
                         .on_mouse_move(move |ev: &MouseEvent| {
-                            let gx = ((ev.position.x.0 - 64.0) / 64.0).clamp(-0.78, 0.78);
-                            let gy = ((ev.position.y.0 - 32.0) / 42.0).clamp(-0.45, 0.62);
+                            let gx = ((ev.position.x.0 - 76.0) / 76.0).clamp(-0.72, 0.72);
+                            let gy = ((ev.position.y.0 - 34.0) / 46.0).clamp(-0.42, 0.56);
                             hero_hover_gaze.set(Some(GazeTarget { x: gx, y: gy }));
                         })
                         .on_mouse_leave(move |_ev: &MouseEvent| {
@@ -559,7 +557,6 @@ pub fn render_room_inspector(
                                 shared_gaze: hero_hover_gaze.get(),
                             },
                             troupe_height,
-                            theme.inspector_bg,
                             theme.dark,
                             avatar_clock,
                         )),
