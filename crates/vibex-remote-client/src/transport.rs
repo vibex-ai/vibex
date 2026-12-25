@@ -90,7 +90,7 @@ const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(not(target_family = "wasm"))]
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_REMOTE_JSON_KIND: RelayFrameKind = RelayFrameKind::Command;
 const RELAY_CAPABILITY_WS_PING_V1: &str = "ws_ping_v1";
 
@@ -119,6 +119,11 @@ static PINNED_HTTP_CLIENT_BUILD_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "android")]
 pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
     android_remote_http_client(false)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn direct_remote_http_client() -> BackendResult<reqwest::Client> {
+    android_remote_http_client(true)
 }
 
 #[cfg(target_os = "android")]
@@ -179,9 +184,34 @@ pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
     Ok(REMOTE_HTTP_CLIENT.get_or_init(|| client).clone())
 }
 
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+pub(crate) fn direct_remote_http_client() -> BackendResult<reqwest::Client> {
+    if let Some(client) = DIRECT_REMOTE_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| {
+            BackendError::failed(
+                "remote_http_client_build_failed",
+                "direct remote HTTP client could not be initialized",
+            )
+        })?;
+    Ok(DIRECT_REMOTE_HTTP_CLIENT.get_or_init(|| client).clone())
+}
+
 #[cfg(target_family = "wasm")]
 pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
     Ok(reqwest::Client::new())
+}
+
+#[cfg(target_family = "wasm")]
+#[allow(dead_code)]
+pub(crate) fn direct_remote_http_client() -> BackendResult<reqwest::Client> {
+    remote_http_client()
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -189,28 +219,7 @@ fn remote_http_client_for_url(url: &Url) -> BackendResult<reqwest::Client> {
     if !is_proxy_bypassed_remote_url(url) {
         return remote_http_client();
     }
-    #[cfg(target_os = "android")]
-    {
-        android_remote_http_client(true)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        if let Some(client) = DIRECT_REMOTE_HTTP_CLIENT.get() {
-            return Ok(client.clone());
-        }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| {
-                BackendError::failed(
-                    "remote_http_client_build_failed",
-                    "direct remote HTTP client could not be initialized",
-                )
-            })?;
-        Ok(DIRECT_REMOTE_HTTP_CLIENT.get_or_init(|| client).clone())
-    }
+    direct_remote_http_client()
 }
 
 #[cfg(target_family = "wasm")]
@@ -11031,5 +11040,86 @@ mod tests {
             cached_len <= MAX_PINNED_HTTP_CLIENT_CACHE,
             "pinned client cache must remain bounded, got {cached_len}"
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn direct_remote_http_client_reuses_pool_and_does_not_follow_redirects() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let followed_hits = Arc::new(AtomicUsize::new(0));
+        let accepts_task = Arc::clone(&accepts);
+        let followed_task = Arc::clone(&followed_hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_task.fetch_add(1, Ordering::SeqCst);
+                let followed_conn = Arc::clone(&followed_task);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) =
+                                    buf.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                                    buf.drain(..pos + 4);
+                                    let response: &[u8] = if head.starts_with("GET /redirect ") {
+                                        b"HTTP/1.1 302 Found\r\nLocation: /followed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                                    } else if head.starts_with("GET /followed ") {
+                                        followed_conn.fetch_add(1, Ordering::SeqCst);
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nfollowed"
+                                    } else {
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                                    };
+                                    if stream.write_all(response).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client_a = direct_remote_http_client().unwrap();
+        let ok_res = client_a
+            .get(format!("http://{addr}/ping"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+        assert_eq!(ok_res.text().await.unwrap(), "ok");
+
+        let client_b = direct_remote_http_client().unwrap();
+        let redirect_res = client_b
+            .get(format!("http://{addr}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect_res.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            followed_hits.load(Ordering::SeqCst),
+            0,
+            "direct_remote_http_client must never follow HTTP redirects"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "direct_remote_http_client must reuse its OnceLock-pooled keep-alive connection"
+        );
+        #[cfg(not(target_os = "android"))]
+        assert!(DIRECT_REMOTE_HTTP_CLIENT.get().is_some());
+
+        server.abort();
     }
 }

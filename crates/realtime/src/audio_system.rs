@@ -392,6 +392,7 @@ fn probe_playback_command() -> Option<AudioCommandSpec> {
 
 fn build_audio_command(spec: &AudioCommandSpec) -> Command {
     let mut cmd = Command::new(&spec.program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
     vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     cmd.args(&spec.args)
         .stderr(Stdio::null())
@@ -1027,5 +1028,135 @@ mod tests {
         let _ = cap_child.kill().await;
         drop(backend);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_audio_command_wires_appimage_sanitization_and_windows_no_window() {
+        let spec = AudioCommandSpec::new(
+            "pw-record",
+            vec![
+                "--raw".to_string(),
+                "--format".to_string(),
+                "s16".to_string(),
+            ],
+            "pipewire",
+        );
+        let cmd = build_audio_command(&spec);
+        assert_eq!(cmd.as_std().get_program(), "pw-record");
+        let args: Vec<&str> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(args, vec!["--raw", "--format", "s16"]);
+
+        let source = include_str!("audio_system.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let fn_body = production
+            .split("fn build_audio_command(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn spawn_audio_command(").next())
+            .expect("build_audio_command body");
+        assert!(
+            fn_body.contains(
+                "vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut())"
+            ),
+            "build_audio_command must sanitize inherited AppImage environment"
+        );
+        assert!(
+            fn_body.contains(
+                "vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut())"
+            ),
+            "build_audio_command must apply Windows CREATE_NO_WINDOW"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as a child process by build_audio_command AppImage sanitization test"]
+    fn build_audio_command_appimage_sanitization_helper() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+
+        if std::env::var_os("VIBEX_TEST_AUDIO_APPIMAGE").is_none() {
+            return;
+        }
+        let spec = AudioCommandSpec::new("pw-record", vec!["--raw".to_string()], "pipewire");
+        let cmd = build_audio_command(&spec);
+        let envs: BTreeMap<OsString, Option<OsString>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/opt/host/lib")))
+        );
+        assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("QT_PLUGIN_PATH")), Some(&None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_audio_command_strips_appimage_ld_library_path_and_appdir() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+        use std::path::Path;
+
+        // Direct policy check via sanitize_appimage_environment on a built audio command.
+        let spec = AudioCommandSpec::new("parecord", vec!["--raw".to_string()], "pulseaudio");
+        let mut cmd = build_audio_command(&spec);
+        let app_dir = Path::new("/tmp/.mount_vibex-test");
+        let inherited = BTreeMap::from([
+            (
+                "LD_LIBRARY_PATH",
+                OsString::from("/tmp/.mount_vibex-test/usr/lib:/usr/local/lib"),
+            ),
+            ("APPDIR", OsString::from("/tmp/.mount_vibex-test")),
+            ("APPIMAGE", OsString::from("/opt/Vibex.AppImage")),
+        ]);
+        vibex_core::process_environment::sanitize_appimage_environment(
+            cmd.as_std_mut(),
+            app_dir,
+            |key| inherited.get(key).cloned(),
+        );
+        let envs: BTreeMap<OsString, Option<OsString>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/usr/local/lib")))
+        );
+        assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+
+        // End-to-end check running `build_audio_command` inside an isolated AppImage env.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "audio_system::tests::build_audio_command_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_TEST_AUDIO_APPIMAGE", "1")
+            .env("APPDIR", "/tmp/.mount_vibex-test")
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_vibex-test/usr/lib:/opt/host/lib",
+            )
+            .env("QT_PLUGIN_PATH", "/tmp/.mount_vibex-test/usr/plugins")
+            .output()
+            .expect("spawn audio AppImage sanitization test helper");
+        assert!(
+            output.status.success(),
+            "audio AppImage helper failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

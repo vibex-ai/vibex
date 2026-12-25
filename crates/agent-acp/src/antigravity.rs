@@ -2606,27 +2606,85 @@ fn write_captured_onboarding_url(capture_dir: &Path, url: &str) {
     }
 }
 
+fn validated_external_browser_url(url: &str) -> Option<&str> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn configure_system_browser_open_command(
+    program: &str,
+    args: &[&str],
+    url: &str,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    crate::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
+    command
+        .args(args)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+#[cfg(unix)]
+fn spawn_detached_browser_opener_reaper(
+    mut child: std::process::Child,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("vibex-oauth-open-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+}
+
+#[cfg(unix)]
+fn reap_detached_browser_opener(child: std::process::Child) {
+    let _ = spawn_detached_browser_opener_reaper(child);
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn reap_detached_browser_opener(_child: std::process::Child) {}
+
 fn open_external_url_in_system_browser(url: &str) {
+    let Some(url) = validated_external_browser_url(url) else {
+        return;
+    };
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        if let Ok(child) = configure_system_browser_open_command("open", &[], url).spawn() {
+            reap_detached_browser_opener(child);
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler"])
-            .arg(url)
-            .spawn();
+        let _ = configure_system_browser_open_command(
+            "rundll32.exe",
+            &["url.dll,FileProtocolHandler"],
+            url,
+        )
+        .spawn();
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        for program in ["xdg-open", "gio", "kde-open", "gnome-open"] {
-            let mut command = std::process::Command::new(program);
-            if program == "gio" {
-                command.arg("open");
-            }
-            match command.arg(url).spawn() {
-                Ok(_) => break,
+        for (program, args) in [
+            ("xdg-open", &[][..]),
+            ("gio", &["open"][..]),
+            ("kde-open", &[][..]),
+            ("gnome-open", &[][..]),
+        ] {
+            match configure_system_browser_open_command(program, args, url).spawn() {
+                Ok(child) => {
+                    reap_detached_browser_opener(child);
+                    break;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => break,
             }
@@ -4879,5 +4937,196 @@ mod tests {
             )
         );
         let _ = server.await;
+    }
+
+    #[test]
+    fn external_browser_url_validation_allows_http_https_and_rejects_malformed_urls() {
+        assert_eq!(
+            validated_external_browser_url("https://accounts.google.com/o/oauth2/auth?x=1"),
+            Some("https://accounts.google.com/o/oauth2/auth?x=1")
+        );
+        assert_eq!(
+            validated_external_browser_url(
+                "  http://127.0.0.1:57659/onboarding?useWebSocket=false  "
+            ),
+            Some("http://127.0.0.1:57659/onboarding?useWebSocket=false")
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/file",
+            "/usr/bin/calc",
+            "--remote-debugging-port=9222",
+            "https://accounts.google.com/auth\n--flag",
+            "https://accounts.google.com/auth\r--flag",
+            "https://accounts.google.com/auth\t--flag",
+            "https://accounts.google.com/auth\0null",
+            "https://accounts.google.com/auth\x1b[31m",
+            "\x07https://accounts.google.com/auth",
+        ] {
+            assert_eq!(
+                validated_external_browser_url(rejected),
+                None,
+                "expected URL to be rejected: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn configure_system_browser_open_command_sets_args_and_wires_process_hygiene() {
+        let cmd = configure_system_browser_open_command(
+            "gio",
+            &["open"],
+            "https://accounts.google.com/o/oauth2",
+        );
+        assert_eq!(cmd.get_program(), "gio");
+        let args: Vec<&str> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args, vec!["open", "https://accounts.google.com/o/oauth2"]);
+
+        let source = include_str!("antigravity.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        let fn_body = production
+            .split("fn configure_system_browser_open_command(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n#[cfg(unix)]").next())
+            .expect("configure_system_browser_open_command body");
+        assert!(
+            fn_body.contains(
+                "crate::process_environment::sanitize_inherited_appimage_environment(&mut command)"
+            ),
+            "browser opener command must sanitize inherited AppImage environment"
+        );
+        assert!(
+            fn_body
+                .contains("vibex_core::process_environment::apply_windows_no_window(&mut command)"),
+            "browser opener command must suppress console windows on Windows"
+        );
+        assert!(
+            fn_body.contains(".stdin(std::process::Stdio::null())")
+                && fn_body.contains(".stdout(std::process::Stdio::null())")
+                && fn_body.contains(".stderr(std::process::Stdio::null())"),
+            "browser opener command must redirect stdio to Stdio::null()"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as a child process by browser opener AppImage sanitization test"]
+    fn browser_opener_appimage_sanitization_helper() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+
+        if std::env::var_os("VIBEX_TEST_BROWSER_OPENER_APPIMAGE").is_none() {
+            return;
+        }
+        let command = configure_system_browser_open_command(
+            "xdg-open",
+            &[],
+            "https://accounts.google.com/o/oauth2",
+        );
+        let envs: BTreeMap<OsString, Option<OsString>> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/opt/host/lib")))
+        );
+        assert_eq!(envs.get(OsStr::new("QT_PLUGIN_PATH")), Some(&None));
+        assert_eq!(
+            envs.get(OsStr::new("XDG_DATA_DIRS")),
+            Some(&Some(OsString::from("/usr/share")))
+        );
+        assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configure_system_browser_open_command_strips_appimage_env_and_nulls_stdio() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "antigravity::tests::browser_opener_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_TEST_BROWSER_OPENER_APPIMAGE", "1")
+            .env("APPDIR", "/tmp/.mount_vibex-test")
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_vibex-test/usr/lib:/opt/host/lib",
+            )
+            .env("QT_PLUGIN_PATH", "/tmp/.mount_vibex-test/usr/plugins")
+            .env(
+                "XDG_DATA_DIRS",
+                "/tmp/.mount_vibex-test/usr/share:/usr/share",
+            )
+            .output()
+            .expect("spawn browser opener AppImage test helper");
+        assert!(
+            output.status.success(),
+            "AppImage sanitization helper failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let dir = TempDir::new().unwrap();
+        let report_path = dir.path().join("stdio.txt");
+        let report_str = report_path.to_str().unwrap();
+        let mut command = configure_system_browser_open_command(
+            "/bin/sh",
+            &[
+                "-c",
+                "exec 3<&0 4>&1 5>&2; printf '%s|%s|%s|%s' \"$(readlink /proc/self/fd/3)\" \"$(readlink /proc/self/fd/4)\" \"$(readlink /proc/self/fd/5)\" \"$2\" > \"$1\"",
+                "_",
+                report_str,
+            ],
+            "https://accounts.google.com/oauth",
+        );
+        let status = command.status().expect("spawn stdio probe");
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(&report_path).unwrap(),
+            "/dev/null|/dev/null|/dev/null|https://accounts.google.com/oauth"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_browser_opener_reaper_prevents_zombies_on_unix() {
+        let mut command = configure_system_browser_open_command(
+            "/bin/sh",
+            &["-c", "exit 0", "_"],
+            "https://accounts.google.com/oauth",
+        );
+        let child = command.spawn().expect("spawn short-lived opener stub");
+        let pid = child.id();
+
+        let reaper = spawn_detached_browser_opener_reaper(child).expect("spawn reaper thread");
+        reaper.join().expect("reaper thread completed cleanly");
+
+        // SAFETY: `waitpid` with `WNOHANG` after `reaper.join()` checks that our
+        // process no longer holds an unreaped zombie for `pid`; `ECHILD` proves
+        // the background reaper thread already waited on it.
+        let mut status: libc::c_int = 0;
+        let wait_result = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        assert_eq!(
+            wait_result, -1,
+            "detached opener child pid {pid} must be reaped without leaving a zombie"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD),
+            "expected ECHILD proving reaper thread already waited on child pid {pid}"
+        );
     }
 }

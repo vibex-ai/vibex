@@ -20,7 +20,7 @@ use vibex_relay::{RelayCryptoSuite, RelayKeypair, RelaySession, RelaySessionConf
 
 use crate::credentials::ClientDeviceIdentity;
 use crate::pairing::{pairing_claim_request, validate_pairing_offer};
-use crate::transport::http_json;
+use crate::transport::{direct_remote_http_client, http_json};
 
 const HELLO_PATH: &str = "/api/v2/pairing/lan-zero/hello";
 const REQUEST_PATH: &str = "/api/v2/pairing/lan-zero/request";
@@ -119,16 +119,7 @@ impl ZeroConfigLanPairingSession {
                 )
             })?;
         let server_relay_public_key = STANDARD.encode(expected_key);
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| {
-                BackendError::failed(
-                    "remote_zero_config_pairing_client_build_failed",
-                    "zero-config LAN pairing client could not be initialized",
-                )
-            })?;
+        let client = direct_remote_http_client()?;
         let client_keypair = RelayKeypair::generate();
         let client_peer_id = RelayPeerId::new();
         let client_nonce = random_token()?;
@@ -510,5 +501,99 @@ mod tests {
                 "remote_zero_config_pairing_identity_invalid"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn zero_config_start_reuses_pooled_direct_client_and_blocks_redirects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let followed_hits = Arc::new(AtomicUsize::new(0));
+        let accepts_task = Arc::clone(&accepts);
+        let followed_task = Arc::clone(&followed_hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_task.fetch_add(1, Ordering::SeqCst);
+                let followed_conn = Arc::clone(&followed_task);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) =
+                                    buf.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                                    let content_len = head
+                                        .lines()
+                                        .find_map(|line| {
+                                            let (k, v) = line.split_once(':')?;
+                                            k.eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    let total_needed = pos + 4 + content_len;
+                                    if buf.len() < total_needed {
+                                        continue;
+                                    }
+                                    buf.drain(..total_needed);
+                                    if head.contains("/followed") {
+                                        followed_conn.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    let response = b"HTTP/1.1 302 Found\r\nLocation: /followed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                                    if stream.write_all(response).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let valid_server_key = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let origin = format!("http://{addr}");
+        let err_a = ZeroConfigLanPairingSession::start(
+            &origin,
+            "desktop-test",
+            &valid_server_key,
+            "Vibex Mobile",
+        )
+        .await
+        .unwrap_err();
+        assert!(!err_a.code.is_empty());
+
+        let err_b = ZeroConfigLanPairingSession::start(
+            &origin,
+            "desktop-test",
+            &valid_server_key,
+            "Vibex Mobile",
+        )
+        .await
+        .unwrap_err();
+        assert!(!err_b.code.is_empty());
+
+        assert_eq!(
+            followed_hits.load(Ordering::SeqCst),
+            0,
+            "zero-config LAN pairing must not follow HTTP redirects"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "repeated zero-config LAN pairing sessions must reuse the pooled direct HTTP client"
+        );
+
+        server.abort();
     }
 }

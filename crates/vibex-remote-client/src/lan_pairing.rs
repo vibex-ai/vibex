@@ -1,4 +1,6 @@
 use std::fmt;
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -15,8 +17,10 @@ use vibex_core::{
 
 use crate::credentials::ClientDeviceIdentity;
 use crate::pairing::{pairing_claim_request, validate_pairing_offer};
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+use crate::transport::HTTP_CONNECT_TIMEOUT;
 use crate::transport::http_json;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_family = "wasm"))]
 use crate::transport::remote_http_client;
 
 const LAN_DISCOVERY_PATH: &str = "/api/v2/pairing/lan";
@@ -388,14 +392,21 @@ fn invalid_discovery() -> BackendError {
     )
 }
 
-#[cfg(target_os = "android")]
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+static LAN_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+#[cfg(any(target_os = "android", target_family = "wasm"))]
 fn lan_http_client() -> BackendResult<reqwest::Client> {
     remote_http_client()
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
 fn lan_http_client() -> BackendResult<reqwest::Client> {
-    reqwest::Client::builder()
+    if let Some(client) = LAN_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| {
@@ -403,7 +414,8 @@ fn lan_http_client() -> BackendResult<reqwest::Client> {
                 "remote_http_client_build_failed",
                 "LAN pairing HTTP TLS client could not be initialized",
             )
-        })
+        })?;
+    Ok(LAN_HTTP_CLIENT.get_or_init(|| client).clone())
 }
 
 fn random_token() -> BackendResult<String> {
@@ -535,6 +547,103 @@ mod tests {
         assert!(!debug.contains("client-nonce-secret"));
         assert!(!debug.contains("request-secret-value"));
         assert!(!debug.contains(&private_key));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn lan_http_client_reuses_pooled_instance_and_does_not_follow_redirects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let client_a = lan_http_client().unwrap();
+        let client_b = lan_http_client().unwrap();
+        #[cfg(not(target_os = "android"))]
+        assert!(LAN_HTTP_CLIENT.get().is_some());
+
+        let has_http_proxy = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+        let no_proxy_covers_loopback = ["NO_PROXY", "no_proxy"].iter().any(|key| {
+            std::env::var(key).is_ok_and(|value| {
+                value
+                    .split(',')
+                    .any(|entry| matches!(entry.trim(), "127.0.0.1" | "*" | "localhost"))
+            })
+        });
+        if has_http_proxy && !no_proxy_covers_loopback {
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let followed_hits = Arc::new(AtomicUsize::new(0));
+        let accepts_task = Arc::clone(&accepts);
+        let followed_task = Arc::clone(&followed_hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_task.fetch_add(1, Ordering::SeqCst);
+                let followed_conn = Arc::clone(&followed_task);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) =
+                                    buf.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                                    buf.drain(..pos + 4);
+                                    let response: &[u8] = if head.starts_with("GET /redirect ") {
+                                        b"HTTP/1.1 302 Found\r\nLocation: /followed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                                    } else if head.starts_with("GET /followed ") {
+                                        followed_conn.fetch_add(1, Ordering::SeqCst);
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nfollowed"
+                                    } else {
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                                    };
+                                    if stream.write_all(response).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let ok_res = client_a
+            .get(format!("http://{addr}/ping"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+        assert_eq!(ok_res.text().await.unwrap(), "ok");
+
+        let redirect_res = client_b
+            .get(format!("http://{addr}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect_res.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            followed_hits.load(Ordering::SeqCst),
+            0,
+            "lan_http_client must never follow HTTP redirects"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "lan_http_client must reuse its OnceLock-pooled keep-alive connection"
+        );
+
+        server.abort();
     }
 
     fn discovery(expires_at_ms: i64) -> RemoteLanPairingDiscoverySummary {

@@ -1049,19 +1049,91 @@ mod linux_impl {
         }
     }
 
+    pub(super) const MAX_XI2_LINE_BYTES: usize = 64 * 1024;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum BoundedLine {
+        Line,
+        Oversized,
+        Eof,
+    }
+
+    /// Reads one `\n`-delimited line into `out` while capping allocation at
+    /// `max_bytes`. Lines exceeding `max_bytes` are drained in place through the
+    /// terminating `\n` (or EOF) and reported as [`BoundedLine::Oversized`].
+    pub(super) fn read_bounded_xi2_line<R: BufRead>(
+        reader: &mut R,
+        out: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> std::io::Result<BoundedLine> {
+        out.clear();
+        let mut saw_any_bytes = false;
+        let mut oversized = false;
+
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if chunk.is_empty() {
+                if !saw_any_bytes {
+                    return Ok(BoundedLine::Eof);
+                }
+                return Ok(if oversized {
+                    BoundedLine::Oversized
+                } else {
+                    BoundedLine::Line
+                });
+            }
+
+            saw_any_bytes = true;
+            let newline_pos = chunk.iter().position(|&b| b == b'\n');
+            let (segment, consumed, found_newline) = match newline_pos {
+                Some(pos) => (&chunk[..pos], pos + 1, true),
+                None => (chunk, chunk.len(), false),
+            };
+
+            if !oversized {
+                if out.len().saturating_add(segment.len()) > max_bytes {
+                    oversized = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(segment);
+                }
+            }
+
+            reader.consume(consumed);
+
+            if found_newline {
+                if oversized {
+                    return Ok(BoundedLine::Oversized);
+                }
+                if out.last() == Some(&b'\r') {
+                    out.pop();
+                }
+                return Ok(BoundedLine::Line);
+            }
+        }
+    }
+
+    pub(super) fn build_xinput_command() -> Command {
+        let mut cmd = Command::new("xinput");
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd);
+        cmd.args(["test-xi2", "--root"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd
+    }
+
     fn run_x11_monitor_thread(
         tx: mpsc::UnboundedSender<InputMonitorEvent>,
         synthetic: Arc<SyntheticActionTracker>,
         stop_flag: Arc<std::sync::atomic::AtomicBool>,
         child_pid: Arc<Mutex<Option<u32>>>,
     ) {
-        let mut child = match Command::new("xinput")
-            .args(["test-xi2", "--root"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        let mut child = match build_xinput_command().spawn() {
             Ok(child) => child,
             Err(_) => {
                 let _ = tx.send(InputMonitorEvent::MonitorDegraded {
@@ -1074,23 +1146,30 @@ mod linux_impl {
         *child_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
+            let _ = child.wait();
+            *child_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         };
 
         let mut parser = Xi2BlockParser::default();
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok(line) = line else {
-                break;
-            };
-            let now_ms = unix_timestamp_ms();
-            for ev in parser.feed_line(&line, now_ms, &synthetic) {
-                if tx.send(ev).is_err() {
-                    stop_flag.store(true, Ordering::Release);
-                    break;
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
+        while !stop_flag.load(Ordering::Acquire) {
+            match read_bounded_xi2_line(&mut reader, &mut line_buf, MAX_XI2_LINE_BYTES) {
+                Ok(BoundedLine::Eof) | Err(_) => break,
+                Ok(BoundedLine::Oversized) => continue,
+                Ok(BoundedLine::Line) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let now_ms = unix_timestamp_ms();
+                    for ev in parser.feed_line(&line, now_ms, &synthetic) {
+                        if tx.send(ev).is_err() {
+                            stop_flag.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1788,6 +1867,181 @@ mod tests {
                 ..
             })]
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_xi2_line_reader_drains_oversized_lines_without_breaking_next_block() {
+        use std::io::{BufReader, Cursor};
+
+        let max_bytes = 64usize;
+        let oversized_payload = "X".repeat(max_bytes * 5);
+        let exact_limit_line = "Y".repeat(max_bytes);
+        let stream = format!(
+            "EVENT type 13 (RawKeyPress)\r\n\
+             {oversized_payload}\n\
+             {exact_limit_line}\n\
+             EVENT type 13 (RawKeyPress)\n\
+                 detail: 9\n\
+             EVENT type 17 (RawMotion)\n\
+                 root: 150.00/240.00"
+        );
+
+        // Use a tiny BufReader capacity (11 bytes) so lines span multiple fill_buf calls.
+        let mut reader = BufReader::with_capacity(11, Cursor::new(stream.into_bytes()));
+        let mut buf = Vec::new();
+        let mut parser = linux_impl::Xi2BlockParser::default();
+        let tracker = SyntheticActionTracker::new();
+        let mut emitted = Vec::new();
+        let mut saw_oversized = false;
+        let mut saw_exact_limit = false;
+
+        loop {
+            match linux_impl::read_bounded_xi2_line(&mut reader, &mut buf, max_bytes).unwrap() {
+                linux_impl::BoundedLine::Eof => break,
+                linux_impl::BoundedLine::Oversized => {
+                    saw_oversized = true;
+                    assert!(
+                        buf.is_empty(),
+                        "oversized line must clear buffer instead of keeping unbounded bytes"
+                    );
+                }
+                linux_impl::BoundedLine::Line => {
+                    assert!(
+                        buf.len() <= max_bytes,
+                        "line buffer len {} exceeded max_bytes {max_bytes}",
+                        buf.len()
+                    );
+                    let line = String::from_utf8_lossy(&buf);
+                    if line == exact_limit_line {
+                        saw_exact_limit = true;
+                    }
+                    emitted.extend(parser.feed_line(&line, 100, &tracker));
+                }
+            }
+        }
+
+        assert!(saw_oversized, "oversized line must be detected and drained");
+        assert!(saw_exact_limit, "line at exact limit must be preserved");
+        assert!(
+            buf.capacity() <= max_bytes * 2,
+            "line buffer capacity {} must stay tightly bounded",
+            buf.capacity()
+        );
+        assert!(
+            emitted.iter().any(|ev| matches!(
+                ev,
+                InputMonitorEvent::HostSignal(HostInputSignal::KeyPress {
+                    is_escape: true,
+                    is_synthetic: false,
+                    ..
+                })
+            )),
+            "subsequent XI2 RawKeyPress block after oversized line must parse cleanly: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|ev| matches!(
+                ev,
+                InputMonitorEvent::HostSignal(HostInputSignal::PointerMove {
+                    point: (x, y),
+                    is_synthetic: false,
+                    ..
+                }) if (*x - 150.0).abs() < f64::EPSILON && (*y - 240.0).abs() < f64::EPSILON
+            )),
+            "final XI2 RawMotion block without trailing newline must parse cleanly: {emitted:?}"
+        );
+
+        // Oversized line terminated by EOF without newline must drain cleanly and then hit EOF.
+        let mut eof_reader = BufReader::with_capacity(
+            7,
+            Cursor::new(vec![b'Z'; linux_impl::MAX_XI2_LINE_BYTES + 128]),
+        );
+        let mut eof_buf = Vec::new();
+        assert_eq!(
+            linux_impl::read_bounded_xi2_line(
+                &mut eof_reader,
+                &mut eof_buf,
+                linux_impl::MAX_XI2_LINE_BYTES
+            )
+            .unwrap(),
+            linux_impl::BoundedLine::Oversized
+        );
+        assert!(eof_buf.is_empty());
+        assert_eq!(
+            linux_impl::read_bounded_xi2_line(
+                &mut eof_reader,
+                &mut eof_buf,
+                linux_impl::MAX_XI2_LINE_BYTES
+            )
+            .unwrap(),
+            linux_impl::BoundedLine::Eof
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as a child process by xinput AppImage sanitization test"]
+    fn xinput_command_appimage_sanitization_helper() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+
+        if std::env::var_os("VIBEX_TEST_XINPUT_APPIMAGE").is_none() {
+            return;
+        }
+        let cmd = linux_impl::build_xinput_command();
+        assert_eq!(cmd.get_program(), "xinput");
+        let args: Vec<&str> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args, vec!["test-xi2", "--root"]);
+
+        let envs: BTreeMap<OsString, Option<OsString>> = cmd
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/opt/host/lib")))
+        );
+        assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_monitor_sanitizes_xinput_appimage_env_and_reaps_on_missing_stdout() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "input_monitor::tests::xinput_command_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_TEST_XINPUT_APPIMAGE", "1")
+            .env("APPDIR", "/tmp/.mount_vibex-test")
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_vibex-test/usr/lib:/opt/host/lib",
+            )
+            .output()
+            .expect("spawn xinput AppImage test helper");
+        assert!(
+            output.status.success(),
+            "xinput AppImage helper failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let source = include_str!("input_monitor.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let missing_stdout_branch = production
+            .split("let Some(stdout) = child.stdout.take() else {")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .expect("missing-stdout branch in run_x11_monitor_thread");
+        assert!(missing_stdout_branch.contains("child.kill()"));
+        assert!(missing_stdout_branch.contains("child.wait()"));
+        assert!(missing_stdout_branch.contains("= None;"));
     }
 
     #[test]
