@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -100,19 +101,91 @@ struct MarketCacheSlot {
     advisories: Mutex<Option<CachedAdvisoriesEntry>>,
 }
 
-fn market_cache_slot(key: &MarketCacheKey) -> Arc<MarketCacheSlot> {
+impl MarketCacheSlot {
+    fn is_expired_or_empty(&self) -> bool {
+        let catalog_expired = match self.catalog.try_lock() {
+            Ok(guard) => match &*guard {
+                None => true,
+                Some(cached) => {
+                    let ttl = if cached.stale {
+                        STALE_FALLBACK_RETRY_BACKOFF
+                    } else {
+                        CATALOG_MEMORY_CACHE_TTL
+                    };
+                    cached.fetched_at.elapsed() >= ttl
+                }
+            },
+            Err(_) => false,
+        };
+        if !catalog_expired {
+            return false;
+        }
+        match self.advisories.try_lock() {
+            Ok(guard) => match &*guard {
+                None => true,
+                Some(cached) => cached.fetched_at.elapsed() >= ADVISORY_MEMORY_CACHE_TTL,
+            },
+            Err(_) => false,
+        }
+    }
+}
+
+const MARKET_CACHE_SLOT_SOFT_LIMIT: usize = 32;
+const MARKET_CACHE_SLOT_HARD_LIMIT: usize = 64;
+
+fn market_cache_slots() -> &'static Mutex<HashMap<MarketCacheKey, Arc<MarketCacheSlot>>> {
     static SLOTS: OnceLock<Mutex<HashMap<MarketCacheKey, Arc<MarketCacheSlot>>>> = OnceLock::new();
-    let map = SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn market_cache_slot(key: &MarketCacheKey) -> Arc<MarketCacheSlot> {
+    let map = market_cache_slots();
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(key.clone())
-        .or_insert_with(|| {
-            Arc::new(MarketCacheSlot {
-                catalog: Mutex::new(None),
-                advisories: Mutex::new(None),
-            })
-        })
-        .clone()
+    if let Some(existing) = guard.get(key) {
+        return existing.clone();
+    }
+    if guard.len() >= MARKET_CACHE_SLOT_SOFT_LIMIT {
+        guard.retain(|_, slot| Arc::strong_count(slot) > 1 || !slot.is_expired_or_empty());
+    }
+    if guard.len() >= MARKET_CACHE_SLOT_HARD_LIMIT {
+        guard.retain(|_, slot| Arc::strong_count(slot) > 1);
+    }
+    let slot = Arc::new(MarketCacheSlot {
+        catalog: Mutex::new(None),
+        advisories: Mutex::new(None),
+    });
+    guard.insert(key.clone(), slot.clone());
+    slot
+}
+
+fn write_cache_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache path has no file name",
+            )
+        })?;
+    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,8 +523,7 @@ impl PluginConfigService {
                         }),
                         None => raw,
                     };
-                    let _ = fs::create_dir_all(&readme_cache_dir);
-                    let _ = fs::write(&cache_file, &rendered);
+                    let _ = write_cache_file_atomic(&cache_file, rendered.as_bytes());
                     return Some(rendered);
                 }
             }
@@ -642,8 +714,7 @@ impl PluginConfigService {
                 "marketplace icon did not match an allowed image format (png/jpeg/webp/gif/svg)",
             )
         })?;
-        let _ = fs::create_dir_all(&icon_cache_dir);
-        let _ = fs::write(&cache_bin, &bytes);
+        let _ = write_cache_file_atomic(&cache_bin, &bytes);
         Ok(MarketIcon {
             mime: Some(mime.to_owned()),
             bytes,
@@ -682,11 +753,8 @@ impl PluginConfigService {
                 .map_err(|_| first_err)?,
             Err(err) => return Err(err),
         };
-        if sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256)
-            && let Some(parent) = archive_cache.parent()
-            && fs::create_dir_all(parent).is_ok()
-        {
-            let _ = fs::write(&archive_cache, &bytes);
+        if sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256) {
+            let _ = write_cache_file_atomic(&archive_cache, &bytes);
         }
         Ok(bytes)
     }
@@ -740,7 +808,7 @@ impl PluginConfigService {
             copy_dir_recursive(&staged.package_root, &preview_dir)?;
         }
         let _ = fs::remove_dir_all(&staged.stage_root);
-        let _ = fs::write(&marker_path, &version_info.sha256);
+        let _ = write_cache_file_atomic(&marker_path, version_info.sha256.as_bytes());
         Ok((preview_dir, manifest))
     }
 
@@ -818,10 +886,7 @@ impl PluginConfigService {
             if require_safe_svg && !vibex_core::is_safe_plugin_svg_bytes(&bytes) {
                 continue;
             }
-            if let Some(parent) = dest.parent()
-                && fs::create_dir_all(parent).is_ok()
-                && fs::write(&dest, &bytes).is_ok()
-            {
+            if write_cache_file_atomic(&dest, &bytes).is_ok() {
                 staged_any = true;
             }
         }
@@ -4447,5 +4512,124 @@ mod tests {
             ""
         );
         assert!(doc.entries[0].manifest.validate_strict().is_ok());
+    }
+
+    #[test]
+    fn write_cache_file_atomic_handles_concurrent_writers_without_corruption_or_tmp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("icons");
+        let target = cache_dir.join("acme.demo-123456789abc.bin");
+        let png_header: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let payload_len = 8 + 16 * 1024;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            let mut writers = Vec::with_capacity(8);
+            for writer_id in 0..8u8 {
+                let target_ref = &target;
+                writers.push(scope.spawn(move || {
+                    let mut payload = Vec::with_capacity(payload_len);
+                    payload.extend_from_slice(&png_header);
+                    payload.resize(payload_len, b'A' + writer_id);
+                    for _ in 0..25 {
+                        write_cache_file_atomic(target_ref, &payload)
+                            .expect("atomic cache write should succeed");
+                    }
+                }));
+            }
+
+            for _ in 0..4 {
+                let target_ref = &target;
+                let done_ref = &done;
+                scope.spawn(move || {
+                    while !done_ref.load(Ordering::Acquire) {
+                        if let Ok(bytes) = fs::read(target_ref) {
+                            assert_eq!(bytes.len(), payload_len, "must never observe partial file");
+                            assert_eq!(sniff_icon_mime(&bytes), Some("image/png"));
+                            let tag = bytes[8];
+                            assert!(
+                                bytes[8..].iter().all(|&b| b == tag),
+                                "must never observe torn/interleaved payload"
+                            );
+                        }
+                    }
+                });
+            }
+
+            for writer in writers {
+                writer.join().expect("writer thread should not panic");
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        let final_bytes = fs::read(&target).expect("final cached file exists");
+        assert_eq!(final_bytes.len(), payload_len);
+        assert_eq!(sniff_icon_mime(&final_bytes), Some("image/png"));
+        let tag = final_bytes[8];
+        assert!(final_bytes[8..].iter().all(|&b| b == tag));
+
+        let leftovers: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn market_cache_slot_evicts_idle_entries_to_stay_bounded() {
+        let test_tag = format!("bounded-slot-test-{}", std::process::id());
+        let make_key = |label: &str| MarketCacheKey {
+            cache_root: PathBuf::from(format!("/nonexistent/{test_tag}/{label}")),
+            endpoints: vec![format!("https://example.invalid/{label}")],
+            public_key_b64: test_tag.clone(),
+        };
+
+        let active_key = make_key("active");
+        let active_slot = market_cache_slot(&active_key);
+
+        // Phase 1: >64 empty idle keys trigger soft-limit eviction at 32.
+        for i in 0..80 {
+            let _ = market_cache_slot(&make_key(&format!("empty-{i}")));
+        }
+        {
+            let guard = market_cache_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(guard.contains_key(&active_key));
+            let empty_remaining = guard
+                .keys()
+                .filter(|k| k.public_key_b64 == test_tag && *k != &active_key)
+                .count();
+            assert!(
+                empty_remaining <= MARKET_CACHE_SLOT_SOFT_LIMIT,
+                "expected empty idle slots <= {MARKET_CACHE_SLOT_SOFT_LIMIT}, got {empty_remaining}"
+            );
+        }
+
+        // Phase 2: >64 fresh (non-expired) idle keys trigger hard-limit eviction at 64.
+        for i in 0..80 {
+            let slot = market_cache_slot(&make_key(&format!("fresh-{i}")));
+            *slot.advisories.lock().unwrap() = Some(CachedAdvisoriesEntry {
+                advisories: Vec::new(),
+                fetched_at: Instant::now(),
+            });
+        }
+        {
+            let guard = market_cache_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(guard.contains_key(&active_key));
+            let total_test_keys = guard
+                .keys()
+                .filter(|k| k.public_key_b64 == test_tag)
+                .count();
+            assert!(
+                total_test_keys <= MARKET_CACHE_SLOT_HARD_LIMIT,
+                "expected bounded slots <= {MARKET_CACHE_SLOT_HARD_LIMIT}, got {total_test_keys}"
+            );
+        }
+
+        drop(active_slot);
     }
 }

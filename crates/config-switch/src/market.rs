@@ -235,21 +235,30 @@ fn market_url_policy(raw: &str) -> Result<reqwest::Url, VibexError> {
     Ok(url)
 }
 
-fn market_http_client() -> VibexResult<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .timeout(MARKET_REQUEST_TIMEOUT)
-        .user_agent(concat!("Vibex/", env!("CARGO_PKG_VERSION"), " market"))
-        // Redirects are followed by hand so every hop is re-validated; letting
-        // the client follow them would skip the policy on hops 2..n.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| {
-            VibexError::capability(
-                "market_http_client_unavailable",
-                "the market network client could not be initialized",
-            )
-            .with_diagnostic("error", error.to_string())
-        })
+fn market_http_client() -> VibexResult<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
+        std::sync::OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(MARKET_REQUEST_TIMEOUT)
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .user_agent(concat!("Vibex/", env!("CARGO_PKG_VERSION"), " market"))
+            // Redirects are followed by hand so every hop is re-validated; letting
+            // the client follow them would skip the policy on hops 2..n.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| error.to_string())
+    });
+    match res {
+        Ok(client) => Ok(client),
+        Err(error) => Err(VibexError::capability(
+            "market_http_client_unavailable",
+            "the market network client could not be initialized",
+        )
+        .with_diagnostic("error", error.clone())),
+    }
 }
 
 /// Fetch one market URL under the boundary described in the module docs.
@@ -1192,7 +1201,7 @@ fn load_market_icon(entry_id: &str) -> VibexResult<McpMarketIcon> {
         return Ok(McpMarketIcon::default());
     };
     let client = market_http_client()?;
-    let bytes = fetch_market_bytes(&client, &url, MAX_MARKET_ICON_BYTES)?.0;
+    let bytes = fetch_market_bytes(client, &url, MAX_MARKET_ICON_BYTES)?.0;
     let mime = sniff_image_mime(&bytes).ok_or_else(|| {
         VibexError::provider(
             "market_icon_not_image",
@@ -1377,7 +1386,7 @@ fn search_mcp_registry(request: &McpMarketSearchRequest) -> VibexResult<McpMarke
             break;
         }
         let page = mcp_registry_page(
-            &client,
+            client,
             searching.then_some(query.as_str()),
             cursor.as_deref(),
             MCP_REGISTRY_PAGE_SIZE,
@@ -2088,7 +2097,7 @@ impl ProviderConfigService {
             return Ok(icon);
         }
         let client = market_http_client()?;
-        let bytes = fetch_market_bytes(&client, url.as_str(), MAX_MARKET_ICON_BYTES)?.0;
+        let bytes = fetch_market_bytes(client, url.as_str(), MAX_MARKET_ICON_BYTES)?.0;
         let mime = sniff_image_mime(&bytes).ok_or_else(|| {
             VibexError::provider(
                 "market_icon_not_image",
@@ -2132,7 +2141,7 @@ impl ProviderConfigService {
             });
         match query {
             Some(query) => {
-                let entries = skill_search_page(&client, &query, limit)?;
+                let entries = skill_search_page(client, &query, limit)?;
                 // The catalog's search ranks the whole catalog against the
                 // query and pages by nothing, so the answer is complete.
                 Ok(SkillMarketSearchResponse {
@@ -2143,7 +2152,7 @@ impl ProviderConfigService {
                 })
             }
             None => {
-                let entries = skill_catalog(&client);
+                let entries = skill_catalog(client);
                 Ok(skill_browse_page(
                     &entries,
                     request.cursor.as_deref(),
@@ -2163,7 +2172,7 @@ impl ProviderConfigService {
         request: SkillMarketDocumentRequest,
     ) -> VibexResult<SkillMarketDocument> {
         let client = market_http_client()?;
-        let bundle = fetch_skill_bundle(&client, &request.source, &request.slug)?;
+        let bundle = fetch_skill_bundle(client, &request.source, &request.slug)?;
         let manifest = bundle.manifest.clone().ok_or_else(|| {
             VibexError::validation(
                 "market_skill_document_not_found",
@@ -2216,7 +2225,7 @@ impl ProviderConfigService {
                         let Some(entry) = entries.get(index) else {
                             return;
                         };
-                        let summary = skill_summary(&client, entry);
+                        let summary = skill_summary(client, entry);
                         *found[index]
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner()) = summary;
@@ -4146,5 +4155,12 @@ mod tests {
             64,
         );
         validate_skill_bundle_document(&still_open).unwrap();
+    }
+
+    #[test]
+    fn market_http_client_reuses_one_shared_client_instance() {
+        let first = market_http_client().expect("shared market client");
+        let second = market_http_client().expect("shared market client");
+        assert!(std::ptr::eq(first, second));
     }
 }

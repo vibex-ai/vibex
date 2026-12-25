@@ -16,7 +16,8 @@
 //! keeps them from drifting apart.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vibex_core::{Skill, SkillId, SkillMarketBundleFile, SkillSourceKind, VibexError, VibexResult};
 
@@ -43,63 +44,190 @@ pub(crate) fn market_skill_dir(store_root: &Path, skill_id: &SkillId) -> PathBuf
     store_root.join(skill_id.as_str())
 }
 
-/// Write one Skill folder, replacing whatever was there.
+fn validate_skill_bundle_file_path(raw: &str) -> VibexResult<PathBuf> {
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
+        return Err(VibexError::validation(
+            "market_skill_bundle_path_invalid",
+            format!("Skill bundle path `{raw}` is invalid"),
+        )
+        .with_diagnostic("path", raw.to_string()));
+    }
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(VibexError::validation(
+                "market_skill_bundle_path_invalid",
+                format!("Skill bundle path `{raw}` must be a clean relative path"),
+            )
+            .with_diagnostic("path", raw.to_string()));
+        }
+    }
+    let mut normalized = PathBuf::new();
+    let mut segment_count = 0usize;
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => {
+                normalized.push(part);
+                segment_count += 1;
+            }
+            _ => {
+                return Err(VibexError::validation(
+                    "market_skill_bundle_path_invalid",
+                    format!("Skill bundle path `{raw}` must stay inside the Skill folder"),
+                )
+                .with_diagnostic("path", raw.to_string()));
+            }
+        }
+    }
+    if segment_count == 0 {
+        return Err(VibexError::validation(
+            "market_skill_bundle_path_invalid",
+            "Skill bundle path must not be empty",
+        ));
+    }
+    if segment_count == 1 && raw.eq_ignore_ascii_case(SKILL_MANIFEST_FILE) {
+        return Err(VibexError::validation(
+            "market_skill_bundle_path_invalid",
+            format!("Skill bundle asset path `{raw}` must not overwrite `{SKILL_MANIFEST_FILE}`"),
+        )
+        .with_diagnostic("path", raw.to_string()));
+    }
+    Ok(normalized)
+}
+
+/// Write one Skill folder, replacing whatever was there atomically.
 ///
-/// The directory is cleared first rather than merged: a Skill that dropped a
-/// reference in its latest release must not keep serving the old one, and the
-/// folder on disk is supposed to be the bundle the user approved, not the union
-/// of every bundle ever approved.
+/// The bundle is validated up front and staged in a unique sibling directory
+/// before swapping into place: a Skill that dropped a reference in its latest
+/// release must not keep serving the old one, and a failed write must leave
+/// any previously installed Skill folder intact rather than half-written.
 pub(crate) fn write_skill_bundle(
     directory: &Path,
     manifest: &str,
     files: &[SkillMarketBundleFile],
 ) -> VibexResult<()> {
-    if directory.exists() {
-        fs::remove_dir_all(directory).map_err(|error| {
-            VibexError::storage(
-                "market_skill_store_clear_failed",
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let mut validated_files: Vec<(PathBuf, &str)> = Vec::with_capacity(files.len());
+    for file in files {
+        let rel_path = validate_skill_bundle_file_path(&file.path)?;
+        validated_files.push((rel_path, file.content.as_str()));
+    }
+
+    let parent = directory
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir_name = directory
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            VibexError::validation(
+                "market_skill_bundle_path_invalid",
                 format!(
-                    "the previous Skill folder at {} could not be replaced: {error}",
+                    "the Skill folder path {} has no directory name",
                     directory.display()
                 ),
             )
         })?;
-    }
-    fs::create_dir_all(directory).map_err(|error| {
+
+    fs::create_dir_all(parent).map_err(|error| {
         VibexError::storage(
+            "market_skill_store_create_failed",
+            format!(
+                "the Skill store folder at {} could not be created: {error}",
+                parent.display()
+            ),
+        )
+    })?;
+
+    let pid = std::process::id();
+    let stage_seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".{dir_name}.stage.{pid}.{stage_seq}"));
+
+    let stage_result = (|| -> VibexResult<()> {
+        fs::create_dir(&stage_dir).map_err(|error| {
+            VibexError::storage(
+                "market_skill_store_create_failed",
+                format!(
+                    "the Skill folder at {} could not be created: {error}",
+                    stage_dir.display()
+                ),
+            )
+        })?;
+        let manifest_path = stage_dir.join(SKILL_MANIFEST_FILE);
+        fs::write(&manifest_path, manifest).map_err(|error| {
+            VibexError::storage(
+                "market_skill_store_write_failed",
+                format!("{} could not be written: {error}", manifest_path.display()),
+            )
+        })?;
+        for (rel_path, content) in &validated_files {
+            let target = stage_dir.join(rel_path);
+            if let Some(target_parent) = target.parent()
+                && let Err(error) = fs::create_dir_all(target_parent)
+            {
+                return Err(VibexError::storage(
+                    "market_skill_store_create_failed",
+                    format!("{} could not be created: {error}", target_parent.display()),
+                ));
+            }
+            fs::write(&target, content).map_err(|error| {
+                VibexError::storage(
+                    "market_skill_store_write_failed",
+                    format!("{} could not be written: {error}", target.display()),
+                )
+            })?;
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = stage_result {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(error);
+    }
+
+    if fs::symlink_metadata(directory).is_err() {
+        if let Err(error) = fs::rename(&stage_dir, directory) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(VibexError::storage(
+                "market_skill_store_create_failed",
+                format!(
+                    "the Skill folder at {} could not be created: {error}",
+                    directory.display()
+                ),
+            ));
+        }
+        return Ok(());
+    }
+
+    let backup_seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup_dir = parent.join(format!(".{dir_name}.old.{pid}.{backup_seq}"));
+    if let Err(error) = fs::rename(directory, &backup_dir) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(VibexError::storage(
+            "market_skill_store_clear_failed",
+            format!(
+                "the previous Skill folder at {} could not be replaced: {error}",
+                directory.display()
+            ),
+        ));
+    }
+    if let Err(error) = fs::rename(&stage_dir, directory) {
+        let _ = fs::rename(&backup_dir, directory);
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(VibexError::storage(
             "market_skill_store_create_failed",
             format!(
                 "the Skill folder at {} could not be created: {error}",
                 directory.display()
             ),
-        )
-    })?;
-    let manifest_path = directory.join(SKILL_MANIFEST_FILE);
-    fs::write(&manifest_path, manifest).map_err(|error| {
-        VibexError::storage(
-            "market_skill_store_write_failed",
-            format!("{} could not be written: {error}", manifest_path.display()),
-        )
-    })?;
-    for file in files {
-        // The path was already confined to the Skill folder when the archive
-        // was read; joining it here is what puts the assets beside the
-        // manifest. `create_dir_all` covers the nested case (`references/x.md`).
-        let target = directory.join(&file.path);
-        if let Some(parent) = target.parent()
-            && let Err(error) = fs::create_dir_all(parent)
-        {
-            return Err(VibexError::storage(
-                "market_skill_store_create_failed",
-                format!("{} could not be created: {error}", parent.display()),
-            ));
-        }
-        fs::write(&target, &file.content).map_err(|error| {
-            VibexError::storage(
-                "market_skill_store_write_failed",
-                format!("{} could not be written: {error}", target.display()),
-            )
-        })?;
+        ));
+    }
+    if fs::symlink_metadata(&backup_dir).is_ok_and(|meta| meta.is_dir()) {
+        let _ = fs::remove_dir_all(&backup_dir);
+    } else {
+        let _ = fs::remove_file(&backup_dir);
     }
     Ok(())
 }
@@ -241,6 +369,112 @@ mod tests {
         assert_eq!(
             fs::read_to_string(bundle.join(SKILL_MANIFEST_FILE)).unwrap(),
             "second"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".stage.") || name.contains(".old."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover dirs: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_bundle_paths_preserve_existing_skill_folder_and_leave_no_temp_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("market-skills");
+        let skill = skill(
+            SkillSourceKind::Marketplace,
+            Some("market:o/demo".to_string()),
+        );
+        let bundle = market_skill_dir(&root, &skill.id);
+
+        write_skill_bundle(&bundle, "working-v1", &[file("notes.md", "original")]).unwrap();
+
+        for bad_path in [
+            "../evil.md",
+            "/abs.md",
+            "",
+            ".",
+            "./notes.md",
+            "refs/../evil.md",
+            "refs\\evil.md",
+            "SKILL.md",
+            "skill.md",
+        ] {
+            let err = write_skill_bundle(&bundle, "broken-v2", &[file(bad_path, "bad")])
+                .expect_err(&format!("path `{bad_path}` should be rejected"));
+            assert_eq!(err.code, "market_skill_bundle_path_invalid");
+            assert_eq!(
+                fs::read_to_string(bundle.join(SKILL_MANIFEST_FILE)).unwrap(),
+                "working-v1"
+            );
+            assert_eq!(
+                fs::read_to_string(bundle.join("notes.md")).unwrap(),
+                "original"
+            );
+        }
+
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".stage.") || name.contains(".old."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover dirs: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn staging_collision_preserves_existing_skill_folder_and_cleans_stage_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("market-skills");
+        let skill = skill(
+            SkillSourceKind::Marketplace,
+            Some("market:o/demo".to_string()),
+        );
+        let bundle = market_skill_dir(&root, &skill.id);
+
+        write_skill_bundle(&bundle, "working-v1", &[file("keep.md", "still-here")]).unwrap();
+
+        // File `refs` collides with nested file `refs/a.md` during staging.
+        let err = write_skill_bundle(
+            &bundle,
+            "broken-v2",
+            &[file("refs", "file-first"), file("refs/a.md", "nested")],
+        )
+        .expect_err("file/directory collision must fail");
+        assert!(err.code.starts_with("market_skill_store_"));
+
+        // Reverse order (`refs/a.md` directory first, then file `refs`) also fails cleanly.
+        let err = write_skill_bundle(
+            &bundle,
+            "broken-v3",
+            &[file("refs/a.md", "nested"), file("refs", "file-second")],
+        )
+        .expect_err("directory/file collision must fail");
+        assert!(err.code.starts_with("market_skill_store_"));
+
+        // Original working Skill folder is untouched and zero staging/backup dirs remain.
+        assert_eq!(
+            fs::read_to_string(bundle.join(SKILL_MANIFEST_FILE)).unwrap(),
+            "working-v1"
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.join("keep.md")).unwrap(),
+            "still-here"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".stage.") || name.contains(".old."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover dirs: {leftovers:?}"
         );
     }
 

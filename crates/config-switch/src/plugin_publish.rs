@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -56,6 +57,65 @@ const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_USER_AGENT: &str = "vibex-plugin-publisher/0.2";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn shared_github_https_client() -> VibexResult<&'static Client> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .user_agent(GITHUB_USER_AGENT)
+            .https_only(true)
+            .build()
+            .map_err(|err| format!("failed to construct GitHub HTTP client: {err}"))
+    });
+    match res {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(VibexError::new(
+            ErrorCategory::Remote,
+            "plugin_publisher_http_client_failed",
+            msg.clone(),
+        )),
+    }
+}
+
+fn write_publisher_account_atomic(target: &Path, raw: &[u8]) -> std::io::Result<()> {
+    static ACCOUNT_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(std::borrow::Cow::Borrowed("publisher_account.json"));
+    let seq = ACCOUNT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(raw)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, target)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
+}
 
 #[derive(Debug, Clone)]
 struct PendingDeviceFlow {
@@ -176,24 +236,22 @@ impl PluginConfigService {
     }
 
     fn build_github_client(&self) -> VibexResult<Client> {
-        let mut builder = Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .user_agent(GITHUB_USER_AGENT);
-        #[cfg(not(test))]
-        {
-            builder = builder.https_only(true);
-        }
         #[cfg(test)]
-        if self.github_api_base_override.is_none() && self.github_web_base_override.is_none() {
-            builder = builder.https_only(true);
+        if self.github_api_base_override.is_some() || self.github_web_base_override.is_some() {
+            return Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .connect_timeout(Duration::from_secs(5))
+                .user_agent(GITHUB_USER_AGENT)
+                .build()
+                .map_err(|err| {
+                    VibexError::new(
+                        ErrorCategory::Remote,
+                        "plugin_publisher_http_client_failed",
+                        format!("failed to construct GitHub HTTP client: {err}"),
+                    )
+                });
         }
-        builder.build().map_err(|err| {
-            VibexError::new(
-                ErrorCategory::Remote,
-                "plugin_publisher_http_client_failed",
-                format!("failed to construct GitHub HTTP client: {err}"),
-            )
-        })
+        Ok(shared_github_https_client()?.clone())
     }
 
     fn read_publisher_token(&self) -> VibexResult<Option<String>> {
@@ -355,18 +413,15 @@ impl PluginConfigService {
                 avatar_url: profile.avatar_url,
                 connected_at_ms: unix_timestamp_ms(),
             };
-            fs::create_dir_all(self.plugins_root()).map_err(|err| {
-                VibexError::storage("plugin_publisher_profile_save_failed", err.to_string())
-            })?;
             let stored = StoredPublisherAccount {
                 account: account.clone(),
             };
             let raw = serde_json::to_vec_pretty(&stored).map_err(|err| {
                 VibexError::storage("plugin_publisher_profile_save_failed", err.to_string())
             })?;
-            fs::write(self.publisher_account_path(), raw).map_err(|err| {
-                VibexError::storage("plugin_publisher_profile_save_failed", err.to_string())
-            })?;
+            write_publisher_account_atomic(&self.publisher_account_path(), &raw).map_err(
+                |err| VibexError::storage("plugin_publisher_profile_save_failed", err.to_string()),
+            )?;
             pending_device_flows()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1930,5 +1985,67 @@ mod tests {
         assert!(validate_github_release_tag("v").is_err());
         assert!(validate_github_release_tag("v1.0.0/../other").is_err());
         assert!(validate_github_release_tag("v1.0.0?draft=false").is_err());
+    }
+
+    #[test]
+    fn shared_production_github_client_reuses_https_only_pool() {
+        let first = shared_github_https_client().expect("shared production github client");
+        let second = shared_github_https_client().expect("shared production github client");
+        assert!(std::ptr::eq(first, second));
+
+        let dir = home_tmp_dir("vibex-publish-client-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        let service = PluginConfigService::new(&home, &db_path);
+        let client = service
+            .build_github_client()
+            .expect("default client should build from shared pool");
+        let err = client
+            .get("http://127.0.0.1:9/test")
+            .send()
+            .expect_err("production github client must enforce https_only");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("https")
+                || err.is_builder()
+                || err.is_request(),
+            "unexpected error for http URL: {err}"
+        );
+    }
+
+    #[test]
+    fn write_publisher_account_atomic_persists_with_0600_and_no_tmp_leftovers() {
+        let dir = home_tmp_dir("vibex-publish-account-");
+        let plugins_dir = dir.path().join("plugins");
+        let target = plugins_dir.join("publisher_account.json");
+
+        let first = br#"{"account":{"provider":"github","handle":"octo1","avatarUrl":null,"connectedAtMs":1}}"#;
+        write_publisher_account_atomic(&target, first).expect("initial atomic write");
+        assert_eq!(fs::read(&target).unwrap(), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "publisher_account.json must be 0600");
+        }
+
+        let second = br#"{"account":{"provider":"github","handle":"octo2","avatarUrl":null,"connectedAtMs":2}}"#;
+        write_publisher_account_atomic(&target, second).expect("atomic overwrite");
+        assert_eq!(fs::read(&target).unwrap(), second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "overwritten publisher_account.json must stay 0600"
+            );
+        }
+
+        let leftovers: Vec<_> = fs::read_dir(&plugins_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }
