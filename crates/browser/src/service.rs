@@ -24,8 +24,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 #[cfg(feature = "profile-import")]
 use std::time::Instant;
@@ -4253,6 +4253,23 @@ async fn refresh_navigation_state(
 
 /// Largest icon the runtime will carry back to the panel.
 const MAX_FAVICON_BYTES: usize = 512 * 1024;
+/// Upper bound on base64-encoded `data:` favicon payload length before decoding.
+const MAX_FAVICON_DATA_BASE64_LEN: usize = (MAX_FAVICON_BYTES * 4) / 3 + 16;
+
+/// Shared pooled HTTP client for favicon fetches so TLS roots and connection
+/// pools are initialized once rather than per page navigation.
+fn favicon_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 /// Fetches an icon URL the page named.
 async fn fetch_favicon(url: &str) -> BrowserResult<Option<BrowserFavicon>> {
@@ -4261,14 +4278,17 @@ async fn fetch_favicon(url: &str) -> BrowserResult<Option<BrowserFavicon>> {
         if !meta.contains("base64") {
             return Ok(None);
         }
+        let encoded = data.trim();
+        if encoded.is_empty() || encoded.len() > MAX_FAVICON_DATA_BASE64_LEN {
+            return Ok(None);
+        }
         let mime = meta
             .split(';')
             .next()
             .filter(|mime| !mime.is_empty())
             .unwrap_or("image/png")
             .to_string();
-        let Ok(bytes) =
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
+        let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
         else {
             return Ok(None);
         };
@@ -4283,16 +4303,18 @@ async fn fetch_favicon(url: &str) -> BrowserResult<Option<BrowserFavicon>> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(None);
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    else {
+    let Some(client) = favicon_http_client() else {
         return Ok(None);
     };
-    let Ok(response) = client.get(parsed).send().await else {
+    let Ok(mut response) = client.get(parsed).send().await else {
         return Ok(None);
     };
     if !response.status().is_success() {
+        return Ok(None);
+    }
+    if let Some(content_length) = response.content_length()
+        && content_length > MAX_FAVICON_BYTES as u64
+    {
         return Ok(None);
     }
     let mime = response
@@ -4304,16 +4326,28 @@ async fn fetch_favicon(url: &str) -> BrowserResult<Option<BrowserFavicon>> {
         .next()
         .unwrap_or("image/png")
         .to_string();
-    let Ok(bytes) = response.bytes().await else {
-        return Ok(None);
-    };
-    if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+    let initial_capacity = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(MAX_FAVICON_BYTES).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_FAVICON_BYTES {
+                    return Ok(None);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return Ok(None),
+        }
+    }
+    if bytes.is_empty() {
         return Ok(None);
     }
-    Ok(Some(BrowserFavicon {
-        bytes: bytes.to_vec(),
-        mime,
-    }))
+    Ok(Some(BrowserFavicon { bytes, mime }))
 }
 
 /// Removes a tab whose target went away on its own, such as `window.close()`.
@@ -5281,5 +5315,169 @@ mod tests {
         }
         assert_eq!(control_events, vec![(agent_session_id, false)]);
         assert!(service.active_agent_control_sessions().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_favicon_reuses_pooled_client_and_fetches_valid_http_icon() {
+        let first = favicon_http_client().expect("pooled favicon client");
+        let second = favicon_http_client().expect("pooled favicon client");
+        assert!(std::ptr::eq(first, second));
+
+        let payload = b"\x89PNG\r\n\x1a\nfavicon-bytes".to_vec();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind favicon test server");
+        let addr = listener.local_addr().unwrap();
+        let expected = payload.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await;
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png; charset=binary\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    expected.len()
+                );
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let _ = socket.write_all(&expected).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let icon = fetch_favicon(&format!("http://{addr}/favicon.png"))
+            .await
+            .expect("fetch_favicon should not error")
+            .expect("valid HTTP favicon should be returned");
+        assert_eq!(icon.mime, "image/png");
+        assert_eq!(icon.bytes, payload);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_favicon_rejects_oversized_content_length_without_reading_body() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind oversized content-length favicon server");
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await;
+                // Advertise a 100 MiB body and deliberately withhold it so
+                // any attempt to read the body would stall until timeout.
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    100 * 1024 * 1024
+                );
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let _ = socket.flush().await;
+                let _ = done_rx.await;
+            }
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetch_favicon(&format!("http://{addr}/huge.png")),
+        )
+        .await
+        .expect("oversized Content-Length should be rejected immediately without reading body")
+        .expect("fetch_favicon should return Ok(None)");
+        assert!(result.is_none());
+
+        let _ = done_tx.send(());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_favicon_rejects_oversized_chunked_stream_at_cap() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind chunked favicon server");
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await;
+                let headers = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: image/x-icon\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Connection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let chunk = vec![b'x'; 64 * 1024];
+                let chunk_prefix = format!("{:x}\r\n", chunk.len());
+                // Write 9 * 64 KiB = 576 KiB (> 512 KiB MAX_FAVICON_BYTES)
+                // without sending the terminating `0\r\n\r\n` so an unbounded
+                // `response.bytes().await` would hang instead of rejecting early.
+                for _ in 0..9 {
+                    if socket.write_all(chunk_prefix.as_bytes()).await.is_err()
+                        || socket.write_all(&chunk).await.is_err()
+                        || socket.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = socket.flush().await;
+                let _ = done_rx.await;
+            }
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetch_favicon(&format!("http://{addr}/stream.ico")),
+        )
+        .await
+        .expect("oversized chunked favicon stream should be rejected as soon as cap is exceeded")
+        .expect("fetch_favicon should return Ok(None)");
+        assert!(result.is_none());
+
+        let _ = done_tx.send(());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_favicon_rejects_oversized_data_uri_up_front() {
+        let valid_payload = b"small-icon";
+        let valid_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, valid_payload);
+        let valid = fetch_favicon(&format!("data:image/svg+xml;base64,{valid_b64}"))
+            .await
+            .expect("valid data URI should not error")
+            .expect("valid data URI should decode");
+        assert_eq!(valid.mime, "image/svg+xml");
+        assert_eq!(valid.bytes, valid_payload);
+
+        // Exceeds the pre-decode base64 upper bound and is rejected before decoding.
+        let huge_encoded = "A".repeat(MAX_FAVICON_DATA_BASE64_LEN + 32);
+        let huge = fetch_favicon(&format!("data:image/png;base64,{huge_encoded}"))
+            .await
+            .expect("oversized data URI should return Ok(None)");
+        assert!(huge.is_none());
+
+        // Exact boundary: MAX_FAVICON_BYTES succeeds, MAX_FAVICON_BYTES + 1 is rejected.
+        let at_limit_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            vec![0xABu8; MAX_FAVICON_BYTES],
+        );
+        let at_limit = fetch_favicon(&format!("data:image/png;base64,{at_limit_b64}"))
+            .await
+            .expect("at-limit data URI should not error")
+            .expect("at-limit data URI should succeed");
+        assert_eq!(at_limit.bytes.len(), MAX_FAVICON_BYTES);
+
+        let over_limit_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            vec![0xABu8; MAX_FAVICON_BYTES + 1],
+        );
+        let over_limit = fetch_favicon(&format!("data:image/png;base64,{over_limit_b64}"))
+            .await
+            .expect("over-limit data URI should return Ok(None)");
+        assert!(over_limit.is_none());
     }
 }

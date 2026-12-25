@@ -31,6 +31,8 @@ use crate::mcp::{BrowserMcpHandler, BrowserMcpHost};
 
 /// Largest MCP request body accepted.
 pub const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Largest MCP HTTP response accepted by `forward_to_endpoint` (32 MiB).
+pub const MAX_FORWARD_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 struct EndpointState {
@@ -151,25 +153,16 @@ async fn handle_post(
 /// the happy path for no benefit.
 #[allow(clippy::result_large_err)]
 fn validate_perimeter(headers: &HeaderMap) -> Result<(), Response> {
-    let host = headers
+    let Some(host) = headers
         .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().to_ascii_lowercase());
-    let Some(host) = host else {
+    else {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             "browser_mcp_host_missing",
         ));
     };
-    let host_name = host
-        .rsplit_once(':')
-        .map(|(name, _)| name.to_string())
-        .unwrap_or_else(|| host.clone());
-    let loopback = matches!(
-        host_name.as_str(),
-        "127.0.0.1" | "localhost" | "[::1]" | "::1"
-    );
-    if !loopback {
+    if !is_loopback_host_authority(host) {
         return Err(json_error(
             StatusCode::FORBIDDEN,
             "browser_mcp_host_not_loopback",
@@ -188,11 +181,17 @@ fn validate_perimeter(headers: &HeaderMap) -> Result<(), Response> {
     Ok(())
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    let origin = origin.trim().to_ascii_lowercase();
-    let Some(authority) = origin.strip_prefix("http://") else {
-        return false;
-    };
+fn is_valid_loopback_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|value| value != 0)
+}
+
+fn is_loopback_authority(authority: &str, allow_bare_ipv6: bool) -> bool {
+    let authority = authority.to_ascii_lowercase();
+    if allow_bare_ipv6 && authority == "::1" {
+        return true;
+    }
     let (host, port) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
         match after_bracket {
             "" => ("[::1]", None),
@@ -204,13 +203,23 @@ fn is_loopback_origin(origin: &str) -> bool {
     } else {
         match authority.split_once(':') {
             Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
+            None => (authority.as_str(), None),
         }
     };
-    let port_ok = port.is_none_or(|p| {
-        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
-    });
+    let port_ok = port.is_none_or(is_valid_loopback_port);
     port_ok && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn is_loopback_host_authority(authority: &str) -> bool {
+    is_loopback_authority(authority.trim(), true)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let origin = origin.trim().to_ascii_lowercase();
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    is_loopback_authority(authority, false)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -254,7 +263,18 @@ pub async fn forward_to_endpoint(
     token: &str,
     message: &Value,
 ) -> Result<Option<Value>, BrowserError> {
-    let response = client
+    forward_to_endpoint_with_limit(client, endpoint, token, message, MAX_FORWARD_RESPONSE_BYTES)
+        .await
+}
+
+async fn forward_to_endpoint_with_limit(
+    client: &reqwest::Client,
+    endpoint: &str,
+    token: &str,
+    message: &Value,
+    max_response_bytes: usize,
+) -> Result<Option<Value>, BrowserError> {
+    let mut response = client
         .post(endpoint)
         .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
         .header(axum::http::header::CONTENT_TYPE, "application/json")
@@ -281,7 +301,40 @@ pub async fn forward_to_endpoint(
             ),
         ));
     }
-    let value: Value = response.json().await.map_err(|error| {
+    if let Some(content_length) = response.content_length()
+        && content_length > max_response_bytes as u64
+    {
+        return Err(BrowserError::process(
+            "browser_mcp_forward_too_large",
+            format!(
+                "the runtime browser MCP endpoint response exceeded {max_response_bytes} bytes"
+            ),
+        ));
+    }
+    let initial_capacity = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_response_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        BrowserError::process(
+            "browser_mcp_forward_invalid",
+            "the runtime browser MCP endpoint returned an unreadable response",
+        )
+        .with_diagnostic("error", error.to_string())
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > max_response_bytes {
+            return Err(BrowserError::process(
+                "browser_mcp_forward_too_large",
+                format!(
+                    "the runtime browser MCP endpoint response exceeded {max_response_bytes} bytes"
+                ),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
         BrowserError::process(
             "browser_mcp_forward_invalid",
             "the runtime browser MCP endpoint returned an unreadable response",
@@ -308,7 +361,17 @@ mod tests {
 
     #[test]
     fn loopback_hosts_are_accepted() {
-        for host in ["127.0.0.1:8080", "localhost:1", "[::1]:9", "127.0.0.1"] {
+        for host in [
+            "127.0.0.1:8080",
+            "localhost:1",
+            "[::1]",
+            "[::1]:8080",
+            "[::1]:9",
+            "::1",
+            "127.0.0.1",
+            "localhost",
+            "LOCALHOST:3000",
+        ] {
             assert!(
                 validate_perimeter(&headers(&[("host", host)])).is_ok(),
                 "{host} should be accepted"
@@ -319,9 +382,33 @@ mod tests {
     #[test]
     fn non_loopback_hosts_are_rejected() {
         // This is the DNS-rebinding guard: a public name resolving to
-        // 127.0.0.1 must not be able to reach the endpoint.
-        assert!(validate_perimeter(&headers(&[("host", "evil.test:8080")])).is_err());
-        assert!(validate_perimeter(&headers(&[("host", "0.0.0.0:8080")])).is_err());
+        // 127.0.0.1 must not be able to reach the endpoint, and invalid ports
+        // must never be accepted.
+        for host in [
+            "",
+            "evil.test:8080",
+            "0.0.0.0:8080",
+            "127.0.0.1:notaport",
+            "127.0.0.1:abc",
+            "127.0.0.1:0",
+            "127.0.0.1:70000",
+            "127.0.0.1:99999",
+            "127.0.0.1:8080:9090",
+            "localhost:",
+            "localhost:0",
+            "localhost:70000",
+            "localhost:abc",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:70000",
+            "[::1]:abc",
+            "[::1].evil.com",
+            "::1:8080",
+        ] {
+            let response = validate_perimeter(&headers(&[("host", host)]))
+                .expect_err(&format!("{host} should be rejected"));
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
     }
 
     #[test]
@@ -348,11 +435,21 @@ mod tests {
             "http://127.0.0.1.evil.tld",
             "http://[::1].evil.com",
             "http://localhost:notaport",
+            "http://localhost:abc",
+            "http://localhost:0",
+            "http://localhost:70000",
             "http://localhost:",
             "http://[::1]:",
+            "http://[::1]:0",
+            "http://[::1]:70000",
+            "http://[::1]:abc",
+            "http://::1",
+            "http:// localhost",
             "http://localhost/path",
             "http://localhost:3000/path",
             "http://localhost@evil.com",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:70000",
             "http://127.0.0.1:99999",
             "https://localhost",
             "https://127.0.0.1:3000",
@@ -375,6 +472,9 @@ mod tests {
                     .expect_err("spoofed or non-loopback origin must be rejected");
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
+        assert!(
+            validate_perimeter(&headers(&[("host", "[::1]"), ("origin", "http://[::1]")])).is_ok()
+        );
         assert!(
             validate_perimeter(&headers(&[
                 ("host", "127.0.0.1:8080"),
@@ -501,5 +601,101 @@ mod tests {
             BrowserMcpEndpoint::authorization_header("session_abc"),
             "Bearer session_abc"
         );
+    }
+
+    #[tokio::test]
+    async fn forward_to_endpoint_rejects_oversized_responses() {
+        assert_eq!(MAX_FORWARD_RESPONSE_BYTES, 32 * 1024 * 1024);
+
+        let router = Router::new()
+            .route(
+                "/small",
+                post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 1, "result": {} })) }),
+            )
+            .route(
+                "/oversized",
+                post(|| async {
+                    let payload = "x".repeat(4096);
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": { "data": payload } }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build loopback client");
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+
+        let ok = forward_to_endpoint_with_limit(
+            &client,
+            &format!("http://{addr}/small"),
+            "btok_test",
+            &req,
+            1024,
+        )
+        .await
+        .expect("small response should succeed")
+        .expect("small response should contain JSON");
+        assert_eq!(ok["id"], 1);
+
+        let err = forward_to_endpoint_with_limit(
+            &client,
+            &format!("http://{addr}/oversized"),
+            "btok_test",
+            &req,
+            1024,
+        )
+        .await
+        .expect_err("oversized response must be rejected");
+        assert_eq!(err.code, "browser_mcp_forward_too_large");
+
+        server.abort();
+
+        // Also verify streaming cap when Transfer-Encoding: chunked omits Content-Length.
+        let raw_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind raw chunked test server");
+        let raw_addr = raw_listener.local_addr().unwrap();
+        let raw_server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut socket, _)) = raw_listener.accept().await {
+                let mut discard = [0u8; 2048];
+                let _ = socket.read(&mut discard).await;
+                let chunk = "a".repeat(600);
+                let headers = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: application/json\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Connection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let first = format!("{:x}\r\n{{\"pad\":\"{}\r\n", chunk.len() + 8, chunk);
+                let _ = socket.write_all(first.as_bytes()).await;
+                let second = format!("{:x}\r\n{}\"}}\r\n0\r\n\r\n", chunk.len() + 2, chunk);
+                let _ = socket.write_all(second.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let chunked_err = forward_to_endpoint_with_limit(
+            &client,
+            &format!("http://{raw_addr}/mcp"),
+            "btok_test",
+            &req,
+            1024,
+        )
+        .await
+        .expect_err("oversized chunked response must be rejected");
+        assert_eq!(chunked_err.code, "browser_mcp_forward_too_large");
+
+        raw_server.abort();
     }
 }

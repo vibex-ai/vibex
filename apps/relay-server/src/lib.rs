@@ -3484,14 +3484,34 @@ fn client_ip_from_extensions(extensions: &Extensions, headers: &HeaderMap) -> Op
 }
 
 fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    let value = headers.get("x-forwarded-for")?.to_str().ok()?;
-    parse_forwarded_entry(value.rsplit(',').next()?)
+    // `HeaderMap::get_all` preserves header order; iterate from last to first
+    // and right to left across comma-separated tokens so the immediate reverse
+    // proxy's appended hop always wins over any client-injected leading header.
+    let values: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+    for value in values.into_iter().rev() {
+        let raw = value.to_str().ok()?;
+        if let Some(entry) = raw
+            .rsplit(',')
+            .map(str::trim)
+            .find(|token| !token.is_empty())
+        {
+            return parse_forwarded_entry(entry);
+        }
+    }
+    None
 }
 
 fn parse_forwarded_entry(value: &str) -> Option<IpAddr> {
     let value = value.trim();
+    if value.is_empty() || value.len() > 64 {
+        return None;
+    }
     if let Ok(ip) = value.parse::<IpAddr>() {
         return Some(ip);
+    }
+    // Some proxies emit bracketed IPv6 literals without a port (e.g. `[2001:db8::1]`).
+    if let Some(bracketed) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        return bracketed.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6);
     }
     // `host:port` is not what the header is specified to carry, but a proxy
     // that emits it should not silently disable the limit for that request.
@@ -6063,6 +6083,66 @@ mod tests {
         assert_eq!(
             client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &with_port),
             Some("203.0.113.7".parse().unwrap())
+        );
+
+        // Multiple X-Forwarded-For headers: attacker header first, proxy header second.
+        let mut multi_header = HeaderMap::new();
+        multi_header.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
+        multi_header.append("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &multi_header),
+            Some("203.0.113.7".parse().unwrap())
+        );
+
+        // A malformed rightmost header must not fall back to an earlier spoofed header.
+        let mut multi_header_bad_last = HeaderMap::new();
+        multi_header_bad_last.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
+        multi_header_bad_last.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-address"),
+        );
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &multi_header_bad_last),
+            None
+        );
+
+        // Trailing empty commas are skipped to reach the rightmost non-empty entry.
+        let mut trailing_commas = HeaderMap::new();
+        trailing_commas.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, 203.0.113.7, , "),
+        );
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &trailing_commas),
+            Some("203.0.113.7".parse().unwrap())
+        );
+
+        // Bracketed IPv6 with port and without port.
+        let mut ipv6_with_port = HeaderMap::new();
+        ipv6_with_port.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, [2001:db8::1]:443"),
+        );
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &ipv6_with_port),
+            Some("2001:db8::1".parse().unwrap())
+        );
+
+        let mut bare_bracketed_ipv6 = HeaderMap::new();
+        bare_bracketed_ipv6.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, [2001:db8::1]"),
+        );
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &bare_bracketed_ipv6),
+            Some("2001:db8::1".parse().unwrap())
+        );
+
+        let mut bracketed_ipv4 = HeaderMap::new();
+        bracketed_ipv4.insert("x-forwarded-for", HeaderValue::from_static("[203.0.113.7]"));
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &bracketed_ipv4),
+            None
         );
     }
 

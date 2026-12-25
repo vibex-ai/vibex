@@ -89,7 +89,7 @@ pub fn remove_operator_endpoint_file(vibex_home: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -2068,6 +2068,12 @@ mod tests {
         let db_path = dir.join("vibex.db");
         let db = OperatorDb::open(&db_path).unwrap();
         (dir, db)
+    }
+
+    pub(crate) fn sample_test_service(label: &str) -> (PathBuf, Arc<OperatorService>) {
+        let (dir, db) = temp_db(label);
+        let service = OperatorService::new(db, Arc::new(FakeOperatorPort::sample()));
+        (dir, service)
     }
 
     #[tokio::test]
