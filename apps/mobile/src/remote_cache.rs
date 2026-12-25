@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,17 @@ const BOT_OVERVIEW_VERSION: u32 = 1;
 /// share one. A host without app data (the web, headless tests) keeps none.
 fn root() -> Option<PathBuf> {
     nsh_core::data_dir().map(|data| data.join("remote-cache"))
+}
+
+/// Resolves the per-host subdirectory under `base_root`, returning `None` when
+/// `host_id` is empty or whitespace so callers can never resolve to `base_root`
+/// itself and accidentally wipe sibling hosts' caches.
+fn host_cache_dir(base_root: &Path, host_id: &str) -> Option<PathBuf> {
+    let trimmed = host_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(base_root.join(file_name(trimmed)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +142,8 @@ pub(crate) struct RemoteCache {
 impl RemoteCache {
     /// The cache of one paired runtime, when the app keeps one.
     pub(crate) fn for_host(host_id: &str) -> Option<Self> {
-        root().map(|root| Self::at(root.join(file_name(host_id))))
+        let base_root = root()?;
+        host_cache_dir(&base_root, host_id).map(Self::at)
     }
 
     pub(crate) fn at(root: PathBuf) -> Self {
@@ -224,8 +237,14 @@ impl RemoteCache {
     /// Forgets everything kept for one paired runtime: on unpair, and when
     /// the runtime revoked this phone. The cache is plaintext.
     pub(crate) fn remove_host(host_id: &str) {
-        if let Some(cache) = Self::for_host(host_id) {
-            cache.remove_all();
+        if let Some(base_root) = root() {
+            Self::remove_host_under(&base_root, host_id);
+        }
+    }
+
+    fn remove_host_under(base_root: &Path, host_id: &str) {
+        if let Some(dir) = host_cache_dir(base_root, host_id) {
+            Self::at(dir).remove_all();
         }
     }
 
@@ -299,6 +318,9 @@ impl RemoteCache {
 /// A file name for an id: ids are ASCII words, but nothing on disk should
 /// trust that.
 fn file_name(id: &str) -> String {
+    if id.is_empty() {
+        return "_empty".to_owned();
+    }
     id.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
@@ -329,15 +351,35 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     write_atomic(path, &bytes)
 }
 
-/// Writes beside the target and renames over it, so a crash mid-write leaves
-/// the previous file rather than a torn one.
+static NEXT_ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Writes beside the target into a unique temporary file and renames over it,
+/// so concurrent writers never collide on `.partial` and a failure leaves no
+/// torn target or leftover temporary file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let base_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("cache");
+    let seq = NEXT_ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial = parent.join(format!(".{base_name}.partial.{}.{seq}", std::process::id()));
+
+    if let Err(err) = std::fs::write(&partial, bytes) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(err);
     }
-    let partial = path.with_extension("partial");
-    std::fs::write(&partial, bytes)?;
-    std::fs::rename(&partial, path)
+    if let Err(err) = std::fs::rename(&partial, path) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -469,5 +511,112 @@ mod tests {
         overview.version += 1;
         cache.save_bot_overview(&overview).unwrap();
         assert_eq!(cache.load_bot_overview(), None);
+    }
+
+    #[test]
+    fn empty_or_whitespace_host_id_never_resolves_to_cache_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let base_root = directory.path().join("remote-cache");
+
+        assert_eq!(host_cache_dir(&base_root, ""), None);
+        assert_eq!(host_cache_dir(&base_root, "   \t\n "), None);
+        assert_eq!(
+            host_cache_dir(&base_root, "  host-a  "),
+            Some(base_root.join("host-a"))
+        );
+        assert_eq!(file_name(""), "_empty");
+        assert_eq!(file_name("session_a"), "session_a");
+        assert_eq!(file_name("timeline-index"), "timeline-index");
+
+        // Populate two sibling host caches under base_root.
+        let host_a = RemoteCache::at(host_cache_dir(&base_root, "host-a").unwrap());
+        let host_b = RemoteCache::at(host_cache_dir(&base_root, "host-b").unwrap());
+        host_a.save_timeline("session_a", &window(16)).unwrap();
+        host_b.save_timeline("session_b", &window(16)).unwrap();
+
+        // Removing an empty/whitespace host_id must be a no-op and never wipe base_root.
+        RemoteCache::remove_host_under(&base_root, "");
+        RemoteCache::remove_host_under(&base_root, "   ");
+        assert_eq!(
+            host_a.load_timeline::<String>("session_a"),
+            Some(window(16))
+        );
+        assert_eq!(
+            host_b.load_timeline::<String>("session_b"),
+            Some(window(16))
+        );
+
+        // Removing a specific valid host removes only that host's cache directory.
+        RemoteCache::remove_host_under(&base_root, "host-a");
+        assert_eq!(host_a.load_timeline::<String>("session_a"), None);
+        assert_eq!(
+            host_b.load_timeline::<String>("session_b"),
+            Some(window(16))
+        );
+    }
+
+    #[test]
+    fn concurrent_write_atomic_and_save_catalog_avoid_partial_collisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let host_root = directory.path().join("host-concurrent");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for worker in 0..8_u64 {
+            let root_clone = host_root.clone();
+            let barrier_clone = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // Separate RemoteCache instances mirror `RemoteCache::for_host` callers.
+                let cache = RemoteCache::at(root_clone);
+                barrier_clone.wait();
+                for iter in 0..25_u64 {
+                    let catalog = PersistedCatalog::new(
+                        SessionCatalogSnapshot {
+                            catalog_epoch: worker + 1,
+                            revision: iter + 1,
+                            sessions: Vec::new(),
+                        },
+                        Vec::new(),
+                        RemoteSidebarOrganizationSnapshot::default(),
+                    );
+                    cache
+                        .save_catalog(&catalog)
+                        .expect("concurrent save_catalog must not collide on .partial");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+
+        // The resulting catalog is valid JSON and no leftover `.partial` files remain.
+        let cache = RemoteCache::at(host_root.clone());
+        let loaded = cache
+            .load_catalog()
+            .expect("final catalog must deserialize cleanly");
+        assert!((1..=8).contains(&loaded.catalog.catalog_epoch));
+        let leftover_partials: Vec<_> = std::fs::read_dir(&host_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".partial"))
+            .collect();
+        assert!(
+            leftover_partials.is_empty(),
+            "unexpected leftover partial files: {leftover_partials:?}"
+        );
+
+        // If rename fails (e.g. target is a directory), write_atomic returns Err and cleans up.
+        let blocking_dir = host_root.join("occupied-dir");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        assert!(write_atomic(&blocking_dir, b"{}").is_err());
+        let leftover_after_err: Vec<_> = std::fs::read_dir(&host_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".partial"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "failed write_atomic must clean up its temp file: {leftover_after_err:?}"
+        );
     }
 }

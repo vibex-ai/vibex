@@ -6,7 +6,7 @@
 //! (`Inflate`), and precomputes three orthogonal cross-section stacks (`Z`, `X`,
 //! `Y`) plus per-eye surface tangent planes for seamless 360° × ±85° rendering.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -309,9 +309,67 @@ struct VolumeCacheKey {
 
 const MAX_CACHE_ENTRIES: usize = 48;
 
-fn volume_cache() -> &'static Mutex<HashMap<VolumeCacheKey, Arc<AvatarVolume>>> {
-    static CACHE: OnceLock<Mutex<HashMap<VolumeCacheKey, Arc<AvatarVolume>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct VolumeLruCache {
+    capacity: usize,
+    entries: HashMap<VolumeCacheKey, Arc<AvatarVolume>>,
+    order: VecDeque<VolumeCacheKey>,
+}
+
+impl VolumeLruCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    fn touch(&mut self, key: &VolumeCacheKey) {
+        if self.order.back() == Some(key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|entry| entry == key)
+            && let Some(found) = self.order.remove(pos)
+        {
+            self.order.push_back(found);
+        }
+    }
+
+    fn get(&mut self, key: &VolumeCacheKey) -> Option<Arc<AvatarVolume>> {
+        let hit = self.entries.get(key).map(Arc::clone)?;
+        self.touch(key);
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: VolumeCacheKey, value: Arc<AvatarVolume>) -> Arc<AvatarVolume> {
+        if let Some(existing) = self.entries.get(&key) {
+            let cloned = Arc::clone(existing);
+            self.touch(&key);
+            return cloned;
+        }
+        if self.capacity == 0 {
+            return value;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, Arc::clone(&value));
+        value
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn volume_cache() -> &'static Mutex<VolumeLruCache> {
+    static CACHE: OnceLock<Mutex<VolumeLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VolumeLruCache::new(MAX_CACHE_ENTRIES)))
 }
 
 /// Returns a cached (or freshly inferred) 3D volume for `spec`.
@@ -329,19 +387,16 @@ pub fn get_or_build_volume(spec: &BotSilhouetteSpec, depth: f32) -> Arc<AvatarVo
         depth_bits: clamped_depth.to_bits(),
     };
 
-    if let Ok(guard) = volume_cache().lock()
+    if let Ok(mut guard) = volume_cache().lock()
         && let Some(hit) = guard.get(&key)
     {
-        return Arc::clone(hit);
+        return hit;
     }
 
     let built = Arc::new(build_volume(spec, clamped_depth));
 
     if let Ok(mut guard) = volume_cache().lock() {
-        if guard.len() >= MAX_CACHE_ENTRIES {
-            guard.clear();
-        }
-        guard.insert(key, Arc::clone(&built));
+        return guard.insert(key, built);
     }
 
     built
@@ -1289,5 +1344,146 @@ fn compute_eye_plane(
         host_part,
         left,
         right,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_silhouette(id: &str) -> BotSilhouetteSpec {
+        BotSilhouetteSpec {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            body_path: "M 30 30 L 70 30 L 70 70 L 30 70 Z".to_owned(),
+            eyes: BotSilhouetteEyes::default(),
+        }
+    }
+
+    fn cache_key(id: &str) -> VolumeCacheKey {
+        let spec = test_silhouette(id);
+        VolumeCacheKey {
+            id: spec.id.clone(),
+            body_path: spec.body_path,
+            eye_shape: eye_shape_for_silhouette_id(&spec.id),
+            eye_x_bits: spec.eyes.x.to_bits(),
+            eye_y_bits: spec.eyes.y.to_bits(),
+            eye_spacing_bits: spec.eyes.spacing.to_bits(),
+            eye_scale_bits: spec.eyes.scale.to_bits(),
+            depth_bits: DEFAULT_AVATAR_DEPTH.to_bits(),
+        }
+    }
+
+    #[test]
+    fn volume_lru_cache_evicts_only_least_recently_used_entry() {
+        let template = Arc::new(build_volume(
+            &test_silhouette("template"),
+            DEFAULT_AVATAR_DEPTH,
+        ));
+        let mut cache = VolumeLruCache::new(MAX_CACHE_ENTRIES);
+        let mut inserted = Vec::with_capacity(MAX_CACHE_ENTRIES);
+
+        for i in 0..MAX_CACHE_ENTRIES {
+            let key = cache_key(&format!("lru-unit-{i}"));
+            let vol = Arc::new((*template).clone());
+            let stored = cache.insert(key, Arc::clone(&vol));
+            assert!(Arc::ptr_eq(&stored, &vol));
+            inserted.push(stored);
+        }
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
+        assert_eq!(cache.order.len(), MAX_CACHE_ENTRIES);
+
+        // Touch entry 0 so entry 1 becomes the least-recently-used key.
+        let hot_hit = cache
+            .get(&cache_key("lru-unit-0"))
+            .expect("entry 0 must be cached");
+        assert!(Arc::ptr_eq(&hot_hit, &inserted[0]));
+
+        // Inserting one more entry evicts only entry 1; entry 0 and entries 2.. survive.
+        let overflow_vol = Arc::new((*template).clone());
+        let stored_overflow =
+            cache.insert(cache_key("lru-unit-overflow"), Arc::clone(&overflow_vol));
+        assert!(Arc::ptr_eq(&stored_overflow, &overflow_vol));
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
+        assert_eq!(cache.order.len(), MAX_CACHE_ENTRIES);
+
+        assert!(
+            cache.get(&cache_key("lru-unit-1")).is_none(),
+            "least-recently-used entry 1 must be evicted"
+        );
+        let hot_after = cache
+            .get(&cache_key("lru-unit-0"))
+            .expect("hot entry 0 must survive overflow");
+        assert!(Arc::ptr_eq(&hot_after, &inserted[0]));
+        let neighbor_after = cache
+            .get(&cache_key("lru-unit-2"))
+            .expect("entry 2 must survive single-entry eviction");
+        assert!(Arc::ptr_eq(&neighbor_after, &inserted[2]));
+
+        // Concurrent duplicate insert returns the existing Arc and refreshes recency without eviction.
+        let duplicate_vol = Arc::new((*template).clone());
+        let deduped = cache.insert(cache_key("lru-unit-3"), duplicate_vol);
+        assert!(Arc::ptr_eq(&deduped, &inserted[3]));
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
+        assert_eq!(cache.order.len(), MAX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn get_or_build_volume_retains_hot_entries_past_cache_capacity() {
+        let cold_spec = test_silhouette("test-volume-lru-cold");
+        let hot_spec = test_silhouette("test-volume-lru-hot");
+        let warm_spec = test_silhouette("test-volume-lru-warm");
+
+        let cold_v1 = get_or_build_volume(&cold_spec, DEFAULT_AVATAR_DEPTH);
+        let hot_v1 = get_or_build_volume(&hot_spec, DEFAULT_AVATAR_DEPTH);
+        let warm_v1 = get_or_build_volume(&warm_spec, DEFAULT_AVATAR_DEPTH);
+
+        for i in 0..(MAX_CACHE_ENTRIES - 2) {
+            let filler = test_silhouette(&format!("test-volume-lru-filler-{i}"));
+            let _ = get_or_build_volume(&filler, DEFAULT_AVATAR_DEPTH);
+            if i == MAX_CACHE_ENTRIES / 2 {
+                // Keep hot_spec and warm_spec refreshed well within capacity.
+                assert!(Arc::ptr_eq(
+                    &hot_v1,
+                    &get_or_build_volume(&hot_spec, DEFAULT_AVATAR_DEPTH)
+                ));
+                assert!(Arc::ptr_eq(
+                    &warm_v1,
+                    &get_or_build_volume(&warm_spec, DEFAULT_AVATAR_DEPTH)
+                ));
+            }
+        }
+
+        // Refresh hot_spec and warm_spec right before overflowing the cache.
+        assert!(Arc::ptr_eq(
+            &hot_v1,
+            &get_or_build_volume(&hot_spec, DEFAULT_AVATAR_DEPTH)
+        ));
+        assert!(Arc::ptr_eq(
+            &warm_v1,
+            &get_or_build_volume(&warm_spec, DEFAULT_AVATAR_DEPTH)
+        ));
+
+        // Exceed MAX_CACHE_ENTRIES with new entries; hot entries must keep the same Arc
+        // while the untouched cold entry has been evicted and rebuilt.
+        let overflow_spec = test_silhouette("test-volume-lru-overflow");
+        let _ = get_or_build_volume(&overflow_spec, DEFAULT_AVATAR_DEPTH);
+
+        let hot_after = get_or_build_volume(&hot_spec, DEFAULT_AVATAR_DEPTH);
+        let warm_after = get_or_build_volume(&warm_spec, DEFAULT_AVATAR_DEPTH);
+        assert!(
+            Arc::ptr_eq(&hot_v1, &hot_after),
+            "hot cached AvatarVolume must survive cache overflow"
+        );
+        assert!(
+            Arc::ptr_eq(&warm_v1, &warm_after),
+            "warm cached AvatarVolume must survive cache overflow"
+        );
+
+        let cold_rebuilt = get_or_build_volume(&cold_spec, DEFAULT_AVATAR_DEPTH);
+        assert!(
+            !Arc::ptr_eq(&cold_v1, &cold_rebuilt),
+            "least-recently-used AvatarVolume must be evicted once capacity is exceeded"
+        );
     }
 }

@@ -156,6 +156,9 @@ pub enum VoiceEvent {
     Ended,
 }
 
+/// Maximum queued voice events retained if the UI engine is backgrounded.
+pub const MAX_VOICE_EVENTS: usize = 256;
+
 static VOICE_EVENTS: OnceLock<Mutex<VecDeque<VoiceEvent>>> = OnceLock::new();
 
 /// A prompt submitted from the Android global floating quick-ask overlay.
@@ -165,6 +168,10 @@ pub struct CapsuleQuickAsk {
     pub text: String,
     pub new_session: bool,
 }
+
+/// Maximum queued floating-capsule quick-ask prompts retained before dropping oldest.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+pub const MAX_CAPSULE_QUICK_ASKS: usize = 32;
 
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 static CAPSULE_QUICK_ASKS: OnceLock<Mutex<VecDeque<CapsuleQuickAsk>>> = OnceLock::new();
@@ -439,10 +446,7 @@ pub fn request_camera() -> bool {
     if !camera_available() {
         return false;
     }
-    requests()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(HostRequest::Camera);
+    push_request(HostRequest::Camera);
     true
 }
 
@@ -841,12 +845,50 @@ pub fn voice_available() -> bool {
     VOICE_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn push_voice_event_into(queue: &mut VecDeque<VoiceEvent>, event: VoiceEvent) {
+    // Coalesce consecutive high-frequency Recording ticks: only the latest
+    // elapsed duration and audio level matter once the UI resumes.
+    if matches!(event, VoiceEvent::Recording { .. })
+        && let Some(back @ VoiceEvent::Recording { .. }) = queue.back_mut()
+    {
+        *back = event;
+        return;
+    }
+    // Coalesce consecutive non-empty Partial updates without clobbering a
+    // non-empty partial with an empty string (which the session handler ignores).
+    if let VoiceEvent::Partial(ref text) = event
+        && !text.is_empty()
+        && let Some(back @ VoiceEvent::Partial(_)) = queue.back_mut()
+    {
+        *back = event;
+        return;
+    }
+    while queue.len() >= MAX_VOICE_EVENTS {
+        if let Some(pos) = queue.iter().position(|existing| {
+            matches!(
+                existing,
+                VoiceEvent::Recording { .. } | VoiceEvent::Partial(_)
+            )
+        }) {
+            queue.remove(pos);
+        } else {
+            queue.pop_front();
+        }
+    }
+    queue.push_back(event);
+}
+
 fn push_voice_event(event: VoiceEvent) {
-    VOICE_EVENTS
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(event);
+    let queue = VOICE_EVENTS.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+    push_voice_event_into(&mut guard, event);
+}
+
+fn has_parent_dir_traversal(path: &str) -> bool {
+    std::path::Path::new(path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 #[cfg_attr(
@@ -901,7 +943,7 @@ pub fn push_voice_recording(elapsed_ms: u64, level: u8) {
 )]
 pub fn push_voice_audio_clip(path: &str, label: &str, mime_type: &str) {
     let trimmed_path = path.trim();
-    if trimmed_path.is_empty() || trimmed_path.contains("..") {
+    if trimmed_path.is_empty() || has_parent_dir_traversal(trimmed_path) {
         push_voice_event(VoiceEvent::Ended);
         return;
     }
@@ -943,27 +985,18 @@ pub fn request_voice_start() -> bool {
     if !voice_available() {
         return false;
     }
-    requests()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(HostRequest::VoiceStart);
+    push_request(HostRequest::VoiceStart);
     true
 }
 
 /// Asks the host to stop listening and deliver final recognition text.
 pub fn request_voice_stop() {
-    requests()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(HostRequest::VoiceStop);
+    push_request(HostRequest::VoiceStop);
 }
 
 /// Asks the host to cancel speech recognition and discard audio.
 pub fn request_voice_cancel() {
-    requests()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(HostRequest::VoiceCancel);
+    push_request(HostRequest::VoiceCancel);
 }
 
 /// Queues a prompt submitted from the Android floating capsule quick-ask overlay.
@@ -977,14 +1010,15 @@ pub fn push_capsule_quick_ask(text: &str, new_session: bool) {
     if trimmed.is_empty() {
         return;
     }
-    CAPSULE_QUICK_ASKS
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(CapsuleQuickAsk {
-            text: trimmed.to_owned(),
-            new_session,
-        });
+    let queue = CAPSULE_QUICK_ASKS.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+    while guard.len() >= MAX_CAPSULE_QUICK_ASKS {
+        guard.pop_front();
+    }
+    guard.push_back(CapsuleQuickAsk {
+        text: trimmed.to_owned(),
+        new_session,
+    });
 }
 
 /// Drains queued prompts submitted from the floating quick-ask overlay.
@@ -1042,6 +1076,9 @@ pub fn take_capsule_open_session_request() -> Option<Option<String>> {
         .and_then(|slot| slot.lock().ok().and_then(|mut pending| pending.take()))
 }
 
+/// Maximum queued host requests retained if no embedding shell drains them.
+pub const MAX_HOST_REQUESTS: usize = 64;
+
 /// Requests the host has not taken yet. The shells poll them: a request is a
 /// button press, not a stream, so polling on their existing timer is enough
 /// and needs no callback object across JNI.
@@ -1051,25 +1088,27 @@ fn requests() -> &'static Mutex<VecDeque<HostRequest>> {
     REQUESTS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+fn push_request(req: HostRequest) {
+    let mut guard = requests().lock().unwrap_or_else(|error| error.into_inner());
+    while guard.len() >= MAX_HOST_REQUESTS {
+        guard.pop_front();
+    }
+    guard.push_back(req);
+}
+
 /// Asks the shell for the camera.
 #[allow(
     dead_code,
     reason = "an embedding host may still poll this queue; the standalone app scans in Rust"
 )]
 pub fn request_scan() {
-    requests()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(HostRequest::Scan);
+    push_request(HostRequest::Scan);
 }
 
 /// Asks the shell to open this app's system settings page.
 #[allow(dead_code, reason = "an embedding host may still poll this queue")]
 pub fn request_app_settings() {
-    requests()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(HostRequest::AppSettings);
+    push_request(HostRequest::AppSettings);
 }
 
 /// Asks the shell to start or stop local-network discovery.
@@ -1078,14 +1117,11 @@ pub fn request_app_settings() {
     reason = "an embedding host may still poll this queue; the standalone app discovers in Rust"
 )]
 pub fn request_discovery(start: bool) {
-    requests()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push_back(if start {
-            HostRequest::DiscoveryStart
-        } else {
-            HostRequest::DiscoveryStop
-        });
+    push_request(if start {
+        HostRequest::DiscoveryStart
+    } else {
+        HostRequest::DiscoveryStop
+    });
 }
 
 /// The next request, if any.
@@ -1248,6 +1284,14 @@ pub fn send_discovery_json(value: &str) -> bool {
 }
 
 #[cfg(test)]
+fn host_queue_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1304,6 +1348,7 @@ mod tests {
 
     #[test]
     fn host_requests_are_taken_once_in_order() {
+        let _guard = host_queue_test_lock();
         while take_request_code() != 0 {}
         request_scan();
         request_discovery(true);
@@ -1363,6 +1408,7 @@ mod shared_text_tests {
 
     #[test]
     fn voice_events_and_requests_preserve_order() {
+        let _guard = host_queue_test_lock();
         let _ = take_voice_events();
         set_voice_available(true);
         assert!(voice_available());
@@ -1388,9 +1434,136 @@ mod shared_text_tests {
         assert!(take_voice_events().is_empty());
     }
 
+    #[test]
+    fn host_queues_stay_bounded_under_flood() {
+        let _guard = host_queue_test_lock();
+
+        // 1. VOICE_EVENTS stays strictly bounded (coalescing high-frequency ticks and capping total).
+        let _ = take_voice_events();
+        for i in 0..600_u64 {
+            push_voice_recording(i * 16, (i % 100) as u8);
+        }
+        let coalesced = take_voice_events();
+        assert_eq!(
+            coalesced,
+            vec![VoiceEvent::Recording {
+                elapsed_ms: 599 * 16,
+                level: 99,
+            }]
+        );
+
+        // Flooding mixed/terminal events strictly respects MAX_VOICE_EVENTS.
+        push_voice_final("keep-terminal");
+        for i in 0..(MAX_VOICE_EVENTS * 2) {
+            push_voice_recording(i as u64, 50);
+            push_voice_partial(&format!("token-{i}"));
+        }
+        let mixed = take_voice_events();
+        assert!(
+            mixed.len() <= MAX_VOICE_EVENTS,
+            "mixed voice queue exceeded cap: {}",
+            mixed.len()
+        );
+        assert!(
+            mixed.contains(&VoiceEvent::Final("keep-terminal".to_owned())),
+            "terminal voice event should survive non-terminal flood"
+        );
+
+        for i in 0..(MAX_VOICE_EVENTS + 40) {
+            push_voice_final(&format!("final-{i}"));
+        }
+        let finals = take_voice_events();
+        assert_eq!(finals.len(), MAX_VOICE_EVENTS);
+        assert_eq!(
+            finals.first(),
+            Some(&VoiceEvent::Final("final-40".to_owned()))
+        );
+        assert_eq!(
+            finals.last(),
+            Some(&VoiceEvent::Final(format!(
+                "final-{}",
+                MAX_VOICE_EVENTS + 39
+            )))
+        );
+
+        // 2. REQUESTS stays strictly bounded at MAX_HOST_REQUESTS and drops oldest first.
+        while take_request().is_some() {}
+        for _ in 0..MAX_HOST_REQUESTS {
+            request_scan();
+        }
+        for _ in 0..10 {
+            request_app_settings();
+        }
+        let mut drained_requests = Vec::new();
+        while let Some(req) = take_request() {
+            drained_requests.push(req);
+        }
+        assert_eq!(drained_requests.len(), MAX_HOST_REQUESTS);
+        assert_eq!(
+            drained_requests
+                .iter()
+                .filter(|r| **r == HostRequest::AppSettings)
+                .count(),
+            10
+        );
+        assert_eq!(drained_requests.last(), Some(&HostRequest::AppSettings));
+
+        // 3. CAPSULE_QUICK_ASKS stays strictly bounded at MAX_CAPSULE_QUICK_ASKS.
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+        {
+            let _ = take_capsule_quick_asks();
+            for i in 0..(MAX_CAPSULE_QUICK_ASKS + 20) {
+                push_capsule_quick_ask(&format!("prompt-{i}"), i % 2 == 0);
+            }
+            let asks = take_capsule_quick_asks();
+            assert_eq!(asks.len(), MAX_CAPSULE_QUICK_ASKS);
+            assert_eq!(asks.first().map(|a| a.text.as_str()), Some("prompt-20"));
+            assert_eq!(
+                asks.last().map(|a| a.text.as_str()),
+                Some(format!("prompt-{}", MAX_CAPSULE_QUICK_ASKS + 19).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn push_voice_audio_clip_allows_double_dot_filename_and_rejects_parent_traversal() {
+        let _guard = host_queue_test_lock();
+        let _ = take_voice_events();
+
+        // Double-dot in a normal filename must be accepted as an AudioClip.
+        push_voice_audio_clip("/data/cache/voice..m4a", "", "");
+        push_voice_audio_clip("/data/cache/recording..1.m4a", "clip..1", "audio/mp4");
+        // Parent directory traversal (POSIX and backslash forms) must be rejected as Ended.
+        push_voice_audio_clip("/data/cache/../secret.m4a", "", "");
+        push_voice_audio_clip("../escape.m4a", "", "");
+        push_voice_audio_clip(r"C:\cache\..\secret.m4a", "", "");
+        push_voice_audio_clip("   ", "", "");
+
+        assert_eq!(
+            take_voice_events(),
+            vec![
+                VoiceEvent::AudioClip(SharedAttachment {
+                    path: "/data/cache/voice..m4a".to_owned(),
+                    label: "voice..m4a".to_owned(),
+                    mime_type: "audio/mp4".to_owned(),
+                }),
+                VoiceEvent::AudioClip(SharedAttachment {
+                    path: "/data/cache/recording..1.m4a".to_owned(),
+                    label: "clip..1".to_owned(),
+                    mime_type: "audio/mp4".to_owned(),
+                }),
+                VoiceEvent::Ended,
+                VoiceEvent::Ended,
+                VoiceEvent::Ended,
+                VoiceEvent::Ended,
+            ]
+        );
+    }
+
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     #[test]
     fn capsule_quick_ask_and_voice_request_preserve_order() {
+        let _guard = host_queue_test_lock();
         let _ = take_capsule_quick_asks();
         let _ = take_capsule_voice_request();
 
