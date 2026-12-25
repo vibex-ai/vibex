@@ -25,12 +25,12 @@ use vibex_core::{
     BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot,
     BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
     BotRoomSenderKind, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion,
-    BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, FirstLookStepStatus,
-    ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind, ProjectId,
-    QualifiedBotRef, RemoteBotSidebarGroup, RemoteSidebarOrganizationMutation, RequestId,
-    ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule, ScheduledTaskStatus,
-    SendBotMessageRequest, SessionRuntimeSelection, UpdateBotRequest, UpdateBotRoomRequest,
-    VibexSessionId,
+    BotWait, BotWaitId, BotWorkerSummary, CreateBotRequest, CreateBotRoomRequest,
+    FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind,
+    ProjectId, QualifiedBotRef, RemoteBotSidebarGroup, RemoteSidebarOrganizationMutation,
+    RequestId, ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule, ScheduledTaskStatus,
+    SendBotMessageRequest, SessionRuntimeSelection, TimelineItem, TimelinePayload,
+    UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{bot_avatar::MobileAvatarClock, session::detach};
@@ -45,7 +45,7 @@ use vibex_mobile_ui::{
         },
         bot_chat::{
             BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotCustomGroupView,
-            BotDirectTopicView, BotSecondLineTone, BotSidebarRowView,
+            BotDirectTopicView, BotSecondLineTone, BotSidebarRowView, BotTurnActivityView,
         },
         bot_room::{
             BotRoomActiveView, BotRoomHost, BotRoomMemberView, BotRoomMessageView,
@@ -64,8 +64,8 @@ use vibex_mobile_ui::{
     },
 };
 use vibex_ui::{
-    bot_expression_label_for_locale, bot_item_status_label_for_locale,
-    bot_snooze_preset_label_for_locale,
+    bot::collect_bot_turn_tool_activities, bot_expression_label_for_locale,
+    bot_item_status_label_for_locale, bot_snooze_preset_label_for_locale,
 };
 
 /// Default snooze window (1 hour) when a user taps the generic `Snooze` button.
@@ -197,6 +197,15 @@ impl Default for BotCache {
     }
 }
 
+/// Cached active-turn timeline slice for projecting the mobile Bot header's
+/// current-turn activity pill when either the timeline or Bot status updates.
+struct ActiveTurnActivitySource {
+    session_id: String,
+    turn_items: Vec<TimelineItem>,
+    is_working: bool,
+    has_active_streaming: bool,
+}
+
 /// Reactive state + `BotBackend` RPC controller owned by `SessionService`.
 #[derive(Clone)]
 pub(crate) struct BotController {
@@ -228,6 +237,7 @@ pub(crate) struct BotController {
     local_unread_bots: Rc<RefCell<BTreeMap<String, usize>>>,
     local_unread_sessions: Rc<RefCell<BTreeMap<String, usize>>>,
     active_session: Rc<RefCell<Option<String>>>,
+    active_turn_activity_source: Rc<RefCell<Option<ActiveTurnActivitySource>>>,
     activity_bot_id: Rc<RefCell<Option<BotId>>>,
     bot_order: Rc<RefCell<Vec<String>>>,
     avatar_clock: MobileAvatarClock,
@@ -279,6 +289,7 @@ pub(crate) struct BotController {
     create_room_error: Signal<Option<SharedString>>,
     // Active Bot chat banner signals
     chat_banner: Signal<Option<BotChatBannerView>>,
+    turn_activity: Signal<Option<BotTurnActivityView>>,
     chat_busy: Signal<bool>,
     topics_error: Signal<Option<SharedString>>,
     // Bot Detail page signals
@@ -375,6 +386,7 @@ impl BotController {
             local_unread_bots: Rc::new(RefCell::new(BTreeMap::new())),
             local_unread_sessions: Rc::new(RefCell::new(BTreeMap::new())),
             active_session: Rc::new(RefCell::new(None)),
+            active_turn_activity_source: Rc::new(RefCell::new(None)),
             activity_bot_id: Rc::new(RefCell::new(None)),
             bot_order: Rc::new(RefCell::new(initial_bot_order)),
             avatar_clock,
@@ -421,6 +433,7 @@ impl BotController {
             create_room_busy: signal(false),
             create_room_error: signal(None),
             chat_banner: signal(None),
+            turn_activity: signal(None),
             chat_busy: signal(false),
             topics_error: signal(None),
             activity_open: signal(false),
@@ -1046,6 +1059,8 @@ impl BotController {
             self.room_settings_open.set(false);
             self.create_room_available_bots.set(Vec::new());
             self.chat_banner.set(None);
+            *self.active_turn_activity_source.borrow_mut() = None;
+            self.turn_activity.set(None);
             self.chat_busy.set(false);
             self.topics_error.set(None);
             self.activity_open.set(false);
@@ -1140,6 +1155,7 @@ impl BotController {
         self.local_unread_bots.borrow_mut().clear();
         self.local_unread_sessions.borrow_mut().clear();
         *self.active_session.borrow_mut() = None;
+        *self.active_turn_activity_source.borrow_mut() = None;
         *self.activity_bot_id.borrow_mut() = None;
         self.room_messages_seq.borrow_mut().clear();
         for abort in std::mem::take(&mut *self.room_send_aborts.borrow_mut()).into_values() {
@@ -1164,6 +1180,7 @@ impl BotController {
         self.create_room_busy.set(false);
         self.create_room_error.set(None);
         self.chat_banner.set(None);
+        self.turn_activity.set(None);
         self.chat_busy.set(false);
         self.topics_error.set(None);
         self.activity_open.set(false);
@@ -1201,10 +1218,134 @@ impl BotController {
         self.inbox_error.set(None);
     }
 
+    /// Syncs the active Bot chat's current-turn timeline items so the top Bot
+    /// header capsule can display the latest activity (and open full turn
+    /// details on tap), restoring the Bot name when idle.
+    pub(crate) fn sync_active_turn_activity(
+        &self,
+        session_id: &str,
+        items: &[TimelineItem],
+        is_working: bool,
+        has_active_streaming: bool,
+    ) {
+        let slice_start = items
+            .iter()
+            .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+            .unwrap_or(0);
+        *self.active_turn_activity_source.borrow_mut() = Some(ActiveTurnActivitySource {
+            session_id: session_id.to_owned(),
+            turn_items: items[slice_start..].to_vec(),
+            is_working,
+            has_active_streaming,
+        });
+        self.reproject_turn_activity();
+    }
+
+    /// Clears the active Bot header turn-activity pill (e.g. when viewing a
+    /// standard non-Bot session).
+    pub(crate) fn clear_turn_activity(&self) {
+        *self.active_turn_activity_source.borrow_mut() = None;
+        if self.turn_activity.with_untracked(Option::is_some) {
+            self.turn_activity.set(None);
+        }
+    }
+
+    fn reproject_turn_activity(&self) {
+        if !self.feature_enabled.get_untracked() {
+            if self.turn_activity.with_untracked(Option::is_some) {
+                self.turn_activity.set(None);
+            }
+            return;
+        }
+        let active_session = self.active_session.borrow().clone();
+        let source_guard = self.active_turn_activity_source.borrow();
+        let target_session_id = match (active_session.as_deref(), source_guard.as_ref()) {
+            (Some(active), _) => active.to_owned(),
+            (None, Some(src)) => src.session_id.clone(),
+            (None, None) => {
+                drop(source_guard);
+                if self.turn_activity.with_untracked(Option::is_some) {
+                    self.turn_activity.set(None);
+                }
+                return;
+            }
+        };
+        let matching_source = source_guard
+            .as_ref()
+            .filter(|src| src.session_id == target_session_id);
+        let cache = self.cache.borrow();
+        let Some(bot_id) = cache.session_to_bot.get(&target_session_id) else {
+            drop(cache);
+            drop(source_guard);
+            if self.turn_activity.with_untracked(Option::is_some) {
+                self.turn_activity.set(None);
+            }
+            return;
+        };
+        let Some(status) = cache.statuses.iter().find(|s| &s.bot.id == bot_id) else {
+            drop(cache);
+            drop(source_guard);
+            if self.turn_activity.with_untracked(Option::is_some) {
+                self.turn_activity.set(None);
+            }
+            return;
+        };
+        let topic_active_workers: Vec<BotWorkerSummary> = status
+            .active_workers
+            .iter()
+            .filter(|worker| {
+                worker
+                    .parent_session_id
+                    .as_ref()
+                    .is_none_or(|pid| pid.as_str() == target_session_id)
+            })
+            .cloned()
+            .collect();
+        let has_pending_approval = status.needs_you.iter().any(|entry| {
+            entry.approval_request_id.is_some() && entry.session_id.as_str() == target_session_id
+        });
+        drop(cache);
+
+        let locale = copy::language().locale();
+        let (turn_items, is_working, has_active_streaming) = match matching_source {
+            Some(src) => (
+                src.turn_items.as_slice(),
+                src.is_working,
+                src.has_active_streaming,
+            ),
+            None => (&[][..], false, false),
+        };
+        let summary = collect_bot_turn_tool_activities(turn_items, &topic_active_workers, locale);
+        let show = !summary.items.is_empty()
+            || summary.running_count > 0
+            || (is_working && !has_active_streaming && !has_pending_approval);
+        let next = if show {
+            let is_working_indicator = is_working && !has_active_streaming;
+            let headline = summary.latest_headline(is_working_indicator, locale);
+            Some(BotTurnActivityView {
+                session_id: target_session_id,
+                summary,
+                is_working_indicator,
+                headline,
+            })
+        } else {
+            None
+        };
+        drop(source_guard);
+
+        if self.turn_activity.get_untracked() != next {
+            self.turn_activity.set(next);
+        }
+    }
+
     /// Updates active-session highlights in the sidebar, clears local unread
     /// counters for the opened Bot/topic, remembers the selected direct topic,
     /// and refreshes the active Bot chat banner.
     pub(crate) fn sync_active_session(&self, active_session_id: Option<&str>) {
+        let prev_active = self.active_session.borrow().clone();
+        if prev_active.as_deref() != active_session_id {
+            *self.active_turn_activity_source.borrow_mut() = None;
+        }
         *self.active_session.borrow_mut() = active_session_id.map(str::to_owned);
         if let Some(sid) = active_session_id {
             self.local_unread_sessions.borrow_mut().remove(sid);
@@ -1944,6 +2085,8 @@ impl BotController {
             self.managed_session_badges.set(BTreeMap::new());
             self.needs_you_count.set(0);
             self.chat_banner.set(None);
+            *self.active_turn_activity_source.borrow_mut() = None;
+            self.turn_activity.set(None);
             self.room_active.set(None);
             self.room_messages.set(Vec::new());
             self.room_streaming.set(Vec::new());
@@ -2018,6 +2161,7 @@ impl BotController {
         }
         self.needs_you_count.set(total_needs_you);
         self.chat_banner.set(banner);
+        self.reproject_turn_activity();
         self.reproject_rooms();
         if self.activity_open.get_untracked() {
             self.reproject_activity_needs_you();
@@ -4097,6 +4241,7 @@ impl BotController {
             },
             chat: BotChatBannerHost {
                 banner: self.chat_banner,
+                turn_activity: self.turn_activity,
                 busy: self.chat_busy,
                 topics_error: self.topics_error,
                 render_avatar: Some(avatar_renderer.clone()),

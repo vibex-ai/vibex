@@ -1,9 +1,13 @@
 //! Shared visual tokens, semantic palettes, copy labels, and layered SVG asset
 //! paths for Vibex Bots across desktop, mobile, and TUI clients.
 
+use std::collections::HashMap;
+use std::path::Path;
+
 use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotExecutionPolicy, BotExpressionState, BotItemFilter,
-    BotItemStatus, BotOutfitId, BotReplyStyle, BotTemplateId,
+    BotItemStatus, BotOutfitId, BotReplyStyle, BotTemplateId, BotWorkerSummary, CommandStatus,
+    FileOperationKind, TimelineItem, TimelinePayload, ToolCallStatus,
 };
 use vibex_locale::locale::Locale;
 
@@ -460,6 +464,827 @@ pub fn bot_svg_markup(path: &str) -> Option<&'static str> {
         .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
 }
 
+/// Lifecycle state of one humanized tool or background-worker activity entry
+/// within a Bot direct-chat turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BotToolActivityState {
+    Running,
+    Completed,
+    Failed,
+}
+
+/// One humanized tool/worker activity step shown inside the Bot's current-turn
+/// activity capsule and detail popover/sheet.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BotToolActivityRow {
+    pub key: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub state: BotToolActivityState,
+}
+
+/// Aggregated humanized tool and background-worker activity for the active
+/// direct-chat turn of a Bot, shared across Desktop and Mobile clients.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct TurnToolActivitySummary {
+    pub turn_key: i64,
+    pub items: Vec<BotToolActivityRow>,
+    pub running_count: usize,
+    pub failed_count: usize,
+    pub latest_item_index: Option<usize>,
+}
+
+impl TurnToolActivitySummary {
+    /// Returns the single most relevant latest activity row for the compact top
+    /// capsule: prefers the latest running item, then the most recently updated
+    /// item (`latest_item_index`), falling back to the last recorded item.
+    pub fn latest_row(&self) -> Option<&BotToolActivityRow> {
+        if let Some(active) = self
+            .items
+            .iter()
+            .rev()
+            .find(|row| row.state == BotToolActivityState::Running)
+        {
+            return Some(active);
+        }
+        self.latest_item_index
+            .and_then(|idx| self.items.get(idx))
+            .or_else(|| self.items.last())
+    }
+
+    /// Returns the single latest activity label to display in the Bot's top
+    /// name capsule, or an empty string when there is no activity to show.
+    pub fn latest_headline(&self, is_working: bool, locale: Locale) -> String {
+        if let Some(active) = self
+            .items
+            .iter()
+            .rev()
+            .find(|row| row.state == BotToolActivityState::Running)
+        {
+            return active.label.clone();
+        }
+        if is_working {
+            return locale
+                .text(
+                    "Thinking through your request…",
+                    "正在思考并梳理回复…",
+                    "正在思考並梳理回覆…",
+                )
+                .to_string();
+        }
+        if let Some(latest) = self.latest_row() {
+            return latest.label.clone();
+        }
+        String::new()
+    }
+
+    /// Compact count badge shown next to the latest activity text when the turn
+    /// contains more than one recorded activity step.
+    pub fn count_badge_text(&self) -> Option<String> {
+        let total = self.items.len();
+        if total <= 1 {
+            return None;
+        }
+        if self.running_count > 0 {
+            Some(format!(
+                "{}/{}",
+                total.saturating_sub(self.running_count),
+                total
+            ))
+        } else {
+            Some(total.to_string())
+        }
+    }
+}
+
+/// Cleans a raw tool identifier or short summary into a readable fallback label.
+pub fn clean_bot_tool_label(raw_name: &str, summary: &str) -> String {
+    let summary = summary.trim();
+    if !summary.is_empty() && summary.chars().count() <= 48 && !summary.contains('{') {
+        return summary.to_string();
+    }
+    let stripped = raw_name
+        .trim()
+        .strip_prefix("Agent-delegation_")
+        .or_else(|| raw_name.trim().strip_prefix("agent-delegation_"))
+        .or_else(|| raw_name.trim().strip_prefix("mcp_"))
+        .or_else(|| raw_name.trim().strip_prefix("vibex_"))
+        .unwrap_or(raw_name.trim());
+    let readable = stripped.replace(['_', '-'], " ").trim().to_string();
+    if readable.is_empty() {
+        "action".to_string()
+    } else {
+        readable
+    }
+}
+
+/// Translates raw tool/MCP identifiers into warm, human-readable status text
+/// suitable for a personal assistant chat. Returns `None` for silent UI-only
+/// helpers (such as input-prediction placeholders) that should never surface as
+/// visible tool chatter.
+pub fn humanize_bot_tool_activity(
+    tool_name: &str,
+    summary: &str,
+    running: bool,
+    locale: Locale,
+) -> Option<String> {
+    let raw = tool_name.trim();
+    let lower = raw.to_ascii_lowercase();
+
+    // Suppress silent host-side UI helpers.
+    if lower.contains("vibex_predict_input") || lower.contains("predict_input") {
+        return None;
+    }
+
+    let friendly = if lower.contains("vibex_react") {
+        if running {
+            locale.text(
+                "Reacting to your message…",
+                "正在给你的消息回应表情…",
+                "正在給你的訊息回應表情…",
+            )
+        } else {
+            locale.text(
+                "Reacted to your message",
+                "已给你的消息回应表情",
+                "已給你的訊息回應表情",
+            )
+        }
+    } else if lower.contains("set_session_title") {
+        if running {
+            locale.text(
+                "Tidying up the chat title…",
+                "正在整理对话标题…",
+                "正在整理對話標題…",
+            )
+        } else {
+            locale.text("Updated chat title", "已更新对话标题", "已更新對話標題")
+        }
+    } else if lower.contains("vibex_delegate") || lower.contains("delegate_to_agent") {
+        if running {
+            locale.text(
+                "Handing off work to a coding Agent…",
+                "正在派发任务给后台工程 Agent…",
+                "正在派發任務給後台工程 Agent…",
+            )
+        } else {
+            locale.text(
+                "Delegated work to a coding Agent",
+                "已派发任务给后台工程 Agent",
+                "已派發任務給後台工程 Agent",
+            )
+        }
+    } else if lower.contains("vibex_wait")
+        || lower.contains("vibex_get_tasks")
+        || lower.contains("vibex_get_operation")
+        || lower.contains("get_delegation_status")
+    {
+        if running {
+            locale.text(
+                "Checking in on background Agents…",
+                "正在跟进后台 Agent 进度…",
+                "正在跟進後台 Agent 進度…",
+            )
+        } else {
+            locale.text(
+                "Checked background Agent progress",
+                "已跟进后台 Agent 进度",
+                "已跟進後台 Agent 進度",
+            )
+        }
+    } else if lower.contains("vibex_render_html") {
+        if running {
+            locale.text(
+                "Building an interactive canvas for you…",
+                "正在为你生成交互画布…",
+                "正在為你產生互動畫布…",
+            )
+        } else {
+            locale.text(
+                "Prepared an interactive canvas",
+                "已为你准备好交互画布",
+                "已為你準備好互動畫布",
+            )
+        }
+    } else if lower.contains("vibex_render_ui") || lower.contains("vibex_update_ui") {
+        if running {
+            locale.text(
+                "Preparing an interactive card for you…",
+                "正在为你准备交互卡片…",
+                "正在為你準備互動卡片…",
+            )
+        } else {
+            locale.text(
+                "Prepared an interactive card",
+                "已为你准备好交互卡片",
+                "已為你準備好互動卡片",
+            )
+        }
+    } else if lower.contains("bot_memory_save") || lower.contains("bot_memory_forget") {
+        if running {
+            locale.text(
+                "Updating long-term memory…",
+                "正在更新长期记忆…",
+                "正在更新長期記憶…",
+            )
+        } else {
+            locale.text(
+                "Updated long-term memory",
+                "已更新长期记忆",
+                "已更新長期記憶",
+            )
+        }
+    } else if lower.contains("bot_update_avatar") {
+        if running {
+            locale.text(
+                "Sculpting a new 3D look…",
+                "正在重塑 3D 形象…",
+                "正在重塑 3D 形象…",
+            )
+        } else {
+            locale.text("Updated 3D avatar", "已更新 3D 形象", "已更新 3D 形象")
+        }
+    } else if lower.contains("bot_routine_list") {
+        if running {
+            locale.text(
+                "Checking your scheduled routines…",
+                "正在查看定时任务列表…",
+                "正在檢視定時任務清單…",
+            )
+        } else {
+            locale.text(
+                "Checked scheduled routines",
+                "已查看定时任务列表",
+                "已檢視定時任務清單",
+            )
+        }
+    } else if lower.contains("bot_routine_update") {
+        if running {
+            locale.text(
+                "Updating a scheduled routine…",
+                "正在更新定时任务…",
+                "正在更新定時任務…",
+            )
+        } else {
+            locale.text(
+                "Updated scheduled routine",
+                "已更新定时任务",
+                "已更新定時任務",
+            )
+        }
+    } else if lower.contains("bot_routine_delete") {
+        if running {
+            locale.text(
+                "Removing a scheduled routine…",
+                "正在删除定时任务…",
+                "正在刪除定時任務…",
+            )
+        } else {
+            locale.text(
+                "Removed scheduled routine",
+                "已删除定时任务",
+                "已刪除定時任務",
+            )
+        }
+    } else if lower.contains("bot_routine") || lower.contains("bot_check_back") {
+        if running {
+            locale.text(
+                "Scheduling a routine reminder…",
+                "正在为你安排定时提醒…",
+                "正在為你安排定時提醒…",
+            )
+        } else {
+            locale.text(
+                "Scheduled a routine reminder",
+                "已安排好定时提醒",
+                "已安排好定時提醒",
+            )
+        }
+    } else if lower.contains("bot_create") {
+        if running {
+            locale.text(
+                "Recruiting a collaborator Bot…",
+                "正在创建新的协作 Bot…",
+                "正在建立新的協作 Bot…",
+            )
+        } else {
+            locale.text(
+                "Created a collaborator Bot",
+                "已创建协作 Bot",
+                "已建立協作 Bot",
+            )
+        }
+    } else if lower.contains("bot_message_peer") {
+        if running {
+            locale.text(
+                "Checking in with a teammate Bot…",
+                "正在联系其他协作 Bot…",
+                "正在聯繫其他協作 Bot…",
+            )
+        } else {
+            locale.text(
+                "Coordinated with a teammate Bot",
+                "已与其他协作 Bot 沟通",
+                "已與其他協作 Bot 溝通",
+            )
+        }
+    } else if lower.contains("bot_item_list") {
+        if running {
+            locale.text(
+                "Checking your work items…",
+                "正在查看工作事项列表…",
+                "正在檢視工作事項清單…",
+            )
+        } else {
+            locale.text(
+                "Checked work items",
+                "已查看工作事项列表",
+                "已檢視工作事項清單",
+            )
+        }
+    } else if lower.contains("bot_item_get") {
+        if running {
+            locale.text(
+                "Checking work item details…",
+                "正在查看工作事项详情…",
+                "正在檢視工作事項詳情…",
+            )
+        } else {
+            locale.text(
+                "Checked work item details",
+                "已查看工作事项详情",
+                "已檢視工作事項詳情",
+            )
+        }
+    } else if lower.contains("bot_item_upsert") {
+        if running {
+            locale.text(
+                "Updating your work item list…",
+                "正在更新工作事项…",
+                "正在更新工作事項…",
+            )
+        } else {
+            locale.text("Updated work item", "已更新工作事项", "已更新工作事項")
+        }
+    } else if lower.contains("bot_watch_pr") {
+        if running {
+            locale.text(
+                "Setting up PR monitoring…",
+                "正在设置 PR 盯盘…",
+                "正在設定 PR 追蹤…",
+            )
+        } else {
+            locale.text("Set up PR monitoring", "已开启 PR 盯盘", "已開啟 PR 追蹤")
+        }
+    } else if lower.contains("bot_topic_list") {
+        if running {
+            locale.text(
+                "Checking your direct topics…",
+                "正在查看直聊话题列表…",
+                "正在檢視直聊話題清單…",
+            )
+        } else {
+            locale.text(
+                "Checked direct topics",
+                "已查看直聊话题列表",
+                "已檢視直聊話題清單",
+            )
+        }
+    } else if lower.contains("bot_topic_create") {
+        if running {
+            locale.text(
+                "Opening a parallel side topic…",
+                "正在新开一个并行旁聊…",
+                "正在新開一個並行旁聊…",
+            )
+        } else {
+            locale.text(
+                "Opened a parallel side topic",
+                "已新开并行旁聊",
+                "已新開並行旁聊",
+            )
+        }
+    } else if lower.contains("bot_topic_rename") {
+        if running {
+            locale.text(
+                "Renaming a direct topic…",
+                "正在重命名直聊话题…",
+                "正在重新命名直聊話題…",
+            )
+        } else {
+            locale.text(
+                "Renamed direct topic",
+                "已重命名直聊话题",
+                "已重新命名直聊話題",
+            )
+        }
+    } else if lower.contains("bot_topic_archive") {
+        if running {
+            locale.text(
+                "Updating side topic archive status…",
+                "正在更新旁聊归档状态…",
+                "正在更新旁聊封存狀態…",
+            )
+        } else {
+            locale.text(
+                "Updated side topic archive status",
+                "已更新旁聊归档状态",
+                "已更新旁聊封存狀態",
+            )
+        }
+    } else if lower.starts_with("browser_") || lower.contains("_browser_") {
+        if running {
+            locale.text(
+                "Browsing the web page…",
+                "正在查看网页内容…",
+                "正在檢視網頁內容…",
+            )
+        } else {
+            locale.text("Checked the web page", "已查看网页内容", "已檢視網頁內容")
+        }
+    } else if lower.starts_with("phone_") || lower.contains("_phone_") {
+        if running {
+            locale.text(
+                "Checking the phone screen…",
+                "正在查看手机画面…",
+                "正在檢視手機畫面…",
+            )
+        } else {
+            locale.text(
+                "Checked the phone screen",
+                "已查看手机画面",
+                "已檢視手機畫面",
+            )
+        }
+    } else if lower.contains("read") || lower.contains("view_file") || lower.contains("cat") {
+        if running {
+            locale.text("Reading files…", "正在查阅相关文件…", "正在查閱相關檔案…")
+        } else {
+            locale.text("Read files", "已查阅相关文件", "已查閱相關檔案")
+        }
+    } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+        if running {
+            locale.text(
+                "Searching for details…",
+                "正在检索相关线索…",
+                "正在檢索相關線索…",
+            )
+        } else {
+            locale.text("Finished searching", "已完成内容检索", "已完成內容檢索")
+        }
+    } else if lower.contains("edit") || lower.contains("write") || lower.contains("replace") {
+        if running {
+            locale.text(
+                "Updating notes or files…",
+                "正在整理并写入内容…",
+                "正在整理並寫入內容…",
+            )
+        } else {
+            locale.text("Saved updates", "已完成内容更新", "已完成內容更新")
+        }
+    } else if lower.contains("bash") || lower.contains("command") || lower.contains("shell") {
+        if running {
+            locale.text(
+                "Running a quick check…",
+                "正在运行一条检查命令…",
+                "正在執行一條檢查命令…",
+            )
+        } else {
+            locale.text("Ran a check command", "已完成命令检查", "已完成命令檢查")
+        }
+    } else {
+        let cleaned = clean_bot_tool_label(raw, summary);
+        return Some(if running {
+            locale.text_filled(
+                "Working on {label}…",
+                "正在处理 {label}…",
+                "正在處理 {label}…",
+                &[("label", cleaned)],
+            )
+        } else {
+            locale.text_filled(
+                "Finished {label}",
+                "已完成 {label}",
+                "已完成 {label}",
+                &[("label", cleaned)],
+            )
+        });
+    };
+
+    Some(friendly.to_string())
+}
+
+/// Normalizes a raw tool/command detail line for compact single-line display.
+pub fn clean_bot_activity_detail(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with("Agent-delegation_")
+        || trimmed.starts_with("Embedded-browser_")
+        || trimmed.starts_with("Phone-virtual-screen_")
+    {
+        return None;
+    }
+    let single_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = single_line.chars();
+    for _ in 0..64 {
+        if let Some(ch) = chars.next() {
+            out.push(ch);
+        } else {
+            return Some(out);
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    Some(out)
+}
+
+fn tool_status_to_bot_activity_state(status: ToolCallStatus) -> BotToolActivityState {
+    match status {
+        ToolCallStatus::Started | ToolCallStatus::Progress => BotToolActivityState::Running,
+        ToolCallStatus::Completed => BotToolActivityState::Completed,
+        ToolCallStatus::Failed => BotToolActivityState::Failed,
+    }
+}
+
+/// Collects humanized tool and background-worker activity for the current open
+/// turn so Bot chats on Desktop and Mobile can surface the latest activity
+/// directly inside the top Bot name capsule with full details on demand.
+pub fn collect_bot_turn_tool_activities(
+    timeline: &[TimelineItem],
+    active_workers: &[BotWorkerSummary],
+    locale: Locale,
+) -> TurnToolActivitySummary {
+    let turn_start = timeline
+        .iter()
+        .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let turn_key = turn_start
+        .checked_sub(1)
+        .and_then(|idx| timeline.get(idx))
+        .map(|item| item.sequence)
+        .unwrap_or(0);
+
+    let mut items: Vec<BotToolActivityRow> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+    let mut latest_item_index: Option<usize> = None;
+
+    let mut upsert = |row: BotToolActivityRow| {
+        if let Some(&pos) = index_by_key.get(&row.key) {
+            items[pos] = row;
+            latest_item_index = Some(pos);
+        } else {
+            let pos = items.len();
+            index_by_key.insert(row.key.clone(), pos);
+            items.push(row);
+            latest_item_index = Some(pos);
+        }
+    };
+
+    for item in &timeline[turn_start..] {
+        match &item.payload {
+            TimelinePayload::ToolCall(tc) => {
+                let state = tool_status_to_bot_activity_state(tc.status);
+                let Some(label) = humanize_bot_tool_activity(
+                    &tc.tool_name,
+                    &tc.summary,
+                    state == BotToolActivityState::Running,
+                    locale,
+                ) else {
+                    continue;
+                };
+                let key = if tc.tool_call_id.trim().is_empty() {
+                    format!("tool-seq:{}", item.sequence)
+                } else {
+                    format!("tool:{}", tc.tool_call_id)
+                };
+                let detail = clean_bot_activity_detail(&tc.summary)
+                    .or_else(|| {
+                        tc.input_summary
+                            .as_deref()
+                            .and_then(clean_bot_activity_detail)
+                    })
+                    .filter(|d| !d.eq_ignore_ascii_case(tc.tool_name.trim()) && d != &label);
+                upsert(BotToolActivityRow {
+                    key,
+                    label,
+                    detail,
+                    state,
+                });
+            }
+            TimelinePayload::Command(cmd) => {
+                let state = match cmd.status {
+                    CommandStatus::Started => BotToolActivityState::Running,
+                    CommandStatus::Completed => BotToolActivityState::Completed,
+                    CommandStatus::Failed => BotToolActivityState::Failed,
+                };
+                let label = match state {
+                    BotToolActivityState::Running => locale
+                        .text(
+                            "Running a command…",
+                            "正在执行终端命令…",
+                            "正在執行終端命令…",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Completed => locale
+                        .text("Ran a command", "已执行终端命令", "已執行終端命令")
+                        .to_string(),
+                    BotToolActivityState::Failed => locale
+                        .text(
+                            "Command ran into an issue",
+                            "终端命令执行失败",
+                            "終端命令執行失敗",
+                        )
+                        .to_string(),
+                };
+                let key = item
+                    .provider_correlation_id
+                    .as_deref()
+                    .map(|c| format!("cmd-corr:{c}"))
+                    .unwrap_or_else(|| format!("cmd:{}", cmd.command.trim()));
+                upsert(BotToolActivityRow {
+                    key,
+                    label,
+                    detail: clean_bot_activity_detail(&cmd.command),
+                    state,
+                });
+            }
+            TimelinePayload::FileOperation(op) => {
+                let label = match op.operation {
+                    FileOperationKind::Read => {
+                        locale.text("Read a file", "已查阅文件", "已查閱檔案")
+                    }
+                    FileOperationKind::Write => {
+                        locale.text("Wrote a file", "已写入文件", "已寫入檔案")
+                    }
+                    FileOperationKind::Edit => {
+                        locale.text("Updated a file", "已修改文件", "已修改檔案")
+                    }
+                    FileOperationKind::Delete => {
+                        locale.text("Removed a file", "已删除文件", "已刪除檔案")
+                    }
+                    FileOperationKind::Move => {
+                        locale.text("Moved a file", "已移动文件", "已移動檔案")
+                    }
+                }
+                .to_string();
+                let basename = Path::new(op.path.trim())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+                    .or_else(|| clean_bot_activity_detail(&op.path));
+                let key = format!("file:{:?}:{}", op.operation, op.path.trim());
+                upsert(BotToolActivityRow {
+                    key,
+                    label,
+                    detail: basename,
+                    state: BotToolActivityState::Completed,
+                });
+            }
+            TimelinePayload::WebSearch(ws) => {
+                let state = tool_status_to_bot_activity_state(ws.status);
+                let label = match state {
+                    BotToolActivityState::Running => locale
+                        .text(
+                            "Searching the web…",
+                            "正在检索网页信息…",
+                            "正在檢索網頁資訊…",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Completed => locale
+                        .text("Searched the web", "已检索网页信息", "已檢索網頁資訊")
+                        .to_string(),
+                    BotToolActivityState::Failed => locale
+                        .text("Web search failed", "网页检索失败", "網頁檢索失敗")
+                        .to_string(),
+                };
+                upsert(BotToolActivityRow {
+                    key: format!("search:{}", ws.query.trim()),
+                    label,
+                    detail: clean_bot_activity_detail(&ws.query),
+                    state,
+                });
+            }
+            TimelinePayload::ImageGeneration(img) => {
+                let state = tool_status_to_bot_activity_state(img.status);
+                let label = match state {
+                    BotToolActivityState::Running => locale
+                        .text(
+                            "Generating an image…",
+                            "正在生成图片素材…",
+                            "正在生成圖片素材…",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Completed => locale
+                        .text("Generated an image", "已生成图片素材", "已生成圖片素材")
+                        .to_string(),
+                    BotToolActivityState::Failed => locale
+                        .text("Image generation failed", "图片生成失败", "圖片生成失敗")
+                        .to_string(),
+                };
+                upsert(BotToolActivityRow {
+                    key: format!("image:{}", item.id.as_str()),
+                    label,
+                    detail: clean_bot_activity_detail(&img.summary),
+                    state,
+                });
+            }
+            TimelinePayload::Collaboration(collab) => {
+                let state = tool_status_to_bot_activity_state(collab.status);
+                let label = match state {
+                    BotToolActivityState::Running => locale
+                        .text(
+                            "Coordinating with a background Agent…",
+                            "正在与协作 Agent 联动…",
+                            "正在與協作 Agent 聯動…",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Completed => locale
+                        .text(
+                            "Coordinated with a background Agent",
+                            "已与协作 Agent 完成联动",
+                            "已與協作 Agent 完成聯動",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Failed => locale
+                        .text(
+                            "Agent coordination ran into an issue",
+                            "协作 Agent 处理遇到问题",
+                            "協作 Agent 處理遇到問題",
+                        )
+                        .to_string(),
+                };
+                let key = collab
+                    .delegation_id
+                    .as_ref()
+                    .map(|id| format!("collab:{}", id.as_str()))
+                    .unwrap_or_else(|| format!("collab-seq:{}", item.sequence));
+                upsert(BotToolActivityRow {
+                    key,
+                    label,
+                    detail: collab
+                        .agent_label
+                        .as_deref()
+                        .and_then(clean_bot_activity_detail)
+                        .or_else(|| clean_bot_activity_detail(&collab.summary)),
+                    state,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    for worker in active_workers {
+        let title = worker.title.trim();
+        let label = if title.is_empty() {
+            locale
+                .text(
+                    "Background Agent is working…",
+                    "后台工程 Agent 正在执行任务…",
+                    "後台工程 Agent 正在執行任務…",
+                )
+                .to_string()
+        } else {
+            locale.text_filled(
+                "Background Agent: {title}",
+                "后台 Agent 处理中：{title}",
+                "後台 Agent 處理中：{title}",
+                &[("title", title.to_string())],
+            )
+        };
+        upsert(BotToolActivityRow {
+            key: format!("worker:{}", worker.delegation_id.as_str()),
+            label,
+            detail: clean_bot_activity_detail(&worker.status),
+            state: BotToolActivityState::Running,
+        });
+    }
+
+    let running_count = items
+        .iter()
+        .filter(|r| r.state == BotToolActivityState::Running)
+        .count();
+    let failed_count = items
+        .iter()
+        .filter(|r| r.state == BotToolActivityState::Failed)
+        .count();
+
+    TurnToolActivitySummary {
+        turn_key,
+        items,
+        running_count,
+        failed_count,
+        latest_item_index,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,5 +1421,124 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn turn_tool_activity_latest_headline_picks_single_latest_item() {
+        let make_item = |seq: i64, payload: TimelinePayload| {
+            let kind = match &payload {
+                TimelinePayload::UserMessage(_) => vibex_core::TimelineItemKind::UserMessage,
+                TimelinePayload::ToolCall(_) => vibex_core::TimelineItemKind::ToolCall,
+                _ => vibex_core::TimelineItemKind::SystemNotice,
+            };
+            TimelineItem {
+                id: vibex_core::TimelineItemId::new(),
+                session_id: vibex_core::VibexSessionId::new(),
+                sequence: seq,
+                timestamp_ms: seq * 1_000,
+                source: vibex_core::TimelineSource::Agent,
+                kind,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+                payload,
+            }
+        };
+
+        // 1. Multiple completed tools: latest_headline returns ONLY the single latest
+        //    activity label (never a "Completed N steps" aggregate), and count badge shows total.
+        let timeline = vec![
+            make_item(
+                1,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "Check phone".into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                    tool_call_id: "tc-1".into(),
+                    tool_name: "vibex_react".into(),
+                    status: ToolCallStatus::Completed,
+                    summary: "React".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            make_item(
+                3,
+                TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                    tool_call_id: "tc-2".into(),
+                    tool_name: "phone_observe".into(),
+                    status: ToolCallStatus::Completed,
+                    summary: "Observe phone".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+        ];
+        let summary = collect_bot_turn_tool_activities(&timeline, &[], Locale::ZhCn);
+        assert_eq!(summary.items.len(), 2);
+        assert_eq!(
+            summary.latest_headline(false, Locale::ZhCn),
+            "已查看手机画面"
+        );
+        assert_eq!(summary.count_badge_text().as_deref(), Some("2"));
+
+        // 2. Multiple running tools: latest_headline picks only the single latest running label.
+        let running_timeline = vec![
+            make_item(
+                1,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "Inspect".into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                    tool_call_id: "tc-1".into(),
+                    tool_name: "read_file".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "Cargo.toml".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            make_item(
+                3,
+                TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                    tool_call_id: "tc-2".into(),
+                    tool_name: "phone_observe".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "Screen".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+        ];
+        let running = collect_bot_turn_tool_activities(&running_timeline, &[], Locale::ZhCn);
+        assert_eq!(running.running_count, 2);
+        assert_eq!(
+            running.latest_headline(true, Locale::ZhCn),
+            "正在查看手机画面…"
+        );
+        assert_eq!(running.count_badge_text().as_deref(), Some("0/2"));
+
+        // 3. No items yet: shows thinking copy while working, empty when idle.
+        let empty = TurnToolActivitySummary::default();
+        assert_eq!(
+            empty.latest_headline(true, Locale::ZhCn),
+            "正在思考并梳理回复…"
+        );
+        assert_eq!(empty.latest_headline(false, Locale::ZhCn), "");
+        assert_eq!(empty.count_badge_text(), None);
     }
 }

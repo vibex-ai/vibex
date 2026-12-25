@@ -1266,6 +1266,7 @@ impl BotSessionHost {
             on_open_needs_you: noop.clone(),
             chat: crate::screens::bot_chat::BotChatBannerHost {
                 banner: signal(None),
+                turn_activity: signal(None),
                 busy: signal(false),
                 topics_error: signal(None),
                 render_avatar: None,
@@ -1428,6 +1429,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         rename: signal(false),
         reschedule: signal(None),
         bot_topics: signal(None),
+        bot_turn_activity_open: signal(false),
         bot_topic_rename: signal(None),
         bot_topic_rename_draft: signal(String::new()),
         bot_room_rename: signal(None),
@@ -1499,6 +1501,10 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         if overlays.bot_topic_rename.with_untracked(Option::is_some) {
             overlays.bot_topic_rename.set(None);
             dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_turn_activity_open.get_untracked() {
+            overlays.bot_turn_activity_open.set(false);
             return true;
         }
         if overlays.bot_topics.with_untracked(Option::is_some) {
@@ -1794,6 +1800,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 Rc::new(|| {}),
             )
         })
+        .child(crate::screens::bot_chat::bot_turn_activity_sheet(
+            overlays.bot_turn_activity_open,
+            host.bot.chat.banner,
+            host.bot.chat.turn_activity,
+        ))
         .child(rename_bot_topic_sheet(&host, overlays))
         .child(rename_bot_room_sheet(&host, overlays))
         .child(create_bot_group_sheet(&host, overlays))
@@ -2133,6 +2144,7 @@ fn shell(
                         active,
                         bot_empty_hero,
                         transcript_bounds,
+                        overlays.bot_turn_activity_open,
                     )
                 }
             },
@@ -11333,6 +11345,8 @@ struct Overlays {
     reschedule: Signal<Option<(String, u64)>>,
     /// Bot whose direct-topics switcher/management sheet is open.
     bot_topics: Signal<Option<String>>,
+    /// Whether the current-turn activity detail sheet for the active Bot is open.
+    bot_turn_activity_open: Signal<bool>,
     /// Bot direct topic `(bot_id, session_id)` currently being renamed.
     bot_topic_rename: Signal<Option<(String, String)>>,
     /// Draft title for the Bot direct-topic rename sheet.

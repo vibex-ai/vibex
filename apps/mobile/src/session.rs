@@ -8744,7 +8744,9 @@ impl SessionService {
                 &mut self.hydrated_user_attachments_failed.borrow_mut(),
             );
         }
-        if active.as_deref().is_some_and(|id| self.is_bot_session(id)) {
+        if let Some(active_id) = active.as_deref()
+            && self.is_bot_session(active_id)
+        {
             let entries = project_bot_timeline_entries(
                 &model.items,
                 pending_for_active.as_ref(),
@@ -8753,6 +8755,20 @@ impl SessionService {
                 &self.ui_surface_html_cache.borrow(),
                 &self.hydrated_user_attachments.borrow(),
                 &self.hydrated_user_attachments_failed.borrow(),
+            );
+            let is_working = matches!(
+                effective_state,
+                Some(AgentSessionState::Running | AgentSessionState::Initializing)
+            );
+            let has_active_streaming = matches!(
+                entries.last(),
+                Some(entry) if entry.kind == EntryKind::Agent && entry.streaming
+            );
+            self.bots.sync_active_turn_activity(
+                active_id,
+                &model.items,
+                is_working,
+                has_active_streaming,
             );
             let predicted_input = vibex_desktop_model::predicted_session_input_from_items(
                 &model.items,
@@ -8765,6 +8781,7 @@ impl SessionService {
             self.commit_published_timeline(active, entries, None, None, predicted_input, false, 0);
             return;
         }
+        self.bots.clear_turn_activity();
         // While `pending_for_active` has not yet produced an authoritative row
         // in `model.items`, mobile appends its own optimistic placeholder rows
         // below. Avoid asking `conversation_turns_with_reasoning_mode` to

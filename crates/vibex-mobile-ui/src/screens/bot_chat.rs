@@ -15,6 +15,8 @@ use nsh_core::{
     prelude::*,
 };
 
+use vibex_ui::bot::{BotToolActivityState, TurnToolActivitySummary};
+
 use crate::{
     copy,
     screens::{
@@ -204,10 +206,21 @@ pub struct BotChatBannerView {
 pub type BotPauseCallback = Rc<dyn Fn(&str, bool)>;
 pub type BotOfferAcceptCallback = Rc<dyn Fn(&str, &str)>;
 
+/// Current-turn humanized tool and background-worker activity displayed in the
+/// mobile Bot chat header capsule and expandable detail sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotTurnActivityView {
+    pub session_id: String,
+    pub summary: TurnToolActivitySummary,
+    pub is_working_indicator: bool,
+    pub headline: String,
+}
+
 /// Host callbacks and reactive state for the active mobile Bot chat surface.
 #[derive(Clone)]
 pub struct BotChatBannerHost {
     pub banner: Signal<Option<BotChatBannerView>>,
+    pub turn_activity: Signal<Option<BotTurnActivityView>>,
     pub busy: Signal<bool>,
     pub topics_error: Signal<Option<SharedString>>,
     pub render_avatar: Option<BotAvatarRenderer>,
@@ -1433,14 +1446,19 @@ pub fn bot_chat_header(
 
 /// Unified Bot avatar + name overlay that centers as a tappable hero on empty
 /// Bot sessions and smoothly springs upward into the persistent top floating
-/// header pill as soon as messages appear.
+/// header pill as soon as messages appear. When the current turn has recorded
+/// tool or worker activity, the docked capsule shows the latest single activity
+/// and opens the turn-activity detail sheet on tap, restoring the Bot name when
+/// idle.
 pub(crate) fn bot_chat_identity_overlay(
     host: BotChatBannerHost,
     active_session: Signal<Option<String>>,
     empty_hero: Memo<bool>,
     transcript_bounds: Signal<Option<(f32, f32)>>,
+    turn_activity_open: Signal<bool>,
 ) -> impl IntoElement {
     let banner = host.banner;
+    let turn_activity = host.turn_activity;
     let render_avatar = host.render_avatar.clone();
     let on_open_activity = host.on_open_activity.clone();
 
@@ -1542,54 +1560,58 @@ pub(crate) fn bot_chat_identity_overlay(
                 .items_center()
                 .pointer_events(PointerEvents::BoxNone)
                 .child(
-                    button()
-                        .test_id("mobile-bot-chat-header-avatar")
+                    view()
                         .mt(px(-4.0))
-                        // Expand hit area down over the hero Bot name when centered,
-                        // and keep it strictly inside the 76px header band when docked.
-                        .pb(move || if empty_hero.get() { px(32.0) } else { px(0.0) })
                         .flex_col()
                         .items_center()
                         .justify_start()
-                        .active(|style| style.opacity(0.72))
+                        .pointer_events(PointerEvents::BoxNone)
                         .bind_translate_y(&group_y)
-                        .accessibility_label(move || {
-                            SharedString::from(banner.with(|b| {
-                                b.as_ref()
-                                    .map(|v| v.bot_name.clone())
-                                    .unwrap_or_else(|| "Bot".to_owned())
-                            }))
-                        })
-                        .on_press({
-                            let on_open_activity = on_open_activity.clone();
-                            move || {
-                                if let Some(id) =
-                                    banner.with_untracked(|b| b.as_ref().map(|v| v.bot_id.clone()))
-                                {
-                                    crate::motion::tick();
-                                    on_open_activity(&id);
-                                }
-                            }
-                        })
                         .child(
-                            view()
+                            button()
+                                .test_id("mobile-bot-chat-header-avatar")
                                 .size(px(BOT_HERO_AVATAR_SIZE))
                                 .items_center()
                                 .justify_center()
-                                .bind_scale(&avatar_scale)
-                                .child(dynamic({
-                                    let render_avatar = render_avatar.clone();
+                                .active(|style| style.opacity(0.72))
+                                .accessibility_label(move || {
+                                    SharedString::from(banner.with(|b| {
+                                        b.as_ref()
+                                            .map(|v| v.bot_name.clone())
+                                            .unwrap_or_else(|| "Bot".to_owned())
+                                    }))
+                                })
+                                .on_press({
+                                    let on_open_activity = on_open_activity.clone();
                                     move || {
-                                        let (bot_id, fallback_svg) = avatar_identity.get();
-                                        render_bot_avatar(
-                                            &render_avatar,
-                                            &bot_id,
-                                            fallback_svg.as_deref(),
-                                            BOT_HERO_AVATAR_SIZE,
-                                            false,
-                                        )
+                                        if let Some(id) = banner.with_untracked(|b| {
+                                            b.as_ref().map(|v| v.bot_id.clone())
+                                        }) {
+                                            crate::motion::tick();
+                                            on_open_activity(&id);
+                                        }
                                     }
-                                })),
+                                })
+                                .child(
+                                    view()
+                                        .size(px(BOT_HERO_AVATAR_SIZE))
+                                        .items_center()
+                                        .justify_center()
+                                        .bind_scale(&avatar_scale)
+                                        .child(dynamic({
+                                            let render_avatar = render_avatar.clone();
+                                            move || {
+                                                let (bot_id, fallback_svg) = avatar_identity.get();
+                                                render_bot_avatar(
+                                                    &render_avatar,
+                                                    &bot_id,
+                                                    fallback_svg.as_deref(),
+                                                    BOT_HERO_AVATAR_SIZE,
+                                                    false,
+                                                )
+                                            }
+                                        })),
+                                ),
                         )
                         .child(
                             view()
@@ -1597,7 +1619,7 @@ pub(crate) fn bot_chat_identity_overlay(
                                 .h(px(26.0))
                                 .w(move || {
                                     if show_docked_pill.get() {
-                                        px(164.0)
+                                        px(196.0)
                                     } else {
                                         px(260.0)
                                     }
@@ -1605,87 +1627,263 @@ pub(crate) fn bot_chat_identity_overlay(
                                 .relative()
                                 .items_center()
                                 .justify_center()
+                                .pointer_events(PointerEvents::BoxNone)
                                 .bind_translate_y(&label_y)
-                                .child(when(
-                                    move || show_docked_pill.get(),
+                                .child(when(move || show_docked_pill.get(), {
+                                    let on_open_activity = on_open_activity.clone();
                                     move || {
-                                        view()
+                                        let on_open_activity = on_open_activity.clone();
+                                        button()
                                             .test_id("mobile-bot-chat-header-pill")
-                                            .h(px(22.0))
+                                            .h(px(23.0))
                                             .px(px(10.0))
-                                            .max_w(px(164.0))
+                                            .max_w(px(196.0))
+                                            .min_w(px(0.0))
                                             .flex_row()
                                             .items_center()
                                             .justify_center()
                                             .gap(px(5.0))
                                             .rounded_full()
                                             .bg(theme::header_pane)
+                                            .border(move || {
+                                                if turn_activity.with(Option::is_some) {
+                                                    px(1.0)
+                                                } else {
+                                                    px(0.0)
+                                                }
+                                            })
+                                            .border_color(move || {
+                                                turn_activity.with(|act| match act.as_ref() {
+                                                    Some(v)
+                                                        if v.summary.running_count > 0
+                                                            || v.is_working_indicator =>
+                                                    {
+                                                        theme::primary().opacity(0.36)
+                                                    }
+                                                    Some(v)
+                                                        if v.summary.latest_row().is_some_and(
+                                                            |row| {
+                                                                row.state
+                                                                    == BotToolActivityState::Failed
+                                                            },
+                                                        ) =>
+                                                    {
+                                                        theme::accent_red().opacity(0.36)
+                                                    }
+                                                    Some(_) => theme::border_subtle(),
+                                                    None => theme::border_subtle(),
+                                                })
+                                            })
                                             .shadow(theme::floating_pane_shadow())
+                                            .active(|style| style.opacity(0.76))
                                             .bind_opacity(&pill_opacity)
-                                            .child(when(
-                                                move || {
-                                                    banner.with(|b| {
-                                                        b.as_ref().is_some_and(|v| {
-                                                            v.needs_you_count > 0
-                                                                || v.is_paused
-                                                                || v.active_worker_count > 0
-                                                                || v.managed_controlled_count > 0
-                                                        })
-                                                    })
-                                                },
-                                                move || {
-                                                    view()
-                                                        .size(px(6.0))
-                                                        .rounded_full()
-                                                        .flex_shrink_0()
-                                                        .bg(move || {
-                                                            banner.with(|b| match b.as_ref() {
-                                                                Some(v)
-                                                                    if v.needs_you_count > 0 =>
-                                                                {
-                                                                    theme::accent_yellow()
-                                                                }
-                                                                Some(v) if v.is_paused => {
-                                                                    theme::text_muted()
-                                                                }
-                                                                Some(v)
-                                                                    if v.active_worker_count > 0
-                                                                        || v.managed_controlled_count
-                                                                            > 0 =>
-                                                                {
-                                                                    theme::accent_green()
-                                                                }
-                                                                _ => theme::text_muted(),
-                                                            })
-                                                        })
-                                                },
-                                            ))
-                                            .child(
-                                                text(move || {
+                                            .accessibility_label(move || {
+                                                SharedString::from(turn_activity.with(|act| {
+                                                    if let Some(v) = act.as_ref()
+                                                        && !v.headline.trim().is_empty()
+                                                    {
+                                                        return v.headline.clone();
+                                                    }
                                                     banner.with(|b| {
                                                         b.as_ref()
                                                             .map(|v| v.bot_name.clone())
-                                                            .unwrap_or_default()
+                                                            .unwrap_or_else(|| "Bot".to_owned())
                                                     })
-                                                })
-                                                .truncate()
-                                                .min_w(px(0.0))
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::foreground),
-                                            )
-                                    },
-                                ))
-                                .child(when(
-                                    move || show_empty_copy.get(),
+                                                }))
+                                            })
+                                            .on_press(move || {
+                                                let has_items = turn_activity.with_untracked(|a| {
+                                                    a.as_ref()
+                                                        .is_some_and(|v| !v.summary.items.is_empty())
+                                                });
+                                                if has_items {
+                                                    crate::motion::tick();
+                                                    turn_activity_open.set(true);
+                                                } else if let Some(id) =
+                                                    banner.with_untracked(|b| {
+                                                        b.as_ref().map(|v| v.bot_id.clone())
+                                                    })
+                                                {
+                                                    crate::motion::tick();
+                                                    on_open_activity(&id);
+                                                }
+                                            })
+                                            .child(dynamic(move || {
+                                                if let Some(act) = turn_activity.get() {
+                                                    let is_running = act.summary.running_count > 0
+                                                        || act.is_working_indicator;
+                                                    let latest_failed = !is_running
+                                                        && act.summary.latest_row().is_some_and(
+                                                            |row| {
+                                                                row.state
+                                                                    == BotToolActivityState::Failed
+                                                            },
+                                                        );
+                                                    let count_badge =
+                                                        act.summary.count_badge_text();
+                                                    let leading: AnyElement = if is_running {
+                                                        let mut dot = view()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .flex_shrink_0()
+                                                            .bg(theme::primary);
+                                                        if !crate::motion::reduce_motion() {
+                                                            dot = dot.animate_pulse();
+                                                        }
+                                                        dot.into_element()
+                                                    } else if latest_failed {
+                                                        svg(icon!("triangle-alert"))
+                                                            .size(px(10.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme::accent_red)
+                                                            .into_element()
+                                                    } else {
+                                                        svg(icon!("check"))
+                                                            .size(px(10.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme::accent_green)
+                                                            .into_element()
+                                                    };
+
+                                                    let mut row = view()
+                                                        .min_w(px(0.0))
+                                                        .flex_shrink(1.0)
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(leading)
+                                                        .child(
+                                                            text(act.headline)
+                                                                .truncate()
+                                                                .flex_shrink(1.0)
+                                                                .min_w(px(0.0))
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if latest_failed {
+                                                                    theme::accent_red()
+                                                                } else if is_running {
+                                                                    theme::foreground()
+                                                                } else {
+                                                                    theme::text_secondary()
+                                                                }),
+                                                        );
+                                                    if let Some(count_text) = count_badge {
+                                                        row = row.child(
+                                                            view()
+                                                                .flex_shrink_0()
+                                                                .px(px(5.0))
+                                                                .py(px(0.5))
+                                                                .rounded_full()
+                                                                .bg(if is_running {
+                                                                    theme::primary().opacity(0.14)
+                                                                } else {
+                                                                    theme::block_surface()
+                                                                })
+                                                                .child(
+                                                                    text(count_text)
+                                                                        .text_size(px(9.5))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            if is_running {
+                                                                                theme::primary()
+                                                                            } else {
+                                                                                theme::text_muted()
+                                                                            },
+                                                                        ),
+                                                                ),
+                                                        );
+                                                    }
+                                                    return row.into_element();
+                                                }
+
+                                                view()
+                                                    .min_w(px(0.0))
+                                                    .flex_shrink(1.0)
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(when(
+                                                        move || {
+                                                            banner.with(|b| {
+                                                                b.as_ref().is_some_and(|v| {
+                                                                    v.needs_you_count > 0
+                                                                        || v.is_paused
+                                                                        || v.active_worker_count > 0
+                                                                        || v.managed_controlled_count
+                                                                            > 0
+                                                                })
+                                                            })
+                                                        },
+                                                        move || {
+                                                            view()
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .flex_shrink_0()
+                                                                .bg(move || {
+                                                                    banner.with(|b| match b.as_ref()
+                                                                    {
+                                                                        Some(v)
+                                                                            if v.needs_you_count
+                                                                                > 0 =>
+                                                                        {
+                                                                            theme::accent_yellow()
+                                                                        }
+                                                                        Some(v) if v.is_paused => {
+                                                                            theme::text_muted()
+                                                                        }
+                                                                        Some(v)
+                                                                            if v.active_worker_count
+                                                                                > 0
+                                                                                || v.managed_controlled_count
+                                                                                    > 0 =>
+                                                                        {
+                                                                            theme::accent_green()
+                                                                        }
+                                                                        _ => theme::text_muted(),
+                                                                    })
+                                                                })
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        text(move || {
+                                                            banner.with(|b| {
+                                                                b.as_ref()
+                                                                    .map(|v| v.bot_name.clone())
+                                                                    .unwrap_or_default()
+                                                            })
+                                                        })
+                                                        .truncate()
+                                                        .flex_shrink(1.0)
+                                                        .min_w(px(0.0))
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::foreground),
+                                                    )
+                                                    .into_element()
+                                            }))
+                                    }
+                                }))
+                                .child(when(move || show_empty_copy.get(), {
+                                    let on_open_activity = on_open_activity.clone();
                                     move || {
-                                        view()
+                                        let on_open_activity = on_open_activity.clone();
+                                        button()
                                             .absolute()
                                             .inset(px(0.0))
                                             .items_center()
                                             .justify_center()
-                                            .pointer_events(PointerEvents::None)
+                                            .active(|style| style.opacity(0.72))
                                             .bind_opacity(&hero_name_opacity)
+                                            .on_press(move || {
+                                                if let Some(id) = banner.with_untracked(|b| {
+                                                    b.as_ref().map(|v| v.bot_id.clone())
+                                                }) {
+                                                    crate::motion::tick();
+                                                    on_open_activity(&id);
+                                                }
+                                            })
                                             .child(
                                                 text(move || {
                                                     banner.with(|b| {
@@ -1700,8 +1898,8 @@ pub(crate) fn bot_chat_identity_overlay(
                                                 .text_color(theme::foreground)
                                                 .text_center(),
                                             )
-                                    },
-                                )),
+                                    }
+                                })),
                         ),
                 )
                 .child(when(
@@ -1753,6 +1951,163 @@ pub(crate) fn bot_chat_identity_overlay(
                     },
                 )),
         )
+}
+
+/// Native bottom sheet revealing the full ordered list of current-turn tool
+/// and background-worker activities when the user taps the top Bot capsule on
+/// mobile.
+pub fn bot_turn_activity_sheet(
+    open: Signal<bool>,
+    banner: Signal<Option<BotChatBannerView>>,
+    turn_activity: Signal<Option<BotTurnActivityView>>,
+) -> impl IntoElement {
+    effect(move || {
+        let has_items =
+            turn_activity.with(|act| act.as_ref().is_some_and(|v| !v.summary.items.is_empty()));
+        if !has_items && open.get_untracked() {
+            open.set(false);
+        }
+    });
+
+    bottom_sheet(
+        move || open.get(),
+        move || open.set(false),
+        view()
+            .test_id("mobile-bot-turn-activity-sheet")
+            .w_full()
+            .max_h(move || px(window().height.0 * 0.72))
+            .min_h(px(0.0))
+            .flex_col()
+            .child(sheet_header(
+                move || {
+                    let base = copy::text("Recent activity", "本轮动态", "本輪動態");
+                    let bot_name = banner.with(|b| {
+                        b.as_ref()
+                            .map(|v| v.bot_name.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    });
+                    let count = turn_activity
+                        .with(|act| act.as_ref().map(|v| v.summary.items.len()).unwrap_or(0));
+                    match (bot_name, count) {
+                        (Some(name), n) if n > 0 => {
+                            SharedString::from(format!("{name} · {base} ({n})"))
+                        }
+                        (Some(name), _) => SharedString::from(format!("{name} · {base}")),
+                        (None, n) if n > 0 => SharedString::from(format!("{base} ({n})")),
+                        (None, _) => SharedString::from(base),
+                    }
+                },
+                move || open.set(false),
+            ))
+            .child(
+                scroll()
+                    .flex_shrink(1.0)
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(sheet_body().child(dynamic(move || {
+                        let Some(act) = turn_activity.get() else {
+                            return view().into_element();
+                        };
+                        if act.summary.items.is_empty() {
+                            return view().into_element();
+                        }
+                        let mut card = sheet_card();
+                        for (idx, row) in act.summary.items.iter().rev().enumerate() {
+                            if idx > 0 {
+                                card = card.child(surface::row_divider());
+                            }
+                            let icon_badge: AnyElement = match row.state {
+                                BotToolActivityState::Running => {
+                                    let mut dot =
+                                        view().size(px(7.0)).rounded_full().bg(theme::primary);
+                                    if !crate::motion::reduce_motion() {
+                                        dot = dot.animate_pulse();
+                                    }
+                                    view()
+                                        .size(px(20.0))
+                                        .rounded_full()
+                                        .bg(theme::primary().opacity(0.14))
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(dot)
+                                        .into_element()
+                                }
+                                BotToolActivityState::Completed => view()
+                                    .size(px(20.0))
+                                    .rounded_full()
+                                    .bg(theme::accent_green().opacity(0.14))
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        svg(icon!("check"))
+                                            .size(px(11.0))
+                                            .text_color(theme::accent_green),
+                                    )
+                                    .into_element(),
+                                BotToolActivityState::Failed => view()
+                                    .size(px(20.0))
+                                    .rounded_full()
+                                    .bg(theme::accent_red().opacity(0.14))
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        svg(icon!("triangle-alert"))
+                                            .size(px(11.0))
+                                            .text_color(theme::accent_red),
+                                    )
+                                    .into_element(),
+                            };
+
+                            let mut text_col = view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(row.label.clone())
+                                        .text_size(px(theme::font_body()))
+                                        .font_weight(
+                                            if row.state == BotToolActivityState::Running {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            },
+                                        )
+                                        .text_color(match row.state {
+                                            BotToolActivityState::Failed => theme::accent_red(),
+                                            BotToolActivityState::Running => theme::foreground(),
+                                            BotToolActivityState::Completed => {
+                                                theme::text_secondary()
+                                            }
+                                        }),
+                                );
+                            if let Some(detail) = row.detail.as_ref() {
+                                text_col = text_col.child(
+                                    text(detail.clone())
+                                        .text_size(px(theme::font_caption()))
+                                        .text_color(theme::text_muted),
+                                );
+                            }
+
+                            card = card.child(
+                                view()
+                                    .w_full()
+                                    .px(px(theme::SPACING_MD))
+                                    .py(px(theme::SPACING_SM + 2.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACING_SM))
+                                    .child(icon_badge)
+                                    .child(text_col),
+                            );
+                        }
+                        card.into_element()
+                    }))),
+            ),
+    )
 }
 
 /// Compact floating inline notice cards rendered below the Bot chat header ONLY
