@@ -190,7 +190,7 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 
 ## 支持的 Agent
 
-Vibex 使用 [Agent Client Protocol](https://agentclientprotocol.com/)（ACP）作为在线 Agent 传输协议。Agent 的身份和能力与连接它所使用的协议彼此分离。Vibex 开箱即用内置与收录了 **59 个 Agent**，同时兼容 **任何 ACP Agent**——只要说 ACP，就能在 Vibex 中运行。其中 **52 个 Agent** 支持在 Vibex 中直接使用原生终端 CLI 模式，**23 个**支持离线本地历史会话导入，**27 个**支持原生账号或订阅额度状态探测。
+Vibex 使用 [Agent Client Protocol](https://agentclientprotocol.com/)（ACP）作为在线 Agent 传输协议。Agent 的身份和能力与连接它所使用的协议彼此分离。Vibex 开箱即用内置与收录了 **60 个 Agent**，同时兼容 **任何 ACP Agent**——只要说 ACP，就能在 Vibex 中运行。其中 **53 个 Agent** 支持在 Vibex 中直接使用原生终端 CLI 模式，**23 个**支持离线本地历史会话导入，**27 个**支持原生账号或订阅额度状态探测。
 
 <div align="center">
   <table>
@@ -568,6 +568,14 @@ Vibex 使用 [Agent Client Protocol](https://agentclientprotocol.com/)（ACP）�
         </a>
       </td>
       <td align="center" valign="middle" width="135" height="84">
+        <a href="https://jcode.sh">
+          <img src="docs/assets/agents/jcode.svg" alt="Jcode logo" width="28" /><br />
+          <sub><b>Jcode</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td colspan="6" align="center" valign="middle" height="72">
         <a href="https://agentclientprotocol.com">
           <img src="https://mintcdn.com/zed-685ed6d6/ZwvtxaoaZwBJrK5s/logo/dark.svg" alt="Agent Client Protocol logo" width="28" /><br />
           <sub><b>任意 ACP Agent</b></sub>
@@ -577,7 +585,7 @@ Vibex 使用 [Agent Client Protocol](https://agentclientprotocol.com/)（ACP）�
   </table>
 </div>
 
-内置预设包括 **Claude Code**、**Codex**、**ZCode** 和 **OpenCode**；ACP 目录额外收录了 **55 个 Agent**，覆盖主流大厂 CLI、开源多供应商 Agent 与社区桥接适配器——全面支持本地优先探测、托管安装/更新/卸载、模型供应商与网关路由组投影、原生终端 CLI 模式，并对高频 Agent 补齐了离线本地历史导入、账号/额度状态探测、事件归一化与 Steering 等 L3 深度适配。Vibex 会根据本机已安装的运行时、供应商配置和实时能力探测结果判断可用性。
+内置预设包括 **Claude Code**、**Codex**、**ZCode** 和 **OpenCode**；ACP 目录额外收录了 **56 个 Agent**，覆盖主流大厂 CLI、开源多供应商 Agent 与社区桥接适配器——全面支持本地优先探测、托管安装/更新/卸载、模型供应商与网关路由组投影、原生终端 CLI 模式，并对高频 Agent 补齐了离线本地历史导入、账号/额度状态探测、事件归一化与 Steering 等 L3 深度适配。Vibex 会根据本机已安装的运行时、供应商配置和实时能力探测结果判断可用性。
 
 你也可以注册任意兼容 ACP 的可执行程序，配置其命令、参数、环境变量和显示元数据。新增 Agent 无需修改 UI，也无需再实现一套厂商专用的会话协议。
 

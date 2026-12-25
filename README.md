@@ -190,7 +190,7 @@ Install MCP servers and Skills from in-app markets, write reusable Prompts, and 
 
 ## Supported Agents
 
-Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) as the online Agent transport. An Agent's identity and capabilities stay separate from the protocol used to connect it. Vibex ships with **59 built-in and catalog Agents** out of the box and works with **any ACP-compatible agent** — if it speaks ACP, it runs in Vibex. **52 Agents** also support launching their native terminal CLI directly inside Vibex, **23** support offline local session history import, and **27** expose native account or subscription telemetry.
+Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) as the online Agent transport. An Agent's identity and capabilities stay separate from the protocol used to connect it. Vibex ships with **60 built-in and catalog Agents** out of the box and works with **any ACP-compatible agent** — if it speaks ACP, it runs in Vibex. **53 Agents** also support launching their native terminal CLI directly inside Vibex, **23** support offline local session history import, and **27** expose native account or subscription telemetry.
 
 <div align="center">
   <table>
@@ -568,6 +568,14 @@ Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) a
         </a>
       </td>
       <td align="center" valign="middle" width="135" height="84">
+        <a href="https://jcode.sh">
+          <img src="docs/assets/agents/jcode.svg" alt="Jcode logo" width="28" /><br />
+          <sub><b>Jcode</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td colspan="6" align="center" valign="middle" height="72">
         <a href="https://agentclientprotocol.com">
           <img src="https://mintcdn.com/zed-685ed6d6/ZwvtxaoaZwBJrK5s/logo/dark.svg" alt="Agent Client Protocol logo" width="28" /><br />
           <sub><b>Any ACP Agent</b></sub>
@@ -577,7 +585,7 @@ Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) a
   </table>
 </div>
 
-Built-in presets include **Claude Code**, **Codex**, **ZCode**, and **OpenCode**. The catalog adds **55 ACP Agents** across major vendors, open-source coding agents, and community adapters — with local-first runtime detection, managed install/update/uninstall, Provider Profile & Model Gateway projection, native terminal CLI mode, and deep L3 adaptation (offline local history import, account/quota telemetry, dialect/event normalization, and steering) on high-frequency Agents. Availability is checked against the installed runtime, provider configuration, and live capability probes.
+Built-in presets include **Claude Code**, **Codex**, **ZCode**, and **OpenCode**. The catalog adds **56 ACP Agents** across major vendors, open-source coding agents, and community adapters — with local-first runtime detection, managed install/update/uninstall, Provider Profile & Model Gateway projection, native terminal CLI mode, and deep L3 adaptation (offline local history import, account/quota telemetry, dialect/event normalization, and steering) on high-frequency Agents. Availability is checked against the installed runtime, provider configuration, and live capability probes.
 
 You can also register any ACP-compatible executable with its command, arguments, environment, and display metadata. Adding an Agent does not require a new UI or a second vendor-specific session protocol.
 
