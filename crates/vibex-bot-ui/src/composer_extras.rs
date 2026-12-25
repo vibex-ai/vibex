@@ -7,9 +7,11 @@
 
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     io::Read as _,
     ops::Range,
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -2156,20 +2158,248 @@ pub fn render_composer_queue_tray(
         .child(list)
 }
 
+const POPOVER_LIST_MAX_HEIGHT_PX: f32 = 240.0;
+const POPOVER_ROW_GAP_PX: f32 = 2.0;
+const POPOVER_REVEAL_MARGIN_PX: f32 = 4.0;
+const MENTION_ROW_ESTIMATED_HEIGHT_PX: f32 = 34.0;
+const MENTION_SECTION_HEADER_ESTIMATED_HEIGHT_PX: f32 = 23.0;
+const SLASH_ROW_ESTIMATED_HEIGHT_PX: f32 = 44.0;
+
+/// Computes the vertical scroll offset needed to keep `[row_top, row_top + row_height]`
+/// completely visible inside `[current_scroll_y, current_scroll_y + viewport_height]`
+/// (with a small breathing margin), or returns `None` when already fully visible.
+pub(crate) fn compute_popover_reveal_scroll_y(
+    row_top: f32,
+    row_height: f32,
+    current_scroll_y: f32,
+    viewport_height: f32,
+    max_scroll_y: f32,
+) -> Option<f32> {
+    let vh = if viewport_height > 1.0 {
+        viewport_height
+    } else {
+        POPOVER_LIST_MAX_HEIGHT_PX
+    };
+    let max_y = max_scroll_y.max(0.0);
+    let cur_y = current_scroll_y.clamp(0.0, max_y);
+    let margin = POPOVER_REVEAL_MARGIN_PX.min((vh - row_height).max(0.0) * 0.5);
+    let row_bottom = row_top + row_height;
+    let top_visible = cur_y + margin;
+    let bottom_visible = cur_y + vh - margin;
+
+    let target = if row_top < top_visible {
+        (row_top - margin).clamp(0.0, max_y)
+    } else if row_bottom > bottom_visible {
+        (row_bottom + margin - vh).clamp(0.0, max_y)
+    } else {
+        return None;
+    };
+
+    if (target - current_scroll_y).abs() > 0.5 {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn compute_popover_row_geometry(
+    heights: &[f32],
+    target_idx: usize,
+    section_header_before_idx: Option<usize>,
+    section_header_height: f32,
+) -> (f32, f32, f32) {
+    if heights.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let clamped = target_idx.min(heights.len() - 1);
+    let mut y = 0.0_f32;
+    let mut child_count = 0usize;
+    let mut target_top = 0.0_f32;
+    let mut target_h = heights[clamped];
+    for (idx, &h) in heights.iter().enumerate() {
+        if section_header_before_idx == Some(idx) {
+            if child_count > 0 {
+                y += POPOVER_ROW_GAP_PX;
+            }
+            y += section_header_height;
+            child_count += 1;
+        }
+        if child_count > 0 {
+            y += POPOVER_ROW_GAP_PX;
+        }
+        if idx == clamped {
+            target_top = y;
+            target_h = h;
+        }
+        y += h;
+        child_count += 1;
+    }
+    (target_top, target_h, y)
+}
+
+#[derive(Clone)]
+struct PopoverRowMeasure {
+    row_heights: Rc<RefCell<Vec<f32>>>,
+    section_header_before_idx: Option<usize>,
+    section_header_height: Rc<Cell<f32>>,
+    layout_rev: Signal<u64>,
+}
+
+impl PopoverRowMeasure {
+    fn new(
+        row_count: usize,
+        estimated_row_height: f32,
+        section_header_before_idx: Option<usize>,
+        estimated_header_height: f32,
+    ) -> Self {
+        Self {
+            row_heights: Rc::new(RefCell::new(vec![estimated_row_height; row_count])),
+            section_header_before_idx,
+            section_header_height: Rc::new(Cell::new(estimated_header_height)),
+            layout_rev: signal(0u64),
+        }
+    }
+
+    fn record_row_height(&self, idx: usize, height: f32) {
+        if height <= 1.0 {
+            return;
+        }
+        let mut heights = self.row_heights.borrow_mut();
+        if let Some(slot) = heights.get_mut(idx)
+            && (*slot - height).abs() > 0.5
+        {
+            *slot = height;
+            drop(heights);
+            self.layout_rev.update(|rev| *rev = rev.wrapping_add(1));
+        }
+    }
+
+    fn record_section_header_height(&self, height: f32) {
+        if height <= 1.0 {
+            return;
+        }
+        if (self.section_header_height.get() - height).abs() > 0.5 {
+            self.section_header_height.set(height);
+            self.layout_rev.update(|rev| *rev = rev.wrapping_add(1));
+        }
+    }
+
+    fn row_geometry(&self, target_idx: usize) -> (f32, f32, f32) {
+        compute_popover_row_geometry(
+            &self.row_heights.borrow(),
+            target_idx,
+            self.section_header_before_idx,
+            self.section_header_height.get(),
+        )
+    }
+}
+
+fn bind_popover_autoscroll(
+    scroll_ref: ElementRef,
+    selected_idx: Signal<usize>,
+    row_count: usize,
+    measure: PopoverRowMeasure,
+) {
+    if row_count == 0 {
+        return;
+    }
+    let last_idx = row_count - 1;
+    let scroll_y = Rc::new(Cell::new(0.0_f32));
+    let viewport_h = Rc::new(Cell::new(POPOVER_LIST_MAX_HEIGHT_PX));
+    let content_h = Rc::new(Cell::new(0.0_f32));
+    let scroll_ready = Rc::new(Cell::new(false));
+
+    let reveal = {
+        let scroll_y = scroll_y.clone();
+        let viewport_h = viewport_h.clone();
+        let content_h = content_h.clone();
+        let measure = measure.clone();
+        Rc::new(move |idx: usize| {
+            let clamped = idx.min(last_idx);
+            let (row_top, row_height, measured_content_h) = measure.row_geometry(clamped);
+            let reveal_top = if clamped == 0 { 0.0 } else { row_top };
+            let reveal_height = (row_top + row_height) - reveal_top;
+            let vh = viewport_h.get();
+            let ch = content_h.get().max(measured_content_h);
+            let max_scroll_y = (ch - vh).max(0.0);
+            let cur_y = scroll_y.get();
+            if let Some(next_y) =
+                compute_popover_reveal_scroll_y(reveal_top, reveal_height, cur_y, vh, max_scroll_y)
+            {
+                scroll_y.set(next_y);
+                scroll_ref.scroll_to(Point::new(px(0.0), px(next_y)), false);
+            }
+        })
+    };
+
+    let watch_scroll_y = scroll_y.clone();
+    let watch_viewport_h = viewport_h.clone();
+    let watch_content_h = content_h.clone();
+    let watch_ready = scroll_ready.clone();
+    let watch_reveal = reveal.clone();
+    watch_scroll(
+        move || scroll_ref.node(),
+        move |event: &ScrollEvent| {
+            watch_scroll_y.set(event.offset.y.0);
+            let vh = event.size.height.0;
+            let ch = event.content_size.height.0;
+            let mut geometry_changed = false;
+            if vh > 1.0 && (watch_viewport_h.get() - vh).abs() > 0.5 {
+                watch_viewport_h.set(vh);
+                geometry_changed = true;
+            }
+            if ch > 1.0 && (watch_content_h.get() - ch).abs() > 0.5 {
+                watch_content_h.set(ch);
+                geometry_changed = true;
+            }
+            let first_ready = !watch_ready.replace(true);
+            if first_ready || geometry_changed {
+                watch_reveal(selected_idx.get_untracked());
+            }
+        },
+    );
+
+    effect(move || {
+        let idx = selected_idx.get();
+        let _ = measure.layout_rev.get();
+        if !scroll_ready.get() {
+            return;
+        }
+        reveal(idx);
+    });
+}
+
 /// Renders the floating `@` mention autocomplete card above the composer.
 pub fn render_mention_popover_card(
     candidates: &[BotMentionCandidate],
-    selected_idx: usize,
+    selected_idx: Signal<usize>,
     content_max_w: Length,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     on_pick: impl Fn(BotMentionCandidate) + Clone + 'static,
 ) -> impl IntoElement {
-    let mut rows = view().w_full().gap(px(2.0));
+    let section_header_before_idx = candidates
+        .iter()
+        .position(|cand| matches!(cand, BotMentionCandidate::ColleagueBot { .. }));
+    let measure = PopoverRowMeasure::new(
+        candidates.len(),
+        MENTION_ROW_ESTIMATED_HEIGHT_PX,
+        section_header_before_idx,
+        MENTION_SECTION_HEADER_ESTIMATED_HEIGHT_PX,
+    );
+    let scroll_ref = element_ref();
+    bind_popover_autoscroll(scroll_ref, selected_idx, candidates.len(), measure.clone());
+
+    let last_idx = candidates.len().saturating_sub(1);
+    let active_bg = theme.surface_active;
+    let inactive_bg = with_alpha(theme.surface_hover, 0.0);
+
+    let mut rows = view().w_full().gap(px(POPOVER_ROW_GAP_PX));
     let mut rendered_colleague_header = false;
     for (idx, cand) in candidates.iter().enumerate() {
         if matches!(cand, BotMentionCandidate::ColleagueBot { .. }) && !rendered_colleague_header {
             rendered_colleague_header = true;
+            let header_measure = measure.clone();
             rows = rows.child(
                 view()
                     .w_full()
@@ -2178,6 +2408,9 @@ pub fn render_mention_popover_card(
                     .pb(px(2.0))
                     .border_t_1()
                     .border_color(theme.border_subtle)
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        header_measure.record_section_header_height(bounds.size.height.0);
+                    })
                     .child(
                         text(locale.tr("Linked Bots", "互联 Bot", "互聯 Bot"))
                             .text_size(px(10.0))
@@ -2186,15 +2419,9 @@ pub fn render_mention_popover_card(
                     ),
             );
         }
-        let is_selected = idx == selected_idx;
         let pick_fn = on_pick.clone();
         let cand_clone = cand.clone();
-
-        let row_bg = if is_selected {
-            theme.surface_active
-        } else {
-            with_alpha(theme.surface_hover, 0.0)
-        };
+        let row_measure = measure.clone();
 
         let content: AnyElement = match cand {
             BotMentionCandidate::Everyone => view()
@@ -2381,8 +2608,17 @@ pub fn render_mention_popover_card(
                 .px(px(8.0))
                 .py(px(6.0))
                 .rounded(px(9.0))
-                .bg(row_bg)
+                .bg(move || {
+                    if selected_idx.get().min(last_idx) == idx {
+                        active_bg
+                    } else {
+                        inactive_bg
+                    }
+                })
                 .hover(move |s| s.bg(theme.surface_hover))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    row_measure.record_row_height(idx, bounds.size.height.0);
+                })
                 .flex_row()
                 .items_center()
                 .cursor_pointer()
@@ -2429,14 +2665,19 @@ pub fn render_mention_popover_card(
                                 .text_color(theme.fg_muted),
                         ),
                 )
-                .child(scroll().max_h(px(240.0)).child(rows)),
+                .child(
+                    scroll()
+                        .element_ref(&scroll_ref)
+                        .max_h(px(POPOVER_LIST_MAX_HEIGHT_PX))
+                        .child(rows),
+                ),
         )
 }
 
 /// Renders the floating `/` slash command picker card above the composer.
 pub fn render_slash_popover_card(
     items: &[BotSlashCommandItem],
-    selected_idx: usize,
+    selected_idx: Signal<usize>,
     content_max_w: Length,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
@@ -2448,16 +2689,19 @@ pub fn render_slash_popover_card(
         rgb(0xD97706).into()
     };
 
-    let mut rows = view().w_full().gap(px(2.0));
+    let measure = PopoverRowMeasure::new(items.len(), SLASH_ROW_ESTIMATED_HEIGHT_PX, None, 0.0);
+    let scroll_ref = element_ref();
+    bind_popover_autoscroll(scroll_ref, selected_idx, items.len(), measure.clone());
+
+    let last_idx = items.len().saturating_sub(1);
+    let active_bg = theme.surface_active;
+    let inactive_bg = with_alpha(theme.surface_hover, 0.0);
+
+    let mut rows = view().w_full().gap(px(POPOVER_ROW_GAP_PX));
     for (idx, item) in items.iter().enumerate() {
-        let is_selected = idx == selected_idx;
         let pick_fn = on_pick.clone();
         let kind = item.kind.clone();
-        let row_bg = if is_selected {
-            theme.surface_active
-        } else {
-            with_alpha(theme.surface_hover, 0.0)
-        };
+        let row_measure = measure.clone();
 
         rows = rows.child(
             button()
@@ -2466,8 +2710,17 @@ pub fn render_slash_popover_card(
                 .px(px(9.0))
                 .py(px(6.5))
                 .rounded(px(9.0))
-                .bg(row_bg)
+                .bg(move || {
+                    if selected_idx.get().min(last_idx) == idx {
+                        active_bg
+                    } else {
+                        inactive_bg
+                    }
+                })
                 .hover(move |s| s.bg(theme.surface_hover))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    row_measure.record_row_height(idx, bounds.size.height.0);
+                })
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
@@ -2510,6 +2763,7 @@ pub fn render_slash_popover_card(
         .child(
             view()
                 .w(px(340.0))
+                .max_h(px(280.0))
                 .p(px(6.0))
                 .rounded(px(14.0))
                 .bg(theme.surface_elevated)
@@ -2536,7 +2790,12 @@ pub fn render_slash_popover_card(
                                 .text_color(theme.fg_muted),
                         ),
                 )
-                .child(rows),
+                .child(
+                    scroll()
+                        .element_ref(&scroll_ref)
+                        .max_h(px(POPOVER_LIST_MAX_HEIGHT_PX))
+                        .child(rows),
+                ),
         )
 }
 
@@ -3047,5 +3306,242 @@ mod tests {
         }
         let inserted = apply_mention_insertion("帮我问下 @老王", 13, &hits[0]);
         assert_eq!(inserted, "帮我问下 @后端助手 ");
+    }
+
+    #[test]
+    fn popover_reveal_scroll_keeps_selected_row_in_viewport() {
+        // 12 rows of 34px + 2px gap => content_h = 12 * 34 + 11 * 2 = 430px, viewport = 240px.
+        let heights = vec![34.0; 12];
+        let vh = 240.0;
+        let (top0, h0, content_h) = compute_popover_row_geometry(&heights, 0, None, 0.0);
+        assert!((content_h - 430.0).abs() < 0.01);
+        let max_y = content_h - vh;
+
+        // Visible rows near the top require no scroll.
+        assert_eq!(
+            compute_popover_reveal_scroll_y(top0, h0, 0.0, vh, max_y),
+            None
+        );
+        let (top5, h5, _) = compute_popover_row_geometry(&heights, 5, None, 0.0);
+        assert_eq!(
+            compute_popover_reveal_scroll_y(top5, h5, 0.0, vh, max_y),
+            None
+        );
+
+        // Moving to row 6 (bottom = 250 > 240 - 4) scrolls down to keep it fully visible.
+        let (top6, h6, _) = compute_popover_row_geometry(&heights, 6, None, 0.0);
+        let scroll_after_6 = compute_popover_reveal_scroll_y(top6, h6, 0.0, vh, max_y)
+            .expect("row 6 should scroll into view");
+        assert!(
+            top6 >= scroll_after_6 && top6 + h6 <= scroll_after_6 + vh,
+            "row 6 [{top6}, {}] must lie inside [{scroll_after_6}, {}]",
+            top6 + h6,
+            scroll_after_6 + vh
+        );
+
+        // Moving to the last row (index 11) scrolls to the bottom clamp.
+        let (top11, h11, _) = compute_popover_row_geometry(&heights, 11, None, 0.0);
+        let scroll_after_11 =
+            compute_popover_reveal_scroll_y(top11, h11, scroll_after_6, vh, max_y)
+                .expect("row 11 should scroll into view");
+        assert!((scroll_after_11 - max_y).abs() < 0.01);
+
+        // Wrapping back to row 0 scrolls back to top.
+        assert_eq!(
+            compute_popover_reveal_scroll_y(top0, h0, scroll_after_11, vh, max_y),
+            Some(0.0)
+        );
+
+        // Linked Bots section header shifts following rows accurately.
+        let (top6_hdr, _, content_hdr) = compute_popover_row_geometry(&heights, 6, Some(6), 23.0);
+        assert!((top6_hdr - (top6 + 23.0 + POPOVER_ROW_GAP_PX)).abs() < 0.01);
+        assert!((content_hdr - (content_h + 23.0 + POPOVER_ROW_GAP_PX)).abs() < 0.01);
+    }
+
+    #[test]
+    fn mention_popover_card_emits_scroll_to_on_keyboard_navigation() {
+        use nsh_core::{
+            AttributedText, Command, Core, EventKind, EventPayload, MountItem, NodeId, TextEngine,
+            TextLayout,
+            element::{JsEvent, Root},
+            geometry::{Points, Size},
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn MentionPopoverStage() -> impl IntoElement {
+            let sel = signal(0usize);
+            let cands: Vec<BotMentionCandidate> = (0..12)
+                .map(|i| BotMentionCandidate::Session {
+                    id: VibexSessionId::parse(format!("session_{i}")).unwrap(),
+                    title: format!("Session {i}"),
+                    project_name: "vibex".into(),
+                })
+                .collect();
+            let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+            view()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .child(button().on_press(move || sel.set(9)).child(text("sel-9")))
+                        .child(button().on_press(move || sel.set(0)).child(text("sel-0"))),
+                )
+                .child(render_mention_popover_card(
+                    &cands,
+                    sel,
+                    px(500.0).into(),
+                    BotSpaceLocale::ZhCn,
+                    theme,
+                    |_| {},
+                ))
+        }
+
+        #[derive(Default)]
+        struct StageTree {
+            parents: HashMap<NodeId, NodeId>,
+            texts: HashMap<NodeId, String>,
+            pressable: HashSet<NodeId>,
+            scroll_targets: Vec<f32>,
+        }
+
+        impl StageTree {
+            fn pump(&mut self, core: &mut Core<SimpleTextEngine>) {
+                for _ in 0..8 {
+                    let mut events = Vec::new();
+                    core.take_events(&mut events);
+                    let mut had_layout = false;
+                    for ev in events {
+                        if let JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } = ev
+                        {
+                            core.component_layout(host, id, &listener, frame);
+                            had_layout = true;
+                        }
+                    }
+                    let Some(batch) = core.commit() else {
+                        if !had_layout {
+                            break;
+                        }
+                        continue;
+                    };
+                    for item in batch.items {
+                        match item {
+                            MountItem::Insert { parent, child, .. } => {
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } => {
+                                self.parents.remove(&id);
+                            }
+                            MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.texts.remove(&id);
+                                self.pressable.remove(&id);
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                self.texts.insert(id, text.text.to_string());
+                            }
+                            MountItem::Events { id, events } => {
+                                if events.contains(EventKind::Press) {
+                                    self.pressable.insert(id);
+                                } else {
+                                    self.pressable.remove(&id);
+                                }
+                            }
+                            MountItem::Command {
+                                command: Command::ScrollTo { y, animated, .. },
+                                ..
+                            } if !animated => {
+                                self.scroll_targets.push(y.0);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            fn pressable_ancestor(&self, needle: &str) -> NodeId {
+                let text_id = self
+                    .texts
+                    .iter()
+                    .find(|(_, t)| t.as_str() == needle)
+                    .map(|(&id, _)| id)
+                    .unwrap_or_else(|| panic!("missing button label {needle}"));
+                let mut cur = Some(text_id);
+                while let Some(id) = cur {
+                    if self.pressable.contains(&id) {
+                        return id;
+                    }
+                    cur = self.parents.get(&id).copied();
+                }
+                panic!("missing pressable ancestor for {needle}");
+            }
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(600.0),
+                height: Points(400.0),
+            },
+        );
+        core.mount_root(&Root::new::<MentionPopoverStage>(|| ()));
+        let mut tree = StageTree::default();
+        tree.pump(&mut core);
+        assert!(
+            tree.scroll_targets.is_empty(),
+            "row 0 is already visible at top; unexpected initial scrolls: {:?}",
+            tree.scroll_targets
+        );
+
+        // Move selection down past the 240px viewport to row 9.
+        let btn_9 = tree.pressable_ancestor("sel-9");
+        core.component_event(btn_9, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(
+            tree.scroll_targets.iter().any(|&y| y > 60.0),
+            "selecting row 9 must scroll list down into view, got {:?}",
+            tree.scroll_targets
+        );
+
+        // Wrap selection back to row 0 -> must scroll back to top (0.0).
+        tree.scroll_targets.clear();
+        let btn_0 = tree.pressable_ancestor("sel-0");
+        core.component_event(btn_0, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(
+            tree.scroll_targets.iter().any(|&y| y <= 0.5),
+            "wrapping to row 0 must scroll back to top, got {:?}",
+            tree.scroll_targets
+        );
     }
 }

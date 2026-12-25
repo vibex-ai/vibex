@@ -14341,7 +14341,6 @@ pub fn render_direct_chat_stage(
                     }
 
                     if let Some(mode) = active_popover_memo.get() {
-                        let sel_idx = popover_selected_idx.get();
                         match mode {
                             ComposerPopoverMode::Mention {
                                 trigger_start,
@@ -14349,14 +14348,13 @@ pub fn render_direct_chat_stage(
                             } => {
                                 let cands = filter_mention_candidates(&snap, None, &query);
                                 if !cands.is_empty() {
-                                    let clamped = sel_idx.min(cands.len().saturating_sub(1));
                                     return view()
                                         .w_full()
                                         .pointer_events(PointerEvents::Auto)
                                         .items_center()
                                         .child(render_mention_popover_card(
                                             &cands,
-                                            clamped,
+                                            popover_selected_idx,
                                             content_max_w,
                                             locale,
                                             theme,
@@ -14382,7 +14380,6 @@ pub fn render_direct_chat_stage(
                                     true, bot.paused, slash_busy, &query, locale,
                                 );
                                 if !items.is_empty() {
-                                    let clamped = sel_idx.min(items.len().saturating_sub(1));
                                     let exec_fn = exec_slash.clone();
                                     return view()
                                         .w_full()
@@ -14390,7 +14387,7 @@ pub fn render_direct_chat_stage(
                                         .items_center()
                                         .child(render_slash_popover_card(
                                             &items,
-                                            clamped,
+                                            popover_selected_idx,
                                             content_max_w,
                                             locale,
                                             theme,
@@ -16395,7 +16392,6 @@ pub fn render_room_chat_stage(
                         let theme = SpaceTheme::from_snapshot(&snap);
                         let locale = snap.locale;
                         let content_max_w = content_max_w_length(&snap.appearance);
-                        let sel_idx = popover_selected_idx.get();
                         match mode {
                             ComposerPopoverMode::Mention {
                                 trigger_start,
@@ -16408,14 +16404,13 @@ pub fn render_room_chat_stage(
                                     .map(|r| r.member_bot_ids.as_slice());
                                 let cands = filter_mention_candidates(&snap, members, &query);
                                 if !cands.is_empty() {
-                                    let clamped = sel_idx.min(cands.len().saturating_sub(1));
                                     return view()
                                         .w_full()
                                         .pointer_events(PointerEvents::Auto)
                                         .items_center()
                                         .child(render_mention_popover_card(
                                             &cands,
-                                            clamped,
+                                            popover_selected_idx,
                                             content_max_w,
                                             locale,
                                             theme,
@@ -16439,7 +16434,6 @@ pub fn render_room_chat_stage(
                                 let items =
                                     filter_slash_commands(false, false, generating, &query, locale);
                                 if !items.is_empty() {
-                                    let clamped = sel_idx.min(items.len().saturating_sub(1));
                                     let stop_cb = stop_click.clone();
                                     return view()
                                         .w_full()
@@ -16447,7 +16441,7 @@ pub fn render_room_chat_stage(
                                         .items_center()
                                         .child(render_slash_popover_card(
                                             &items,
-                                            clamped,
+                                            popover_selected_idx,
                                             content_max_w,
                                             locale,
                                             theme,
