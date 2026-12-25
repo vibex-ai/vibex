@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nsh_base::button;
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{
     InstalledPlugin, PluginCategory, PluginCheckSeverity, PluginLifecycleState, PluginMarketEntry,
     PluginSourceKind, PluginTrustTier, PluginUpdateCandidate, PluginVisibility,
@@ -80,6 +80,9 @@ impl InstalledSourceFilter {
     }
 }
 
+/// Active lightbox preview items `(url, optional caption)` and current index.
+pub type ScreenshotLightboxState = (Vec<(String, Option<String>)>, usize);
+
 /// Local NSH Signals owned by the Plugins workbench.
 #[derive(Clone, Copy)]
 pub struct PluginsLocalState {
@@ -94,6 +97,7 @@ pub struct PluginsLocalState {
     pub idle_review_open: Signal<bool>,
     pub idle_selected_ids: Signal<BTreeSet<String>>,
     pub external_link_confirm: Signal<Option<String>>,
+    pub screenshot_lightbox: Signal<Option<ScreenshotLightboxState>>,
     pub uninstall_confirm: Signal<Option<(String, String)>>,
     pub secret_drafts: Signal<BTreeMap<String, String>>,
     pub settings_drafts: Signal<BTreeMap<String, String>>,
@@ -122,6 +126,7 @@ impl PluginsLocalState {
             idle_review_open: signal(false),
             idle_selected_ids: signal(BTreeSet::new()),
             external_link_confirm: signal(None),
+            screenshot_lightbox: signal(None),
             uninstall_confirm: signal(None),
             secret_drafts: signal(BTreeMap::new()),
             settings_drafts: signal(BTreeMap::new()),
@@ -267,6 +272,10 @@ pub fn render_plugins_workbench_live(
                 locale,
                 theme,
                 b_body.clone(),
+            ));
+        } else if let Some((items, active_idx)) = local.screenshot_lightbox.get() {
+            root = root.child(render_screenshot_lightbox_modal(
+                items, active_idx, local, locale, theme,
             ));
         }
 
@@ -637,7 +646,7 @@ fn render_discover_view(
         let b_import_empty = bridge.clone();
         body = body.child(reveal_block(
             empty_state(
-                icons::package(),
+                icons::extension_puzzle(),
                 locale.tr(
                     "No plugins match your filter",
                     "暂无匹配的公开插件",
@@ -702,8 +711,8 @@ fn render_discover_view(
     body.into_element()
 }
 
-pub(super) fn localized_plugin_description<'a>(
-    default_desc: &'a str,
+pub(super) fn localized_plugin_text<'a>(
+    default_text: &'a str,
     locales: &'a std::collections::BTreeMap<String, String>,
     locale: NshLocale,
 ) -> &'a str {
@@ -724,7 +733,15 @@ pub(super) fn localized_plugin_description<'a>(
             return text;
         }
     }
-    default_desc
+    default_text
+}
+
+pub(super) fn localized_plugin_description<'a>(
+    default_desc: &'a str,
+    locales: &'a std::collections::BTreeMap<String, String>,
+    locale: NshLocale,
+) -> &'a str {
+    localized_plugin_text(default_desc, locales, locale)
 }
 
 fn render_discover_card(
@@ -751,7 +768,7 @@ fn render_discover_card(
     let fallback_icon = if entry.has_themes {
         icons::palette()
     } else {
-        icons::package()
+        icons::extension_puzzle()
     };
     let icon_tile = resource_mark_slot(icon_uri, fallback_icon, 38.0, theme).into_element();
 
@@ -911,9 +928,10 @@ fn render_discover_card(
         primary_action
     };
 
+    let display_name = localized_plugin_text(&entry.name, &entry.name_locales, locale).to_owned();
     catalog_card_frame(
         icon_tile,
-        entry.name.clone(),
+        display_name,
         title_badge,
         None,
         None,
@@ -1153,7 +1171,7 @@ fn render_installed_view(
     if filtered.is_empty() {
         let b_disc = bridge;
         body = body.child(empty_state(
-            icons::package(),
+            icons::extension_puzzle(),
             if plugins.installed.is_empty() {
                 locale.tr(
                     "No plugins installed yet",
@@ -1267,7 +1285,7 @@ fn render_installed_row(
     let fallback_icon = if plugin.category == PluginCategory::Theme {
         icons::palette()
     } else {
-        icons::package()
+        icons::extension_puzzle()
     };
 
     let mut badges = view()
@@ -1419,11 +1437,18 @@ fn render_installed_row(
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
-                                    text(plugin.display_name.clone())
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg)
-                                        .truncate(),
+                                    text(
+                                        localized_plugin_text(
+                                            &plugin.display_name,
+                                            &plugin.manifest.name_locales,
+                                            locale,
+                                        )
+                                        .to_owned(),
+                                    )
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .truncate(),
                                 )
                                 .child(badges),
                         )
@@ -2287,5 +2312,123 @@ fn render_external_link_guard_modal(
         Some(footer),
         theme,
         move || local.external_link_confirm.set(None),
+    )
+}
+
+fn render_screenshot_lightbox_modal(
+    items: Vec<(String, Option<String>)>,
+    active_idx: usize,
+    local: PluginsLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+) -> AnyElement {
+    let total = items.len();
+    let idx = active_idx.min(total.saturating_sub(1));
+    let Some((url, caption)) = items.get(idx).cloned() else {
+        local.screenshot_lightbox.set(None);
+        return view().into_element();
+    };
+
+    let title_text = match caption.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(cap) if total > 1 => format!("{cap} ({}/{})", idx + 1, total),
+        Some(cap) => cap.to_owned(),
+        None if total > 1 => format!(
+            "{} ({}/{})",
+            locale.tr("Preview", "预览", "預覽"),
+            idx + 1,
+            total
+        ),
+        None => locale.tr("Preview", "预览", "預覽").to_owned(),
+    };
+
+    let body = view()
+        .w_full()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .h(px(460.0))
+                .rounded(px(10.0))
+                .overflow_hidden()
+                .bg(theme.surface_subtle)
+                .border_1()
+                .border_color(theme.card_border)
+                .items_center()
+                .justify_center()
+                .child(
+                    image(ImageSrc::from(url))
+                        .w_full()
+                        .h_full()
+                        .object_fit(ResizeMode::Contain)
+                        .fade_duration(120.0),
+                ),
+        )
+        .into_element();
+
+    let mut footer_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0));
+
+    let mut nav_group = view().flex_row().items_center().gap(px(6.0));
+    if total > 1 {
+        let items_prev = items.clone();
+        let prev_idx = if idx == 0 { total - 1 } else { idx - 1 };
+        let items_next = items;
+        let next_idx = (idx + 1) % total;
+        nav_group = nav_group
+            .child(secondary_btn(
+                locale.tr("Previous", "上一张", "上一張"),
+                None,
+                false,
+                false,
+                28.0,
+                theme,
+                move || {
+                    local
+                        .screenshot_lightbox
+                        .set(Some((items_prev.clone(), prev_idx)));
+                },
+            ))
+            .child(secondary_btn(
+                locale.tr("Next", "下一张", "下一張"),
+                None,
+                false,
+                false,
+                28.0,
+                theme,
+                move || {
+                    local
+                        .screenshot_lightbox
+                        .set(Some((items_next.clone(), next_idx)));
+                },
+            ));
+    }
+
+    footer_row = footer_row.child(nav_group).child(ghost_btn(
+        locale.tr("Close", "关闭", "關閉"),
+        None,
+        false,
+        false,
+        28.0,
+        theme,
+        move || local.screenshot_lightbox.set(None),
+    ));
+
+    modal_dialog_custom(
+        text(title_text)
+            .text_size(px(14.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.fg)
+            .truncate()
+            .into_element(),
+        780.0,
+        body,
+        Some(footer_row.into_element()),
+        theme,
+        move || local.screenshot_lightbox.set(None),
     )
 }

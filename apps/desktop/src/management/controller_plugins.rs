@@ -747,6 +747,7 @@ impl ManagementCenter {
             .installed
             .iter()
             .any(|p| p.plugin_id == plugin_id);
+        let preferred_locale = Some(crate::locale::current_locale().tag().to_owned());
         self.plugins.detail_task = Some(cx.spawn(async move |this, cx| {
             let id_inst = plugin_id.clone();
             let id_mkt = plugin_id.clone();
@@ -762,7 +763,10 @@ impl ManagementCenter {
                 };
                 let market_res = backend
                     .plugin()
-                    .get_plugin_market_detail(PluginMarketDetailRequest { plugin_id: id_mkt })
+                    .get_plugin_market_detail(PluginMarketDetailRequest {
+                        plugin_id: id_mkt,
+                        preferred_locale,
+                    })
                     .await
                     .ok();
                 Ok((installed_res, market_res))

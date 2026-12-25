@@ -25,10 +25,11 @@ use vibex_core::{
     PluginInstallPlan, PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest,
     PluginManifest, PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry,
     PluginMarketSearchRequest, PluginMarketSearchResponse, PluginMarketVersionInfo,
-    PluginSourceKind, PluginSwitchVersionRequest, PluginThemePreviewPayload,
-    PluginThemePreviewRequest, PluginTrustTier, PluginUpdateCandidate, PluginUpdateCheckResponse,
-    PluginUpdateRequest, PluginVersionRecord, VibexError, VibexResult, compute_plugin_update_delta,
-    is_safe_plugin_relative_path, is_valid_plugin_public_https_url, unix_timestamp_ms,
+    PluginResolvedScreenshot, PluginSourceKind, PluginSwitchVersionRequest,
+    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginTrustTier, PluginUpdateCandidate,
+    PluginUpdateCheckResponse, PluginUpdateRequest, PluginVersionRecord, VibexError, VibexResult,
+    compute_plugin_update_delta, is_safe_plugin_relative_path, is_valid_plugin_public_https_url,
+    unix_timestamp_ms,
 };
 use vibex_db::PluginRepository;
 
@@ -36,8 +37,8 @@ use crate::plugin::{
     PluginConfigService, advisory_matches_version, assert_not_blocked_by_advisory,
     build_permission_grants, copy_dir_recursive, default_expose_tools, ensure_vibex_compatible,
     first_theme_slug_in_json, is_manifest_compatible_with_vibex, is_version_compatible_with_vibex,
-    resolve_theme_preview_from_dir, sha256_hex, sync_plugin_layer1_resources,
-    theme_json_contains_slug, validate_plugin_theme_json,
+    resolve_theme_preview_from_dir, rewrite_markdown_relative_images, sha256_hex,
+    sync_plugin_layer1_resources, theme_json_contains_slug, validate_plugin_theme_json,
 };
 
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -70,6 +71,10 @@ struct SignedCatalogItem {
     icon_url: Option<String>,
     #[serde(default)]
     readme_url: Option<String>,
+    #[serde(default)]
+    readme_locales: BTreeMap<String, String>,
+    #[serde(default)]
+    screenshots: Vec<PluginResolvedScreenshot>,
     #[serde(default)]
     versions: Vec<PluginMarketVersionInfo>,
 }
@@ -220,11 +225,71 @@ impl PluginConfigService {
             })
             .collect();
 
-        let readme_markdown = item.readme_url.as_deref().and_then(|url| {
-            self.fetch_public_bytes(url, MAX_README_FETCH_BYTES)
-                .ok()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        });
+        let readme_base = item
+            .readme_url
+            .as_deref()
+            .and_then(|u| u.rsplit_once('/').map(|(prefix, _)| prefix.to_owned()));
+        let preferred_image_base = readme_base
+            .as_deref()
+            .map(prefer_cdn_raw_base)
+            .or_else(|| readme_base.clone());
+
+        let fetch_markdown_with_mirrors = |url: &str| -> Option<String> {
+            let candidates = raw_preview_mirror_bases(url);
+            for candidate in candidates {
+                if let Ok(bytes) = self.fetch_public_bytes(&candidate, MAX_README_FETCH_BYTES) {
+                    let raw = String::from_utf8_lossy(&bytes).into_owned();
+                    return Some(match preferred_image_base.as_deref() {
+                        Some(base) => rewrite_markdown_relative_images(&raw, |rel| {
+                            Some(format!("{base}/{rel}"))
+                        }),
+                        None => raw,
+                    });
+                }
+            }
+            None
+        };
+
+        let readme_markdown = item
+            .readme_url
+            .as_deref()
+            .and_then(fetch_markdown_with_mirrors);
+
+        let mut readme_locales = BTreeMap::new();
+        if let Some(pref) = req.preferred_locale.as_deref()
+            && let Some((matched_key, localized_url)) = resolve_localized_readme_url(
+                &item.readme_locales,
+                &item.manifest,
+                readme_base.as_deref(),
+                pref,
+            )
+            && let Some(md) = fetch_markdown_with_mirrors(&localized_url)
+        {
+            readme_locales.insert(matched_key, md);
+        }
+
+        let screenshots: Vec<PluginResolvedScreenshot> = if !item.screenshots.is_empty() {
+            item.screenshots
+                .into_iter()
+                .map(|mut s| {
+                    s.url = prefer_cdn_raw_base(&s.url);
+                    s
+                })
+                .collect()
+        } else if let Some(base) = preferred_image_base.as_deref() {
+            item.manifest
+                .screenshots
+                .iter()
+                .filter(|s| is_safe_plugin_relative_path(&s.path))
+                .map(|s| PluginResolvedScreenshot {
+                    url: format!("{base}/{}", s.path.trim_start_matches("./")),
+                    caption: s.caption.clone(),
+                    caption_locales: s.caption_locales.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         Ok(PluginMarketDetail {
             entry,
@@ -232,6 +297,8 @@ impl PluginConfigService {
             versions,
             advisories,
             readme_markdown,
+            readme_locales,
+            screenshots,
         })
     }
 
@@ -1578,6 +1645,77 @@ pub fn verify_ed25519_signature(
         })
 }
 
+fn prefer_cdn_raw_base(raw_url: &str) -> String {
+    let trimmed = raw_url.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://raw.githubusercontent.com/") {
+        let mut parts = rest.splitn(4, '/');
+        if let (Some(owner), Some(repo), Some(git_ref), tail) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && !git_ref.is_empty()
+        {
+            let mut cdn = format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{git_ref}");
+            if let Some(path_tail) = tail
+                && !path_tail.is_empty()
+            {
+                cdn.push('/');
+                cdn.push_str(path_tail);
+            }
+            return cdn;
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn resolve_localized_readme_url(
+    catalog_readme_locales: &BTreeMap<String, String>,
+    manifest: &PluginManifest,
+    readme_base: Option<&str>,
+    preferred_locale: &str,
+) -> Option<(String, String)> {
+    let normalized = preferred_locale.trim();
+    if normalized.is_empty()
+        || normalized.eq_ignore_ascii_case("en")
+        || normalized.eq_ignore_ascii_case("en-US")
+    {
+        return None;
+    }
+    let short = normalized.split('-').next().unwrap_or(normalized);
+    let mut candidates: Vec<&str> = vec![normalized];
+    if normalized.eq_ignore_ascii_case("zh-TW") {
+        candidates.push("zh-Hant");
+        candidates.push("zh-CN");
+    } else if normalized.eq_ignore_ascii_case("zh-CN") {
+        candidates.push("zh-Hans");
+    }
+    if short != normalized {
+        candidates.push(short);
+    }
+
+    for key in &candidates {
+        if let Some((actual_key, url)) = catalog_readme_locales
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            return Some((actual_key.clone(), url.clone()));
+        }
+    }
+    if let Some(base) = readme_base {
+        for key in &candidates {
+            if let Some((actual_key, rel)) = manifest
+                .readme_locales
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                && is_safe_plugin_relative_path(rel)
+            {
+                return Some((actual_key.clone(), format!("{base}/{rel}")));
+            }
+        }
+    }
+    None
+}
+
 fn raw_preview_mirror_bases(raw_base: &str) -> Vec<String> {
     let trimmed = raw_base.trim_end_matches('/');
     let mut bases = vec![trimmed.to_owned()];
@@ -1795,6 +1933,7 @@ mod tests {
             id: PluginId::parse("acme.ink-mountain").unwrap(),
             slug: "ink-mountain".to_owned(),
             name: "Ink Mountain".to_owned(),
+            name_locales: BTreeMap::new(),
             version: version.to_owned(),
             min_vibex_version: "0.2.0".to_owned(),
             nsh_runtime_version: None,
@@ -1802,6 +1941,8 @@ mod tests {
             license: "MIT".to_owned(),
             description: "Theme and Layer 1 bundle".to_owned(),
             description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
             category: PluginCategory::Theme,
             tags: vec!["theme".to_owned(), "dark".to_owned()],
             icon: None,
@@ -1995,6 +2136,7 @@ mod tests {
                     plugin_id: m2.id.clone(),
                     slug: m2.slug.clone(),
                     name: m2.name.clone(),
+                    name_locales: BTreeMap::new(),
                     publisher: m2.publisher.clone(),
                     trust_tier: PluginTrustTier::Verified,
                     category: PluginCategory::Theme,
@@ -2016,6 +2158,8 @@ mod tests {
                 manifest: m2.clone(),
                 icon_url: Some(format!("{base_url}/icon.svg")),
                 readme_url: Some(format!("{base_url}/README.md")),
+                readme_locales: BTreeMap::new(),
+                screenshots: Vec::new(),
                 versions: vec![
                     PluginMarketVersionInfo {
                         version: "1.1.0".to_owned(),
@@ -2392,6 +2536,7 @@ mod tests {
             id: PluginId::parse("acme.holiday-pack").unwrap(),
             slug: "holiday-pack".to_owned(),
             name: "Holiday Pack".to_owned(),
+            name_locales: BTreeMap::new(),
             version: "0.2.0".to_owned(),
             min_vibex_version: "0.2.0".to_owned(),
             nsh_runtime_version: None,
@@ -2399,6 +2544,8 @@ mod tests {
             license: "MIT".to_owned(),
             description: "Full Theme Pack v2 preview test".to_owned(),
             description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
             category: PluginCategory::Theme,
             tags: vec!["theme".to_owned()],
             icon: None,
@@ -2465,6 +2612,7 @@ mod tests {
                     plugin_id: manifest.id.clone(),
                     slug: manifest.slug.clone(),
                     name: manifest.name.clone(),
+                    name_locales: BTreeMap::new(),
                     publisher: manifest.publisher.clone(),
                     trust_tier: PluginTrustTier::Official,
                     category: PluginCategory::Theme,
@@ -2486,6 +2634,8 @@ mod tests {
                 manifest: manifest.clone(),
                 icon_url: None,
                 readme_url: Some(format!("{base_url}/raw/README.md")),
+                readme_locales: BTreeMap::new(),
+                screenshots: Vec::new(),
                 versions: vec![PluginMarketVersionInfo {
                     version: "0.2.0".to_owned(),
                     min_vibex_version: "0.2.0".to_owned(),
@@ -2607,6 +2757,7 @@ mod tests {
                     plugin_id: manifest.id.clone(),
                     slug: manifest.slug.clone(),
                     name: manifest.name.clone(),
+                    name_locales: BTreeMap::new(),
                     publisher: manifest.publisher.clone(),
                     trust_tier: PluginTrustTier::Official,
                     category: PluginCategory::Theme,
@@ -2628,6 +2779,8 @@ mod tests {
                 manifest: manifest.clone(),
                 icon_url: None,
                 readme_url: Some(format!("{base_url}/raw/README.md")),
+                readme_locales: BTreeMap::new(),
+                screenshots: Vec::new(),
                 versions: vec![PluginMarketVersionInfo {
                     version: "0.2.0".to_owned(),
                     min_vibex_version: "0.2.0".to_owned(),

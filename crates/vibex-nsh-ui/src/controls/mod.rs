@@ -35,7 +35,7 @@ pub use inputs::{
     multiline_field, number_stepper, search_bar, search_bar_submit, secret_field, slider_control,
     text_field, text_field_interactive, toggle_switch,
 };
-pub use markdown::markdown_view;
+pub use markdown::{markdown_view, markdown_view_with_image_press};
 pub use overlays::{
     DropdownOption, anchored_menu_overlay, bottom_sheet_drawer, inline_confirm_strip, modal_dialog,
     modal_dialog_custom, multi_select_chips, select_dropdown, side_drawer, tonal_tooltip,

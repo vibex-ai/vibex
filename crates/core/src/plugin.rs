@@ -777,6 +777,29 @@ impl PluginCapabilities {
     }
 }
 
+/// A declared screenshot asset inside a plugin package (`vibex-plugin.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginScreenshot {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caption_locales: BTreeMap<String, String>,
+}
+
+/// A resolved screenshot URL (local `file://` for installed plugins or public
+/// `https://` for marketplace listings) rendered in the plugin detail gallery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginResolvedScreenshot {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caption_locales: BTreeMap<String, String>,
+}
+
 /// Canonical `vibex-plugin.json` manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -785,6 +808,8 @@ pub struct PluginManifest {
     pub id: PluginId,
     pub slug: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub name_locales: BTreeMap<String, String>,
     pub version: String,
     pub min_vibex_version: String,
     #[serde(default)]
@@ -794,6 +819,10 @@ pub struct PluginManifest {
     pub description: String,
     #[serde(default)]
     pub description_locales: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readme_locales: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<PluginScreenshot>,
     #[serde(default)]
     pub category: PluginCategory,
     #[serde(default)]
@@ -947,6 +976,36 @@ impl PluginManifest {
                 Some("icon"),
                 format!("icon path `{icon}` must be a safe relative package path"),
             ));
+        }
+        for (tag, rel_readme) in &self.readme_locales {
+            if !is_safe_plugin_relative_path(rel_readme) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_readme_path_invalid",
+                    Some("readmeLocales"),
+                    format!(
+                        "localized README path `{rel_readme}` for `{tag}` must be a safe relative package path"
+                    ),
+                ));
+            }
+        }
+        if self.screenshots.len() > 8 {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_screenshots_limit",
+                Some("screenshots"),
+                "at most 8 preview screenshots may be declared",
+            ));
+        }
+        for shot in &self.screenshots {
+            if !is_safe_plugin_relative_path(&shot.path) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_screenshot_path_invalid",
+                    Some("screenshots"),
+                    format!(
+                        "screenshot path `{}` must be a safe relative package path",
+                        shot.path
+                    ),
+                ));
+            }
         }
         if let Some(homepage) = &self.homepage
             && !is_valid_plugin_public_https_url(homepage)
@@ -1365,6 +1424,10 @@ pub struct PluginDetailResponse {
     pub advisories: Vec<PluginAdvisory>,
     #[serde(default)]
     pub readme_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readme_locales: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<PluginResolvedScreenshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1430,6 +1493,8 @@ pub struct PluginMarketEntry {
     pub plugin_id: PluginId,
     pub slug: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub name_locales: BTreeMap<String, String>,
     pub publisher: String,
     pub trust_tier: PluginTrustTier,
     pub category: PluginCategory,
@@ -1472,6 +1537,8 @@ pub struct PluginMarketVersionInfo {
 #[serde(rename_all = "camelCase")]
 pub struct PluginMarketDetailRequest {
     pub plugin_id: PluginId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_locale: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1483,6 +1550,10 @@ pub struct PluginMarketDetail {
     pub advisories: Vec<PluginAdvisory>,
     #[serde(default)]
     pub readme_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readme_locales: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<PluginResolvedScreenshot>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1934,6 +2005,7 @@ mod tests {
             id: PluginId::parse("acme.api-workbench").unwrap(),
             slug: "api-workbench".to_owned(),
             name: "API Workbench".to_owned(),
+            name_locales: BTreeMap::new(),
             version: "1.0.0".to_owned(),
             min_vibex_version: "0.2.0".to_owned(),
             nsh_runtime_version: Some("0.11.0".to_owned()),
@@ -1941,6 +2013,8 @@ mod tests {
             license: "MIT".to_owned(),
             description: "Native HTTP and GraphQL inspector".to_owned(),
             description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
             category: PluginCategory::NativeUi,
             tags: vec!["http".to_owned()],
             icon: Some("assets/icon.svg".to_owned()),

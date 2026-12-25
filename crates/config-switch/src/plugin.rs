@@ -22,13 +22,14 @@ use vibex_core::{
     PluginBatchIdsRequest, PluginBatchResult, PluginCategory, PluginCheckFinding,
     PluginCheckReport, PluginCheckSeverity, PluginDetailResponse, PluginId,
     PluginInstalledListResponse, PluginLifecycleState, PluginLocalAttachRequest, PluginManifest,
-    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginSecretSetRequest,
-    PluginSecretStatus, PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSourceKind,
-    PluginThemeContribution, PluginThemePreviewPayload, PluginThemePreviewRequest,
-    PluginToolsExposedRequest, PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest,
-    PluginUninstallRequest, PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind,
-    PromptStatus, PublishedPluginsResponse, Skill, SkillId, SkillScopeKind, SkillSourceKind,
-    SkillStatus, VibexError, VibexResult, is_plugin_segment, is_safe_plugin_relative_path,
+    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginResolvedScreenshot,
+    PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
+    PluginSettingsUpdateRequest, PluginSourceKind, PluginThemeContribution,
+    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginToolsExposedRequest,
+    PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest, PluginUninstallRequest,
+    PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind, PromptStatus,
+    PublishedPluginsResponse, Skill, SkillId, SkillScopeKind, SkillSourceKind, SkillStatus,
+    VibexError, VibexResult, is_plugin_segment, is_safe_plugin_relative_path,
     is_safe_plugin_svg_bytes, is_valid_plugin_semver, unix_timestamp_ms,
 };
 use vibex_db::{
@@ -451,7 +452,14 @@ impl PluginConfigService {
         let advisories = PluginRepository::list_advisories_for_plugin(&conn, plugin_id)?;
 
         let active_dir = active_install_dir_for_plugin(&plugin, &versions);
-        let readme_markdown = active_dir.and_then(|dir| read_bounded_readme(&dir));
+        let (readme_markdown, readme_locales, screenshots) = match active_dir.as_deref() {
+            Some(dir) => (
+                read_bounded_readme_with_images(dir),
+                read_bounded_localized_readmes(dir, &plugin.manifest),
+                resolve_local_screenshots(dir, &plugin.manifest),
+            ),
+            None => (None, BTreeMap::new(), Vec::new()),
+        };
 
         Ok(PluginDetailResponse {
             plugin,
@@ -461,6 +469,8 @@ impl PluginConfigService {
             secrets,
             advisories,
             readme_markdown,
+            readme_locales,
+            screenshots,
         })
     }
 
@@ -1695,28 +1705,202 @@ fn derive_asset_display_name(rel_path: &str, plugin_name: &str) -> String {
     format!("{plugin_name} · {stem}")
 }
 
-fn read_bounded_readme(dir: &Path) -> Option<String> {
-    for candidate in ["README.md", "readme.md", "Readme.md"] {
-        let path = dir.join(candidate);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            continue;
+fn read_bounded_file_string(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_README_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+pub(crate) fn path_to_file_uri(path: &Path) -> Option<String> {
+    let canonical = fs::canonicalize(path).ok()?;
+    url::Url::from_file_path(canonical).ok().map(String::from)
+}
+
+/// Rewrites relative Markdown image destinations (`![alt](./assets/shot.png)`)
+/// using `resolve`, leaving absolute `http(s)://`, `data:`, `file:`, and
+/// unsafe traversal paths untouched.
+pub(crate) fn rewrite_markdown_relative_images(
+    markdown: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> String {
+    let bytes = markdown.as_bytes();
+    let mut out = String::with_capacity(markdown.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            let mut alt_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'\n' {
+                    break;
+                }
+                if bytes[j] == b']' {
+                    alt_end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(close_bracket) = alt_end
+                && close_bracket + 1 < bytes.len()
+                && bytes[close_bracket + 1] == b'('
+            {
+                let mut k = close_bracket + 2;
+                let mut close_paren = None;
+                let mut in_quotes = false;
+                while k < bytes.len() {
+                    let b = bytes[k];
+                    if b == b'\\' && k + 1 < bytes.len() {
+                        k += 2;
+                        continue;
+                    }
+                    if b == b'\n' {
+                        break;
+                    }
+                    if b == b'"' {
+                        in_quotes = !in_quotes;
+                    } else if b == b')' && !in_quotes {
+                        close_paren = Some(k);
+                        break;
+                    }
+                    k += 1;
+                }
+                if let Some(end_paren) = close_paren {
+                    let raw_inner = markdown[close_bracket + 2..end_paren].trim();
+                    let (raw_target, rest) = if let Some(stripped) = raw_inner.strip_prefix('<') {
+                        match stripped.find('>') {
+                            Some(gt) => (&stripped[..gt], stripped[gt + 1..].trim()),
+                            None => (raw_inner, ""),
+                        }
+                    } else {
+                        match raw_inner.find(char::is_whitespace) {
+                            Some(ws) => (&raw_inner[..ws], raw_inner[ws..].trim()),
+                            None => (raw_inner, ""),
+                        }
+                    };
+                    let lower = raw_target.to_ascii_lowercase();
+                    let is_external = lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("data:")
+                        || lower.starts_with("file:")
+                        || lower.starts_with("mailto:")
+                        || raw_target.starts_with('#')
+                        || raw_target.starts_with('/');
+                    if !is_external && !raw_target.is_empty() {
+                        let cleaned = raw_target.trim_start_matches("./");
+                        if is_safe_plugin_relative_path(cleaned)
+                            && let Some(resolved) = resolve(cleaned)
+                        {
+                            out.push_str(&markdown[i..close_bracket + 2]);
+                            out.push_str(&resolved);
+                            if !rest.is_empty() {
+                                out.push(' ');
+                                out.push_str(rest);
+                            }
+                            out.push(')');
+                            i = end_paren + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
         }
-        let Ok(mut file) = fs::File::open(&path) else {
-            continue;
-        };
-        let mut buf = Vec::new();
-        if Read::by_ref(&mut file)
-            .take(MAX_README_BYTES as u64)
-            .read_to_end(&mut buf)
-            .is_ok()
-        {
-            return Some(String::from_utf8_lossy(&buf).into_owned());
+        let ch = markdown[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn resolve_local_markdown_image(dir: &Path, rel: &str) -> Option<String> {
+    if !is_safe_plugin_relative_path(rel) {
+        return None;
+    }
+    let path = dir.join(rel);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    path_to_file_uri(&path)
+}
+
+fn read_bounded_readme_with_images(dir: &Path) -> Option<String> {
+    for candidate in ["README.md", "readme.md", "Readme.md"] {
+        if let Some(raw) = read_bounded_file_string(&dir.join(candidate)) {
+            return Some(rewrite_markdown_relative_images(&raw, |rel| {
+                resolve_local_markdown_image(dir, rel)
+            }));
         }
     }
     None
+}
+
+fn read_bounded_localized_readmes(
+    dir: &Path,
+    manifest: &PluginManifest,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (tag, rel) in &manifest.readme_locales {
+        if !is_safe_plugin_relative_path(rel) {
+            continue;
+        }
+        if let Some(raw) = read_bounded_file_string(&dir.join(rel)) {
+            out.insert(
+                tag.clone(),
+                rewrite_markdown_relative_images(&raw, |img_rel| {
+                    resolve_local_markdown_image(dir, img_rel)
+                }),
+            );
+        }
+    }
+    for tag in [
+        "en", "zh-CN", "zh-TW", "ja", "ko", "de", "fr", "es", "pt-BR", "ru",
+    ] {
+        if out.contains_key(tag) {
+            continue;
+        }
+        let candidate = dir.join(format!("README.{tag}.md"));
+        if let Some(raw) = read_bounded_file_string(&candidate) {
+            out.insert(
+                tag.to_owned(),
+                rewrite_markdown_relative_images(&raw, |img_rel| {
+                    resolve_local_markdown_image(dir, img_rel)
+                }),
+            );
+        }
+    }
+    out
+}
+
+fn resolve_local_screenshots(
+    dir: &Path,
+    manifest: &PluginManifest,
+) -> Vec<PluginResolvedScreenshot> {
+    manifest
+        .screenshots
+        .iter()
+        .filter_map(|shot| {
+            let url = resolve_local_markdown_image(dir, &shot.path)?;
+            Some(PluginResolvedScreenshot {
+                url,
+                caption: shot.caption.clone(),
+                caption_locales: shot.caption_locales.clone(),
+            })
+        })
+        .collect()
 }
 
 fn redact_secret_hint(plaintext: &str) -> String {

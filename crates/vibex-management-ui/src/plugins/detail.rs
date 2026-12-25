@@ -4,18 +4,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 use serde_json::Value;
 use vibex_core::{
     InstalledPlugin, PluginAutoUpdatePolicy, PluginDetailResponse, PluginLifecycleState,
-    PluginManifest, PluginMarketDetail, PluginTrustTier,
+    PluginManifest, PluginMarketDetail, PluginResolvedScreenshot, PluginTrustTier,
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, UnderlineTabItem, accent_cta_btn, callout_banner, centered_stage,
-    danger_btn, empty_state, format_compact_number, ghost_btn, icons, kv_row, markdown_view,
-    muted_pill, secondary_btn, secret_field, section_card, setting_row, skeleton_bar, status_badge,
-    status_pill, text_field, toggle_switch, tonal_tile, workbench_breadcrumb_bar,
-    workbench_underline_tabs,
+    danger_btn, empty_state, format_compact_number, ghost_btn, icons, kv_row,
+    markdown_view_with_image_press, muted_pill, secondary_btn, secret_field, section_card,
+    setting_row, skeleton_bar, status_badge, status_pill, text_field, toggle_switch, tonal_tile,
+    workbench_breadcrumb_bar, workbench_underline_tabs,
 };
 
 use crate::{
@@ -43,8 +43,20 @@ pub fn render_plugin_detail_workbench(
     let market_detail = plugins.market_detail.as_ref();
 
     let display_name = installed_detail
-        .map(|d| d.plugin.display_name.clone())
-        .or_else(|| market_detail.map(|m| m.entry.name.clone()))
+        .map(|d| {
+            super::localized_plugin_text(
+                &d.plugin.display_name,
+                &d.plugin.manifest.name_locales,
+                locale,
+            )
+            .to_owned()
+        })
+        .or_else(|| {
+            market_detail.map(|m| {
+                super::localized_plugin_text(&m.entry.name, &m.entry.name_locales, locale)
+                    .to_owned()
+            })
+        })
         .or_else(|| plugins.selected_detail_id.clone())
         .unwrap_or_else(|| i18n::nav_plugins_label(locale).to_string());
 
@@ -101,7 +113,7 @@ pub fn render_plugin_detail_workbench(
                 DETAIL_STAGE_MAX_WIDTH,
                 STAGE_HORIZONTAL_PADDING,
                 empty_state(
-                    icons::package(),
+                    icons::extension_puzzle(),
                     locale.tr(
                         "Plugin details unavailable",
                         "无法加载插件详情",
@@ -263,7 +275,7 @@ fn render_identity_plate(
     let fallback_icon = if !manifest.contributes.themes.is_empty() {
         icons::palette()
     } else {
-        icons::package()
+        icons::extension_puzzle()
     };
     let icon_tile = resource_mark_slot(icon_uri, fallback_icon, 48.0, theme).into_element();
 
@@ -505,7 +517,7 @@ fn render_identity_plate(
 
     detail_identity_plate_with_extras(
         icon_tile,
-        manifest.name.clone(),
+        super::localized_plugin_text(&manifest.name, &manifest.name_locales, locale).to_owned(),
         Some(
             status_badge(i18n::plugin_trust_label(trust_tier, locale), trust_color).into_element(),
         ),
@@ -772,10 +784,88 @@ fn render_overview_tab(
         ));
     }
 
-    // README Markdown.
-    let readme = installed_detail
-        .and_then(|d| d.readme_markdown.as_deref())
-        .or_else(|| market_detail.and_then(|m| m.readme_markdown.as_deref()));
+    // Preview screenshots gallery (installed local files or marketplace CDN).
+    let screenshots: &[PluginResolvedScreenshot] = installed_detail
+        .filter(|d| !d.screenshots.is_empty())
+        .map(|d| d.screenshots.as_slice())
+        .or_else(|| market_detail.map(|m| m.screenshots.as_slice()))
+        .unwrap_or(&[]);
+    if !screenshots.is_empty() {
+        let lightbox_items: Vec<(String, Option<String>)> = screenshots
+            .iter()
+            .map(|shot| {
+                let cap = shot.caption.as_deref().map(|c| {
+                    super::localized_plugin_text(c, &shot.caption_locales, locale).to_owned()
+                });
+                (shot.url.clone(), cap)
+            })
+            .collect();
+
+        let mut gallery = view()
+            .w_full()
+            .p(px(14.0))
+            .flex_row()
+            .flex_wrap()
+            .gap(px(12.0));
+        for (idx, shot) in screenshots.iter().enumerate() {
+            let cap_text = shot
+                .caption
+                .as_deref()
+                .map(|c| super::localized_plugin_text(c, &shot.caption_locales, locale).to_owned());
+            let items_for_click = lightbox_items.clone();
+            let mut card = view()
+                .flex_1()
+                .min_w(px(260.0))
+                .max_w(px(420.0))
+                .rounded(px(10.0))
+                .overflow_hidden()
+                .bg(theme.tile_surface)
+                .border_1()
+                .border_color(theme.card_border)
+                .flex_col()
+                .cursor_pointer()
+                .on_press(move |_: &PressEvent| {
+                    local
+                        .screenshot_lightbox
+                        .set(Some((items_for_click.clone(), idx)));
+                })
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(184.0))
+                        .bg(theme.surface_subtle)
+                        .overflow_hidden()
+                        .child(
+                            image(ImageSrc::from(shot.url.clone()))
+                                .w_full()
+                                .h_full()
+                                .object_fit(ResizeMode::Cover)
+                                .fade_duration(120.0),
+                        ),
+                );
+            if let Some(caption) = cap_text.filter(|c| !c.trim().is_empty()) {
+                card = card.child(
+                    view().w_full().px(px(10.0)).py(px(8.0)).child(
+                        text(caption)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary)
+                            .truncate(),
+                    ),
+                );
+            }
+            gallery = gallery.child(card);
+        }
+        col = col.child(section_card(
+            Some(locale.tr("Screenshots", "效果预览", "效果預覽")),
+            None,
+            None,
+            vec![gallery.into_element()],
+            theme,
+        ));
+    }
+
+    // Localized README Markdown with relative images rewritten and click-to-zoom.
+    let readme = resolve_localized_readme(installed_detail, market_detail, locale);
     if let Some(md) = readme.filter(|s| !s.trim().is_empty()) {
         col = col.child(section_card(
             Some("README"),
@@ -784,9 +874,18 @@ fn render_overview_tab(
             vec![
                 view()
                     .p(px(14.0))
-                    .child(markdown_view(md.to_owned(), "", theme, move |url| {
-                        local.external_link_confirm.set(Some(url));
-                    }))
+                    .child(markdown_view_with_image_press(
+                        md.to_owned(),
+                        "",
+                        theme,
+                        move |url| {
+                            local.external_link_confirm.set(Some(url));
+                        },
+                        move |src, alt| {
+                            let cap = (!alt.trim().is_empty()).then_some(alt);
+                            local.screenshot_lightbox.set(Some((vec![(src, cap)], 0)));
+                        },
+                    ))
                     .into_element(),
             ],
             theme,
@@ -961,15 +1060,9 @@ fn render_settings_tab(
     {
         let mut form_rows: Vec<AnyElement> = Vec::new();
         for (key, prop) in properties {
-            let title = prop
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(key.as_str())
-                .to_string();
-            let desc = prop
-                .get("description")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            let title = localized_schema_string(prop, "title", "titleLocales", locale)
+                .unwrap_or_else(|| key.clone());
+            let desc = localized_schema_string(prop, "description", "descriptionLocales", locale);
             let is_secret = prop.get("format").and_then(Value::as_str) == Some("secret");
             let prop_type = prop.get("type").and_then(Value::as_str).unwrap_or("string");
 
@@ -1649,4 +1742,53 @@ fn lifecycle_color(state: PluginLifecycleState, theme: NshTheme) -> Hsla {
         PluginLifecycleState::PendingApproval | PluginLifecycleState::Incompatible => theme.warning,
         PluginLifecycleState::DisabledByAdvisory | PluginLifecycleState::Error => theme.danger,
     }
+}
+
+fn resolve_localized_readme<'a>(
+    installed_detail: Option<&'a PluginDetailResponse>,
+    market_detail: Option<&'a PluginMarketDetail>,
+    locale: NshLocale,
+) -> Option<&'a str> {
+    let pick_from = |default_md: Option<&'a str>, locales: &'a BTreeMap<String, String>| {
+        if !locales.is_empty() {
+            let localized = super::localized_plugin_text("", locales, locale);
+            if !localized.trim().is_empty() {
+                return Some(localized);
+            }
+        }
+        default_md.filter(|s| !s.trim().is_empty())
+    };
+    installed_detail
+        .and_then(|d| pick_from(d.readme_markdown.as_deref(), &d.readme_locales))
+        .or_else(|| {
+            market_detail.and_then(|m| pick_from(m.readme_markdown.as_deref(), &m.readme_locales))
+        })
+}
+
+fn localized_schema_string(
+    prop: &Value,
+    base_key: &str,
+    locales_key: &str,
+    locale: NshLocale,
+) -> Option<String> {
+    let x_key = format!("x-{locales_key}");
+    let map = prop
+        .get(locales_key)
+        .or_else(|| prop.get(&x_key))
+        .and_then(Value::as_object);
+    if let Some(obj) = map {
+        let mut locales = BTreeMap::new();
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                locales.insert(k.clone(), s.to_owned());
+            }
+        }
+        let localized = super::localized_plugin_text("", &locales, locale);
+        if !localized.trim().is_empty() {
+            return Some(localized.to_owned());
+        }
+    }
+    prop.get(base_key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
 }

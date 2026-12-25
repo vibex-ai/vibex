@@ -41,6 +41,9 @@ pub const PLUGIN_WORKSPACE_FILE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Canonical list of all `@vibex/api` `HostChannel` RPC method names.
 pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
+    // Host environment & own settings (always-allowed read-only)
+    "vibex.app.locale",
+    "vibex.app.settings",
     // Workspace
     "vibex.workspace.listWorkspaces",
     "vibex.workspace.activeWorkspace",
@@ -190,6 +193,11 @@ impl EffectivePluginGrants {
         let has_key = |k: &str| granted_keys.contains(k);
 
         let mut allowed_host_rpcs = BTreeSet::new();
+        // Zero-privilege host environment metadata and the plugin's own
+        // non-secret settings are always readable so every UI plugin can
+        // localize cleanly and honor its declared settingsSchema.
+        allowed_host_rpcs.insert("vibex.app.locale".to_owned());
+        allowed_host_rpcs.insert("vibex.app.settings".to_owned());
         if has_key("workspace.read") {
             for method in [
                 "vibex.workspace.listWorkspaces",

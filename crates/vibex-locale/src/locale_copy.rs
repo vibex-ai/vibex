@@ -53144,6 +53144,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Запись экрана",
     },
     CopyRow {
+        en: "Screenshots",
+        ja: "スクリーンショット",
+        ko: "스크린샷",
+        de: "Screenshots",
+        fr: "Captures d'écran",
+        es: "Capturas de pantalla",
+        pt_br: "Capturas de tela",
+        ru: "Скриншоты",
+    },
+    CopyRow {
         en: "Scroll half a page down.",
         ja: "半ページ下にスクロールします。",
         ko: "반 페이지 아래로 스크롤합니다.",

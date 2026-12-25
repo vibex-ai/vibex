@@ -52,7 +52,7 @@ fn nav_entries(snap: &ManagementSnapshot) -> Vec<NavEntry> {
         NavEntry {
             section: ManagementSection::Plugins,
             label: i18n::nav_plugins_label(locale),
-            icon: icons::package(),
+            icon: icons::extension_puzzle(),
             count: snap.nav.plugins_count,
             gateway_running: false,
             attention_dot: snap.nav.plugins_attention,

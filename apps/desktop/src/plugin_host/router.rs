@@ -1205,6 +1205,51 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         }
 
         // -------------------------------------------------------------------
+        // vibex.app.* (host locale & plugin's own non-secret settings)
+        // -------------------------------------------------------------------
+        "vibex.app.locale" => {
+            let nsh_locale = crate::nsh_host::current_nsh_locale();
+            call.resolve(json!({
+                "locale": nsh_locale.shared().tag(),
+                "bcp47": nsh_locale.bcp47(),
+            }));
+        }
+        "vibex.app.settings" => {
+            let mut merged = Map::new();
+            if let Some(props) = ctx
+                .manifest
+                .contributes
+                .settings_schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+            {
+                for (key, prop) in props {
+                    let is_secret = prop.get("format").and_then(Value::as_str) == Some("secret");
+                    if !is_secret && let Some(default_val) = prop.get("default") {
+                        merged.insert(key.clone(), default_val.clone());
+                    }
+                }
+            }
+            if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
+                call.resolve(json!({ "values": merged }));
+                return;
+            }
+            let plugin_id = ctx.plugin_id.clone();
+            spawn_backend_rpc(ctx, call, move |backend| async move {
+                let detail = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest { plugin_id })
+                    .await
+                    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                for entry in detail.settings {
+                    merged.insert(entry.setting_key, entry.value);
+                }
+                Ok(json!({ "values": merged }))
+            });
+        }
+
+        // -------------------------------------------------------------------
         // vibex.mcp.* (strictly scoped to plugin's own declared servers)
         // -------------------------------------------------------------------
         "vibex.mcp.status" => {

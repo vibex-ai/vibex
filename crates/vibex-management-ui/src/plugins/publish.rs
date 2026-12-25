@@ -375,7 +375,7 @@ pub fn render_create_with_ai_modal(
     let templates = [
         (
             PluginCreateStarterTemplate::NativeUi,
-            icons::package(),
+            icons::extension_puzzle(),
             locale.tr("Native UI Plugin", "原生界面插件", "原生介面外掛"),
             locale.tr(
                 "Sandboxed nsh(js) panel with @vibex/api HostChannel & hot reload.",

@@ -355,7 +355,17 @@ impl PluginViewMount {
     /// embedded `AppView`.
     pub fn sync_environment(&mut self, reduced_motion: bool, cx: &mut Context<Self>) {
         self.reduced_motion = reduced_motion;
+        let prev_locale = self.env.last_locale;
         self.env.sync(&self.nsh_view, reduced_motion, cx);
+        if self.env.last_locale != prev_locale {
+            self.push_host_event(
+                "locale.changed",
+                json!({
+                    "locale": self.env.last_locale.shared().tag(),
+                    "bcp47": self.env.last_locale.bcp47(),
+                }),
+            );
+        }
     }
 
     /// Immediately stops the plugin's QuickJS engine and releases GPU textures.

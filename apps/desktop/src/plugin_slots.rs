@@ -770,7 +770,7 @@ impl PluginSlotManager {
                                 .min_w_0()
                                 .child(
                                     Icon::default()
-                                        .path("icons/vibex/boxes.svg")
+                                        .path("icons/vibex/puzzle.svg")
                                         .size(px(14.0))
                                         .text_color(theme.muted_foreground),
                                 )

@@ -76957,7 +76957,7 @@ impl VibexWorkbench {
                     .child(
                         right_rail_activity_button(
                             id,
-                            Icon::default().path("icons/vibex/boxes.svg"),
+                            Icon::default().path("icons/vibex/puzzle.svg"),
                         )
                         .tooltip(tooltip_text)
                         .selected(selected)
