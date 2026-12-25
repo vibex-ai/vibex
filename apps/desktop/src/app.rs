@@ -81283,9 +81283,13 @@ impl VibexWorkbench {
     pub(crate) fn sync_workbench_window_backdrop_from_handle(&self, cx: &mut Context<Self>) {
         if let Some(window_handle) = self.window_handle {
             let wb = cx.weak_entity();
-            let _ = window_handle.update(cx, |_, window, cx| {
-                let _ = wb.update(cx, |this, cx| {
-                    this.sync_workbench_window_backdrop(window, cx);
+            // Deferred so the active `VibexWorkbench` lease (and any enclosing
+            // window update) is released before re-entering the window.
+            cx.defer(move |cx| {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = wb.read_with(cx, |this, cx| {
+                        this.sync_workbench_window_backdrop(window, cx);
+                    });
                 });
             });
         }
@@ -176273,6 +176277,52 @@ mod tests {
             });
             assert_eq!(active, section, "the section still has to become active");
         }
+    }
+
+    /// Synchronizing the OS window backdrop from a background/runtime event
+    /// must not re-enter `VibexWorkbench` while it is already leased.
+    ///
+    /// Plugin governance patrol, `PluginsChanged::CatalogChanged`, and local
+    /// plugin theme hot-reload all call
+    /// `sync_workbench_window_backdrop_from_handle` inside an active
+    /// `VibexWorkbench` update. Synchronously opening the window handle and
+    /// updating the workbench there double-leases `VibexWorkbench` and panics
+    /// with "cannot update `vibex_desktop::app::VibexWorkbench` while it is
+    /// already being updated". Deferring the window sync lets the outer lease
+    /// return first.
+    #[gpui::test]
+    fn sync_workbench_window_backdrop_from_handle_does_not_reenter_workbench(
+        cx: &mut TestAppContext,
+    ) {
+        struct LeasedWorkbenchProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for LeasedWorkbenchProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let workbench = cx.new(|cx| {
+                let mut ui_state = DesktopUiStateV1::default();
+                ui_state.appearance.locale = LocaleMode::En;
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx)
+            });
+            LeasedWorkbenchProbe { workbench }
+        });
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+
+        assert!(
+            workbench.read_with(cx, |wb, _| wb.window_handle.is_some()),
+            "workbench must hold its window handle so backdrop sync exercises it"
+        );
+        workbench.update(cx, |workbench, cx| {
+            workbench.sync_workbench_window_backdrop_from_handle(cx);
+        });
+        cx.run_until_parked();
     }
 
     /// A provisioning event that opens the progress dialog must not re-lease

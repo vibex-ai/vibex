@@ -1095,14 +1095,18 @@ impl VibexWorkbench {
             .insert(session_id.to_string());
         if let Some(handle) = window_handle {
             let entity = cx.weak_entity();
-            let _ = cx.update_window(handle, move |_, window, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.start_message_schedule_timer(window, cx);
-                    // A deadline that is already due — a client asking for the
-                    // message now, which is a deadline of "now" — is released on
-                    // this pass rather than on a tick of a clock that may not
-                    // have been running at all.
-                    this.dispatch_due_messages(unix_timestamp_ms(), window, cx);
+            // Deferred so the active `VibexWorkbench` lease is released before
+            // re-entering the workbench inside the window update.
+            cx.defer(move |cx| {
+                let _ = cx.update_window(handle, move |_, window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.start_message_schedule_timer(window, cx);
+                        // A deadline that is already due — a client asking for the
+                        // message now, which is a deadline of "now" — is released on
+                        // this pass rather than on a tick of a clock that may not
+                        // have been running at all.
+                        this.dispatch_due_messages(unix_timestamp_ms(), window, cx);
+                    });
                 });
             });
         }
