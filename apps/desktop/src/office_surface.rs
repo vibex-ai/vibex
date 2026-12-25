@@ -1,5 +1,6 @@
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -15,8 +16,8 @@ use gpui_component::{
     v_flex,
 };
 use vibex_content::{
-    OfficeDocumentController, OfficeDocumentModel, OfficeFileKind, OfficePresentationDocument,
-    OfficeSheetDocument, OfficeTextDocument,
+    OFFICE_MAX_DECODED_BYTES, OfficeDocumentController, OfficeDocumentModel, OfficeFileKind,
+    OfficePresentationDocument, OfficeSheetDocument, OfficeTextDocument,
 };
 
 use crate::locale;
@@ -613,6 +614,94 @@ impl Render for OfficeSurface {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum OfficeSourceRead {
+    Bytes(Vec<u8>),
+    ExceedsLimit,
+}
+
+/// Opens a supported Office document once (`O_NONBLOCK` on Linux/macOS,
+/// allowing symlinks to regular files while rejecting directories and FIFOs)
+/// and bounds reads to `max_bytes + 1` bytes before `OfficeDocumentController::open`.
+fn read_office_source_bounded(path: &Path, max_bytes: usize) -> io::Result<OfficeSourceRead> {
+    let path_meta = fs::metadata(path)?;
+    if !path_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "office document is not a regular file",
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(error) if error.raw_os_error() == Some(libc::EISDIR) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "office document is not a regular file",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(21) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "office document is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::IsADirectory => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "office document is not a regular file",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "office document is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "office document changed during open",
+            ));
+        }
+    }
+    if fd_meta.len() > max_bytes as u64 {
+        return Ok(OfficeSourceRead::ExceedsLimit);
+    }
+
+    let initial_cap = fd_meta.len().min(max_bytes as u64).min(1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Ok(OfficeSourceRead::ExceedsLimit);
+    }
+    Ok(OfficeSourceRead::Bytes(bytes))
+}
+
 /// Runs off the UI thread: reads and parses the document into a fresh
 /// controller so large files never block rendering.
 fn load_office_document(
@@ -630,8 +719,14 @@ fn load_office_document(
         );
     }
     let bytes = if OfficeFileKind::from_path(&path).supported() {
-        match fs::read(&path) {
-            Ok(bytes) => bytes,
+        match read_office_source_bounded(&path, OFFICE_MAX_DECODED_BYTES) {
+            Ok(OfficeSourceRead::Bytes(bytes)) => bytes,
+            Ok(OfficeSourceRead::ExceedsLimit) => {
+                // Delegate to `controller.open` with an empty buffer so it records
+                // the exact `office_source_size_invalid` failure & lifecycle state
+                // without allocating > OFFICE_MAX_DECODED_BYTES.
+                Vec::new()
+            }
             Err(error) => {
                 return (
                     controller,
@@ -825,5 +920,108 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn office_source_reader_bounds_oversized_files_allows_regular_symlinks_and_rejects_dirs_and_fifos()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Regular file within bound reads cleanly; smaller custom limit returns ExceedsLimit.
+        let regular = dir.path().join("notes.docx");
+        fs::write(&regular, b"regular-office-bytes").expect("write regular");
+        assert_eq!(
+            read_office_source_bounded(&regular, OFFICE_MAX_DECODED_BYTES).expect("read regular"),
+            OfficeSourceRead::Bytes(b"regular-office-bytes".to_vec())
+        );
+        assert_eq!(
+            read_office_source_bounded(&regular, 8).expect("small limit"),
+            OfficeSourceRead::ExceedsLimit
+        );
+
+        // Oversized (> OFFICE_MAX_DECODED_BYTES) regular file stops without slurping
+        // and preserves OfficeDocumentController::open's exact size error contract.
+        let huge = dir.path().join("huge.xlsx");
+        let huge_file = fs::File::create(&huge).expect("create huge");
+        huge_file
+            .set_len((OFFICE_MAX_DECODED_BYTES as u64) + 4096)
+            .expect("set_len huge");
+        assert_eq!(
+            read_office_source_bounded(&huge, OFFICE_MAX_DECODED_BYTES).expect("bounded huge"),
+            OfficeSourceRead::ExceedsLimit
+        );
+        let (_, huge_phase) = load_office_document(huge, 1);
+        match huge_phase {
+            OfficeSurfacePhase::Error { code, .. } => {
+                assert_eq!(code, "office_source_size_invalid");
+            }
+            other => panic!("expected office_source_size_invalid, got {other:?}"),
+        }
+
+        // Directory disguised with a supported extension is rejected as office_source_read_failed.
+        let dir_doc = dir.path().join("folder.docx");
+        fs::create_dir(&dir_doc).expect("mkdir");
+        assert!(read_office_source_bounded(&dir_doc, OFFICE_MAX_DECODED_BYTES).is_err());
+        let (_, dir_phase) = load_office_document(dir_doc, 1);
+        match dir_phase {
+            OfficeSurfacePhase::Error { code, .. } => {
+                assert_eq!(code, "office_source_read_failed");
+            }
+            other => panic!("expected office_source_read_failed for directory, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink to a regular Office file MUST continue to be readable.
+            let link_doc = dir.path().join("linked.docx");
+            symlink(&regular, &link_doc).expect("symlink regular");
+            assert_eq!(
+                read_office_source_bounded(&link_doc, OFFICE_MAX_DECODED_BYTES)
+                    .expect("read symlink to regular"),
+                OfficeSourceRead::Bytes(b"regular-office-bytes".to_vec())
+            );
+            // Passing the symlink through load_office_document must reach controller.open
+            // (failing archive parsing rather than office_source_read_failed).
+            let (_, link_phase) = load_office_document(link_doc, 1);
+            match link_phase {
+                OfficeSurfacePhase::Error { code, .. } => {
+                    assert_ne!(
+                        code, "office_source_read_failed",
+                        "symlink to regular file must be opened"
+                    );
+                }
+                other => panic!("unexpected phase for non-zip docx symlink: {other:?}"),
+            }
+
+            // FIFO (and symlink to FIFO) must be rejected immediately without hanging.
+            let fifo_doc = dir.path().join("pipe.xlsx");
+            let status = Command::new("mkfifo")
+                .arg(&fifo_doc)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo should succeed");
+            assert!(read_office_source_bounded(&fifo_doc, OFFICE_MAX_DECODED_BYTES).is_err());
+            let (_, fifo_phase) = load_office_document(fifo_doc.clone(), 1);
+            match fifo_phase {
+                OfficeSurfacePhase::Error { code, .. } => {
+                    assert_eq!(code, "office_source_read_failed");
+                }
+                other => panic!("expected office_source_read_failed for FIFO, got {other:?}"),
+            }
+
+            let fifo_link = dir.path().join("pipe-link.pptx");
+            symlink(&fifo_doc, &fifo_link).expect("symlink fifo");
+            let (_, fifo_link_phase) = load_office_document(fifo_link, 1);
+            match fifo_link_phase {
+                OfficeSurfacePhase::Error { code, .. } => {
+                    assert_eq!(code, "office_source_read_failed");
+                }
+                other => {
+                    panic!("expected office_source_read_failed for FIFO symlink, got {other:?}")
+                }
+            }
+        }
     }
 }

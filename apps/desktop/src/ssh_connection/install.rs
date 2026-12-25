@@ -6,6 +6,7 @@
 //! left running and remains available through `previous`.
 
 use std::fmt;
+#[cfg(all(test, unix))]
 use std::fs;
 #[cfg(all(test, unix))]
 use std::path::Path;
@@ -80,7 +81,7 @@ pub fn install_artifact(
             "the server artifact digest is invalid",
         ));
     }
-    let bytes = fs::read(&artifact.path).map_err(|_| {
+    let bytes = super::dev_artifact::read_server_tarball(&artifact.path).map_err(|_| {
         InstallError::new(
             "ssh_install_artifact_read_failed",
             "the downloaded server artifact could not be read",
@@ -573,5 +574,105 @@ mod tests {
         );
         assert!(root.join("0.1.0/vibex-server").is_file());
         assert!(root.join("0.2.0/vibex-server").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_artifact_bounds_size_allows_regular_symlinks_and_rejects_dirs_and_fifos() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("upload.bin");
+        let ssh = fake_ssh(dir.path(), &capture, false);
+        let command = SshCommand::for_destination(&ssh, &destination(), None).unwrap();
+
+        // Symlink to regular tarball uploads cleanly.
+        let body = b"linked-tarball";
+        let real = dir.path().join("real.tar.gz");
+        fs::write(&real, body).unwrap();
+        let linked = dir.path().join("linked.tar.gz");
+        symlink(&real, &linked).unwrap();
+        let linked_artifact = LocalArtifact {
+            path: linked,
+            version: "0.1.0-rc.8".to_string(),
+            arch: RemoteArch::X86_64,
+            size: body.len() as u64,
+            sha256: hex_digest(body),
+        };
+        install_artifact(
+            &command,
+            &linked_artifact,
+            "/home/dev/.local/share/vibex/server",
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&capture).unwrap(), body);
+
+        // Oversized (> 512 MiB) sparse tarball is rejected before reading.
+        let huge = dir.path().join("huge.tar.gz");
+        let huge_file = fs::File::create(&huge).unwrap();
+        huge_file
+            .set_len(super::super::dev_artifact::MAX_SERVER_ARTIFACT_BYTES + 1)
+            .unwrap();
+        let huge_artifact = LocalArtifact {
+            path: huge,
+            version: "0.1.0-rc.8".to_string(),
+            arch: RemoteArch::X86_64,
+            size: super::super::dev_artifact::MAX_SERVER_ARTIFACT_BYTES + 1,
+            sha256: hex_digest(b"x"),
+        };
+        let err = install_artifact(
+            &command,
+            &huge_artifact,
+            "/home/dev/.local/share/vibex/server",
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ssh_install_artifact_read_failed");
+
+        // Directory is rejected.
+        let dir_path = dir.path().join("dir.tar.gz");
+        fs::create_dir(&dir_path).unwrap();
+        let dir_artifact = LocalArtifact {
+            path: dir_path,
+            version: "0.1.0-rc.8".to_string(),
+            arch: RemoteArch::X86_64,
+            size: 4,
+            sha256: hex_digest(b"1234"),
+        };
+        let err = install_artifact(
+            &command,
+            &dir_artifact,
+            "/home/dev/.local/share/vibex/server",
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ssh_install_artifact_read_failed");
+
+        // FIFO is rejected immediately without blocking.
+        let fifo = dir.path().join("artifact.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fifo_artifact = LocalArtifact {
+            path: fifo,
+            version: "0.1.0-rc.8".to_string(),
+            arch: RemoteArch::X86_64,
+            size: 4,
+            sha256: hex_digest(b"1234"),
+        };
+        let err = install_artifact(
+            &command,
+            &fifo_artifact,
+            "/home/dev/.local/share/vibex/server",
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ssh_install_artifact_read_failed");
     }
 }

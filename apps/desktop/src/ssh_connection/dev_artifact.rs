@@ -26,6 +26,7 @@
 
 use std::cmp::Ordering;
 use std::fs;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use semver::Version;
@@ -45,6 +46,100 @@ const LEGACY_VERSION_ENV: &str = "VIBEX_WSL_E2E_VERSION";
 const CHANNEL_ENV: &str = "VIBEX_CHANNEL";
 const TARBALL_PREFIX: &str = "vibex-server-";
 const MAX_VERSION_CHARS: usize = 64;
+pub(super) const MAX_SERVER_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Opens a local server artifact tarball once (`O_NONBLOCK` on Linux/macOS,
+/// allowing symlinks to regular build artifacts while rejecting directories
+/// and FIFOs) and bounds reads to `max_bytes`.
+pub(super) fn read_server_tarball_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let path_meta = fs::metadata(path)?;
+    if !path_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server artifact is not a regular file",
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(error) if error.raw_os_error() == Some(libc::EISDIR) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server artifact is not a regular file",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(21) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server artifact is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::IsADirectory => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server artifact is not a regular file",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server artifact is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server artifact changed during open",
+            ));
+        }
+    }
+    if fd_meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("server artifact exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+
+    let initial_cap =
+        usize::try_from(fd_meta.len().min(max_bytes).min(4 * 1024 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("server artifact exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn read_server_tarball(path: &Path) -> io::Result<Vec<u8>> {
+    read_server_tarball_bounded(path, MAX_SERVER_ARTIFACT_BYTES)
+}
 
 const fn eq_ignore_ascii_case(left: &str, right: &str) -> bool {
     let left = left.as_bytes();
@@ -247,7 +342,7 @@ fn from_file(
     arch: RemoteArch,
 ) -> Result<LocalArtifact, DevArtifactError> {
     validate_file_target(path, target_os, arch)?;
-    let bytes = fs::read(path).map_err(|error| {
+    let bytes = read_server_tarball(path).map_err(|error| {
         DevArtifactError::new(
             "ssh_dev_artifact_unreadable",
             format!(
@@ -867,5 +962,60 @@ mod tests {
         ));
         assert!(!allows_override(false, None, Some("rc"), None));
         assert!(!allows_override(false, None, Some("stable"), None));
+    }
+
+    #[test]
+    fn tarball_reader_bounds_size_allows_regular_symlinks_and_rejects_dirs_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = write_artifact(
+            dir.path(),
+            "vibex-server-0.1.9-linux-x86_64.tar.gz",
+            b"tarball-payload",
+        );
+
+        assert_eq!(read_server_tarball(&regular).unwrap(), b"tarball-payload");
+        assert!(read_server_tarball_bounded(&regular, 4).is_err());
+
+        // Directory is rejected by the bounded tarball reader.
+        let subdir = dir.path().join("subdir.tar.gz");
+        fs::create_dir(&subdir).unwrap();
+        assert!(read_server_tarball(&subdir).is_err());
+
+        // Oversized (> 512 MiB) sparse tarball is rejected without slurping.
+        let huge = dir
+            .path()
+            .join("vibex-server-0.1.9-linux-x86_64-huge.tar.gz");
+        let huge_file = fs::File::create(&huge).unwrap();
+        huge_file.set_len(MAX_SERVER_ARTIFACT_BYTES + 1).unwrap();
+        assert!(read_server_tarball(&huge).is_err());
+        let err = from_path(&huge, None, "0.1.9", "linux", RemoteArch::X86_64).unwrap_err();
+        assert_eq!(err.code, "ssh_dev_artifact_unreadable");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            // Symlink to a regular build artifact MUST succeed.
+            let link = dir
+                .path()
+                .join("vibex-server-0.1.9-linux-x86_64-link.tar.gz");
+            symlink(&regular, &link).unwrap();
+            let artifact = from_path(&link, None, "0.1.9", "linux", RemoteArch::X86_64).unwrap();
+            assert_eq!(artifact.size, b"tarball-payload".len() as u64);
+
+            // FIFO must be rejected immediately without blocking.
+            let fifo = dir.path().join("vibex-server-0.1.9-linux-x86_64.fifo");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(read_server_tarball(&fifo).is_err());
+            let err = from_path(&fifo, None, "0.1.9", "linux", RemoteArch::X86_64).unwrap_err();
+            assert_eq!(err.code, "ssh_dev_artifact_unreadable");
+        }
     }
 }

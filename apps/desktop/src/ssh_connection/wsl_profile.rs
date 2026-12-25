@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,68 @@ pub const WSL_SCHEMA_VERSION: u32 = 1;
 const MAX_DISPLAY_NAME: usize = 256;
 const MAX_DISTRO_NAME: usize = 128;
 const MAX_PATH: usize = 1024;
+const MAX_WSL_PROFILE_STORE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WSL profile store must be a regular file",
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WSL profile store must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (lstat.dev(), lstat.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WSL profile store changed during open",
+            ));
+        }
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WSL profile store exceeds size limit",
+        ));
+    }
+
+    let initial_cap = meta.len().min(max_bytes as u64).min(1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WSL profile store exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,7 +154,8 @@ impl WslProfileStore {
     }
 
     pub fn load(&self) -> VibexResult<Vec<WslConnectionProfile>> {
-        let raw = match fs::read(&self.path) {
+        let raw = match read_regular_file_nofollow_bounded(&self.path, MAX_WSL_PROFILE_STORE_BYTES)
+        {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(_) => {
@@ -331,5 +394,64 @@ mod tests {
             "wsl_profile_invalid"
         );
         assert_eq!(fs::read(store.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn load_bounds_size_and_rejects_symlinks_dirs_and_fifos() {
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_store = WslProfileStore::at_home(missing_dir.path());
+        assert!(missing_store.load().unwrap().is_empty());
+
+        // Oversized (> 4 MiB) WSL profile store is rejected.
+        let oversized_dir = tempfile::tempdir().unwrap();
+        let oversized_store = WslProfileStore::at_home(oversized_dir.path());
+        let file = fs::File::create(oversized_store.path()).unwrap();
+        file.set_len((MAX_WSL_PROFILE_STORE_BYTES as u64) + 1)
+            .unwrap();
+        assert_eq!(
+            oversized_store.load().unwrap_err().code,
+            "wsl_profile_read_failed"
+        );
+
+        // Directory at store path is rejected.
+        let dir_home = tempfile::tempdir().unwrap();
+        let dir_store = WslProfileStore::at_home(dir_home.path());
+        fs::create_dir(dir_store.path()).unwrap();
+        assert_eq!(
+            dir_store.load().unwrap_err().code,
+            "wsl_profile_read_failed"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            let real_dir = tempfile::tempdir().unwrap();
+            let real_store = WslProfileStore::at_home(real_dir.path());
+            real_store.save(&[sample()]).unwrap();
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_store = WslProfileStore::at_home(sym_dir.path());
+            symlink(real_store.path(), sym_store.path()).unwrap();
+            assert_eq!(
+                sym_store.load().unwrap_err().code,
+                "wsl_profile_read_failed"
+            );
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_store = WslProfileStore::at_home(fifo_dir.path());
+            assert!(
+                Command::new("mkfifo")
+                    .arg(fifo_store.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                fifo_store.load().unwrap_err().code,
+                "wsl_profile_read_failed"
+            );
+        }
     }
 }

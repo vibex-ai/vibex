@@ -15,11 +15,12 @@
 //!    booting the embedded `DesktopRuntime`.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -40,7 +41,126 @@ use vibex_remote_client::{
 
 const LOCAL_ATTACH_CREDENTIAL_DIR: &str = "local-clients";
 const LOCAL_ATTACH_CREDENTIAL_FILE: &str = "desktop-local-attach.json";
-const LOCAL_ATTACH_CREDENTIAL_TMP: &str = ".desktop-local-attach.json.tmp";
+const MAX_LOCAL_HOME_ATTACH_FILE_BYTES: usize = 64 * 1024;
+const MAX_LOCAL_ATTACH_TEMP_ATTEMPTS: usize = 64;
+static LOCAL_ATTACH_CREDENTIAL_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local home attach file must be a regular file",
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local home attach file must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (lstat.dev(), lstat.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local home attach file changed during open",
+            ));
+        }
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local home attach file exceeds size limit",
+        ));
+    }
+
+    let initial_cap = meta.len().min(max_bytes as u64) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local home attach file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn create_unique_private_temp(
+    dir: &Path,
+    file_name: &str,
+    seq_counter: &AtomicU64,
+) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_LOCAL_ATTACH_TEMP_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary local attach credential file",
+    ))
+}
+
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
 
 /// Structured description of whoever currently holds `<home>/.vibex-runtime.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,9 +306,12 @@ pub fn probe_local_home_owner(home: &Path) -> LocalHomeLockOwner {
         };
     }
 
-    let lock_summary = fs::read(home.join(DESKTOP_RUNTIME_LOCK_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<LockFileSummary>(&raw).ok());
+    let lock_summary = read_regular_file_nofollow_bounded(
+        &home.join(DESKTOP_RUNTIME_LOCK_FILE),
+        MAX_LOCAL_HOME_ATTACH_FILE_BYTES,
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_slice::<LockFileSummary>(&raw).ok());
     let owner_kind = lock_summary
         .as_ref()
         .and_then(|summary| infer_owner_kind(&summary.application_id));
@@ -456,8 +579,12 @@ fn local_attach_credential_path(home: &Path) -> PathBuf {
 }
 
 fn load_local_attach_credential(home: &Path) -> Option<StoredLocalAttachCredential> {
-    let raw = fs::read_to_string(local_attach_credential_path(home)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let raw = read_regular_file_nofollow_bounded(
+        &local_attach_credential_path(home),
+        MAX_LOCAL_HOME_ATTACH_FILE_BYTES,
+    )
+    .ok()?;
+    serde_json::from_slice(&raw).ok()
 }
 
 fn save_local_attach_credential(
@@ -465,6 +592,25 @@ fn save_local_attach_credential(
     bundle: &vibex_remote_client::PairingCodeClientBundle,
     pinned: Option<&str>,
     allow_insecure_local_dev: bool,
+) -> VibexResult<()> {
+    let stored = StoredLocalAttachCredential {
+        server_url: bundle.credential.server_url.clone(),
+        server_id: Some(bundle.server_id.clone()),
+        server_identity_public_key: bundle.credential.server_identity_public_key.clone(),
+        pinned_tls_certificate_der: pinned.map(str::to_string),
+        allow_insecure_local_dev,
+        server_kind: bundle.server_kind,
+        device_id: bundle.identity.device_id().clone(),
+        private_key: bundle.identity.private_key_base64(),
+        auth: bundle.credential.auth.clone(),
+    };
+    save_stored_local_attach_credential_with_seq(home, &stored, &LOCAL_ATTACH_CREDENTIAL_TEMP_SEQ)
+}
+
+fn save_stored_local_attach_credential_with_seq(
+    home: &Path,
+    stored: &StoredLocalAttachCredential,
+    seq_counter: &AtomicU64,
 ) -> VibexResult<()> {
     let dir = home.join(LOCAL_ATTACH_CREDENTIAL_DIR);
     fs::create_dir_all(&dir).map_err(|_| {
@@ -478,51 +624,32 @@ fn save_local_attach_credential(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
-    let stored = StoredLocalAttachCredential {
-        server_url: bundle.credential.server_url.clone(),
-        server_id: Some(bundle.server_id.clone()),
-        server_identity_public_key: bundle.credential.server_identity_public_key.clone(),
-        pinned_tls_certificate_der: pinned.map(str::to_string),
-        allow_insecure_local_dev,
-        server_kind: bundle.server_kind,
-        device_id: bundle.identity.device_id().clone(),
-        private_key: bundle.identity.private_key_base64(),
-        auth: bundle.credential.auth.clone(),
-    };
-    let encoded = serde_json::to_vec_pretty(&stored).map_err(|_| {
+    let encoded = serde_json::to_vec_pretty(stored).map_err(|_| {
         VibexError::storage(
             "local_attach_credential_encode_failed",
             "failed to encode local attachment credential",
         )
     })?;
-    let temp = dir.join(LOCAL_ATTACH_CREDENTIAL_TMP);
     let target = dir.join(LOCAL_ATTACH_CREDENTIAL_FILE);
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp).map_err(|_| {
-        VibexError::storage(
-            "local_attach_credential_write_failed",
-            "failed to write temporary local attachment credential",
-        )
-    })?;
-    file.write_all(&encoded)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| {
-            let _ = fs::remove_file(&temp);
-            VibexError::storage(
-                "local_attach_credential_write_failed",
-                "failed to flush local attachment credential",
-            )
-        })?;
+    let (temp, mut file) =
+        create_unique_private_temp(&dir, LOCAL_ATTACH_CREDENTIAL_FILE, seq_counter).map_err(
+            |_| {
+                VibexError::storage(
+                    "local_attach_credential_write_failed",
+                    "failed to write temporary local attachment credential",
+                )
+            },
+        )?;
+    let write_result = file.write_all(&encoded).and_then(|()| file.sync_all());
     drop(file);
-    #[cfg(windows)]
-    let _ = fs::remove_file(&target);
-    fs::rename(&temp, &target).map_err(|_| {
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(VibexError::storage(
+            "local_attach_credential_write_failed",
+            "failed to flush local attachment credential",
+        ));
+    }
+    replace_file(&temp, &target).map_err(|_| {
         let _ = fs::remove_file(&temp);
         VibexError::storage(
             "local_attach_credential_commit_failed",
@@ -641,5 +768,215 @@ mod tests {
 
         drop(handle);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_stored_credential() -> StoredLocalAttachCredential {
+        let device_id = DeviceId::new();
+        StoredLocalAttachCredential {
+            server_url: "https://127.0.0.1:8765".to_string(),
+            server_id: Some("srv-local-1".to_string()),
+            server_identity_public_key: Some("pub-key".to_string()),
+            pinned_tls_certificate_der: Some("cert-der".to_string()),
+            allow_insecure_local_dev: false,
+            server_kind: RemoteServerKind::default(),
+            device_id: device_id.clone(),
+            private_key: "secret-private-key".to_string(),
+            auth: RemoteAuthProof {
+                device_id,
+                auth_token: "secret-auth-token".to_string(),
+            },
+        }
+    }
+
+    fn credential_tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn save_local_attach_credential_writes_0600_atomically_and_avoids_symlink_traps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cred_dir = dir.path().join(LOCAL_ATTACH_CREDENTIAL_DIR);
+        let stored = sample_stored_credential();
+
+        let seq = AtomicU64::new(0);
+        save_stored_local_attach_credential_with_seq(dir.path(), &stored, &seq)
+            .expect("save credential");
+        let target = local_attach_credential_path(dir.path());
+        assert!(target.is_file());
+        assert!(credential_tmp_entries(&cred_dir).is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let loaded = load_local_attach_credential(dir.path()).expect("load saved credential");
+        assert_eq!(loaded.server_url, stored.server_url);
+        assert_eq!(loaded.private_key, stored.private_key);
+        assert_eq!(loaded.auth.auth_token, stored.auth.auth_token);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            // Pre-existing symlink at temp slot 0 must be skipped without touching its referent.
+            let victim_tmp = dir.path().join("victim-tmp.txt");
+            let pid = std::process::id();
+            let trap_tmp = cred_dir.join(format!(".{LOCAL_ATTACH_CREDENTIAL_FILE}.tmp.{pid}.0"));
+            symlink(&victim_tmp, &trap_tmp).expect("create temp symlink trap");
+            let seq_collision = AtomicU64::new(0);
+            save_stored_local_attach_credential_with_seq(dir.path(), &stored, &seq_collision)
+                .expect("should skip colliding symlink temp slot");
+            assert!(
+                !victim_tmp.exists(),
+                "dangling temp symlink referent must never be created"
+            );
+            let _ = fs::remove_file(&trap_tmp);
+
+            // Pre-existing symlink at target must be atomically replaced without clobbering referent.
+            let victim_target = dir.path().join("victim-target.txt");
+            fs::write(&victim_target, b"untouched-referent").expect("write referent");
+            fs::remove_file(&target).expect("remove regular target");
+            symlink(&victim_target, &target).expect("symlink target to victim");
+
+            save_stored_local_attach_credential_with_seq(
+                dir.path(),
+                &stored,
+                &LOCAL_ATTACH_CREDENTIAL_TEMP_SEQ,
+            )
+            .expect("save replaces symlink target");
+            assert_eq!(
+                fs::read(&victim_target).expect("read referent"),
+                b"untouched-referent",
+                "atomic rename must not clobber symlink referent"
+            );
+            let lstat = fs::symlink_metadata(&target).expect("lstat target");
+            assert!(!lstat.file_type().is_symlink() && lstat.is_file());
+            assert_eq!(lstat.permissions().mode() & 0o777, 0o600);
+            assert!(credential_tmp_entries(&cred_dir).is_empty());
+        }
+
+        // Blocking directory at target cleans up temporary file on failure.
+        let blocked_home = tempfile::tempdir().expect("blocked tempdir");
+        let blocked_dir = blocked_home.path().join(LOCAL_ATTACH_CREDENTIAL_DIR);
+        fs::create_dir_all(blocked_dir.join(LOCAL_ATTACH_CREDENTIAL_FILE))
+            .expect("create blocking directory at target");
+        let err = save_stored_local_attach_credential_with_seq(
+            blocked_home.path(),
+            &stored,
+            &LOCAL_ATTACH_CREDENTIAL_TEMP_SEQ,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "local_attach_credential_commit_failed");
+        assert!(credential_tmp_entries(&blocked_dir).is_empty());
+    }
+
+    #[test]
+    fn lock_and_credential_readers_bound_size_and_reject_symlinks_dirs_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stored = sample_stored_credential();
+        save_stored_local_attach_credential_with_seq(
+            dir.path(),
+            &stored,
+            &LOCAL_ATTACH_CREDENTIAL_TEMP_SEQ,
+        )
+        .expect("seed credential");
+        let cred_path = local_attach_credential_path(dir.path());
+
+        // Oversized (> 64 KiB) credential is rejected.
+        let oversized_home = tempfile::tempdir().expect("oversized cred home");
+        let oversized_cred = local_attach_credential_path(oversized_home.path());
+        fs::create_dir_all(oversized_cred.parent().unwrap()).unwrap();
+        let file = File::create(&oversized_cred).unwrap();
+        file.set_len((MAX_LOCAL_HOME_ATTACH_FILE_BYTES as u64) + 1)
+            .unwrap();
+        assert!(load_local_attach_credential(oversized_home.path()).is_none());
+
+        // Valid regular lock file summary is parsed by probe_local_home_owner.
+        let lock_home = tempfile::tempdir().expect("lock home");
+        fs::write(
+            lock_home.path().join(DESKTOP_RUNTIME_LOCK_FILE),
+            br#"{"applicationId":"dev.vibex.server","processId":4242}"#,
+        )
+        .unwrap();
+        let probed = probe_local_home_owner(lock_home.path());
+        assert_eq!(probed.owner_kind, Some(HomeOwnerKind::Server));
+        assert_eq!(probed.process_id, Some(4242));
+
+        // Oversized (> 64 KiB) lock file is rejected cleanly.
+        let oversized_lock_home = tempfile::tempdir().expect("oversized lock home");
+        let lock_file =
+            File::create(oversized_lock_home.path().join(DESKTOP_RUNTIME_LOCK_FILE)).unwrap();
+        lock_file
+            .set_len((MAX_LOCAL_HOME_ATTACH_FILE_BYTES as u64) + 1)
+            .unwrap();
+        let probed = probe_local_home_owner(oversized_lock_home.path());
+        assert_eq!(probed.owner_kind, None);
+        assert_eq!(probed.process_id, None);
+
+        // Directory lock file is rejected.
+        let dir_lock_home = tempfile::tempdir().expect("dir lock home");
+        fs::create_dir(dir_lock_home.path().join(DESKTOP_RUNTIME_LOCK_FILE)).unwrap();
+        let probed = probe_local_home_owner(dir_lock_home.path());
+        assert_eq!(probed.owner_kind, None);
+        assert_eq!(probed.process_id, None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            // Symlinked credential is rejected.
+            let sym_cred_home = tempfile::tempdir().expect("sym cred home");
+            let sym_cred = local_attach_credential_path(sym_cred_home.path());
+            fs::create_dir_all(sym_cred.parent().unwrap()).unwrap();
+            symlink(&cred_path, &sym_cred).unwrap();
+            assert!(load_local_attach_credential(sym_cred_home.path()).is_none());
+
+            // FIFO credential is rejected without hanging.
+            let fifo_cred_home = tempfile::tempdir().expect("fifo cred home");
+            let fifo_cred = local_attach_credential_path(fifo_cred_home.path());
+            fs::create_dir_all(fifo_cred.parent().unwrap()).unwrap();
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo_cred)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(load_local_attach_credential(fifo_cred_home.path()).is_none());
+
+            // Symlinked lock file is rejected.
+            let sym_lock_home = tempfile::tempdir().expect("sym lock home");
+            symlink(
+                lock_home.path().join(DESKTOP_RUNTIME_LOCK_FILE),
+                sym_lock_home.path().join(DESKTOP_RUNTIME_LOCK_FILE),
+            )
+            .unwrap();
+            let probed = probe_local_home_owner(sym_lock_home.path());
+            assert_eq!(probed.owner_kind, None);
+            assert_eq!(probed.process_id, None);
+
+            // FIFO lock file is rejected without hanging.
+            let fifo_lock_home = tempfile::tempdir().expect("fifo lock home");
+            let fifo_lock = fifo_lock_home.path().join(DESKTOP_RUNTIME_LOCK_FILE);
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo_lock)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let probed = probe_local_home_owner(fifo_lock_home.path());
+            assert_eq!(probed.owner_kind, None);
+            assert_eq!(probed.process_id, None);
+        }
     }
 }

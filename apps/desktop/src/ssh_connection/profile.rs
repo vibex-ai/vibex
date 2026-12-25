@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,80 @@ const MAX_TEXT: usize = 256;
 const MAX_PATH: usize = 1024;
 const MAX_VERSION: usize = 64;
 const MAX_WORKSPACE_ROOTS: usize = 64;
+const MAX_SSH_PROFILE_STORE_BYTES: usize = 4 * 1024 * 1024;
+
+fn open_regular_file_nofollow_nonblock(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH profile store must be a regular file",
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH profile store must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (lstat.dev(), lstat.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SSH profile store changed during open",
+            ));
+        }
+    }
+    Ok((file, meta))
+}
+
+fn read_bounded_from_file(
+    file: fs::File,
+    meta: &fs::Metadata,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SSH profile store exceeds size limit",
+        ));
+    }
+    let initial_cap = meta.len().min(max_bytes as u64).min(1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SSH profile store exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let (file, meta) = open_regular_file_nofollow_nonblock(path)?;
+    read_bounded_from_file(file, &meta, max_bytes)
+}
 
 /// Release channel an SSH-provisioned runtime follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -237,8 +311,8 @@ impl SshProfileStore {
     /// file or record is copied to a `.corrupt-*` backup and skipped so one bad
     /// record cannot block Connections.
     pub fn load(&self) -> VibexResult<Vec<SshConnectionProfile>> {
-        let raw = match fs::read(&self.path) {
-            Ok(raw) => raw,
+        let (file, meta) = match open_regular_file_nofollow_nonblock(&self.path) {
+            Ok(opened) => opened,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Vec::new());
             }
@@ -249,7 +323,14 @@ impl SshProfileStore {
                 ));
             }
         };
-        repair_private_permissions(&self.path)?;
+        repair_private_permissions(&file, &meta)?;
+        let raw =
+            read_bounded_from_file(file, &meta, MAX_SSH_PROFILE_STORE_BYTES).map_err(|_| {
+                VibexError::storage(
+                    "ssh_profile_store_read_failed",
+                    "the SSH connection store could not be read",
+                )
+            })?;
 
         let value = match serde_json::from_slice::<serde_json::Value>(&raw) {
             Ok(value) => value,
@@ -387,16 +468,37 @@ impl SshProfileStore {
     }
 
     fn backup_corrupt(&self) -> Option<PathBuf> {
-        let raw = fs::read(&self.path).ok()?;
+        let raw =
+            read_regular_file_nofollow_bounded(&self.path, MAX_SSH_PROFILE_STORE_BYTES).ok()?;
         let hash = corrupt_content_hash(&raw);
         let backup = self
             .path
             .with_extension(format!("json.corrupt-{hash:016x}"));
-        if backup.exists() {
+        if fs::symlink_metadata(&backup).is_ok() {
             return Some(backup);
         }
-        fs::copy(&self.path, &backup).ok()?;
-        let _ = set_private_permissions(&backup);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&backup) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Some(backup),
+            Err(_) => return None,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        if file.write_all(&raw).and_then(|()| file.sync_all()).is_err() {
+            drop(file);
+            let _ = fs::remove_file(&backup);
+            return None;
+        }
         Some(backup)
     }
 }
@@ -578,25 +680,23 @@ fn set_private_permissions(_path: &Path) -> VibexResult<()> {
 }
 
 #[cfg(unix)]
-fn repair_private_permissions(path: &Path) -> VibexResult<()> {
+fn repair_private_permissions(file: &fs::File, meta: &fs::Metadata) -> VibexResult<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = fs::metadata(path)
-        .map_err(|_| {
-            VibexError::storage(
-                "ssh_profile_store_read_failed",
-                "the SSH connection store could not be inspected",
-            )
-        })?
-        .permissions()
-        .mode();
+    let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
-        set_private_permissions(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| {
+                VibexError::storage(
+                    "ssh_profile_store_permissions_failed",
+                    "the SSH connection store could not be restricted to 0600",
+                )
+            })?;
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn repair_private_permissions(_path: &Path) -> VibexResult<()> {
+fn repair_private_permissions(_file: &fs::File, _meta: &fs::Metadata) -> VibexResult<()> {
     Ok(())
 }
 
@@ -925,5 +1025,91 @@ mod tests {
             migrated[0].home_conflict_policy,
             super::super::supervisor::RemoteHomeConflictPolicy::Ask
         );
+    }
+
+    #[test]
+    fn load_and_backup_corrupt_bound_size_and_reject_symlinks_dirs_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SshProfileStore::at_home(dir.path());
+        assert!(store.load().unwrap().is_empty());
+
+        // Oversized (> 4 MiB) store fails load and backup_corrupt without copying.
+        let oversized_dir = tempfile::tempdir().unwrap();
+        let oversized_store = SshProfileStore::at_home(oversized_dir.path());
+        let file = fs::File::create(oversized_store.path()).unwrap();
+        file.set_len((MAX_SSH_PROFILE_STORE_BYTES as u64) + 1)
+            .unwrap();
+        assert_eq!(
+            oversized_store.load().unwrap_err().code,
+            "ssh_profile_store_read_failed"
+        );
+        assert!(oversized_store.backup_corrupt().is_none());
+        assert!(backups(oversized_dir.path()).is_empty());
+
+        // Directory at store path fails load and backup_corrupt.
+        let dir_store_home = tempfile::tempdir().unwrap();
+        let dir_store = SshProfileStore::at_home(dir_store_home.path());
+        fs::create_dir(dir_store.path()).unwrap();
+        assert_eq!(
+            dir_store.load().unwrap_err().code,
+            "ssh_profile_store_read_failed"
+        );
+        assert!(dir_store.backup_corrupt().is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            use std::process::Command;
+
+            // Corrupt store produces a 0600 backup and refuses to clobber a symlink backup trap.
+            let corrupt_dir = tempfile::tempdir().unwrap();
+            let corrupt_store = SshProfileStore::at_home(corrupt_dir.path());
+            let payload = b"{corrupt-ssh-store";
+            fs::write(corrupt_store.path(), payload).unwrap();
+            let backup_path = corrupt_store
+                .backup_corrupt()
+                .expect("backup should be created");
+            assert_eq!(
+                fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&backup_path).unwrap(), payload);
+
+            let trap_victim = corrupt_dir.path().join("victim.txt");
+            fs::write(&trap_victim, b"untouched").unwrap();
+            fs::remove_file(&backup_path).unwrap();
+            symlink(&trap_victim, &backup_path).unwrap();
+            assert_eq!(corrupt_store.backup_corrupt(), Some(backup_path.clone()));
+            assert_eq!(fs::read(&trap_victim).unwrap(), b"untouched");
+
+            // Symlink at store path must be rejected by both load and backup_corrupt.
+            let target_file = dir.path().join("real-store.json");
+            fs::write(&target_file, b"{not valid json").unwrap();
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_store = SshProfileStore::at_home(sym_dir.path());
+            symlink(&target_file, sym_store.path()).unwrap();
+            assert_eq!(
+                sym_store.load().unwrap_err().code,
+                "ssh_profile_store_read_failed"
+            );
+            assert!(sym_store.backup_corrupt().is_none());
+            assert!(backups(sym_dir.path()).is_empty());
+
+            // FIFO at store path must fail immediately without hanging.
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_store = SshProfileStore::at_home(fifo_dir.path());
+            assert!(
+                Command::new("mkfifo")
+                    .arg(fifo_store.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                fifo_store.load().unwrap_err().code,
+                "ssh_profile_store_read_failed"
+            );
+            assert!(fifo_store.backup_corrupt().is_none());
+        }
     }
 }

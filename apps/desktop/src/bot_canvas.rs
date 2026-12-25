@@ -193,9 +193,11 @@ struct BotHtmlCanvasNativeComponent {
 
 impl Drop for BotHtmlCanvasNativeComponent {
     fn drop(&mut self) {
-        if let Ok(mut reg) = self.registry.lock() {
-            reg.unregister_listener(self.listener_id);
-        }
+        let mut reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reg.unregister_listener(self.listener_id);
     }
 }
 
@@ -203,7 +205,10 @@ impl NativeComponent for BotHtmlCanvasNativeComponent {
     fn render(&mut self, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let sid = self.surface_id.as_deref()?;
         let browser = {
-            let reg = self.registry.lock().ok()?;
+            let reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if reg.side_panel_surface_id.as_deref() == Some(sid) {
                 // Never double-mount the same `BrowserSurface` in both the inline
                 // card and the side panel simultaneously.
@@ -246,9 +251,12 @@ impl NativeComponent for BotHtmlCanvasNativeComponent {
                 return;
             }
             self.surface_id = next.clone();
-            if let Ok(mut reg) = self.registry.lock() {
-                reg.set_listener_surface(self.listener_id, next);
-            }
+            let mut reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            reg.set_listener_surface(self.listener_id, next);
+            drop(reg);
             self.cx.redraw();
         }
     }
@@ -299,8 +307,8 @@ impl BotCanvasManager {
         Rc::new(move |cx: ComponentContext| {
             let listener_id = registry
                 .lock()
-                .map(|mut reg| reg.register_listener(cx.clone()))
-                .unwrap_or(0);
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .register_listener(cx.clone());
             Box::new(BotHtmlCanvasNativeComponent {
                 cx,
                 listener_id,
@@ -399,30 +407,34 @@ impl BotCanvasManager {
     }
 
     pub(super) fn redraw_native_canvas(&self, surface_id: &str) {
-        if let Ok(reg) = self.native_registry.lock() {
-            reg.redraw_surface(surface_id);
-        }
+        let reg = self
+            .native_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reg.redraw_surface(surface_id);
     }
 
     fn sync_native_registry(&self) {
-        if let Ok(mut reg) = self.native_registry.lock() {
-            let next_side_panel = self.side_panel.as_ref().map(|p| p.surface_id.clone());
-            let surfaces_changed = reg.surfaces.len() != self.slots.len()
-                || self
-                    .slots
-                    .iter()
-                    .any(|(sid, slot)| reg.surfaces.get(sid) != Some(&slot.surface));
-            let side_changed = reg.side_panel_surface_id != next_side_panel;
-            if !surfaces_changed && !side_changed {
-                return;
-            }
-            reg.surfaces.clear();
-            for (sid, slot) in &self.slots {
-                reg.surfaces.insert(sid.clone(), slot.surface.clone());
-            }
-            reg.side_panel_surface_id = next_side_panel;
-            reg.redraw_all();
+        let mut reg = self
+            .native_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next_side_panel = self.side_panel.as_ref().map(|p| p.surface_id.clone());
+        let surfaces_changed = reg.surfaces.len() != self.slots.len()
+            || self
+                .slots
+                .iter()
+                .any(|(sid, slot)| reg.surfaces.get(sid) != Some(&slot.surface));
+        let side_changed = reg.side_panel_surface_id != next_side_panel;
+        if !surfaces_changed && !side_changed {
+            return;
         }
+        reg.surfaces.clear();
+        for (sid, slot) in &self.slots {
+            reg.surfaces.insert(sid.clone(), slot.surface.clone());
+        }
+        reg.side_panel_surface_id = next_side_panel;
+        reg.redraw_all();
     }
 
     fn prune_local_previews(&mut self) {
@@ -1727,5 +1739,49 @@ mod tests {
             guard.evaluate(480.0, t0 + Duration::from_millis(800)),
             Some(480.0)
         );
+    }
+
+    #[test]
+    fn bot_canvas_registry_recovers_from_poisoned_mutex() {
+        let mut manager = BotCanvasManager::default();
+        let registry = Arc::clone(&manager.native_registry);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = registry.lock().unwrap();
+            panic!("intentional poison for bot canvas registry recovery test");
+        }));
+        assert!(manager.native_registry.is_poisoned());
+
+        manager.side_panel = Some(BotCanvasSidePanelState {
+            surface_id: "surf-1".to_string(),
+            meta: BotCanvasMeta {
+                bot_id: BotId::new(),
+                session_id: VibexSessionId::new(),
+                workspace_id: WorkspaceId::new(),
+                surface: UiSurfacePayload {
+                    surface_id: vibex_core::UiSurfaceId::new(),
+                    revision: 1,
+                    mode: UiSurfaceMode::Html,
+                    interaction: vibex_core::UiInteractionMode::Passive,
+                    status: vibex_core::UiSurfaceStatus::Active,
+                    title: "Canvas".to_string(),
+                    subtitle: None,
+                    origin_label: String::new(),
+                    spec: None,
+                    html_meta: None,
+                    fallback_markdown: String::new(),
+                    pinned: false,
+                },
+                origin_label: "Agent Canvas".to_string(),
+            },
+            fullscreen: false,
+        });
+
+        manager.sync_native_registry();
+        manager.redraw_native_canvas("surf-1");
+        let reg = manager
+            .native_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(reg.side_panel_surface_id.as_deref(), Some("surf-1"));
     }
 }

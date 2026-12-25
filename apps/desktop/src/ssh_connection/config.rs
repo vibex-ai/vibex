@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -18,6 +19,8 @@ use vibex_core::{VibexError, VibexResult};
 use super::console::hidden_command;
 
 const MAX_INCLUDE_DEPTH: usize = 8;
+const MAX_VISITED_INCLUDE_FILES: usize = 64;
+const MAX_SSH_CONFIG_FILE_BYTES: usize = 1024 * 1024;
 const MAX_WARNINGS: usize = 32;
 const MAX_ALIAS_LEN: usize = 255;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -227,10 +230,101 @@ impl SshEffectiveConfig {
     }
 }
 
+fn read_regular_file_nonblock_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let path_meta = fs::metadata(path)?;
+    if !path_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH config path is not a regular file",
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(error) if error.raw_os_error() == Some(libc::EISDIR) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SSH config path is not a regular file",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(21) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SSH config path is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::IsADirectory => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SSH config path is not a regular file",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH config path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SSH config path changed during open",
+            ));
+        }
+    }
+    if fd_meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SSH config file exceeds {max_bytes} byte limit"),
+        ));
+    }
+
+    let initial_cap = fd_meta.len().min(max_bytes as u64) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SSH config file exceeds {max_bytes} byte limit"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SSH config file is not valid UTF-8",
+        )
+    })
+}
+
 struct DiscoveryState {
     hosts: Vec<SshHostEntry>,
     warnings: Vec<String>,
     visited: HashSet<PathBuf>,
+    visited_limit_warned: bool,
     seen_aliases: HashSet<String>,
     include_base: PathBuf,
 }
@@ -241,6 +335,7 @@ impl DiscoveryState {
             hosts: Vec::new(),
             warnings: Vec::new(),
             visited: HashSet::new(),
+            visited_limit_warned: false,
             seen_aliases: HashSet::new(),
             include_base,
         }
@@ -258,10 +353,21 @@ impl DiscoveryState {
             return;
         }
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !self.visited.insert(canonical.clone()) {
+        if self.visited.contains(&canonical) {
             return;
         }
-        match fs::read_to_string(&canonical) {
+        if self.visited.len() >= MAX_VISITED_INCLUDE_FILES {
+            if !self.visited_limit_warned {
+                self.visited_limit_warned = true;
+                self.warn(format!(
+                    "include file limit ({MAX_VISITED_INCLUDE_FILES}) exceeded at {}",
+                    path.display()
+                ));
+            }
+            return;
+        }
+        self.visited.insert(canonical.clone());
+        match read_regular_file_nonblock_bounded(&canonical, MAX_SSH_CONFIG_FILE_BYTES) {
             Ok(content) => self.parse(&canonical, &content, depth),
             Err(error) => {
                 if required {
@@ -706,5 +812,102 @@ mod tests {
         assert_eq!(config.hostname.as_deref(), Some("10.0.0.9"));
         assert_eq!(config.user.as_deref(), Some("dev"));
         assert_eq!(config.port, Some(2200));
+    }
+
+    #[test]
+    fn discover_hosts_bounds_file_size_visited_count_allows_regular_symlinks_and_rejects_dirs_and_fifos()
+     {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Oversized (> 1 MiB) included file warns without reading unbounded bytes; sibling still parses.
+        let huge = dir.path().join("huge.conf");
+        let huge_file = fs::File::create(&huge).unwrap();
+        huge_file
+            .set_len((MAX_SSH_CONFIG_FILE_BYTES as u64) + 1)
+            .unwrap();
+        fs::create_dir_all(dir.path().join("subdir")).unwrap();
+        let config = write(
+            dir.path(),
+            "config",
+            "Include huge.conf\nInclude subdir\nHost ok-host\n",
+        );
+        let discovery = discover_hosts(&config);
+        assert_eq!(aliases(&discovery), vec!["ok-host"]);
+        assert!(
+            discovery.warnings.len() >= 2,
+            "expected warnings for oversized and directory includes, got {:?}",
+            discovery.warnings
+        );
+
+        // Wide Include glob stops at MAX_VISITED_INCLUDE_FILES (64 total visited files).
+        let wide_dir = tempfile::tempdir().unwrap();
+        for idx in 0..80 {
+            write(
+                wide_dir.path(),
+                &format!("conf.d/{idx:03}.conf"),
+                &format!("Host host-{idx:03}\n"),
+            );
+        }
+        let wide_config = write(wide_dir.path(), "config", "Include conf.d/*.conf\n");
+        let wide_discovery = discover_hosts(&wide_config);
+        assert_eq!(
+            wide_discovery.hosts.len(),
+            MAX_VISITED_INCLUDE_FILES - 1,
+            "root config + 63 includes = 64 visited files cap"
+        );
+        assert!(
+            wide_discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("include file limit")),
+            "expected visited include cap warning, got {:?}",
+            wide_discovery.warnings
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            // Symlinks to regular SSH config files (e.g. NixOS/dotfiles) MUST continue to work.
+            let sym_dir = tempfile::tempdir().unwrap();
+            let real_root = write(
+                sym_dir.path(),
+                "store/real-config",
+                "Include linked-inc.conf\nInclude pipe.fifo\nHost from-symlink-root\n",
+            );
+            let real_inc = write(
+                sym_dir.path(),
+                "store/real-inc.conf",
+                "Host from-symlink-include\n",
+            );
+            let linked_root = sym_dir.path().join("config");
+            symlink(&real_root, &linked_root).unwrap();
+            symlink(&real_inc, sym_dir.path().join("linked-inc.conf")).unwrap();
+
+            // FIFO included directly must warn immediately without hanging.
+            let fifo = sym_dir.path().join("pipe.fifo");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let sym_discovery = discover_hosts(&linked_root);
+            assert_eq!(
+                aliases(&sym_discovery),
+                vec!["from-symlink-include", "from-symlink-root"]
+            );
+            assert!(
+                sym_discovery
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("pipe.fifo")),
+                "expected FIFO include warning, got {:?}",
+                sym_discovery.warnings
+            );
+        }
     }
 }

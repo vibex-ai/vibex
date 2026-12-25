@@ -146,14 +146,21 @@ fn bot_avatar_fingerprint(avatar: &BotAvatar, dark: bool) -> u64 {
     hasher.finish()
 }
 
-fn cached_bot_avatar_svg_bytes(avatar: &BotAvatar, dark: bool) -> (u64, Arc<[u8]>) {
+fn bot_avatar_svg_cache() -> &'static Mutex<HashMap<u64, Arc<[u8]>>> {
     static CACHE: OnceLock<Mutex<HashMap<u64, Arc<[u8]>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_bot_avatar_svg_bytes(avatar: &BotAvatar, dark: bool) -> (u64, Arc<[u8]>) {
     let fingerprint = bot_avatar_fingerprint(avatar, dark);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(bytes) = guard.get(&fingerprint)
+    let cache = bot_avatar_svg_cache();
     {
-        return (fingerprint, bytes.clone());
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bytes) = guard.get(&fingerprint) {
+            return (fingerprint, bytes.clone());
+        }
     }
     let svg = render_bot_avatar_svg(
         avatar,
@@ -162,12 +169,13 @@ fn cached_bot_avatar_svg_bytes(avatar: &BotAvatar, dark: bool) -> (u64, Arc<[u8]
         BOT_AVATAR_SVG_INTRINSIC_SIZE,
     );
     let bytes: Arc<[u8]> = Arc::from(svg.into_bytes());
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= BOT_AVATAR_SVG_CACHE_LIMIT {
-            guard.clear();
-        }
-        guard.insert(fingerprint, bytes.clone());
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= BOT_AVATAR_SVG_CACHE_LIMIT {
+        guard.clear();
     }
+    guard.insert(fingerprint, bytes.clone());
     (fingerprint, bytes)
 }
 
@@ -1396,5 +1404,22 @@ mod tests {
             agent_identity: None,
         };
         assert_eq!(inline_token_copy_target(&paste), None);
+    }
+
+    #[test]
+    fn bot_avatar_svg_cache_recovers_from_poisoned_mutex() {
+        let cache = bot_avatar_svg_cache();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("intentional poison for bot avatar svg cache recovery test");
+        }));
+        assert!(cache.is_poisoned());
+
+        let avatar = BotAvatar::default();
+        let (fp1, first) = cached_bot_avatar_svg_bytes(&avatar, true);
+        let (fp2, second) = cached_bot_avatar_svg_bytes(&avatar, true);
+        assert_eq!(fp1, fp2);
+        assert!(std::str::from_utf8(&first).unwrap().contains("<svg"));
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

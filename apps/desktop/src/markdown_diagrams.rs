@@ -481,24 +481,28 @@ fn render_diagram_cached(
     palette.hash(&mut hasher);
     let key = hasher.finish();
 
-    if let Ok(mut cache) = diagram_cache().lock()
-        && let Some(pos) = cache.iter().position(|(k, _)| *k == key)
     {
-        let entry = cache.remove(pos)?;
-        let value = entry.1.clone();
-        cache.push_back(entry);
-        return Some(value);
+        let mut cache = diagram_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            let entry = cache.remove(pos)?;
+            let value = entry.1.clone();
+            cache.push_back(entry);
+            return Some(value);
+        }
     }
 
     let (svg, logical_w, logical_h) = render_diagram_svg(diagram, palette);
     let rendered = rasterize_svg_to_render_image(&svg, logical_w, logical_h)?;
 
-    if let Ok(mut cache) = diagram_cache().lock() {
-        if cache.len() >= DIAGRAM_CACHE_CAPACITY {
-            cache.pop_front();
-        }
-        cache.push_back((key, rendered.clone()));
+    let mut cache = diagram_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= DIAGRAM_CACHE_CAPACITY {
+        cache.pop_front();
     }
+    cache.push_back((key, rendered.clone()));
     Some(rendered)
 }
 
@@ -2352,5 +2356,24 @@ mod tests {
     fn declines_unrecognized_diagram_so_code_block_fallback_applies() {
         assert!(parse_mermaid("unknownDiagramType\n  foo bar").is_none());
         assert!(parse_plantuml("@startuml\n@enduml").is_none());
+    }
+
+    #[test]
+    fn render_diagram_cached_recovers_from_poisoned_mutex() {
+        let cache = diagram_cache();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("intentional poison for diagram cache recovery test");
+        }));
+        assert!(cache.is_poisoned());
+
+        let raw = "flowchart LR\n  A[Poison] --> B[Recovered]";
+        let diagram = parse_mermaid(raw).expect("flowchart parses");
+        let palette = test_palette();
+        let first = render_diagram_cached(raw, &diagram, &palette)
+            .expect("diagram should render after cache poison");
+        let second = render_diagram_cached(raw, &diagram, &palette)
+            .expect("cached diagram should resolve after poison");
+        assert!(Arc::ptr_eq(&first.image, &second.image));
     }
 }

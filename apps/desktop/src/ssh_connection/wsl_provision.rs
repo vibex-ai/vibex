@@ -138,7 +138,7 @@ impl WslProvisioner {
 
     /// Uploads the server tarball and runs the shared installer.
     pub fn install(&self, artifact: &LocalArtifact) -> Result<(), WslProvisionError> {
-        let bytes = std::fs::read(&artifact.path).map_err(|_| {
+        let bytes = super::dev_artifact::read_server_tarball(&artifact.path).map_err(|_| {
             WslProvisionError::new("wsl_artifact_read", "the artifact could not be read")
         })?;
         if bytes.len() as u64 != artifact.size {
@@ -647,5 +647,76 @@ esac",
         let status = provisioner.ensure_started().unwrap();
         assert!(status.is_healthy());
         assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "1");
+    }
+
+    #[test]
+    fn install_bounds_size_allows_regular_symlinks_and_rejects_dirs_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, provisioner) = provisioner();
+        let real = dir.path().join("real.tar.gz");
+        let payload = b"wsl-tarball";
+        std::fs::write(&real, payload).unwrap();
+        let linked = dir.path().join("linked.tar.gz");
+        symlink(&real, &linked).unwrap();
+        let linked_artifact = LocalArtifact {
+            path: linked,
+            version: "0.1.0-rc.8".to_string(),
+            arch: RemoteArch::X86_64,
+            size: payload.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(payload)),
+        };
+        provisioner.install(&linked_artifact).unwrap();
+
+        let huge = dir.path().join("huge.tar.gz");
+        let huge_file = std::fs::File::create(&huge).unwrap();
+        huge_file
+            .set_len(super::super::dev_artifact::MAX_SERVER_ARTIFACT_BYTES + 1)
+            .unwrap();
+        let huge_artifact = LocalArtifact {
+            path: huge,
+            version: "0.1.0-rc.8".to_string(),
+            arch: RemoteArch::X86_64,
+            size: super::super::dev_artifact::MAX_SERVER_ARTIFACT_BYTES + 1,
+            sha256: format!("{:x}", Sha256::digest(b"x")),
+        };
+        assert_eq!(
+            provisioner.install(&huge_artifact).unwrap_err().code,
+            "wsl_artifact_read"
+        );
+
+        let subdir = dir.path().join("dir.tar.gz");
+        std::fs::create_dir(&subdir).unwrap();
+        let dir_artifact = LocalArtifact {
+            path: subdir,
+            version: "0.1.0-rc.8".to_string(),
+            arch: RemoteArch::X86_64,
+            size: 4,
+            sha256: format!("{:x}", Sha256::digest(b"1234")),
+        };
+        assert_eq!(
+            provisioner.install(&dir_artifact).unwrap_err().code,
+            "wsl_artifact_read"
+        );
+
+        let fifo = dir.path().join("artifact.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fifo_artifact = LocalArtifact {
+            path: fifo,
+            version: "0.1.0-rc.8".to_string(),
+            arch: RemoteArch::X86_64,
+            size: 4,
+            sha256: format!("{:x}", Sha256::digest(b"1234")),
+        };
+        assert_eq!(
+            provisioner.install(&fifo_artifact).unwrap_err().code,
+            "wsl_artifact_read"
+        );
     }
 }

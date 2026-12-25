@@ -2537,22 +2537,30 @@ fn model_brand_prefix(model: &str) -> Option<BrandAsset> {
         .map(|(_, asset)| *asset)
 }
 
-pub(crate) fn load_brand_svg_markup(path: &str) -> Option<Arc<str>> {
+fn brand_svg_markup_cache() -> &'static Mutex<HashMap<String, Option<Arc<str>>>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<str>>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(path)
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn load_brand_svg_markup(path: &str) -> Option<Arc<str>> {
+    let cache = brand_svg_markup_cache();
     {
-        return cached.clone();
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.get(path) {
+            return cached.clone();
+        }
     }
     let loaded = VibexAssets.load(path).ok().flatten().and_then(|bytes| {
         std::str::from_utf8(bytes.as_ref())
             .ok()
             .map(Arc::<str>::from)
     });
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.to_string(), loaded.clone());
-    }
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_string(), loaded.clone());
     loaded
 }
 
@@ -3869,5 +3877,22 @@ mod tests {
                 "{syllable} advances {advance} of {em}; Korean text would overlap"
             );
         }
+    }
+
+    #[test]
+    fn load_brand_svg_markup_recovers_from_poisoned_cache_mutex() {
+        let cache = brand_svg_markup_cache();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("intentional poison for brand svg cache recovery test");
+        }));
+        assert!(cache.is_poisoned());
+
+        let first = load_brand_svg_markup("icons/vibex/openai.svg")
+            .expect("brand SVG should load after cache poison");
+        let second = load_brand_svg_markup("icons/vibex/openai.svg")
+            .expect("cached brand SVG should resolve after poison");
+        assert!(first.contains("<svg"));
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

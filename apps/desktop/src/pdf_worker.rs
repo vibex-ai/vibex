@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     fs,
-    io::Write as _,
+    io::{self, Read as _, Write as _},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -24,6 +24,72 @@ const PDF_WORKER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 static PDF_WORKER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static PDF_WORKER_ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_PDF_WORKER_TEMP_ATTEMPTS: usize = 64;
+const MAX_PDF_WORKER_REPORT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PDF_WORKER_PAGE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PDF_WORKER_TOTAL_PAGE_BYTES: usize = 512 * 1024 * 1024;
+
+fn open_regular_file_nofollow_nonblock(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PDF worker output must be a regular file",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PDF worker output must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (lstat.dev(), lstat.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PDF worker output changed during open",
+            ));
+        }
+    }
+    Ok((file, meta))
+}
+
+fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let (file, meta) = open_regular_file_nofollow_nonblock(path)?;
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PDF worker output exceeded maximum byte budget",
+        ));
+    }
+    let initial_cap = meta.len().min(max_bytes as u64).min(1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PDF worker output exceeded maximum byte budget",
+        ));
+    }
+    Ok(bytes)
+}
 
 fn create_unique_private_temp(
     dir: &Path,
@@ -485,10 +551,13 @@ pub fn run_isolated_pdf_request(
 }
 
 fn read_worker_report(path: &Path) -> Result<PdfWorkerFileReport, PdfWorkerFailure> {
-    let bytes = fs::read(path).map_err(|_| PdfWorkerFailure {
-        code: "pdf_worker_protocol_failed".into(),
-        message: "PDF worker response could not be read".into(),
-    })?;
+    let bytes =
+        read_regular_file_nofollow_bounded(path, MAX_PDF_WORKER_REPORT_BYTES).map_err(|_| {
+            PdfWorkerFailure {
+                code: "pdf_worker_protocol_failed".into(),
+                message: "PDF worker response could not be read".into(),
+            }
+        })?;
     let report: PdfWorkerFileReport =
         serde_json::from_slice(&bytes).map_err(|_| PdfWorkerFailure {
             code: "pdf_worker_protocol_failed".into(),
@@ -509,7 +578,22 @@ fn read_worker_pages(
     directory: &Path,
     page_files: &[PdfWorkerPageFile],
 ) -> Result<Vec<PdfPageBitmap>, PdfWorkerFailure> {
-    let mut pages = Vec::with_capacity(page_files.len());
+    read_worker_pages_with_limits(
+        directory,
+        page_files,
+        MAX_PDF_WORKER_PAGE_BYTES,
+        MAX_PDF_WORKER_TOTAL_PAGE_BYTES,
+    )
+}
+
+fn read_worker_pages_with_limits(
+    directory: &Path,
+    page_files: &[PdfWorkerPageFile],
+    max_page_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<Vec<PdfPageBitmap>, PdfWorkerFailure> {
+    let mut validated = Vec::with_capacity(page_files.len());
+    let mut cumulative_bytes = 0usize;
     for page in page_files {
         let file_path = Path::new(&page.file_name);
         if file_path.components().count() != 1
@@ -520,10 +604,6 @@ fn read_worker_pages(
                 message: "PDF worker returned an unsafe bitmap path".into(),
             });
         }
-        let rgba = fs::read(directory.join(file_path)).map_err(|_| PdfWorkerFailure {
-            code: "pdf_worker_protocol_failed".into(),
-            message: "PDF worker bitmap could not be read".into(),
-        })?;
         let expected = (page.width as usize)
             .checked_mul(page.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
@@ -531,7 +611,50 @@ fn read_worker_pages(
                 code: "pdf_worker_protocol_failed".into(),
                 message: "PDF worker bitmap dimensions overflowed".into(),
             })?;
-        if page.rgba_bytes != expected || rgba.len() != expected {
+        if page.rgba_bytes != expected {
+            return Err(PdfWorkerFailure {
+                code: "pdf_worker_protocol_failed".into(),
+                message: "PDF worker bitmap size was invalid".into(),
+            });
+        }
+        if expected > max_page_bytes {
+            return Err(PdfWorkerFailure {
+                code: "pdf_worker_protocol_failed".into(),
+                message: "PDF worker bitmap exceeded per-page byte budget".into(),
+            });
+        }
+        cumulative_bytes = cumulative_bytes
+            .checked_add(expected)
+            .filter(|&total| total <= max_total_bytes)
+            .ok_or_else(|| PdfWorkerFailure {
+                code: "pdf_worker_protocol_failed".into(),
+                message: "PDF worker bitmaps exceeded cumulative byte budget".into(),
+            })?;
+        validated.push((page, file_path, expected));
+    }
+
+    let mut pages = Vec::with_capacity(validated.len());
+    for (page, file_path, expected) in validated {
+        let (file, meta) = open_regular_file_nofollow_nonblock(&directory.join(file_path))
+            .map_err(|_| PdfWorkerFailure {
+                code: "pdf_worker_protocol_failed".into(),
+                message: "PDF worker bitmap could not be read".into(),
+            })?;
+        if meta.len() > expected as u64 {
+            return Err(PdfWorkerFailure {
+                code: "pdf_worker_protocol_failed".into(),
+                message: "PDF worker bitmap size was invalid".into(),
+            });
+        }
+        let initial_cap = meta.len().min(expected as u64).min(1024 * 1024) as usize;
+        let mut rgba = Vec::with_capacity(initial_cap);
+        file.take((expected as u64).saturating_add(1))
+            .read_to_end(&mut rgba)
+            .map_err(|_| PdfWorkerFailure {
+                code: "pdf_worker_protocol_failed".into(),
+                message: "PDF worker bitmap could not be read".into(),
+            })?;
+        if rgba.len() != expected {
             return Err(PdfWorkerFailure {
                 code: "pdf_worker_protocol_failed".into(),
                 message: "PDF worker bitmap size was invalid".into(),
@@ -1342,5 +1465,215 @@ mod tests {
         }
         drop(worker_dir);
         assert!(!created_path.exists());
+    }
+
+    #[test]
+    fn read_worker_report_enforces_size_cap_and_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let valid_report = PdfWorkerFileReport {
+            schema_version: PDF_WORKER_SCHEMA_VERSION.into(),
+            status: "success".into(),
+            metadata: None,
+            pages: Vec::new(),
+            resources: released_worker_resources(),
+            error: None,
+        };
+        let valid_path = dir.path().join("report.json");
+        write_bytes_atomic(
+            &valid_path,
+            &serde_json::to_vec(&valid_report).expect("encode report"),
+        )
+        .expect("write report");
+        let parsed = read_worker_report(&valid_path).expect("valid report should parse");
+        assert_eq!(parsed.status, "success");
+
+        // Oversized report (> 4 MiB) must be rejected before JSON parsing.
+        let oversized = dir.path().join("oversized.json");
+        let file = fs::File::create(&oversized).expect("create oversized");
+        file.set_len((MAX_PDF_WORKER_REPORT_BYTES as u64) + 1)
+            .expect("set_len oversized");
+        assert_eq!(
+            read_worker_report(&oversized).unwrap_err().code,
+            "pdf_worker_protocol_failed"
+        );
+
+        // Directory must be rejected.
+        let report_dir = dir.path().join("report-dir");
+        fs::create_dir(&report_dir).expect("mkdir");
+        assert_eq!(
+            read_worker_report(&report_dir).unwrap_err().code,
+            "pdf_worker_protocol_failed"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let report_link = dir.path().join("report-link.json");
+            symlink(&valid_path, &report_link).expect("symlink report");
+            assert_eq!(
+                read_worker_report(&report_link).unwrap_err().code,
+                "pdf_worker_protocol_failed"
+            );
+
+            let fifo_path = dir.path().join("report.fifo");
+            let status = Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo should succeed");
+            assert_eq!(
+                read_worker_report(&fifo_path).unwrap_err().code,
+                "pdf_worker_protocol_failed"
+            );
+        }
+    }
+
+    #[test]
+    fn read_worker_pages_validates_budgets_before_reading_and_rejects_unsafe_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Valid 1x1 RGBA page succeeds.
+        let valid_name = "page-0.rgba";
+        write_bytes_atomic(&dir.path().join(valid_name), &[1, 2, 3, 4]).expect("write page");
+        let loaded = read_worker_pages(
+            dir.path(),
+            &[PdfWorkerPageFile {
+                page_index: 0,
+                width: 1,
+                height: 1,
+                rgba_bytes: 4,
+                file_name: valid_name.into(),
+            }],
+        )
+        .expect("valid page should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].rgba.as_ref(), &[1, 2, 3, 4]);
+
+        // Mismatched rgba_bytes vs width*height*4 is rejected before reading even when file is absent.
+        let mismatch = PdfWorkerPageFile {
+            page_index: 0,
+            width: 2,
+            height: 2,
+            rgba_bytes: 4,
+            file_name: "missing.rgba".into(),
+        };
+        let err = read_worker_pages(dir.path(), &[mismatch]).unwrap_err();
+        assert_eq!(err.code, "pdf_worker_protocol_failed");
+        assert!(err.message.contains("size was invalid"));
+
+        // Per-page budget (> 128 MiB) rejected BEFORE reading (file does not even exist).
+        let huge_page = PdfWorkerPageFile {
+            page_index: 0,
+            width: 8_192,
+            height: 8_192,
+            rgba_bytes: 8_192 * 8_192 * 4,
+            file_name: "absent-huge.rgba".into(),
+        };
+        let err = read_worker_pages(dir.path(), &[huge_page]).unwrap_err();
+        assert_eq!(err.code, "pdf_worker_protocol_failed");
+        assert!(err.message.contains("per-page"));
+
+        // Cumulative budget (> 512 MiB) rejected BEFORE reading any file.
+        let five_big_pages: Vec<PdfWorkerPageFile> = (0..5)
+            .map(|idx| PdfWorkerPageFile {
+                page_index: idx,
+                width: 5_600,
+                height: 5_600,
+                rgba_bytes: 5_600 * 5_600 * 4,
+                file_name: format!("absent-{idx}.rgba"),
+            })
+            .collect();
+        let err = read_worker_pages(dir.path(), &five_big_pages).unwrap_err();
+        assert_eq!(err.code, "pdf_worker_protocol_failed");
+        assert!(err.message.contains("cumulative"));
+
+        // On-disk file larger than expected is rejected without slurping.
+        write_bytes_atomic(&dir.path().join("too-big.rgba"), &[0u8; 32]).expect("write too-big");
+        let err = read_worker_pages(
+            dir.path(),
+            &[PdfWorkerPageFile {
+                page_index: 0,
+                width: 1,
+                height: 1,
+                rgba_bytes: 4,
+                file_name: "too-big.rgba".into(),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "pdf_worker_protocol_failed");
+
+        // On-disk file shorter than expected is rejected.
+        write_bytes_atomic(&dir.path().join("too-small.rgba"), &[0u8; 2]).expect("write too-small");
+        let err = read_worker_pages(
+            dir.path(),
+            &[PdfWorkerPageFile {
+                page_index: 0,
+                width: 1,
+                height: 1,
+                rgba_bytes: 4,
+                file_name: "too-small.rgba".into(),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "pdf_worker_protocol_failed");
+
+        // Directory named as a page bitmap is rejected.
+        fs::create_dir(dir.path().join("dir.rgba")).expect("mkdir");
+        let err = read_worker_pages(
+            dir.path(),
+            &[PdfWorkerPageFile {
+                page_index: 0,
+                width: 1,
+                height: 1,
+                rgba_bytes: 4,
+                file_name: "dir.rgba".into(),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "pdf_worker_protocol_failed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            symlink(
+                dir.path().join(valid_name),
+                dir.path().join("link-page.rgba"),
+            )
+            .expect("symlink page");
+            let err = read_worker_pages(
+                dir.path(),
+                &[PdfWorkerPageFile {
+                    page_index: 0,
+                    width: 1,
+                    height: 1,
+                    rgba_bytes: 4,
+                    file_name: "link-page.rgba".into(),
+                }],
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "pdf_worker_protocol_failed");
+
+            let fifo_path = dir.path().join("fifo-page.rgba");
+            let status = Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo should succeed");
+            let err = read_worker_pages(
+                dir.path(),
+                &[PdfWorkerPageFile {
+                    page_index: 0,
+                    width: 1,
+                    height: 1,
+                    rgba_bytes: 4,
+                    file_name: "fifo-page.rgba".into(),
+                }],
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "pdf_worker_protocol_failed");
+        }
     }
 }

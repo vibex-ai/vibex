@@ -57,6 +57,7 @@ const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(750);
 const ACTIVATION_ATTEMPTS: u32 = 8;
 const ACTIVATION_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_ACTIVATION_LINE_BYTES: u64 = 4 * 1024;
+const MAX_SHELL_ENDPOINT_BYTES: usize = 64 * 1024;
 /// Bound concurrent activation handlers so idle local sockets cannot
 /// head-of-line-block a legitimate second launch or spawn unbounded threads.
 const MAX_CONCURRENT_ACTIVATION_CLIENTS: usize = 8;
@@ -269,17 +270,105 @@ impl ShellClaim {
 impl Drop for ShellClaim {
     fn drop(&mut self) {
         // A successor may already have replaced the record before this shell
-        // shut down; only a record that still names this launch is ours.
-        let ours = fs::read_to_string(&self.endpoint_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<ShellEndpoint>(&raw).ok())
-            .is_some_and(|endpoint| endpoint.token == self.endpoint.token);
-        if ours {
-            let _ = fs::remove_file(&self.endpoint_path);
-        }
+        // shut down; only a non-symlink regular file matching both our token
+        // and the opened file identity is unlinked.
+        remove_owned_endpoint_if_matching(&self.endpoint_path, &self.endpoint.token);
         self.activation_listener.shutdown();
         let _ = self.lock.unlock();
     }
+}
+
+fn read_regular_file_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, fs::Metadata)> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shell endpoint must be a regular file",
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shell endpoint must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (lstat.dev(), lstat.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shell endpoint changed during open",
+            ));
+        }
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shell endpoint exceeds size limit",
+        ));
+    }
+
+    let initial_cap = meta.len().min(max_bytes as u64) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shell endpoint exceeds size limit",
+        ));
+    }
+    Ok((bytes, meta))
+}
+
+fn remove_owned_endpoint_if_matching(path: &Path, expected_token: &str) {
+    let Ok((raw, opened_meta)) = read_regular_file_nofollow_bounded(path, MAX_SHELL_ENDPOINT_BYTES)
+    else {
+        return;
+    };
+    let Ok(endpoint) = serde_json::from_slice::<ShellEndpoint>(&raw) else {
+        return;
+    };
+    if endpoint.token != expected_token {
+        return;
+    }
+    let Ok(current_lstat) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if current_lstat.file_type().is_symlink() || !current_lstat.is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (current_lstat.dev(), current_lstat.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = opened_meta;
+    let _ = fs::remove_file(path);
 }
 
 /// Claims this launch for the shell that owns `config.home_dir`.
@@ -377,12 +466,12 @@ fn notify_with(home: &Path, attempts: u32, delay: Duration) -> NotifyOutcome {
 }
 
 fn read_endpoint(path: &Path) -> Result<Option<ShellEndpoint>, ()> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let (raw, _meta) = match read_regular_file_nofollow_bounded(path, MAX_SHELL_ENDPOINT_BYTES) {
+        Ok(result) => result,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
     };
-    let endpoint: ShellEndpoint = serde_json::from_str(&raw).map_err(|_| ())?;
+    let endpoint: ShellEndpoint = serde_json::from_slice(&raw).map_err(|_| ())?;
     if endpoint.schema_version != ENDPOINT_SCHEMA_VERSION || endpoint.port == 0 {
         return Err(());
     }
@@ -944,5 +1033,140 @@ mod tests {
         let reclaimed = ShellClaim::claim(&config).unwrap();
         assert!(reclaimed.is_some());
         drop(reclaimed);
+    }
+
+    #[test]
+    fn read_endpoint_bounds_size_and_rejects_symlinks_dirs_and_fifos() {
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint_path = directory.path().join(SHELL_ENDPOINT_FILE);
+        assert!(read_endpoint(&endpoint_path).unwrap().is_none());
+
+        let valid = ShellEndpoint {
+            schema_version: ENDPOINT_SCHEMA_VERSION.to_string(),
+            application_id: "dev.vibex.desktop.test".to_string(),
+            process_id: std::process::id(),
+            port: 12345,
+            token: new_token(),
+            started_at_ms: 1,
+        };
+        write_endpoint(&endpoint_path, &valid).unwrap();
+        assert_eq!(
+            read_endpoint(&endpoint_path).unwrap().unwrap().token,
+            valid.token
+        );
+
+        // Oversized (> 64 KiB) endpoint is rejected.
+        let oversized = directory.path().join("oversized.json");
+        let file = File::create(&oversized).unwrap();
+        file.set_len((MAX_SHELL_ENDPOINT_BYTES as u64) + 1).unwrap();
+        assert!(read_endpoint(&oversized).is_err());
+
+        // Directory is rejected.
+        let dir_endpoint = directory.path().join("endpoint-dir");
+        fs::create_dir(&dir_endpoint).unwrap();
+        assert!(read_endpoint(&dir_endpoint).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            let symlink_endpoint = directory.path().join("endpoint-link.json");
+            symlink(&endpoint_path, &symlink_endpoint).unwrap();
+            assert!(read_endpoint(&symlink_endpoint).is_err());
+
+            let fifo_endpoint = directory.path().join("endpoint.fifo");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo_endpoint)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(read_endpoint(&fifo_endpoint).is_err());
+        }
+    }
+
+    #[test]
+    fn dropping_shell_claim_never_unlinks_symlinks_directories_or_oversized_files() {
+        // Directory replacement is never unlinked or failed on drop.
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let claim = ShellClaim::claim(&config(directory.path()))
+                .unwrap()
+                .unwrap();
+            let endpoint_path = directory.path().join(SHELL_ENDPOINT_FILE);
+            fs::remove_file(&endpoint_path).unwrap();
+            fs::create_dir(&endpoint_path).unwrap();
+            drop(claim);
+            assert!(
+                endpoint_path.is_dir(),
+                "ShellClaim::drop must never remove a directory"
+            );
+        }
+
+        // Oversized replacement file (> 64 KiB) is ignored safely and not unlinked.
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let claim = ShellClaim::claim(&config(directory.path()))
+                .unwrap()
+                .unwrap();
+            let endpoint_path = directory.path().join(SHELL_ENDPOINT_FILE);
+            let file = File::create(&endpoint_path).unwrap();
+            file.set_len((MAX_SHELL_ENDPOINT_BYTES as u64) + 1).unwrap();
+            drop(claim);
+            assert!(
+                endpoint_path.is_file(),
+                "ShellClaim::drop must not unlink an oversized non-matching endpoint file"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            // Symlink pointing to a file containing the EXACT matching claim JSON must
+            // neither unlink the symlink nor unlink its target.
+            let directory = tempfile::tempdir().unwrap();
+            let claim = ShellClaim::claim(&config(directory.path()))
+                .unwrap()
+                .unwrap();
+            let endpoint_path = directory.path().join(SHELL_ENDPOINT_FILE);
+            let copied_target = directory.path().join("referent.json");
+            fs::copy(&endpoint_path, &copied_target).unwrap();
+            fs::remove_file(&endpoint_path).unwrap();
+            symlink(&copied_target, &endpoint_path).unwrap();
+
+            drop(claim);
+
+            let lstat = fs::symlink_metadata(&endpoint_path)
+                .expect("symlink at endpoint_path must remain intact");
+            assert!(lstat.file_type().is_symlink());
+            assert!(
+                copied_target.is_file(),
+                "referent file must remain untouched"
+            );
+
+            // FIFO replacement must not hang or unlink on drop.
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_claim = ShellClaim::claim(&config(fifo_dir.path()))
+                .unwrap()
+                .unwrap();
+            let fifo_endpoint = fifo_dir.path().join(SHELL_ENDPOINT_FILE);
+            fs::remove_file(&fifo_endpoint).unwrap();
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo_endpoint)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            drop(fifo_claim);
+            assert!(
+                fs::symlink_metadata(&fifo_endpoint).is_ok(),
+                "FIFO at endpoint_path must not be unlinked"
+            );
+        }
     }
 }
